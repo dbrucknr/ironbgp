@@ -182,6 +182,76 @@ pub fn unrecorded(reason: &io::Error) -> io::Error {
     io::Error::other(Unrecorded(reason.to_string()))
 }
 
+/// How many routes a writer holds, by family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteCount {
+    /// IPv4 routes.
+    pub v4: usize,
+    /// IPv6 routes.
+    pub v6: usize,
+}
+
+impl RouteCount {
+    fn of(&mut self, destination: IpAddr) -> &mut usize {
+        match destination {
+            IpAddr::V4(_) => &mut self.v4,
+            IpAddr::V6(_) => &mut self.v6,
+        }
+    }
+}
+
+/// The route in force for each destination, counted as they change.
+#[derive(Default)]
+struct Held {
+    routes: HashMap<(IpAddr, u8), Forwarding>,
+    count: RouteCount,
+}
+
+impl Held {
+    fn insert(&mut self, key: (IpAddr, u8), forwarding: Forwarding) {
+        if self.routes.insert(key, forwarding).is_none() {
+            *self.count.of(key.0) += 1;
+        }
+    }
+
+    fn remove(&mut self, key: &(IpAddr, u8)) {
+        if self.routes.remove(key).is_some() {
+            *self.count.of(key.0) -= 1;
+        }
+    }
+}
+
+/// The routes that have to go, by destination, counted as they change.
+#[derive(Default)]
+struct Owed {
+    routes: HashMap<(IpAddr, u8), Vec<OwnedRoute>>,
+    count: RouteCount,
+}
+
+impl Owed {
+    fn insert(&mut self, route: OwnedRoute) {
+        let key = (route.destination, route.prefix_len);
+        let routes = self.routes.entry(key).or_default();
+        if !routes.contains(&route) {
+            routes.push(route);
+            *self.count.of(route.destination) += 1;
+        }
+    }
+
+    fn remove(&mut self, route: &OwnedRoute) {
+        let key = (route.destination, route.prefix_len);
+        if let Some(routes) = self.routes.get_mut(&key)
+            && let Some(at) = routes.iter().position(|r| r == route)
+        {
+            routes.remove(at);
+            *self.count.of(route.destination) -= 1;
+            if routes.is_empty() {
+                self.routes.remove(&key);
+            }
+        }
+    }
+}
+
 /// The three kernel operations ownership is built from.
 pub(crate) trait RouteOps {
     /// `NLM_F_CREATE | NLM_F_EXCL`. Fails with
@@ -212,10 +282,10 @@ pub(crate) struct Ownership {
     table: u32,
     metric: u32,
     /// The route in force for each destination.
-    held: Mutex<HashMap<(IpAddr, u8), Forwarding>>,
+    held: Mutex<Held>,
     /// Routes of the writer's that may be in the kernel and have to go. With
     /// `held`, this names every route of the writer's that is there.
-    owed: Mutex<HashMap<(IpAddr, u8), Vec<OwnedRoute>>>,
+    owed: Mutex<Owed>,
     ledger: Option<Arc<dyn RouteLedger>>,
 }
 
@@ -224,8 +294,8 @@ impl Ownership {
         Self {
             table,
             metric,
-            held: Mutex::new(HashMap::new()),
-            owed: Mutex::new(HashMap::new()),
+            held: Mutex::default(),
+            owed: Mutex::default(),
             ledger: None,
         }
     }
@@ -234,42 +304,29 @@ impl Ownership {
         self.ledger = Some(ledger);
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<(IpAddr, u8), Forwarding>> {
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
         // The map is only read or written whole entries at a time.
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn owed(&self) -> std::sync::MutexGuard<'_, HashMap<(IpAddr, u8), Vec<OwnedRoute>>> {
+    fn owed(&self) -> std::sync::MutexGuard<'_, Owed> {
         self.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes that `route` may be in the kernel and has to go.
     fn owe(&self, route: OwnedRoute) {
-        let mut owed = self.owed();
-        let routes = owed
-            .entry((route.destination, route.prefix_len))
-            .or_default();
-        if !routes.contains(&route) {
-            routes.push(route);
-        }
+        self.owed().insert(route);
     }
 
     /// `route` is no longer owed.
     fn settle(&self, route: &OwnedRoute) {
-        let key = (route.destination, route.prefix_len);
-        let mut owed = self.owed();
-        if let Some(routes) = owed.get_mut(&key) {
-            routes.retain(|r| r != route);
-            if routes.is_empty() {
-                owed.remove(&key);
-            }
-        }
+        self.owed().remove(route);
     }
 
     /// Removes every route owed for one destination. Each is tried; the first
     /// error is returned, and what failed stays owed.
     async fn sweep<K: RouteOps>(&self, kernel: &K, key: (IpAddr, u8)) -> io::Result<()> {
-        let routes = self.owed().get(&key).cloned().unwrap_or_default();
+        let routes = self.owed().routes.get(&key).cloned().unwrap_or_default();
         let mut failed = None;
         for route in routes {
             let result = match self.record(&[], &[route]) {
@@ -293,7 +350,7 @@ impl Ownership {
     /// Whether some route could not be removed and waits for
     /// [`cleanup`](Self::cleanup).
     pub(crate) fn unfinished(&self) -> bool {
-        !self.owed().is_empty()
+        !self.owed().routes.is_empty()
     }
 
     /// Tries again to remove every owed route, and returns the destinations
@@ -301,7 +358,7 @@ impl Ownership {
     /// recorded](is_unrecorded) before any destination was cleared; otherwise
     /// the cleared ones are returned and the next call reports it.
     pub(crate) async fn cleanup<K: RouteOps>(&self, kernel: &K) -> io::Result<Vec<(IpAddr, u8)>> {
-        let keys: Vec<(IpAddr, u8)> = self.owed().keys().copied().collect();
+        let keys: Vec<(IpAddr, u8)> = self.owed().routes.keys().copied().collect();
         let mut cleared = Vec::new();
         for key in keys {
             match self.sweep(kernel, key).await {
@@ -343,11 +400,22 @@ impl Ownership {
     pub(crate) fn held_routes(&self) -> Vec<OwnedRoute> {
         let mut routes: Vec<OwnedRoute> = self
             .held()
+            .routes
             .iter()
             .map(|(key, forwarding)| self.route(*key, *forwarding))
             .collect();
-        routes.extend(self.owed().values().flatten());
+        routes.extend(self.owed().routes.values().flatten());
         routes
+    }
+
+    /// How many routes [`held_routes`](Self::held_routes) would return.
+    pub(crate) fn held_count(&self) -> RouteCount {
+        let held = self.held().count;
+        let owed = self.owed().count;
+        RouteCount {
+            v4: held.v4 + owed.v4,
+            v6: held.v6 + owed.v6,
+        }
     }
 
     /// Records what `changes` are about to do, in one step.
@@ -361,14 +429,14 @@ impl Ownership {
             let owed = self.owed();
             for change in changes {
                 let key = (change.destination, change.prefix_len);
-                let old = held.get(&key).copied();
+                let old = held.routes.get(&key).copied();
                 if let Some(to) = change.to {
                     adding.push(self.route(key, to));
                 }
                 if let Some(old) = old.filter(|old| Some(*old) != change.to) {
                     removing.push(self.route(key, old));
                 }
-                removing.extend(owed.get(&key).into_iter().flatten());
+                removing.extend(owed.routes.get(&key).into_iter().flatten());
             }
         }
         ledger
@@ -444,7 +512,7 @@ impl Ownership {
     ) -> io::Result<()> {
         // Nothing is written beside a route that has still to go.
         self.sweep(kernel, key).await?;
-        let old = self.held().get(&key).map(|forwarding| OwnedRoute {
+        let old = self.held().routes.get(&key).map(|forwarding| OwnedRoute {
             forwarding: *forwarding,
             ..new
         });
@@ -577,7 +645,7 @@ impl Ownership {
         prefix_len: u8,
     ) -> io::Result<()> {
         let key = (destination, prefix_len);
-        let held = self.held().get(&key).copied();
+        let held = self.held().routes.get(&key).copied();
         if let Some(forwarding) = held {
             let route = self.route(key, forwarding);
             // Unrecorded, it stays held.

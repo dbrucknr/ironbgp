@@ -1967,6 +1967,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ironbgp-client",
+ "nix 0.31.3",
  "proptest",
  "prost",
  "prost-types",

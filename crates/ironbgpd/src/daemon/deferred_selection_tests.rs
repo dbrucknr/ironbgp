@@ -471,6 +471,40 @@ fn an_originated_route_is_in_the_loc_rib_but_not_forwarded_or_sent_before_releas
 
 // ── Failure paths ───────────────────────────────────────────────────────────
 
+/// A prefix learned and originated while selection is deferred: the kernel was
+/// never asked for the learned route, so the originated one displaces nothing
+/// from it when it is selected at release (#323).
+#[test]
+fn an_origination_during_deferral_displaces_nothing_from_the_kernel() {
+    use ironbgp_rib::RouteBuilder;
+    let (mut state, _rx, _fib) = restarted();
+    state.on_route_update(ip(PEER_A), announce(AS_A, "10.1.0.0/16", 1));
+    state.on_route_update(ip(PEER_A), announce_v6(AS_A, "2001:db8:1::/48"));
+    let (counted, logged) = super::originated_fib_tests::reported(|| {
+        state.originate_route(
+            RouteBuilder::new(p4("10.1.0.0/16"), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V4(NEXT_HOP))
+                .peer_type(PeerType::Local)
+                .build(),
+        );
+        state.originate_route_v6(
+            RouteBuilder::new(p6("2001:db8:1::/48"), Origin::Igp, AsPath::new())
+                .next_hop(NextHop::V6(NEXT_HOP_V6))
+                .peer_type(PeerType::Local)
+                .build(),
+        );
+        release_by_timer(&mut state);
+        finish(&mut state);
+    });
+    for best in [
+        state.rib.loc_rib.best_peer(&p4("10.1.0.0/16")),
+        state.rib.loc_rib_v6.best_peer(&p6("2001:db8:1::/48")),
+    ] {
+        assert_eq!(best, Some(PeerId::from(super::LOCAL_ORIGIN_PEER)));
+    }
+    assert_eq!((counted, logged), ([0, 0], vec![]));
+}
+
 /// A withdrawal during deferral: the route is gone from the Adj-RIB-In, so
 /// selection never sees it and the FIB is never given it.
 #[test]

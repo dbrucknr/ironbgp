@@ -203,24 +203,27 @@ impl DaemonState {
         // #308). Nothing of the looped route is kept, and the older route
         // leaves the Adj-RIB-In and the Loc-RIB.
         //
+        // The ORIGINATOR_ID check applies to every "router that recognizes the
+        // ORIGINATOR_ID attribute"; the CLUSTER_LIST check only to a
+        // reflector, the only speaker with a CLUSTER_ID (issue #356).
+        //
         // Only `Internal` peers: RFC 7606 §7.9 / §7.10 discard both
         // attributes from an external neighbor. Only an UPDATE that announces
         // a route: one that announces none has no route to ignore, so it is
         // processed as sent, and RFC 7606 §5.2 still judges its attributes.
-        let is_rr = !self.rib.rr_clients.is_empty();
+        let cluster_id = self.rib.reflector_cluster_id();
         let announces = !msg.announced.is_empty()
             || msg
                 .attributes
                 .iter()
                 .any(|a| matches!(a, PathAttribute::MpReachNlri(mp) if !mp.prefixes.is_empty()));
-        let msg = if is_rr && peer_type == PeerType::Internal && announces {
-            match ReflectionLoop::find(&msg.attributes, self.rib.local_bgp_id, self.rib.cluster_id)
-            {
+        let msg = if peer_type == PeerType::Internal && announces {
+            match ReflectionLoop::find(&msg.attributes, self.rib.local_bgp_id, cluster_id) {
                 Some(found) => {
                     tracing::debug!(
                         peer = %peer_ip,
-                        cluster_id = self.rib.cluster_id,
-                        "RR loop: {} — announcements treated as withdrawn",
+                        cluster_id,
+                        "route-reflection loop: {} — announcements treated as withdrawn",
                         found.describe()
                     );
                     treat_as_withdraw(msg)
@@ -368,6 +371,15 @@ impl DaemonState {
         for ignored in &result.ignored_nlri {
             ignored.report(&mut self.ignored_nlri_log, peer_ip, Instant::now());
         }
+        if !result.refused.is_empty() {
+            let mut log = self
+                .refused_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for refused in &result.refused {
+                refused.report(&mut log, peer_ip, Instant::now());
+            }
+        }
         if let Some(book) = live_book_v4 {
             self.blackholes.v4 = book;
             result.v4 = RibEffects::default();
@@ -426,7 +438,9 @@ impl DaemonState {
             );
             let restart = self.peer_max_prefixes_restart.get(&peer_ip).copied();
             if let Some(restart_secs) = restart
-                && self.prefix_restarts.allow(peer_ip)
+                && self
+                    .prefix_restarts
+                    .allow(peer_ip, tokio::time::Instant::now())
             {
                 let deadline =
                     Instant::now() + std::time::Duration::from_secs(u64::from(restart_secs));
@@ -1081,6 +1095,9 @@ pub(super) struct UpdateResult {
     /// Prefixes ignored as semantically incorrect (RFC 4271 §6.3), at most
     /// one entry per family, for the caller to log and count.
     pub(super) ignored_nlri: Vec<IgnoredNlri>,
+    /// Routes refused for a fault of the UPDATE's, at most one entry for each
+    /// reason, for the caller to log and count.
+    pub(super) refused: Vec<Refused>,
 }
 
 /// Applies one UPDATE from `peer` to its Adj-RIBs-In and the Loc-RIBs, for
@@ -1131,6 +1148,9 @@ pub(super) fn process_update(
         blackhole: &blackhole.v6,
     };
     let mut notification: Option<NotificationMessage> = None;
+    // Each route is in one entry at most: what refuses the whole UPDATE first
+    // leaves nothing for a later check, except `AsLoop`, which removes nothing.
+    let mut refused: Vec<Refused> = Vec::new();
     let withdrawn_count = msg.withdrawn.len();
 
     // ── Traditional IPv4 withdrawals (RFC 4271 §4.3) ──────────────────────
@@ -1331,11 +1351,13 @@ pub(super) fn process_update(
             None
         };
         if let Some(attr_type) = missing_attr {
-            tracing::warn!(
-                peer = %peer,
-                attr_type,
-                "mandatory well-known attribute missing (RFC 7606 §3(d)) — treat-as-withdraw"
-            );
+            refused.push(Refused::whole_update(
+                refused_routes::Reason::MissingAttribute,
+                Cause::Missing(attr_type),
+                &msg.announced,
+                &mp_v4_announced,
+                &mp_v6_announced,
+            ));
             let treat_as_withdraw_v4: Vec<Nlri<Ipv4Addr>> = msg
                 .announced
                 .drain(..)
@@ -1442,22 +1464,15 @@ pub(super) fn process_update(
     if let Some(drop) = as_path_drop
         && (!msg.announced.is_empty() || !mp_v4_announced.is_empty() || !mp_v6_announced.is_empty())
     {
-        if drop.disposition() == Disposition::TreatAsWithdraw {
-            tracing::warn!(
-                peer = %peer,
-                %as_path,
-                "{} — treat-as-withdraw (RFC 7606)",
-                drop.describe()
-            );
-        } else {
-            tracing::debug!(
-                peer = %peer,
-                local_as,
-                %as_path,
-                "{} — announcements are ineligible, older routes withdrawn",
-                drop.describe()
-            );
-        }
+        refused.extend(refused_routes::Reason::of(drop).map(|reason| {
+            Refused::whole_update(
+                reason,
+                Cause::AsPath(as_path.clone()),
+                &msg.announced,
+                &mp_v4_announced,
+                &mp_v6_announced,
+            )
+        }));
     }
 
     // ── RFC 5065 §5: malformed AS_PATH (confederation-relationship-aware) ──
@@ -1499,13 +1514,19 @@ pub(super) fn process_update(
             );
         if confed_segment_from_external || malformed_from_confed_member {
             if has_reachable_nlri_on_wire {
-                tracing::warn!(
-                    peer = %peer,
-                    %as_path,
-                    confed_segment_from_external,
-                    malformed_from_confed_member,
-                    "malformed AS_PATH (RFC 5065 §5) — treat-as-withdraw (RFC 7606 §3(e))"
-                );
+                // An AS_CONFED_SET, or a path that is an AS loop too, has an
+                // entry already. This one removes the routes; `AsLoop` only
+                // makes them ineligible.
+                refused.retain(|r| r.reason != refused_routes::Reason::AsLoop);
+                if refused.is_empty() {
+                    refused.push(Refused::whole_update(
+                        refused_routes::Reason::ConfedAsPath,
+                        Cause::AsPath(as_path.clone()),
+                        &msg.announced,
+                        &mp_v4_announced,
+                        &mp_v6_announced,
+                    ));
+                }
                 let treat_as_withdraw_v4: Vec<Nlri<Ipv4Addr>> = msg
                     .announced
                     .drain(..)
@@ -1578,12 +1599,16 @@ pub(super) fn process_update(
         && wire.classic_nlri
         && gate.check_next_hop(&nh) == Some(IngressDrop::NextHopSyntax)
     {
-        tracing::warn!(
-            peer = %peer,
-            next_hop = ?nh,
-            "{} — treat-as-withdraw of every announced NLRI (RFC 7606 §3(e))",
-            IngressDrop::NextHopSyntax.describe()
-        );
+        refused.retain(|r| r.reason != refused_routes::Reason::AsLoop);
+        if refused.is_empty() {
+            refused.push(Refused::whole_update(
+                refused_routes::Reason::NextHopInvalid,
+                Cause::NextHop(nh),
+                &msg.announced,
+                &mp_v4_announced,
+                &mp_v6_announced,
+            ));
+        }
         withdraw_all(
             peer,
             msg.announced
@@ -1685,10 +1710,9 @@ pub(super) fn process_update(
         // route; the AS_PATH verdict was decided once above.
         let nh_drop = nh.as_ref().and_then(|nh| gate.check_next_hop(nh));
         if as_path_drop.is_none()
-            && let (Some(drop), Some(nh)) = (nh_drop, nh)
+            && let (Some(reason), Some(nh)) = (nh_drop.and_then(refused_routes::Reason::of), nh)
         {
-            tracing::warn!(peer = %peer, prefix = %nlri, next_hop = ?nh,
-                "dropping route: {}", drop.describe());
+            Refused::add_next_hop(&mut refused, reason, nh, Prefix::V4(nlri));
         }
         // RFC 4271 §6.3: a multicast or reserved prefix is ignored.
         let nlri_drop = IngressGate::check_nlri(&nlri);
@@ -1792,10 +1816,9 @@ pub(super) fn process_update(
         // the IPv6 next hop; the AS_PATH verdict was decided once above.
         let nh_drop = gate.check_next_hop(&nh);
         if as_path_drop.is_none()
-            && let Some(drop) = nh_drop
+            && let Some(reason) = nh_drop.and_then(refused_routes::Reason::of)
         {
-            tracing::warn!(peer = %peer, prefix = %nlri, next_hop = ?nh,
-                "dropping IPv6 route: {}", drop.describe());
+            Refused::add_next_hop(&mut refused, reason, nh, Prefix::V6(nlri));
         }
         // RFC 4271 §6.3: a multicast or reserved prefix is ignored.
         let nlri_drop = IngressGate::check_nlri(&nlri);
@@ -1882,13 +1905,10 @@ pub(super) fn process_update(
     // BLACKHOLE-tagged route.
     let denied = import_v4.blackhole_denied + import_v6.blackhole_denied;
     if denied > 0 {
-        tracing::warn!(
-            peer = %peer,
+        refused.push(Refused::unnamed(
+            refused_routes::Reason::BlackholeDenied,
             denied,
-            "ignored BLACKHOLE announcement(s): session has no BLACKHOLE agreement, the prefix \
-             is outside `blackhole_authorized_prefixes`, or it is an RFC 9234 route leak \
-             (RFC 7999 §3.3)"
-        );
+        ));
     }
     // One per UPDATE: DEBUG, never INFO (ADR-079).
     tracing::debug!(
@@ -1913,6 +1933,7 @@ pub(super) fn process_update(
         v6: fx_v6,
         notification,
         ignored_nlri: ignored_v4.into_iter().chain(ignored_v6).collect(),
+        refused,
     }
 }
 

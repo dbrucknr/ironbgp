@@ -134,4 +134,4 @@ origination.
 | Command | What it does |
 |---|---|
 | `cargo build --profile profiling -p ironbgpd` | Release code with line tables for `samply`/`perf` |
-| `cargo build --release -p ironbgpd --features dhat-heap` | Heap profile written to `dhat-heap.json` on SIGINT/SIGTERM |
+| `cargo build --release -p ironbgpd --features dhat-heap` | Heap profile written to `dhat-heap.json` once the daemon has stopped (SIGINT/SIGTERM) |

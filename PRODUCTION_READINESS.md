@@ -193,8 +193,8 @@ Before a pilot relies on the router keeping routes across a restart:
   must delete the record before the next start. Otherwise a restart can blackhole
   traffic for longer than the Restart Time (ADR-027, "Accepted limitation").
 
-Also open: [#182](https://github.com/dbrucknr/ironbgp/issues/182) (`AddPeer` and
-`RemovePeer` answer before they are saved), [#569](https://github.com/dbrucknr/ironbgp/issues/569)
+`AddPeer` answers once the peer is saved and added (#182, ADR-111); `RemovePeer`
+still answers before its removal is saved. Also open: [#569](https://github.com/dbrucknr/ironbgp/issues/569)
 (remove the route store). No power-loss test and no hardware router yet.
 
 ### PR-8: Define compatibility, upgrade, and rollback contracts

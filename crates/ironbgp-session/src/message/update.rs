@@ -1083,23 +1083,48 @@ pub fn encode_attributes(attrs: &[PathAttribute]) -> Vec<u8> {
 ///   has not attached them already, `AS4_PATH` (confederation segments
 ///   excluded, and only when some non-confederation ASN is non-mappable) and
 ///   `AS4_AGGREGATOR` (only when the aggregating AS is non-mappable) are
-///   appended, so the true values are never silently lost. An `AS4_PATH`
+///   added, so the true values are never silently lost. An `AS4_PATH`
 ///   with no segments is never written: RFC 6793 §6 calls an `AS4_PATH`
 ///   "too small (i.e., less than 6)" malformed.
 ///
-/// `MP_REACH_NLRI` and `MP_UNREACH_NLRI` are written before every other
-/// attribute, whatever their position in `attrs`. RFC 7606 §5.1: "The
-/// `MP_REACH_NLRI` or `MP_UNREACH_NLRI` attribute (if present) SHALL be encoded
-/// as the very first path attribute in an UPDATE message." Doing it here, in
-/// the one encoder every outbound UPDATE passes through, means no caller has
-/// to get the order right. The other attributes keep their relative order.
+/// The attributes are written in the order the RFCs ask of a sender, whatever
+/// their order in `attrs`:
+///
+/// - RFC 7606 §5.1: "The `MP_REACH_NLRI` or `MP_UNREACH_NLRI` attribute (if
+///   present) SHALL be encoded as the very first path attribute in an UPDATE
+///   message."
+/// - RFC 4271 §5: "The sender of an UPDATE message SHOULD order path attributes
+///   within the UPDATE message in ascending order of attribute type." That
+///   includes the ones this speaker does not recognise and only passes on.
+///
+/// Doing it here, in the one encoder every outbound UPDATE passes through,
+/// means no caller has to get the order right, and that what groups routes
+/// into UPDATEs ([`encode_attributes`]) is not affected by it.
 fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u8> {
+    match reordered_for_wire(attrs) {
+        None => encode_ordered(attrs.iter(), attrs, asn_width),
+        Some(ordered) => encode_ordered(ordered.into_iter(), attrs, asn_width),
+    }
+}
+
+/// Writes `ordered`, which is `attrs` in wire order, and in their places among
+/// them the attributes a two-octet peer needs and `attrs` lacks.
+fn encode_ordered<'a>(
+    ordered: impl Iterator<Item = &'a PathAttribute>,
+    attrs: &[PathAttribute],
+    asn_width: AsnWidth,
+) -> Vec<u8> {
     let mut out = Writer::new();
-    // Two passes over `attrs` instead of a partition into temporary vectors:
-    // the same stable order, without allocating on every UPDATE.
-    let mp = attrs.iter().filter(|a| is_mp_nlri_attribute(a));
-    let rest = attrs.iter().filter(|a| !is_mp_nlri_attribute(a));
-    for attr in mp.chain(rest) {
+    let missing = if asn_width.is_four() {
+        [None, None]
+    } else {
+        missing_as4_attributes(attrs)
+    };
+    let mut missing = missing.iter().flatten().peekable();
+    for attr in ordered {
+        while let Some(as4) = missing.next_if(|as4| wire_position(as4) < wire_position(attr)) {
+            encode_one_path_attr(&mut out, as4, asn_width);
+        }
         let skip = match attr {
             // RFC 7606 §7.8, §7.10, §7.14, RFC 8092 §6: a community attribute
             // or a CLUSTER_LIST with no entries is malformed to its receiver.
@@ -1115,10 +1140,30 @@ fn encode_path_attributes(attrs: &[PathAttribute], asn_width: AsnWidth) -> Vec<u
             encode_one_path_attr(&mut out, attr, asn_width);
         }
     }
-    if !asn_width.is_four() {
-        append_missing_as4_attributes(&mut out, attrs);
+    for as4 in missing {
+        encode_one_path_attr(&mut out, as4, asn_width);
     }
     out.finish()
+}
+
+/// Where `attr` goes among the path attributes of an UPDATE: before every
+/// attribute with a higher position. RFC 7606 §5.1 puts the multiprotocol ones
+/// first; RFC 4271 §5 puts the others "in ascending order of attribute type".
+fn wire_position(attr: &PathAttribute) -> (bool, u8) {
+    (!is_mp_nlri_attribute(attr), attr.type_code())
+}
+
+/// `attrs` in wire order, or `None` if they are in it already, which costs one
+/// pass and no allocation. Attributes of one type keep their order: a receiver
+/// discards "all the occurrences of the attribute other than the first one"
+/// (RFC 7606 §3(g)), so swapping two would change which one it keeps.
+pub(super) fn reordered_for_wire(attrs: &[PathAttribute]) -> Option<Vec<&PathAttribute>> {
+    if attrs.is_sorted_by_key(wire_position) {
+        return None;
+    }
+    let mut ordered: Vec<&PathAttribute> = attrs.iter().collect();
+    ordered.sort_by_key(|attr| wire_position(attr));
+    Some(ordered)
 }
 
 /// Whether `attr` is `MP_REACH_NLRI` or `MP_UNREACH_NLRI` (RFC 4760 §3, §4),
@@ -1133,36 +1178,38 @@ fn is_mp_nlri_attribute(attr: &PathAttribute) -> bool {
     )
 }
 
-/// RFC 6793 §4.2.2: generate `AS4_PATH` / `AS4_AGGREGATOR` for a two-octet
-/// peer when `attrs` carries non-mappable ASNs but not the attribute that
-/// preserves them.
-fn append_missing_as4_attributes(out: &mut Writer, attrs: &[PathAttribute]) {
+/// RFC 6793 §4.2.2: the `AS4_PATH` and `AS4_AGGREGATOR`, in that order, that a
+/// two-octet peer needs when `attrs` carries non-mappable ASNs but not the
+/// attribute that preserves them.
+fn missing_as4_attributes(attrs: &[PathAttribute]) -> [Option<PathAttribute>; 2] {
     let has_as4_path = attrs
         .iter()
         .any(|a| matches!(a, PathAttribute::As4Path(p) if !p.is_empty()));
-    if !has_as4_path
+    let as4_path = if !has_as4_path
         && let Some(PathAttribute::AsPath(path)) =
             attrs.iter().find(|a| matches!(a, PathAttribute::AsPath(_)))
-        && let Some(as4) = As4Path::for_two_byte_peer(path)
     {
-        let attr = PathAttribute::As4Path(as4.into_path());
-        encode_one_path_attr(out, &attr, AsnWidth::Two);
-    }
+        As4Path::for_two_byte_peer(path).map(|as4| PathAttribute::As4Path(as4.into_path()))
+    } else {
+        None
+    };
     let has_as4_agg = attrs
         .iter()
         .any(|a| matches!(a, PathAttribute::As4Aggregator { .. }));
-    if !has_as4_agg
+    let as4_aggregator = if !has_as4_agg
         && let Some(PathAttribute::Aggregator(agg)) = attrs
             .iter()
             .find(|a| matches!(a, PathAttribute::Aggregator(_)))
         && agg.asn.is_four_byte()
     {
-        let attr = PathAttribute::As4Aggregator {
+        Some(PathAttribute::As4Aggregator {
             asn: agg.asn.as_u32(),
             bgp_id: agg.ip,
-        };
-        encode_one_path_attr(out, &attr, AsnWidth::Two);
-    }
+        })
+    } else {
+        None
+    };
+    [as4_path, as4_aggregator]
 }
 
 /// Write one complete path attribute (flags + type + length + value) into `w`.

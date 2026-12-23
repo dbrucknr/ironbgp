@@ -331,7 +331,8 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub fib_journal: Option<PathBuf>,
-    /// Whether routes are installed into the kernel (Linux only). `false` runs
+    /// Whether learned routes are installed into the kernel (Linux only);
+    /// originated ones never are. `false` runs
     /// the control plane alone: next hops are still resolved against the
     /// kernel table, nothing is written to it, and no journal is needed.
     /// Cannot be `false` with `fib_required = true`.
@@ -1474,8 +1475,9 @@ pub struct PeerConfig {
     /// Rejected or Out of Resources, and restarts after `max_prefixes_v4` or
     /// `max_prefixes_v6` is exceeded (with `max_prefixes_restart` set), each
     /// counted separately. A session that reaches Established clears the
-    /// Cease count; one that ends for any reason other than the prefix limit
-    /// clears the prefix-limit count. Once the bound is reached the session
+    /// Cease count. The prefix-limit count is cleared by a session that stays
+    /// Established for an hour, and by one that ends for any reason other than
+    /// the prefix limit. Once the bound is reached the session
     /// stays down, neither dialling nor accepting, until `StartPeer` or a
     /// daemon restart.
     ///
@@ -1520,7 +1522,8 @@ pub struct PeerConfig {
     /// independently of `connect_retry_time`.
     ///
     /// After `automatic_retry_limit` consecutive restarts the session is
-    /// held down as if this were not set (RFC 4486 §4).
+    /// held down as if this were not set (RFC 4486 §4). A session that stays
+    /// Established for an hour ends the run.
     ///
     /// Absent (the default) or `0` keeps the session down. It does not
     /// reconnect, and a connection from the peer does not bring it back. To

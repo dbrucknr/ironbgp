@@ -210,7 +210,7 @@ async fn with_no_replay_timeout_sessions_start_at_once() {
     assert_eq!(daemon.starts(A), 1, "started by build_daemon, as before");
 
     assert_eq!(daemon.complete_replay().await, ReplayOutcome::NotEnabled);
-    daemon.send(DaemonCommand::AddPeer(peer(B))).await;
+    daemon.send(DaemonCommand::add_peer(peer(B))).await;
     daemon.complete_replay().await;
     assert_eq!((daemon.starts(A), daemon.starts(B)), (1, 1));
 }
@@ -257,14 +257,14 @@ async fn removed_and_held_down_peers_are_not_started() {
 #[tokio::test(start_paused = true)]
 async fn a_peer_added_while_holding_is_started_with_the_rest() {
     let daemon = Daemon::start(60, &[]).await;
-    daemon.send(DaemonCommand::AddPeer(peer(A))).await;
+    daemon.send(DaemonCommand::add_peer(peer(A))).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(daemon.starts(A), 0);
 
     assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
     assert_eq!(daemon.starts(A), 1);
 
-    daemon.send(DaemonCommand::AddPeer(peer(B))).await;
+    daemon.send(DaemonCommand::add_peer(peer(B))).await;
     daemon.complete_replay().await;
     assert_eq!(daemon.starts(B), 1, "after the release, started at once");
 }
@@ -413,11 +413,11 @@ async fn remove_peer_of_the_last_peer_not_told_confirms_the_store() {
 async fn a_skipped_add_is_logged_with_the_lock_released() {
     let daemon = Daemon::start(60, &[A]).await;
     let (states, _guard) = crate::log_capture::capture_lock_state(&daemon.state);
-    daemon.send(DaemonCommand::AddPeer(peer(A))).await;
+    daemon.send(DaemonCommand::add_peer(peer(A))).await;
     daemon.complete_replay().await;
     states.assert_released("AddPeer: peer already configured");
     daemon.state.write().await.pending_removal.insert(ip(A));
-    daemon.send(DaemonCommand::AddPeer(peer(A))).await;
+    daemon.send(DaemonCommand::add_peer(peer(A))).await;
     daemon.complete_replay().await;
     states.assert_released("AddPeer: peer teardown is in progress");
 }

@@ -410,8 +410,8 @@ e2e-image-ids:
 # TCP proxy never touches it.  Only ironbgpd's gRPC port is mapped to the
 # host (for IronbgpClient), and HTTP/2 is unaffected by the proxy.
 #
-# Each test allocates its own bridge network name and host ports
-# (alloc_grpc_port/alloc_metrics_port), so tests are safe to run concurrently —
+# Each test has its own bridge network, and Docker chooses its host ports, so
+# tests are safe to run concurrently —
 # CI already does (`--test-threads=4`). --test-threads=8 here assumes a
 # reasonably powerful local machine; lower it if Docker Desktop's resource
 # limits make runs flaky. Requires cargo-nextest — see CONTRIBUTING.md.

@@ -36,7 +36,8 @@ use super::{
     BgpRoutes, Change, FibSnapshot, FibWrite, Forwarding, ImmediateNextHop, Ipv4Prefix, Ipv6Prefix,
     KernelRouteV4, KernelRouteV6, MultipathLeg, NextHopPath, NextHopV4, NextHopV6, Position,
     RT_TABLE_LOCAL, RouteMirror, RoutePreference, RouteSlotV4, RouteSlotV6, TableId,
-    owned::{OwnedRoute, Ownership, RouteLedger, RouteOps},
+    flush::{FlushFeed, FlushNotice},
+    owned::{OwnedRoute, Ownership, RouteCount, RouteLedger, RouteOps},
     supervisor::{
         DumpError, DumpReport, Family, Notification, Received, RereadFilter, RouteFeed,
         RouteSource, RouteUpdate,
@@ -195,6 +196,10 @@ impl FibWrite for FibWriter {
         prefixes
     }
 
+    fn held_count(&self) -> RouteCount {
+        self.own.held_count()
+    }
+
     async fn install_v4(
         &self,
         dst: Ipv4Addr,
@@ -245,7 +250,8 @@ impl FibWrite for FibWriter {
 // ── Snapshot supervisor port ──────────────────────────────────────────────────
 
 /// Opens `NETLINK_ROUTE` sockets subscribed to `RTNLGRP_IPV4_ROUTE` and
-/// `RTNLGRP_IPV6_ROUTE`, tracking routing `table` (0 for all tables).
+/// `RTNLGRP_IPV6_ROUTE`, tracking routing `table` (0 for all tables), each with
+/// a second socket for the flushes those groups do not report ([`FlushFeed`]).
 pub(super) struct NetlinkSource {
     table: u32,
     receive_buffer: Option<NonZeroU32>,
@@ -265,6 +271,7 @@ impl RouteSource for NetlinkSource {
 
     /// Must be called inside a tokio runtime: the connection task is spawned.
     fn connect(&mut self) -> io::Result<NetlinkFeed> {
+        let flushes = FlushFeed::connect()?;
         // Subscribing before any dump is sent means every change made while a
         // dump runs is also notified on this socket.
         let (mut conn, handle, events) = rtnetlink::new_multicast_connection(&[
@@ -282,6 +289,7 @@ impl RouteSource for NetlinkSource {
         Ok(NetlinkFeed {
             handle,
             events,
+            flushes,
             table: self.table,
             _connection: AbortOnDrop(tokio::spawn(conn)),
         })
@@ -290,7 +298,7 @@ impl RouteSource for NetlinkSource {
 
 /// Aborts the connection task when the feed is dropped, so a replaced
 /// connection never lingers.
-struct AbortOnDrop(JoinHandle<()>);
+pub(super) struct AbortOnDrop(pub(super) JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -302,11 +310,13 @@ impl Drop for AbortOnDrop {
 ///
 /// The connection task reads the socket and forwards multicast messages to
 /// `events`. When it finishes (a receive error other than `ENOBUFS`, a send
-/// error, an undecodable datagram) the sender is dropped and `events` ends,
-/// which is how connection loss reaches the supervisor.
+/// error) the sender is dropped and `events` ends,
+/// which is how connection loss reaches the supervisor. The end of `flushes`
+/// ends the feed the same way.
 pub(super) struct NetlinkFeed {
     handle: rtnetlink::Handle,
     events: UnboundedReceiver<(NetlinkMessage<RouteNetlinkMessage>, SocketAddr)>,
+    flushes: FlushFeed,
     table: u32,
     _connection: AbortOnDrop,
 }
@@ -315,9 +325,14 @@ impl RouteFeed for NetlinkFeed {
     type Update = NetlinkRouteUpdate;
 
     async fn next(&mut self) -> Option<Notification<NetlinkRouteUpdate>> {
-        // `UnboundedReceiver::next` is cancel safe.
+        // `UnboundedReceiver::next` is cancel safe. The order between the two
+        // sockets does not matter: a flush only asks for a dump.
         loop {
-            let (msg, _) = self.events.next().await?;
+            let (msg, _) = tokio::select! {
+                biased;
+                notice = self.flushes.next() => return notice.map(Notification::from),
+                message = self.events.next() => message?,
+            };
             if let Some(n) = notification(msg, self.table) {
                 return Some(n);
             }
@@ -325,6 +340,11 @@ impl RouteFeed for NetlinkFeed {
     }
 
     fn try_next(&mut self) -> Received<NetlinkRouteUpdate> {
+        match self.flushes.try_next() {
+            Ok(notice) => return Received::Notification(notice.into()),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Closed) => return Received::Closed,
+        }
         loop {
             match self.events.try_recv() {
                 Ok((msg, _)) => {
@@ -342,13 +362,17 @@ impl RouteFeed for NetlinkFeed {
         &mut self,
         family: Family,
     ) -> impl Future<Output = Result<DumpReport, DumpError>> + Send + 'static {
-        let request = dump_request(family);
-        // The request is queued now; `request` fails only when the
-        // connection task has finished.
-        let replies = self.handle.request(request);
+        let barrier = (family == Family::V4).then(|| self.flushes.barrier());
+        let mut handle = self.handle.clone();
         let table = self.table;
         async move {
-            let replies = replies.map_err(|_| DumpError::ConnectionLost)?;
+            if let Some(barrier) = barrier {
+                barrier.await?;
+            }
+            // `request` fails only when the connection task has finished.
+            let replies = handle
+                .request(dump_request(family))
+                .map_err(|_| DumpError::ConnectionLost)?;
             let mut routes = FibSnapshot::new();
             let interrupted = read_dump(replies, &mut routes, table).await?;
             Ok(DumpReport {
@@ -531,6 +555,15 @@ pub(super) fn notification(
         family,
         table,
     }))
+}
+
+impl From<FlushNotice> for Notification<NetlinkRouteUpdate> {
+    fn from(notice: FlushNotice) -> Self {
+        match notice {
+            FlushNotice::Flushed => Self::Flushed,
+            FlushNotice::Overrun => Self::Overrun,
+        }
+    }
 }
 
 /// A route notification with the netlink header flags it arrived with.

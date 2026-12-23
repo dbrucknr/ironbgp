@@ -4,6 +4,7 @@
 
 mod as_path_checks;
 mod atomic_aggregate_propagation;
+mod attribute_order_on_wire;
 mod blackhole_discard;
 mod coalescing;
 mod dynamic_peer_props;

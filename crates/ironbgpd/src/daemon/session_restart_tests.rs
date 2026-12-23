@@ -549,7 +549,7 @@ impl Daemon {
 
     pub(super) async fn add_peer(&self) {
         self.commands
-            .send(DaemonCommand::AddPeer(self.peer_cfg.clone()))
+            .send(DaemonCommand::add_peer(self.peer_cfg.clone()))
             .await
             .unwrap();
     }

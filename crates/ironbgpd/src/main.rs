@@ -88,7 +88,7 @@ async fn run(capabilities: std::io::Result<ironbgp_sys::CapabilitySets>) {
     log_capabilities(&capabilities);
 
     #[cfg(feature = "dhat-heap")]
-    write_heap_profile_on_signal();
+    let heap_profiler = heap_profiler();
 
     // A lab-judge negative control build (#287): say at start whether a
     // deliberate defect is on, so no run can mistake this binary for a real one.
@@ -128,7 +128,11 @@ async fn run(capabilities: std::io::Result<ironbgp_sys::CapabilitySets>) {
 
     // Returns if startup fails, something required is lost, or it is asked to
     // stop.
-    log_output::exit(exit_status(daemon::run(cfg, management, stop).await));
+    let status = exit_status(daemon::run(cfg, management, stop).await);
+    // `exit` runs no destructor.
+    #[cfg(feature = "dhat-heap")]
+    drop(heap_profiler);
+    log_output::exit(status);
 }
 
 /// Says which of the capabilities the daemon uses it holds. INFO: without
@@ -252,24 +256,12 @@ fn check(path: &std::path::Path) -> i32 {
     }
 }
 
-/// Starts dhat's heap profiler and writes `dhat-heap.json` when the process
-/// gets SIGINT or SIGTERM. The daemon has no signal handling of its own, so
-/// without this the profile would never be written.
+/// Starts dhat's heap profiler. It writes `dhat-heap.json` when it is dropped,
+/// which `run` does once the daemon has stopped, however it was stopped.
 #[cfg(feature = "dhat-heap")]
-fn write_heap_profile_on_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let profiler = dhat::Profiler::builder().trim_backtraces(Some(16)).build();
-    tracing::warn!("dhat heap profiling is on; dhat-heap.json is written on SIGINT/SIGTERM");
-    tokio::spawn(async move {
-        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
-        }
-        drop(profiler);
-        log_output::exit(0);
-    });
+fn heap_profiler() -> dhat::Profiler {
+    tracing::warn!("dhat heap profiling is on; dhat-heap.json is written when the daemon stops");
+    dhat::Profiler::builder().trim_backtraces(Some(16)).build()
 }
 
 #[cfg(test)]

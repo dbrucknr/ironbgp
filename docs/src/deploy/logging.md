@@ -118,6 +118,27 @@ that, set `RUST_LOG=warn,ironbgp_session::transport::malformed_log=debug` to log
 message the next time, without bound. That replaces the default filter, so add
 `ironbgpd::session=info,ironbgpd::route=info` to keep its lines.
 
+## Refused routes and connections
+
+A peer also decides how many unusable routes it announces and how often it connects. Each one
+is counted, and the WARN lines are bounded:
+
+| Message | When | Counted in |
+|---|---|---|
+| `refusing announced routes: ...` | The first UPDATE with such routes from a peer, for each `reason` | `ironbgpd_bgp_routes_refused_total` |
+| `more announced routes refused since the last line: ...` | At most once a minute for each peer and `reason`, while there are any: how many UPDATEs and prefixes. After a minute without one, the next is logged as a first one again | |
+| `rejecting inbound BGP connection: ...`, `BGP collision: already established, ...`, `rejecting collision candidate: ...` and a collision candidate's NOTIFICATION lines | The first five connections in any hour from each peer | `ironbgp_session_connections_refused_total` |
+| `accepting inbound BGP connection WITHOUT TCP MD5 authentication ...` | Likewise | `ironbgp_session_unauthenticated_connections_total` |
+| `more connections from the peer refused, not logged one by one; ...`, `more inbound BGP connections refused or accepted without TCP MD5, ...` | Ten minutes after the first connection that was left out, and when the session or the listener ends: how many there were | |
+
+```text
+WARN ironbgpd::daemon::refused_routes: refusing announced routes: NEXT_HOP is the receiver's own address (RFC 4271 §6.3 (a)); further ones are summarised at most every 60s peer=192.0.2.1 reason="next_hop_own_address" prefixes=1000 first_prefixes=198.51.100.0/24,203.0.113.0/24 next_hop=192.0.2.2
+```
+
+A line names up to 8 of the UPDATE's prefixes; `prefixes` is how many there were. DEBUG has a
+line for each UPDATE and each connection. A new session does not start the limits over. A
+connection from an address that is no configured peer is only ever logged at DEBUG.
+
 ## Per-route lines
 
 The origination API can log each route it originates or withdraws, as the
