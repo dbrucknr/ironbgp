@@ -311,17 +311,14 @@ automatic_retry_limit = 0     # default 10; 0 = no bound (see below)
 What each decision is, and why it is set this way:
 
 **`fib_install = false`.** With the default, `true`, the daemon writes every
-selected route, learned or originated, into the Linux routing table
+selected route a peer sent into the Linux routing table
 `fib_table` (254, `main`) with protocol `bgp` and metric `fib_metric` (20),
 and keeps a journal of what it added so the next start can remove it. That is
 right when this host forwards traffic on what BGP learns. In the origination
 profile it is not:
 
-- Originated IPv4 routes are installed like learned ones
-  ([#323](https://github.com/dbrucknr/ironbgp/issues/323)), so every block the
-  controller sends would also become a route on the speaker host toward the
-  block's next hop. The host's own traffic to a blocked destination would
-  follow it.
+- There is nothing to install: an originated route is never written to the
+  kernel, and one that becomes best removes the learned route it displaces.
 - It needs `CAP_NET_ADMIN`, a writable journal (an unwritable one stops the
   start, and later freezes every kernel change and fails `/readyz`), and makes
   `shutdown_mode` and the start's clean-up act on kernel routes.
@@ -1309,9 +1306,8 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 **With `fib_install = true` only**
 
 - A route that is selected but not in the kernel is still advertised
-  ([#317](https://github.com/dbrucknr/ironbgp/issues/317)); originated IPv4
-  routes are installed ([#323](https://github.com/dbrucknr/ironbgp/issues/323));
-  kernel routes are removed at every start rather than kept across a restart
+  ([#317](https://github.com/dbrucknr/ironbgp/issues/317)); kernel
+  routes are removed at every start rather than kept across a restart
   ([#314](https://github.com/dbrucknr/ironbgp/issues/314)).
 
 **Where to go next**

@@ -130,14 +130,10 @@ agreed semantics and the RFC first, compare, and only then update the file.
   exception is `linklocal`: the oracle accepts a link-local address no route covers.
 
 - An originated route's next hop is resolved the same way in both families, and no
-  originated route is installed here. `own` differs: the daemon's own IPv6 loopback
+  originated route is installed
+  ([#323](https://github.com/dbrucknr/ironbgp/issues/323)). `own` differs: the daemon's own IPv6 loopback
   address resolves from the tables built from `main`, its IPv4 one only through a
   default route.
-
-Open gaps:
-
-- IPv4 originated routes are installed only after a routing change makes them best, not
-  when originated ([#280](https://github.com/dbrucknr/ironbgp/issues/280)).
 
 Not covered: `ip rule` chains, VRF devices, ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), nexthop objects
 ([#186](https://github.com/dbrucknr/ironbgp/issues/186)), and kernels other than the one recorded in `baseline.tsv`.

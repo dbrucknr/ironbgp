@@ -154,6 +154,10 @@ mod mrai_gate_cost_tests;
 mod mrai_timing_tests;
 #[cfg(test)]
 mod originate_next_hop_v6_tests;
+// Issue #323: an originated route is not installed, and what it displaces is
+// removed.
+#[cfg(test)]
+pub(crate) mod originated_fib_tests;
 // Issue #530: the MED of an originated route is sent to external peers.
 #[cfg(test)]
 mod originated_med_tests;

@@ -763,18 +763,20 @@ impl ApplyFibChange for FibManager {
     /// Record the desired FIB state for the prefix in `change`.
     ///
     /// For `Announced`: records `Install { next_hop }`. For `Withdrawn`: records
-    /// `Withdraw`. For `Unchanged`: no-op. Routes with no usable IPv4 next-hop
-    /// are silently skipped.
+    /// `Withdraw`. For `Unchanged`: no-op. A route with no usable IPv4 next hop
+    /// cannot be installed, so it records `Withdraw` too: the route it
+    /// displaced must go (RFC 4271 §9.1.2).
     ///
     /// If a pending entry already exists for this NLRI, it is overwritten —
     /// only the latest desired state is retained.
     fn apply_v4(&self, change: BestPathChange<Ipv4Addr>) {
         let (nlri, op) = match change {
             BestPathChange::Announced(nlri, route) => {
-                let Some(NextHop::V4(next_hop)) = route.next_hop else {
-                    return;
+                let op = match route.next_hop {
+                    Some(NextHop::V4(next_hop)) => PendingV4::Install { next_hop },
+                    _ => PendingV4::Withdraw,
                 };
-                (nlri, PendingV4::Install { next_hop })
+                (nlri, op)
             }
             BestPathChange::Withdrawn(nlri) => (nlri, PendingV4::Withdraw),
             BestPathChange::Unchanged => return,
@@ -785,25 +787,28 @@ impl ApplyFibChange for FibManager {
 
     /// Record the desired FIB state for the IPv6 prefix in `change`.
     ///
-    /// Routes with no usable IPv6 global next-hop are silently skipped.
+    /// A route with no usable IPv6 next hop records `Withdraw`, as for IPv4.
     fn apply_v6(&self, change: BestPathChange<Ipv6Addr>) {
         let (nlri, op) = match change {
             BestPathChange::Announced(nlri, route) => {
                 let next_hop = match route.next_hop {
-                    Some(NextHop::V6(address)) => Ipv6NextHop::from(address),
+                    Some(NextHop::V6(address)) => Some(Ipv6NextHop::from(address)),
                     Some(NextHop::V6WithLinkLocal { global, link_local }) => {
-                        if global.is_unspecified() {
+                        Some(if global.is_unspecified() {
                             Ipv6NextHop::from(link_local)
                         } else {
                             Ipv6NextHop {
                                 address: global,
                                 link_local: Some(link_local),
                             }
-                        }
+                        })
                     }
-                    _ => return,
+                    _ => None,
                 };
-                (nlri, PendingV6::Install { next_hop })
+                let op = next_hop.map_or(PendingV6::Withdraw, |next_hop| PendingV6::Install {
+                    next_hop,
+                });
+                (nlri, op)
             }
             BestPathChange::Withdrawn(nlri) => (nlri, PendingV6::Withdraw),
             BestPathChange::Unchanged => return,
@@ -3584,15 +3589,21 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_v4_no_next_hop_skipped() {
+    fn an_ipv4_route_with_no_next_hop_removes_what_it_displaced() {
+        // RFC 4271 §9.1.2: it cannot be installed, and what it displaced is
+        // "now considered invalid".
         let fm = make_fm();
+        fm.apply_v4(BestPathChange::Announced(
+            nlri4("10.0.0.0/8"),
+            route4("10.0.0.0/8", "192.0.2.1"),
+        ));
         fm.apply_v4(BestPathChange::Announced(
             nlri4("10.0.0.0/8"),
             route4_no_nh("10.0.0.0/8"),
         ));
-        assert!(
-            fm.pending_v4_snapshot().is_empty(),
-            "route without next-hop must not be recorded"
+        assert_eq!(
+            fm.pending_v4_snapshot(),
+            HashMap::from([(nlri4("10.0.0.0/8"), PendingV4::Withdraw)])
         );
     }
 
@@ -3736,25 +3747,23 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_v6_non_v6_next_hop_skipped() {
-        let fm = make_fm();
-        // A route with a V4 next-hop applied to apply_v6 should be silently dropped.
-        let route = RouteBuilder::new(nlri6("2001:db8::/32"), Origin::Igp, AsPath::new())
-            .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
-            .build();
-        fm.apply_v6(BestPathChange::Announced(nlri6("2001:db8::/32"), route));
-        assert!(
-            fm.pending_v6_snapshot().is_empty(),
-            "V4 next-hop on a V6 change must be silently skipped"
-        );
-    }
-
-    #[test]
-    fn test_apply_v6_no_next_hop_skipped() {
-        let fm = make_fm();
-        let route = RouteBuilder::new(nlri6("2001:db8::/32"), Origin::Igp, AsPath::new()).build();
-        fm.apply_v6(BestPathChange::Announced(nlri6("2001:db8::/32"), route));
-        assert!(fm.pending_v6_snapshot().is_empty());
+    fn an_ipv6_route_with_no_ipv6_next_hop_removes_what_it_displaced() {
+        // As for IPv4: with no next hop, or one of the other family.
+        let prefix = nlri6("2001:db8::/32");
+        let route = || RouteBuilder::new(prefix, Origin::Igp, AsPath::new());
+        let v4 = NextHop::V4(Ipv4Addr::new(192, 0, 2, 1));
+        for unusable in [route().build(), route().next_hop(v4).build()] {
+            let fm = make_fm();
+            fm.apply_v6(BestPathChange::Announced(
+                prefix,
+                route6("2001:db8::/32", "2001:db8:1::1"),
+            ));
+            fm.apply_v6(BestPathChange::Announced(prefix, unusable));
+            assert_eq!(
+                fm.pending_v6_snapshot(),
+                HashMap::from([(prefix, PendingV6::Withdraw)])
+            );
+        }
     }
 
     // ── DaemonOracle ─────────────────────────────────────────────────────────

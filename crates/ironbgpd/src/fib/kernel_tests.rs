@@ -704,6 +704,26 @@ async fn until(family: &str, prefix: &str, want: &Kernel, fib: &FibManager) {
     }
 }
 
+/// Issue #323: a learned route the daemon installed leaves the kernel when a
+/// route originated for its prefix displaces it, and the originated one is not
+/// installed. Both families, from the daemon's state to the kernel.
+async fn an_originated_route_removes_what_it_displaces() {
+    let fib = std::sync::Arc::new(manager().await);
+    let (via4, via6) = (V4::gateway(1), V6::gateway(1));
+    let originate = crate::daemon::originated_fib_tests::installed_then_originated(
+        fib.clone(),
+        (via4.parse().unwrap(), via6.parse().unwrap()),
+    );
+    settle(&fib).await;
+    assert_eq!(kernel("-4", "10.0.0.0/8"), Kernel::Via(via4));
+    assert_eq!(kernel("-6", "2001:db8:1::/48"), Kernel::Via(via6));
+
+    originate();
+    settle(&fib).await;
+    assert_eq!(kernel("-4", "10.0.0.0/8"), Kernel::Absent);
+    assert_eq!(kernel("-6", "2001:db8:1::/48"), Kernel::Absent);
+}
+
 macro_rules! kernel_test {
     ($name:ident, $body:expr) => {
         #[tokio::test(flavor = "current_thread")]
@@ -729,6 +749,10 @@ kernel_test!(
 kernel_test!(
     ipv6_address_of_this_host_is_never_a_gateway,
     an_address_of_this_host_is_never_a_gateway::<V6>(10)
+);
+kernel_test!(
+    an_originated_route_removes_the_kernel_route_it_displaces,
+    an_originated_route_removes_what_it_displaces()
 );
 kernel_test!(
     ipv4_moved_gateway_is_followed,

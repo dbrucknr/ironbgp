@@ -25,7 +25,7 @@ pub(crate) const FIB_RECOMPUTE_TIME: std::time::Duration = std::time::Duration::
 ///   programmed again (a blackhole bypasses the Loc-RIB, so no best-path
 ///   change announces it).
 ///
-/// A best route that `installable` refuses is not programmed, and one that
+/// A best route that is not [`installable`] is not programmed, and one that
 /// becomes best removes the prefix's kernel route: the route it displaced
 /// must not go on forwarding (RFC 4271 §9.1.2: routes "now considered invalid
 /// are removed from the Routing Table").
@@ -35,7 +35,6 @@ fn program_effects<A: IpAddress>(
     effects: RibEffects<A>,
     book: &BlackholeBook<A>,
     loc_rib: &LocRib<A>,
-    installable: impl Fn(&Route<A>) -> bool,
     apply: impl Fn(BestPathChange<A>),
     install_blackhole: impl Fn(Nlri<A>),
     withdraw_blackhole: impl Fn(Nlri<A>),
@@ -70,6 +69,17 @@ fn program_effects<A: IpAddress>(
     }
 }
 
+/// Whether a best route belongs in the kernel: one a peer sent does, one
+/// originated here does not, in either family (ADR-XXX).
+///
+/// An originated route says what to advertise. Its next hop is meant for the
+/// peers, and is not an instruction to this host's forwarding table. RFC 4271
+/// §3.2 leaves it to local policy "whether a specific BGP route should be
+/// installed in the Routing Table".
+fn installable<A: IpAddress>(route: &Route<A>) -> bool {
+    route.peer_type != PeerType::Local
+}
+
 /// The prefixes whose best path a batch of Loc-RIB mutations removed or
 /// replaced.
 pub(super) fn changed_nlris<A: IpAddress>(changes: &[BestPathChange<A>]) -> Vec<Nlri<A>> {
@@ -85,6 +95,9 @@ pub(super) fn changed_nlris<A: IpAddress>(changes: &[BestPathChange<A>]) -> Vec<
 impl DaemonState {
     /// Programs one IPv4 batch of RIB effects into the FIB port, if there is one.
     ///
+    /// A locally originated route is never installed: when one becomes best,
+    /// the kernel route for the prefix is removed (see [`installable`]).
+    ///
     /// While IPv4 selection is deferred (RFC 4724 §4.1, ADR-089), the
     /// changes are held back: see
     /// [`SelectionDeferral::hold_fib_v4`](super::deferral::SelectionDeferral::hold_fib_v4).
@@ -99,8 +112,6 @@ impl DaemonState {
                 effects,
                 &self.blackholes.v4,
                 &self.rib.loc_rib,
-                // Originated IPv4 routes are not held back here (issue 280).
-                |_| true,
                 |c| fm.apply_v4(c),
                 |n| fm.apply_blackhole_v4(n),
                 |n| fm.withdraw_blackhole_v4(n),
@@ -109,11 +120,6 @@ impl DaemonState {
     }
 
     /// IPv6 counterpart of [`program_fib_v4`](Self::program_fib_v4).
-    ///
-    /// A locally originated route is never installed: it says what to
-    /// advertise, and its next hop is not an instruction to this host's
-    /// forwarding table. When one becomes best, the kernel route for the prefix
-    /// is removed.
     ///
     /// Held back while IPv6 selection is deferred, as for IPv4.
     pub(super) fn program_fib_v6(&mut self, effects: RibEffects<Ipv6Addr>) {
@@ -127,7 +133,6 @@ impl DaemonState {
                 effects,
                 &self.blackholes.v6,
                 &self.rib.loc_rib_v6,
-                |route| route.peer_type != PeerType::Local,
                 |c| fm.apply_v6(c),
                 |n| fm.apply_blackhole_v6(n),
                 |n| fm.withdraw_blackhole_v6(n),
