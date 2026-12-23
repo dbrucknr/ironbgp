@@ -1130,9 +1130,10 @@ jitter issue, #206.
   bounds "consecutive automatic retries" and does not say what ends a run. Clearing at Established
   would remove the bound: a peer over its limit establishes every time. The 60 s of the session's
   damping would remove it for a peer that needs longer than that to send its table, so it is not
-  reused. An hour outlasts the transfer of 3.6 million routes at 1,000 a second. The cost of the
-  longer time is small: a peer that overruns more often than once an hour is held down after
-  `automatic_retry_limit` restarts, as before.
+  reused. The hour is local policy. A peer that overruns within an hour of each start is
+  held down after `automatic_retry_limit` restarts, as before. Accepted limitation: one that takes
+  longer each time is never held down, but restarted about once an hour at most; the limit still
+  ends each of those sessions, and without `max_prefixes_restart` the first overrun holds it down.
 - A lost session redials after about 1 s; a dial that then fails waits
   `connect_retry_time` in Active, accepting the peer's connection.
 - A peer that answers every OPEN with Administrative Shutdown stops being dialled after
