@@ -998,16 +998,19 @@ impl Driver {
     /// the daemon is down. Nothing is sent; the next `replay` carries the
     /// result, as a controller's replay after a restart does. From the time
     /// recorded the router must come to that state (with Graceful Restart,
-    /// a withdrawal is taken at the next End-of-RIB, RFC 4724 §4.2).
+    /// a withdrawal is taken at the next End-of-RIB, RFC 4724 §4.2). A
+    /// `What::Untold` entry after them says so to the judge.
     ///
     /// # Errors
     ///
     /// When the ledger cannot be written.
     pub fn decide(&mut self, phase: &str, reqs: Vec<Req>) -> Result<(), String> {
         let t = now();
+        let mut seqs: Vec<[u64; 2]> = Vec::new();
         for r in reqs {
-            match &r {
+            let seq = match &r {
                 Req::Announce(p, a) => {
+                    self.wanted.insert(*p, a.clone());
                     self.record(
                         t,
                         phase,
@@ -1015,14 +1018,20 @@ impl Driver {
                             prefix: *p,
                             attrs: a.clone(),
                         },
-                    )?;
-                    self.wanted.insert(*p, a.clone());
+                    )?
                 }
                 Req::Withdraw(p) => {
-                    self.record(t, phase, What::Withdraw { prefix: *p })?;
                     self.wanted.remove(p);
+                    self.record(t, phase, What::Withdraw { prefix: *p })?
                 }
+            };
+            match seqs.last_mut() {
+                Some(r) if r[1] + 1 == seq => r[1] = seq,
+                _ => seqs.push([seq, seq]),
             }
+        }
+        if !seqs.is_empty() {
+            self.record(t, phase, What::Untold { seqs })?;
         }
         self.flush()
     }
