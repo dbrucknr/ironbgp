@@ -99,6 +99,7 @@ mod policy_store;
 mod prefix_restart_tests;
 mod prefix_restarts;
 mod pump;
+mod refused_routes;
 mod replay;
 mod rib_snapshot;
 mod route;
@@ -139,8 +140,12 @@ mod fib_change_tests;
 mod ignored_nlri_tests;
 #[cfg(test)]
 mod ingress_drop_tests;
+// Issue #651: announcements refused for a fault are counted, and their log
+// lines are bounded.
 #[cfg(test)]
 mod ipv4_afi_gate_tests;
+#[cfg(test)]
+mod refused_routes_tests;
 // ADR-057: routes of a family the session did not negotiate are discarded.
 #[cfg(test)]
 mod last_feasible_tests;
@@ -346,6 +351,7 @@ use peering::{
     make_adj_ribs_out_pair, peer_blackhole,
 };
 use policy_store::forget_removed_peer;
+use refused_routes::{Cause, Refused};
 
 // Used only by the test suites.
 #[cfg(test)]

@@ -23,12 +23,14 @@ mod drains;
 mod failure_log;
 #[cfg(test)]
 mod late_dial_tests;
+mod line_budget;
 mod link;
 pub mod listener;
 mod malformed_log;
 mod outbox;
 #[cfg(test)]
 mod prop_tests;
+pub(crate) mod refusal_log;
 mod schedule;
 mod shutdown_log;
 mod sink;
@@ -71,6 +73,7 @@ pub use link::{Acknowledged, BgpReader, BgpTransport, BgpWriter, MessagesWritten
 use link::{CloseStep, FramedBgpTransport, Link, Outbound, ready_now};
 use malformed_log::MalformedLog;
 use outbox::Outbox;
+use refusal_log::{Refusal, RefusalLog, warn_or_debug};
 use schedule::{
     CLOSE_FLUSH_TIMEOUT, Deadlines, EventBacklogLimit, HoldGrace, Timer, Turns, WriteBatch,
 };
@@ -769,7 +772,17 @@ fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, on: Connection) 
     }
     let (error_code, error_subcode) = n.error.codes();
     let connection = on.field();
-    if administrative(n) {
+    if !on.in_full() {
+        tracing::debug!(
+            target: SESSION_LOG_TARGET,
+            %peer,
+            connection,
+            error_code,
+            error_subcode,
+            notification = %n.names(),
+            "NOTIFICATION sent"
+        );
+    } else if administrative(n) {
         tracing::info!(
             target: SESSION_LOG_TARGET,
             %peer,
@@ -815,9 +828,10 @@ fn log_notification_received(peer: IpAddr, n: &NotificationMessage, on: Connecti
     let (error_code, error_subcode) = n.error.codes();
     let fsm_state = match on {
         Connection::Session(state) => Some(tracing::field::debug(state)),
-        Connection::CollisionCandidate => None,
+        Connection::CollisionCandidate { .. } => None,
     };
-    tracing::warn!(
+    warn_or_debug!(
+        on.in_full(),
         target: SESSION_LOG_TARGET,
         %peer,
         connection = on.field(),
@@ -834,17 +848,27 @@ fn log_notification_received(peer: IpAddr, n: &NotificationMessage, on: Connecti
 /// given FSM state, or a collision candidate (RFC 4271 §6.8) staged beside it,
 /// which has no FSM of its own. A candidate's lines say so with
 /// `connection="collision_candidate"`; the session's have no such field.
+///
+/// The session's are paced by the `IdleHoldTime`. No timer paces a candidate's,
+/// so they are at DEBUG unless `in_full` ([`RefusalLog`]).
 #[derive(Clone, Copy)]
 enum Connection {
     Session(crate::fsm::State),
-    CollisionCandidate,
+    CollisionCandidate { in_full: bool },
 }
 
 impl Connection {
     fn field(self) -> Option<&'static str> {
         match self {
             Connection::Session(_) => None,
-            Connection::CollisionCandidate => Some("collision_candidate"),
+            Connection::CollisionCandidate { .. } => Some("collision_candidate"),
+        }
+    }
+
+    fn in_full(self) -> bool {
+        match self {
+            Connection::Session(_) => true,
+            Connection::CollisionCandidate { in_full } => in_full,
         }
     }
 }
@@ -956,6 +980,7 @@ struct Session<T: BgpTransport> {
     failed: Option<Failure>,
     failure_log: FailureLog,
     malformed_log: MalformedLog,
+    refusal_log: RefusalLog,
     write_batch: WriteBatch,
     event_backlog_limit: EventBacklogLimit,
     // The interval the FSM last armed the KeepaliveTimer with, so that sending
@@ -1097,6 +1122,7 @@ impl<T: BgpTransport> Session<T> {
             failed: None,
             failure_log: FailureLog::default(),
             malformed_log: MalformedLog::default(),
+            refusal_log: RefusalLog::default(),
             write_batch: WriteBatch::DEFAULT,
             event_backlog_limit: EventBacklogLimit::DEFAULT,
             keepalive_interval: None,
@@ -1171,7 +1197,7 @@ impl<T: BgpTransport> Session<T> {
             if let Some(notification) = teardown_notification
                 && let Some(candidate) = self.pending_collision_candidate.take()
             {
-                self.close_candidate(candidate, notification);
+                self.close_candidate(candidate, notification, true);
             }
             // A candidate goes without a NOTIFICATION too when the session's
             // own connection does: the peer is to see the connections fail.
@@ -1266,6 +1292,7 @@ impl<T: BgpTransport> Session<T> {
         // session's senders from those of a replacement.
         self.cmd_rx.close();
         self.summarise_malformed();
+        self.summarise_refusals();
         let closing = self.closing.take();
         // The deadline `keep_closing` set when the connection began to close.
         let deadline = self
@@ -1738,12 +1765,14 @@ impl<T: BgpTransport> Session<T> {
                 // RFC 4271 §8.2.2 OpenSent, Event 10: "sends a NOTIFICATION
                 // message with the error code Hold Timer Expired".
                 if let Some(candidate) = self.pending_collision_candidate.take() {
+                    let in_full = self.refuse(Refusal::OpenTimeout);
                     self.close_candidate(
                         candidate,
                         NotificationMessage {
                             error: NotificationError::HoldTimerExpired,
                             data: vec![],
                         },
+                        in_full,
                     );
                 }
                 self.deadlines.cancel(Timer::CandidateOpen);
@@ -1765,6 +1794,10 @@ impl<T: BgpTransport> Session<T> {
                 self.summarise_malformed();
                 None
             }
+            Timer::RefusalSummary => {
+                self.summarise_refusals();
+                None
+            }
         }
     }
 
@@ -1772,6 +1805,25 @@ impl<T: BgpTransport> Session<T> {
     fn summarise_malformed(&mut self) {
         self.deadlines.cancel(Timer::MalformedSummary);
         self.malformed_log
+            .summarise(self.config.peer_addr.ip(), Instant::now());
+    }
+
+    /// Counts a connection that did not become the session's, and returns
+    /// whether its lines are logged in full.
+    fn refuse(&mut self, refusal: Refusal) -> bool {
+        let in_full = self
+            .refusal_log
+            .record(self.config.peer_addr.ip(), refusal, Instant::now());
+        if let Some(due) = self.refusal_log.summary_due() {
+            self.deadlines.arm(Timer::RefusalSummary, due);
+        }
+        in_full
+    }
+
+    /// Logs the refused connections that no line has told of yet.
+    fn summarise_refusals(&mut self) {
+        self.deadlines.cancel(Timer::RefusalSummary);
+        self.refusal_log
             .summarise(self.config.peer_addr.ip(), Instant::now());
     }
 
@@ -1851,12 +1903,14 @@ impl<T: BgpTransport> Session<T> {
             ttl::family_of(self.config.peer_addr.ip()),
             self.config.ttl,
         ) {
-            tracing::error!(
-                peer = %self.config.peer_addr,
-                ttl = %self.config.ttl,
-                error = %e,
-                "rejecting incoming connection: the session's TTL could not be set on it"
-            );
+            if self.refuse(Refusal::Ttl) {
+                tracing::error!(
+                    peer = %self.config.peer_addr,
+                    ttl = %self.config.ttl,
+                    error = %e,
+                    "rejecting incoming connection: the session's TTL could not be set on it"
+                );
+            }
             drop(stream);
             return None;
         }
@@ -1934,7 +1988,9 @@ impl<T: BgpTransport> Session<T> {
             // BGP-Identifier comparison applies here at all, so there's
             // nothing to stage or read.
             State::Established => {
-                tracing::warn!(
+                let in_full = self.refuse(Refusal::AlreadyEstablished);
+                warn_or_debug!(
+                    in_full,
                     peer = %self.config.peer_addr,
                     "BGP collision: already established, rejecting duplicate incoming connection"
                 );
@@ -2163,13 +2219,13 @@ impl<T: BgpTransport> Session<T> {
     /// Notes the NOTIFICATION with which the peer closes a collision candidate:
     /// the same line as the session's own connection (ADR-079), marked as the
     /// candidate's.
-    fn log_candidate_notification(&self, notification: &NotificationMessage) {
+    fn log_candidate_notification(&self, notification: &NotificationMessage, in_full: bool) {
         log_notification_received(
             self.config.peer_addr.ip(),
             notification,
-            Connection::CollisionCandidate,
+            Connection::CollisionCandidate { in_full },
         );
-        log_shutdown_communication(self.config.peer_addr, notification);
+        log_shutdown_communication(self.config.peer_addr, notification, in_full);
         tracing::debug!(
             peer = %self.config.peer_addr,
             notification = ?notification,
@@ -2184,11 +2240,12 @@ impl<T: BgpTransport> Session<T> {
         &self,
         mut candidate: CollisionCandidate<T>,
         notification: NotificationMessage,
+        in_full: bool,
     ) {
         log_notification_sent(
             self.config.peer_addr.ip(),
             &notification,
-            Connection::CollisionCandidate,
+            Connection::CollisionCandidate { in_full },
         );
         if candidate
             .link
@@ -2197,6 +2254,36 @@ impl<T: BgpTransport> Session<T> {
             .is_ok()
         {
             let _ = candidate.link.out.try_flush();
+        }
+    }
+
+    /// The peer is closing `candidate` itself, with `n` in place of an OPEN. A
+    /// candidate that has our OPEN is in `OpenSent`, where RFC 4271 §8.2.2
+    /// answers a version error (Event 24) with nothing and any other
+    /// NOTIFICATION (Event 25) with an FSM Error, as the session's own
+    /// connection does (`Fsm::on_open_sent`). `close_candidate` sends nothing
+    /// to one that has not had our OPEN.
+    fn close_notified_candidate(
+        &mut self,
+        candidate: CollisionCandidate<T>,
+        n: NotificationMessage,
+    ) {
+        let in_full = self.refuse(Refusal::PeerNotification);
+        self.log_candidate_notification(&n, in_full);
+        if let Some(sent) = &candidate.sent_open {
+            self.fsm.note_candidate_refusal(sent, &n);
+        }
+        if crate::fsm::is_version_error(&n) {
+            drop(candidate);
+        } else {
+            self.close_candidate(
+                candidate,
+                NotificationMessage {
+                    error: NotificationError::FsmErrorOpenSent,
+                    data: vec![BgpMessage::Notification(n).type_code()],
+                },
+                in_full,
+            );
         }
     }
 
@@ -2228,28 +2315,8 @@ impl<T: BgpTransport> Session<T> {
 
         let open = match msg {
             Some(Ok(BgpMessage::Open(open))) => open,
-            // The peer is closing this connection itself. A candidate that
-            // has our OPEN is in OpenSent, where RFC 4271 §8.2.2 answers a
-            // version error (Event 24) with nothing and any other
-            // NOTIFICATION (Event 25) with an FSM Error, as the session's
-            // own connection does (`Fsm::on_open_sent`). `close_candidate`
-            // sends nothing to one that has not had our OPEN.
             Some(Ok(BgpMessage::Notification(n))) => {
-                self.log_candidate_notification(&n);
-                if let Some(sent) = &candidate.sent_open {
-                    self.fsm.note_candidate_refusal(sent, &n);
-                }
-                if crate::fsm::is_version_error(&n) {
-                    drop(candidate);
-                } else {
-                    self.close_candidate(
-                        candidate,
-                        NotificationMessage {
-                            error: NotificationError::FsmErrorOpenSent,
-                            data: vec![BgpMessage::Notification(n).type_code()],
-                        },
-                    );
-                }
+                self.close_notified_candidate(candidate, n);
                 return;
             }
             Some(Ok(other)) => {
@@ -2261,12 +2328,14 @@ impl<T: BgpTransport> Session<T> {
                 // RFC 4271 §8.2.2 OpenSent, "any other event": "sends the
                 // NOTIFICATION with the Error Code Finite State Machine
                 // Error"; RFC 6608 §4, subcode 1, data the message type.
+                let in_full = self.refuse(Refusal::Open);
                 self.close_candidate(
                     candidate,
                     NotificationMessage {
                         error: NotificationError::FsmErrorOpenSent,
                         data: vec![other.type_code()],
                     },
+                    in_full,
                 );
                 return;
             }
@@ -2284,15 +2353,18 @@ impl<T: BgpTransport> Session<T> {
             }
         };
 
-        if let Err((error, data)) = self.fsm.validate_open(&open) {
-            tracing::warn!(
+        let in_full = self.refusal_log.has_room(Instant::now());
+        if let Err((error, data)) = self.fsm.validate_open(&open, in_full) {
+            let in_full = self.refuse(Refusal::Open);
+            warn_or_debug!(
+                in_full,
                 peer = %self.config.peer_addr,
                 candidate_bgp_id = %open.bgp_id,
                 error = ?error,
                 "rejecting collision candidate: OPEN failed validation; \
                  existing connection (if any) left undisturbed"
             );
-            self.reject_candidate_open(candidate, NotificationMessage { error, data });
+            self.reject_candidate_open(candidate, NotificationMessage { error, data }, in_full);
             return;
         }
 
@@ -2333,7 +2405,9 @@ impl<T: BgpTransport> Session<T> {
                 .transport_identity
                 .is_some_and(|e| e.is_reversed_pair_with(candidate.identity))
         {
-            tracing::warn!(
+            let in_full = self.refuse(Refusal::Collision);
+            warn_or_debug!(
+                in_full,
                 peer = %self.config.peer_addr,
                 candidate_bgp_id = %open.bgp_id,
                 candidate_identity = ?candidate.identity,
@@ -2345,7 +2419,7 @@ impl<T: BgpTransport> Session<T> {
             // 4486 §4: a speaker that decides "to disallow a BGP connection
             // ... after the speaker accepts a transport protocol connection"
             // SHOULD send Cease / "Connection Rejected".
-            self.close_candidate(candidate, cease(CeaseError::ConnectionRejected));
+            self.close_candidate(candidate, cease(CeaseError::ConnectionRejected), in_full);
             return;
         }
 
@@ -2371,7 +2445,8 @@ impl<T: BgpTransport> Session<T> {
         if let FramingError::Codec(failure) = e
             && let Some(notification) = failure.reply_in_open_sent()
         {
-            self.close_candidate(candidate, notification);
+            let in_full = self.refuse(Refusal::Open);
+            self.close_candidate(candidate, notification, in_full);
         }
     }
 
@@ -2439,7 +2514,9 @@ impl<T: BgpTransport> Session<T> {
             .expect("checked Some above; state() calls above don't touch this field");
 
         if let Err(notification) = decision {
-            tracing::warn!(
+            let in_full = self.refuse(Refusal::Collision);
+            warn_or_debug!(
+                in_full,
                 peer = %self.config.peer_addr,
                 candidate_bgp_id = %open.bgp_id,
                 fsm_state = ?self.fsm.state(),
@@ -2448,7 +2525,7 @@ impl<T: BgpTransport> Session<T> {
                  its BGP Identifier does not match the existing connection's peer, \
                  or the existing connection has moved on"
             );
-            self.close_candidate(candidate, notification);
+            self.close_candidate(candidate, notification, in_full);
             return;
         }
 
@@ -2519,7 +2596,8 @@ impl<T: BgpTransport> Session<T> {
                 if self.fsm.state() == State::Idle {
                     // The FSM would not start (RFC 7607 §2, a local AS of 0):
                     // Idle still refuses the connection.
-                    self.close_candidate(candidate, cease(CeaseError::ConnectionRejected));
+                    let in_full = self.refuse(Refusal::Collision);
+                    self.close_candidate(candidate, cease(CeaseError::ConnectionRejected), in_full);
                     return;
                 }
             }
@@ -2965,7 +3043,7 @@ impl<T: BgpTransport> Session<T> {
                     &n,
                     Connection::Session(self.fsm.state()),
                 );
-                log_shutdown_communication(self.config.peer_addr, &n);
+                log_shutdown_communication(self.config.peer_addr, &n, true);
                 FsmInput::MessageReceived(BgpMessage::Notification(n))
             }
             // A malformed UPDATE is *not* acted on here. The transport only
@@ -3186,10 +3264,14 @@ impl<T: BgpTransport> Session<T> {
     /// What cannot be written at once is finished in the background, like the
     /// session's own closing connection (`close_connection`), bounded by
     /// [`CLOSE_FLUSH_TIMEOUT`].
+    ///
+    /// Not `in_full`, the NOTIFICATION's line is at DEBUG (see
+    /// [`Self::refuse`]).
     fn close_candidate(
         &mut self,
         candidate: CollisionCandidate<T>,
         notification: NotificationMessage,
+        in_full: bool,
     ) {
         self.deadlines.cancel(Timer::CandidateOpen);
         if candidate.sent_open.is_none() {
@@ -3198,7 +3280,7 @@ impl<T: BgpTransport> Session<T> {
         log_notification_sent(
             self.config.peer_addr.ip(),
             &notification,
-            Connection::CollisionCandidate,
+            Connection::CollisionCandidate { in_full },
         );
         let mut link = candidate.link;
         if link
@@ -3478,12 +3560,13 @@ async fn close_step<T: BgpTransport>(link: Option<&mut Link<T>>) -> CloseStep {
 mod tests {
     mod collision_failures;
     mod error_paths;
-    mod failed_connection_log;
+    pub(super) mod failed_connection_log;
     mod gr_collision_override;
     mod link_port;
     mod malformed_update_log;
     mod recovery_damping;
     mod refusal_limit;
+    mod refused_connection_log;
     mod session_log;
     mod unread_notification;
 

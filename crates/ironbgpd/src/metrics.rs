@@ -132,6 +132,13 @@
 //     ironbgpd_bgp_nlri_ignored_total{peer, reason}             — announced prefixes ignored for what they are, IPv4 and IPv6
 //                                                                      together; reason: semantic (multicast or reserved, RFC
 //                                                                      4271 §6.3). No series until the first
+//     ironbgpd_bgp_routes_refused_total{peer, reason}           — announced routes an UPDATE's own content made unusable, IPv4
+//                                                                      and IPv6 together, each once (#651); reason:
+//                                                                      missing_attribute|as_zero|as_set|as_loop|
+//                                                                      confed_as_path|next_hop_invalid|next_hop_own_address|
+//                                                                      blackhole_denied. Import policy, RFC 4456 loops and
+//                                                                      ignored prefixes are not among them. No series until
+//                                                                      the first
 //     ironbgpd_bgp_otc_leak_rejected_total{peer, afi}            — routes from the peer made ineligible as RFC 9234 §5 leaks
 //                                                                      (ingress 1 and 2), counted per decision (`otc_drops`)
 //     ironbgpd_bgp_otc_egress_blocked_total{peer, afi, reason}   — routes RFC 9234 §5 kept from the peer, per applied export
@@ -183,6 +190,12 @@
 //     ironbgp_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
 //     ironbgp_session_open_refused_total{peer, reason}           — peer OPENs refused with an OPEN Message Error; reason:
 //                                                                      the subcode, e.g. role_mismatch (RFC 9234 §4.2)
+//     ironbgp_session_connections_refused_total{peer, reason}    — connections from a configured peer that did not become the
+//                                                                      session's (#651); reason: tcp_md5|ttl|
+//                                                                      already_established|open|open_timeout|
+//                                                                      peer_notification|collision. No series until one is
+//     ironbgp_session_unauthenticated_connections_total{peer}    — inbound connections accepted without the TCP MD5
+//                                                                      configured for the peer (best-effort enforcement)
 //     ironbgp_session_malformed_attributes_total{peer, type_code, action}
 //                                                                    — malformed path attributes in received UPDATEs, one
 //                                                                      for each error the decoder found (RFC 7606, ADR-097);
@@ -981,6 +994,19 @@ pub fn on_nlri_ignored(peer: IpAddr, reason: &'static str, count: usize) {
         "reason" => reason
     )
     .increment(count as u64);
+}
+
+/// Increment `ironbgpd_bgp_routes_refused_total` for `count` announced routes
+/// from `peer`. `reason` comes from a closed set (`refused_routes::Reason`).
+pub fn on_routes_refused(peer: IpAddr, reason: &'static str, count: usize) {
+    if count > 0 {
+        metrics::counter!(
+            "ironbgpd_bgp_routes_refused_total",
+            "peer" => peer.to_string(),
+            "reason" => reason
+        )
+        .increment(count as u64);
+    }
 }
 
 /// Increment `ironbgpd_bgp_otc_leak_rejected_total` for one route from `peer`

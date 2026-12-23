@@ -166,6 +166,7 @@ impl DaemonState {
         self.ipv6_capable_peers.remove(&peer_ip);
         self.unnegotiated_log.forget(peer_ip);
         self.ignored_nlri_log.forget(peer_ip);
+        super::refused_routes::log_summaries(self.refused_log().take_peer(peer_ip));
         #[cfg(test)]
         let keep = super::mutants::active(super::mutants::Mutant::RibGaugesKeptOnRemoval);
         #[cfg(not(test))]

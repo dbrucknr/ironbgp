@@ -7297,7 +7297,12 @@ Established, and either would let this peer write more lines by alternating or b
   the WARN line has only its start.
 - The metric covers what the decoder finds. What the daemon refuses after decoding (a missing
   mandatory attribute, RFC 5065 §5's AS_PATH rules, a NEXT_HOP) is not counted here, and its
-  WARN lines in `daemon/route.rs` are not bounded by this.
+  WARN lines in `daemon/route.rs` are not bounded by this. *Amended 2026-12-23 (#651):* those
+  routes are counted in `ironbgpd_bgp_routes_refused_total{peer, reason}`, and their lines are
+  bounded by ADR-057's limit (the first, then a summary a minute), kept across sessions. The
+  bound of this ADR (`transport/line_budget.rs`) also covers the connections a peer makes beside
+  its session or that the listener refuses, counted in
+  `ironbgp_session_connections_refused_total{peer, reason}`: no timer paces those either.
 - A message that does not decode at all ends the session, so its WARN line is bounded by the
   `IdleHoldTime` (about one a minute for a peer that keeps at it, by default).
 - `MalformedUpdate` carries the message as received. `BgpMessage` holds it boxed, so that

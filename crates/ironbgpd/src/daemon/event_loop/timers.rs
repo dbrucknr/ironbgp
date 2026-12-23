@@ -147,12 +147,13 @@ pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, gene
 /// session with work owed, in case a wake-up was lost, and refreshes how long
 /// the daemon has waited for `CompleteReplay` and how large the RTR cache's
 /// answers have come. It also publishes how the log's queue stands, and logs
-/// the originated-route summary when one is due and what has changed about the
-/// limit on originated routes.
+/// the originated-route summary when one is due, how many routes were refused
+/// since the last line about them, and what has changed about the limit on
+/// originated routes.
 pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     crate::log_output::publish_metrics();
     crate::panic_hook::publish_metrics();
-    let (summary, limit, work) = {
+    let (summary, refused, limit, work) = {
         let s = state.read().await;
         crate::daemon::replay::publish_replay_wait(&s);
         let summary = s.route_activity.summarize(
@@ -169,6 +170,7 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
         s.publish_rpki_answer_records();
         (
             summary,
+            s.take_refused_summaries(Instant::now()),
             Arc::clone(&s.originated_limit),
             s.has_outbound_work(),
         )
@@ -178,6 +180,7 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     if let Some(summary) = summary {
         summary.log();
     }
+    crate::daemon::refused_routes::log_summaries(refused);
     limit.log_changes(Instant::now());
     if !work {
         return;

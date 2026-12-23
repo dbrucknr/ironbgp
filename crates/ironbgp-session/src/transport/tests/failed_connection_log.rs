@@ -32,16 +32,16 @@ pub(super) type Dial = tokio::sync::oneshot::Sender<io::Result<TcpStream>>;
 // ── Capture ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
-pub(super) struct Line {
+pub(in crate::transport) struct Line {
     /// When it was written.
     pub(super) at: tokio::time::Instant,
-    pub(super) level: Level,
+    pub(in crate::transport) level: Level,
     target: &'static str,
-    pub(super) fields: BTreeMap<&'static str, String>,
+    pub(in crate::transport) fields: BTreeMap<&'static str, String>,
 }
 
 impl Line {
-    pub(super) fn message(&self) -> &str {
+    pub(in crate::transport) fn message(&self) -> &str {
         &self.fields["message"]
     }
 
@@ -126,7 +126,7 @@ pub(super) fn guard_interest() {
 }
 
 /// The lines logged on this thread, at every level.
-pub(super) struct Lines {
+pub(in crate::transport) struct Lines {
     /// How long to wait for a line before the test fails. On a paused clock
     /// it costs nothing, and has to outlast the timer the line waits for.
     patience: Duration,
@@ -140,7 +140,7 @@ impl Lines {
     }
 
     /// For a test on a paused clock.
-    pub(super) fn capture_paused() -> Self {
+    pub(in crate::transport) fn capture_paused() -> Self {
         Self::capture_for(Duration::from_secs(600))
     }
 
@@ -178,7 +178,7 @@ impl Lines {
     }
 
     /// The lines written and not yet taken.
-    pub(super) fn taken(&mut self) -> Vec<Line> {
+    pub(in crate::transport) fn taken(&mut self) -> Vec<Line> {
         std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
     }
 
