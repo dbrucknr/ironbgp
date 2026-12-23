@@ -2201,8 +2201,6 @@ mod tests {
         stale_window_rules().unwrap();
     }
 
-    /// Negative control: a table that looks at the stale routes first owes the
-    /// withdrawal of a route announced again, and the check sees it.
     /// Negative control: a table that takes the peer to hold a stale route
     /// after End-of-RIB fails the check.
     #[test]
@@ -2212,6 +2210,8 @@ mod tests {
         assert!(err.contains("End-of-RIB swept"), "{err}");
     }
 
+    /// Negative control: a table that looks at the stale routes first owes the
+    /// withdrawal of a route announced again, and the check sees it.
     #[test]
     fn a_stale_route_shadowing_the_one_announced_is_caught() {
         let _m = activate(Mutant::StaleShadowsRoute);
