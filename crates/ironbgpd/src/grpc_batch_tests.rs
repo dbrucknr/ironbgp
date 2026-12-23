@@ -300,6 +300,13 @@ fn report(run: &Run) {
     );
 }
 
+/// How often a test makes its run again, from nothing, to see a single change
+/// queue behind a batch hold. Whether one does is up to the scheduler: on a
+/// busy CI runner the thread that makes them got to make one during a whole
+/// batch (run 51418102869). Only the absence of a wait is tried again. What a
+/// run did wrong fails the test at once.
+const RUNS: usize = 20;
+
 /// #281: while a batch of the largest size the daemon takes (just under
 /// `MAX_REQUEST_BYTES`, some 144,000 routes) is applied, and while one a
 /// quarter of that size is, a single change waits for at most one batch hold,
@@ -308,25 +315,33 @@ fn report(run: &Run) {
 #[tokio::test]
 async fn a_single_change_waits_for_one_bounded_hold_of_a_batch_of_any_size() {
     for bytes in [MAX_REQUEST_BYTES, MAX_REQUEST_BYTES / 4] {
-        let routes = batch_of(bytes);
-        let n = routes.len();
-        let run = singles_during(routes, HoldLimits::DAEMON).await;
-        report(&run);
-        let batch = batch_holds(&run);
-        assert!(
-            batch.len() >= n.div_ceil(crate::daemon::HoldLimits::DAEMON.prefixes),
-            "precondition: {n} routes in {} holds, at most 4,096 each",
-            batch.len()
-        );
-        assert!(
-            run.holds
+        let mut queued = false;
+        for _ in 0..RUNS {
+            let routes = batch_of(bytes);
+            let n = routes.len();
+            let run = singles_during(routes, HoldLimits::DAEMON).await;
+            report(&run);
+            let batch = batch_holds(&run);
+            assert!(
+                batch.len() >= n.div_ceil(crate::daemon::HoldLimits::DAEMON.prefixes),
+                "precondition: {n} routes in {} holds, at most 4,096 each",
+                batch.len()
+            );
+            let wrong = violations(&run);
+            assert!(wrong.is_empty(), "{n} routes: {wrong:?}");
+            queued = run
+                .holds
                 .iter()
                 .filter(|h| h.kind == "grpc_originate")
-                .any(|h| !waited_for(h, &batch).is_empty()),
-            "precondition: a single change queued behind a batch hold"
+                .any(|h| !waited_for(h, &batch).is_empty());
+            if queued {
+                break;
+            }
+        }
+        assert!(
+            queued,
+            "precondition: a single change queued behind a batch hold in one of {RUNS} runs"
         );
-        let wrong = violations(&run);
-        assert!(wrong.is_empty(), "{n} routes: {wrong:?}");
     }
 }
 
@@ -335,15 +350,19 @@ async fn a_single_change_waits_for_one_bounded_hold_of_a_batch_of_any_size() {
 /// four times the tolerance).
 #[tokio::test]
 async fn the_check_fails_for_a_batch_in_one_hold() {
-    let run = singles_during(batch_of(MAX_REQUEST_BYTES), limits(usize::MAX)).await;
-    report(&run);
-    let wrong = violations(&run);
-    assert!(
-        wrong
+    let mut found = Vec::new();
+    for _ in 0..RUNS {
+        let run = singles_during(batch_of(MAX_REQUEST_BYTES), limits(usize::MAX)).await;
+        report(&run);
+        found = violations(&run);
+        if found
             .iter()
-            .any(|w| w.starts_with("a single change waited for a batch hold that did")),
-        "the check missed a single change waiting for a whole batch: {wrong:?}"
-    );
+            .any(|w| w.starts_with("a single change waited for a batch hold that did"))
+        {
+            return;
+        }
+    }
+    panic!("the check missed a single change waiting for a whole batch: {found:?}");
 }
 
 /// Negative control for the order count, from sequence numbers alone: a
@@ -1463,35 +1482,43 @@ fn store_violations(run: &StoreRun, kind: &str) -> Vec<String> {
 #[tokio::test]
 async fn with_a_store_a_single_change_waits_for_at_most_one_batch_hold() {
     for withdraw in [false, true] {
-        let routes = batch_of(MAX_REQUEST_BYTES / 4);
-        let n = routes.len();
-        let run = singles_with_store(routes, withdraw).await;
         let kind = if withdraw {
             "grpc_withdraw_batch"
         } else {
             "grpc_originate_batch"
         };
-        let most = run.waits.iter().map(|w| w.batch_holds).max();
-        eprintln!(
-            "withdraw {withdraw}: {n} routes in {} holds; {} single changes, most batch holds \
-             waited {most:?}, longest wait {:?}",
-            run.batch_holds,
-            run.waits.len(),
-            run.waits.iter().map(|w| w.time).max(),
-        );
-        assert!(
-            run.batch_holds >= n.div_ceil(HoldLimits::DAEMON.prefixes),
-            "precondition: {n} routes in {} holds",
-            run.batch_holds
-        );
-        let wrong = store_violations(&run, kind);
-        assert!(wrong.is_empty(), "withdraw {withdraw}: {wrong:?}");
-        assert!(
-            run.waits
+        let mut queued = false;
+        for _ in 0..RUNS {
+            let routes = batch_of(MAX_REQUEST_BYTES / 4);
+            let n = routes.len();
+            let run = singles_with_store(routes, withdraw).await;
+            let most = run.waits.iter().map(|w| w.batch_holds).max();
+            eprintln!(
+                "withdraw {withdraw}: {n} routes in {} holds; {} single changes, most batch \
+                 holds waited {most:?}, longest wait {:?}",
+                run.batch_holds,
+                run.waits.len(),
+                run.waits.iter().map(|w| w.time).max(),
+            );
+            assert!(
+                run.batch_holds >= n.div_ceil(HoldLimits::DAEMON.prefixes),
+                "precondition: {n} routes in {} holds",
+                run.batch_holds
+            );
+            let wrong = store_violations(&run, kind);
+            assert!(wrong.is_empty(), "withdraw {withdraw}: {wrong:?}");
+            queued = run
+                .waits
                 .iter()
                 .any(|w| journal_waited_for(w, &run.holds, kind) == 1)
-                || state_lock_waits(&run, kind).contains(&1),
-            "precondition: a single change queued behind a batch hold"
+                || state_lock_waits(&run, kind).contains(&1);
+            if queued {
+                break;
+            }
+        }
+        assert!(
+            queued,
+            "precondition: a single change queued behind a batch hold in one of {RUNS} runs"
         );
     }
 }
@@ -1502,15 +1529,19 @@ async fn with_a_store_a_single_change_waits_for_at_most_one_batch_hold() {
 async fn the_store_latency_check_fails_when_the_batch_holds_the_journal() {
     let _mutant =
         crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::BatchHoldsJournal);
-    let run = singles_with_store(batch_of(MAX_REQUEST_BYTES / 4), false).await;
-    let wrong = store_violations(&run, "grpc_originate_batch");
-    eprintln!("journal held across the batch: {wrong:?}");
-    assert!(
-        wrong
+    let mut found = Vec::new();
+    for _ in 0..RUNS {
+        let run = singles_with_store(batch_of(MAX_REQUEST_BYTES / 4), false).await;
+        found = store_violations(&run, "grpc_originate_batch");
+        eprintln!("journal held across the batch: {found:?}");
+        if found
             .iter()
-            .any(|w| w.starts_with("a single change waited for")),
-        "the check missed a single change waiting for the whole batch: {wrong:?}"
-    );
+            .any(|w| w.starts_with("a single change waited for"))
+        {
+            return;
+        }
+    }
+    panic!("the check missed a single change waiting for the whole batch: {found:?}");
 }
 
 /// One case of the store's order: as [`order_case`], with the store on for
