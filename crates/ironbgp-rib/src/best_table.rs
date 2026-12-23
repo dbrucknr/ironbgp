@@ -271,9 +271,13 @@ impl<A: IpAddress> BestTable<A> {
 }
 
 // ADR-105: the inline candidate keeps the map bucket the size it was with a
-// `Vec` and an `Option<u32>` winner.
-const _: () = assert!(std::mem::size_of::<Candidates<std::net::Ipv4Addr>>() == 32);
-const _: () = assert!(std::mem::size_of::<(PeerIdx, Arc<Route<std::net::Ipv4Addr>>)>() == 16);
+// `Vec` and an `Option<u32>` winner. The sizes are those of 64-bit pointers;
+// with 32-bit ones both are smaller.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Candidates<std::net::Ipv4Addr>>() == 32);
+    assert!(std::mem::size_of::<(PeerIdx, Arc<Route<std::net::Ipv4Addr>>)>() == 16);
+};
 
 #[cfg(test)]
 mod tests {
