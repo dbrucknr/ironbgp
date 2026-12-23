@@ -173,6 +173,8 @@ mod origination_interning_tests;
 mod session_log_tests;
 #[cfg(test)]
 mod session_loss_tests;
+#[cfg(test)]
+mod watch_families_tests;
 // Issue #178: UPDATEs stay within the negotiated maximum message size.
 #[cfg(test)]
 mod update_size_tests;
