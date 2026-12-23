@@ -33,6 +33,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
     sync::watch,
+    time::Instant,
 };
 use tracing::warn;
 
@@ -387,6 +388,7 @@ async fn run_session_loop<S, C, F>(
     let mut timers = limits.timers();
 
     loop {
+        let failed_at;
         let connected = Watchdog::new(limits.connect())
             .guard(connect())
             .await
@@ -398,14 +400,16 @@ async fn run_session_loop<S, C, F>(
             });
         match connected {
             Ok(stream) => {
+                let mut connection = Connection::new(stream);
                 let result = run_one_connection(
-                    &mut Connection::new(stream),
+                    &mut connection,
                     limits,
                     &shared,
                     &mut negotiated_version,
                     &mut timers,
                 )
                 .await;
+                failed_at = Instant::now();
                 if let Err(e) = result {
                     warn!(
                         host = %config.host,
@@ -421,8 +425,12 @@ async fn run_session_loop<S, C, F>(
                         continue;
                     }
                 }
+                // The session is over and accounted for; what is left is to
+                // let an Error Report reach the cache before the close.
+                let _ = tokio::time::timeout(ERROR_REPORT_TIMEOUT, connection.finish()).await;
             }
             Err(e) => {
+                failed_at = Instant::now();
                 warn!(
                     host = %config.host,
                     port = config.port,
@@ -434,7 +442,7 @@ async fn run_session_loop<S, C, F>(
         }
         // §6: "Countdown for this timer starts upon failure of the query and
         // restarts after each subsequent failure until a query succeeds."
-        tokio::time::sleep(timers.retry).await;
+        tokio::time::sleep_until(failed_at + timers.retry).await;
     }
 }
 
@@ -797,13 +805,15 @@ fn publish(
 /// echoed back at full length.
 const MAX_ERROR_REPORT_PDU_COPY: usize = 256;
 
-/// How long to wait for an Error Report to be accepted by the socket before
-/// giving up and closing anyway.
-const ERROR_REPORT_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long to wait for an Error Report to be accepted by the socket, and then
+/// for the cache to end its side ([`Connection::finish`]), before closing
+/// anyway. Past it the report may be lost, nothing else: it is best effort,
+/// and the session is over either way.
+const ERROR_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Carries out the RFC-mandated reaction to a protocol [`Violation`]: send the
-/// Error Report (best effort), apply the consequence to the cached data, and
-/// return the error that ends the session.
+/// Carries out the RFC-mandated reaction to a protocol [`Violation`]: apply
+/// the consequence to the cached data, send the Error Report (best effort),
+/// and return the error that ends the session.
 async fn reject<S: AsyncRead + AsyncWrite + Unpin>(
     connection: &mut Connection<S>,
     shared: &Arc<Shared>,
@@ -811,6 +821,12 @@ async fn reject<S: AsyncRead + AsyncWrite + Unpin>(
     violation: Violation,
     offending_pdu: &[u8],
 ) -> RtrError {
+    // First, so that nothing the cache does with the connection delays it.
+    match violation.consequence {
+        Consequence::Drop => {}
+        Consequence::ForgetResume => shared.forget_resume(),
+        Consequence::Flush => shared.flush(),
+    }
     if let Some(spec) = violation.report {
         // §5.11: a generic error ("Internal Error") carries no PDU.
         let pdu_copy = if spec.generic {
@@ -824,17 +840,12 @@ async fn reject<S: AsyncRead + AsyncWrite + Unpin>(
             text: spec.text.to_string(),
         };
         // The session is being dropped either way; a stuck or closed peer
-        // must not delay the cleanup below.
+        // changes nothing.
         let _ = tokio::time::timeout(
-            ERROR_REPORT_WRITE_TIMEOUT,
-            connection.write_pdu(version, &report),
+            ERROR_REPORT_TIMEOUT,
+            connection.write_final_pdu(version, &report),
         )
         .await;
-    }
-    match violation.consequence {
-        Consequence::Drop => {}
-        Consequence::ForgetResume => shared.forget_resume(),
-        Consequence::Flush => shared.flush(),
     }
     violation.error
 }

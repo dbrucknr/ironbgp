@@ -384,11 +384,29 @@ impl Violation {
         }
     }
 
+    /// A PDU that decodes but is not allowed where it arrived: a query from
+    /// the cache, a payload PDU before the Cache Response, a stray Cache Reset.
+    ///
+    /// RFC 8210 §12 has no code for it (nor RFC 6810 §10). Code 5 is for a
+    /// type "not known by the receiver" and code 3 for a *client's* request, so
+    /// it is code 0, for what no other code specifies, and fatal. As for the
+    /// other refused PDUs, the completed data stays and the resume point is
+    /// forgotten: the same Serial Query would draw the same answer (ADR-028).
+    ///
+    /// Never called for an Error Report, which is not answered (§5.11).
     fn unexpected_pdu(expected: &'static str, got: &Pdu) -> Self {
-        Self::plain(RtrError::UnexpectedPdu {
-            expected,
-            got: format!("{got:?}"),
-        })
+        Self {
+            error: RtrError::UnexpectedPdu {
+                expected,
+                got: format!("{got:?}"),
+            },
+            report: Some(ErrorReportSpec {
+                code: ERROR_CODE_CORRUPT_DATA,
+                text: "PDU not allowed at this point",
+                generic: false,
+            }),
+            consequence: Consequence::ForgetResume,
+        }
     }
 
     fn error_reported(error_code: u16, text: &str) -> Self {
@@ -567,7 +585,11 @@ impl Exchange {
             Pdu::ErrorReport {
                 error_code, text, ..
             } => Err(Violation::error_reported(*error_code, text)),
-            other => Err(Violation::unexpected_pdu("Cache Response", other)),
+            // §7 comes first once the version is agreed.
+            other => Err(match self.negotiation {
+                Negotiation::Agreed(v) if wire != v => Violation::unexpected_version(v, wire),
+                _ => Violation::unexpected_pdu("Cache Response", other),
+            }),
         }
     }
 
@@ -982,8 +1004,33 @@ mod tests {
     #[test]
     fn cache_reset_in_reply_to_reset_query_is_a_violation() {
         let v = violation(reset_exchange(V1).on_pdu(V1, &Pdu::CacheReset));
-        assert!(matches!(v.error, RtrError::UnexpectedPdu { .. }));
-        assert_eq!(v.consequence, Consequence::Drop);
+        assert_unexpected(&v);
+    }
+
+    /// A known PDU in the wrong place: §12 code 0, the resume point forgotten.
+    fn assert_unexpected(v: &Violation) {
+        assert!(matches!(v.error, RtrError::UnexpectedPdu { .. }), "{v:?}");
+        assert_eq!(v.report.map(|r| r.code), Some(ERROR_CODE_CORRUPT_DATA));
+        assert_eq!(v.consequence, Consequence::ForgetResume);
+    }
+
+    /// §7 before §12: once the version is agreed, a PDU of another version is
+    /// code 8 whatever its type. Until then its type is what is wrong.
+    #[test]
+    fn an_unexpected_pdu_of_another_version_is_error_8_only_once_agreed() {
+        for pdu in [prefix(), Pdu::ResetQuery, eod(1, V0), Pdu::CacheReset] {
+            for (agreed, other) in [(V1, V0), (V0, V1)] {
+                let mut ex = Exchange::new(Query::Reset, Negotiation::Agreed(agreed));
+                let v = violation(ex.on_pdu(other, &pdu));
+                assert_eq!(
+                    v.report.map(|r| r.code),
+                    Some(ERROR_CODE_UNEXPECTED_PROTOCOL_VERSION),
+                    "{pdu:?}"
+                );
+                assert_eq!(v.consequence, Consequence::Drop, "{pdu:?}");
+            }
+            assert_unexpected(&violation(reset_exchange(V1).on_pdu(V0, &pdu)));
+        }
     }
 
     // ── #90: version negotiation (RFC 8210 §7) ───────────────────────────
@@ -1292,9 +1339,7 @@ mod tests {
     #[test]
     fn cache_reset_mid_transfer_is_a_violation() {
         let mut ex = in_transfer(V1);
-        let v = violation(ex.on_pdu(V1, &Pdu::CacheReset));
-        assert!(matches!(v.error, RtrError::UnexpectedPdu { .. }));
-        assert_eq!(v.consequence, Consequence::Drop);
+        assert_unexpected(&violation(ex.on_pdu(V1, &Pdu::CacheReset)));
     }
 
     #[test]
@@ -1348,7 +1393,6 @@ mod tests {
 
     #[test]
     fn idle_non_notify_pdu_is_unexpected() {
-        let v = on_idle(V1, Some(resume()), V1, &Pdu::CacheReset).unwrap_err();
-        assert!(matches!(v.error, RtrError::UnexpectedPdu { .. }));
+        assert_unexpected(&on_idle(V1, Some(resume()), V1, &Pdu::CacheReset).unwrap_err());
     }
 }

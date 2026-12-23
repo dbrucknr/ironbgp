@@ -11,6 +11,7 @@
 mod answer_bound;
 mod deadlines;
 mod record_conflicts;
+mod unexpected_pdus;
 
 use std::{
     net::Ipv4Addr,
@@ -840,8 +841,7 @@ async fn settle() {
 enum Failure {
     /// Connection lost mid-transfer.
     Eof,
-    /// A PDU of unknown type. Answered with Error Report 5, after which the
-    /// resume point is forgotten.
+    /// A PDU of unknown type (§12 code 5).
     MalformedPdu,
     /// RFC 8210 §5.9 defines Cache Reset only as the reply to a Serial
     /// Query; mid-transfer it is a protocol violation.
@@ -859,7 +859,7 @@ enum Failure {
 /// So until End of Data validates, nothing may be visible: VRPs, status and
 /// notifications must all still describe the previous generation. The
 /// reconnect resumes from exactly that generation, unless the failure was a
-/// refused PDU: then the same serial would draw the same change set again, so
+/// PDU refused for its type or content: then the same serial would draw the same change set again, so
 /// the client asks for everything.
 async fn failed_incremental_transfer_publishes_nothing(failure: Failure) {
     let go = Gate::new();
@@ -940,7 +940,10 @@ async fn failed_incremental_transfer_publishes_nothing(failure: Failure) {
     );
     assert_eq!(generation(&changed), before, "{ctx}: nothing completed");
     assert!(!changed.has_changed().unwrap(), "{ctx}");
-    let (serial, query) = if matches!(failure, Failure::MalformedPdu) {
+    let (serial, query) = if matches!(
+        failure,
+        Failure::MalformedPdu | Failure::CacheResetMidTransfer
+    ) {
         (None, Pdu::ResetQuery)
     } else {
         (
