@@ -538,7 +538,7 @@ impl DaemonState {
     }
 
     /// Checks each Loc-RIB's peer slots against a recount of the candidates
-    /// naming them, and its win counts against its winners (ADR-104): every
+    /// naming them, and its win counts against its winners (ADR-105): every
     /// heartbeat, in a build with the `invariants` feature. O(table). Logs a
     /// violation at ERROR, then panics.
     pub(crate) fn check_loc_ribs(&self) {

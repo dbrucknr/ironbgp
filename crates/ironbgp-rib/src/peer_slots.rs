@@ -2,7 +2,7 @@
 //!
 //! Every Loc-RIB candidate names the peer it came from. A [`PeerId`] is the
 //! peer's address, 17 bytes, which made each `(peer, route)` candidate 32
-//! bytes after padding; a [`PeerIdx`] is 4, and makes it 16 (ADR-104). The
+//! bytes after padding; a [`PeerIdx`] is 4, and makes it 16 (ADR-105). The
 //! slots map an index to its peer and back, and count the candidates that
 //! name each index: that count is the Loc-RIB's per-peer candidate count,
 //! kept here instead of in a map of its own.

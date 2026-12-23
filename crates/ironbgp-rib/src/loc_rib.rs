@@ -230,7 +230,7 @@ pub struct LocRib<A: IpAddress> {
     /// Which prefixes depend on which next hop, and the re-runs owed after a
     /// change in how next hops resolve ([`reresolve`](Self::reresolve)).
     watch: ResolutionWatch<A>,
-    /// Each candidate's peer as a 4-byte index (ADR-104), and how many
+    /// Each candidate's peer as a 4-byte index (ADR-105), and how many
     /// candidates each peer has. A peer with none has no slot in use, and
     /// slots are reused, so they are bounded by the number of peers. The
     /// count lets [`withdraw_peer`](Self::withdraw_peer) return at once for
@@ -583,7 +583,7 @@ impl<A: IpAddress> LocRib<A> {
     }
 
     /// Peer slots in use, and allocated: how many peers hold candidates now,
-    /// and the most that have at once (ADR-104).
+    /// and the most that have at once (ADR-105).
     #[must_use]
     pub fn peer_slots(&self) -> (usize, usize) {
         (self.peers.in_use(), self.peers.allocated())
@@ -1115,7 +1115,7 @@ mod tests {
         assert!(rib.consistency().is_err());
     }
 
-    /// ADR-104: a prefix's only candidate is stored inline, a second spills
+    /// ADR-105: a prefix's only candidate is stored inline, a second spills
     /// the list to the heap, and removing it brings the list back inline.
     #[test]
     fn one_candidate_is_held_inline() {

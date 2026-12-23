@@ -117,7 +117,7 @@ doc = false
 [workspace]
 
 # The Loc-RIB's peer index and inline candidate against the structure they
-# replaced (ADR-104): crates/ironbgp-rib/src/model.rs.
+# replaced (ADR-105): crates/ironbgp-rib/src/model.rs.
 [[bin]]
 name = "loc_rib_peer_index"
 path = "fuzz_targets/loc_rib_peer_index.rs"

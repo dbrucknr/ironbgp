@@ -8145,7 +8145,7 @@ attributes are worth sharing beyond the UPDATE.
   Loc-RIB candidates and best routes, attribute values included, and the same UPDATEs per
   prefix to every peer (`daemon/received_interning_tests.rs`).
 
-## ADR-104 — Loc-RIB candidates name their peer by a reused 4-byte index, and one candidate is stored inline
+## ADR-105 — Loc-RIB candidates name their peer by a reused 4-byte index, and one candidate is stored inline
 
 **Date:** 2026-12-22  
 **Status:** Accepted (#506, memory study of 2026-12-22). Amends ADR-050's rejection of an

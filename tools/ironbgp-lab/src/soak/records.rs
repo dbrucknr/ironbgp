@@ -135,7 +135,7 @@ pub const DAEMON_OPTIONAL: [&str; 4] = [
 /// ADR-104): at rest, the same in every cycle.
 pub const SHARED_SETS: &str = "ironbgpd_rib_shared_attribute_sets";
 /// Loc-RIB peer slots, in use and allocated, summed over both families
-/// (ADR-104): at rest, the same in every cycle.
+/// (ADR-105): at rest, the same in every cycle.
 pub const PEER_SLOTS: &str = "ironbgpd_rib_peer_slots";
 pub const RSS: &str = "ironbgp_lab_process_resident_bytes";
 pub const CPU: &str = "ironbgp_lab_process_cpu_seconds_total";

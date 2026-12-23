@@ -56,11 +56,11 @@ pub(crate) enum Mutant {
     /// than the rest (ADR-101).
     UnsentPartForgotten,
     /// A peer slot is freed at any candidate's removal, not the last, so a
-    /// new peer can be given an index candidates still name (ADR-104).
+    /// new peer can be given an index candidates still name (ADR-105).
     PeerSlotFreedWhileHeld,
     /// Selection compares candidates by a stand-in address made from their
     /// peer index, so the final tie-breaker follows index order, not peer
-    /// address (ADR-104).
+    /// address (ADR-105).
     SelectionComparesIndices,
 }
 
