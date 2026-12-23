@@ -13,27 +13,33 @@ answer and the open gates. The work itself is in the linked issues.
 
 ## Current assessment
 
-`ironbgpd` is a strong candidate for a controlled pilot that has a redundant
-fallback, once the three items below the table are done. It is not ready to be
-the only BGP speaker on a full-table internet edge.
+`ironbgpd` is a **pilot candidate** for route origination: a candidate for a
+controlled, single-peer pilot with a fallback speaker, **not yet qualified to
+start one**. It is not ready to be the only BGP speaker on a full-table internet
+edge.
 
 | Deployment | Position | Needed first |
 |---|---|---|
 | Lab or development | Suitable | Normal CI and configuration review |
-| Route origination (DDoS blackholing) with a fallback speaker | Pilot candidate | The three items below; isolated management plane, max-prefix limits, monitoring, a tested rollback ([pilot page](docs/src/deploy/pilot.md)) |
+| Route origination (DDoS blackholing) with a fallback speaker | Pilot candidate: qualification pending | Everything under the table; isolated management plane, max-prefix limits, monitoring, a tested rollback ([pilot page](docs/src/deploy/pilot.md)) |
 | Internal BGP with bounded route counts | Candidate | A soak and a failure drill of that deployment |
 | Full-table edge with a fallback | Not pilot-ready by default | Every blocking gate, and validation at its scale |
 | Sole speaker on a critical edge | Not ready | Every gate, operational history, independent interoperability evidence |
 
 This is not a warranty: validate your own peers, policy, kernel, route count and
-failure model.
+failure model. More than one peer needs qualification of its own.
 
-**What stands between here and the first pilot:**
-[#286](https://github.com/dbrucknr/ironbgp/issues/286) (capacity envelope and
-24-hour soak), [#287](https://github.com/dbrucknr/ironbgp/issues/287) (the
-critical scenarios on the target router's software) and
-[#288](https://github.com/dbrucknr/ironbgp/issues/288) (a rehearsed rollback).
-[#275](https://github.com/dbrucknr/ironbgp/issues/275) tracks them.
+**Before a first pilot starts:**
+
+- fill in the [pilot page's template](docs/src/deploy/pilot.md#describe-the-deployment).
+  The project sets no parameters for your deployment: its capacity, pass/fail
+  limits and longest acceptable restoration time come from there;
+- finish the three items that stand open:
+  [#286](https://github.com/dbrucknr/ironbgp/issues/286) (capacity envelope and
+  24-hour soak), [#287](https://github.com/dbrucknr/ironbgp/issues/287) (the
+  critical scenarios on the target router's software) and
+  [#288](https://github.com/dbrucknr/ironbgp/issues/288) (a rehearsed rollback).
+  [#275](https://github.com/dbrucknr/ironbgp/issues/275) tracks them.
 
 ## Blocking gates
 
@@ -45,12 +51,24 @@ high-consequence deployment.
 **Open:** [#666](https://github.com/dbrucknr/ironbgp/issues/666),
 [#286](https://github.com/dbrucknr/ironbgp/issues/286). One event loop and one
 state lock serve every peer. Sending a table, and changes made during it, are
-bounded and measured. Work on a whole *received* table is not: with 3M received
-routes, single holds of 5 to 9 s were measured. In the origination profile the
-peers send nothing, and the same work is within budget.
+paced and measured, under the conditions in the reports. Work on a whole
+*received* table is not: with 3M received routes, single holds of 5 to 9 s were
+measured. In the origination profile the peers send nothing, and the same work
+is within budget. Not covered:
 
-Closes when a supported envelope (peers, routes, update rate, memory) is
-published, and a control peer keeps its hold timer throughout at that scale.
+- **when the router enforces a block.** The virtual router tested put routes in
+  its FIB only after the whole table, so a block made during a full send waits
+  for it. Hardware and other releases are untested (#287);
+- a peer that takes in less than about 1 MB/s, or more than one peer, for the
+  500 ms target of a change made during a load;
+- teardown, Graceful Restart, route refresh, RPKI replacement and export
+  re-evaluation with more than one full-table peer;
+- a stalled journald, and the cost of the log queue under load.
+
+Closes when a supported envelope (peers, IPv4 and IPv6 routes, update rate,
+policy complexity, memory, convergence time) is published, and a control peer
+keeps its hold timer at that scale, beside at least two full-table peers,
+through convergence and each kind of work in the third point.
 Measurements: [performance](docs/src/performance/index.md).
 
 ### PR-2: Secure the management plane
@@ -59,8 +77,9 @@ Measurements: [performance](docs/src/performance/index.md).
 Limits a deployment must plan around:
 
 - certificates and client lists are read only at startup, so rotating or
-  revoking one takes a restart; there is no CRL or OCSP check, and no warning
-  before the daemon's certificate expires;
+  revoking one takes a restart; there is no CRL or OCSP check, a renewed client
+  certificate does not retire the old one, and nothing warns before the daemon's
+  certificate expires;
 - loopback plaintext trusts every local process;
 - permitted changes are not logged by client identity (refusals are);
 - clients that hold every connection can keep a reconnecting controller out, and
@@ -87,14 +106,26 @@ A change to the default exposure must update the warning above and the one in
 ### PR-4: Add one authoritative startup configuration validation boundary
 
 **Implemented** ([#234](https://github.com/dbrucknr/ironbgp/issues/234), ADR-015):
-`ironbgpd check <config>` and every start run the same validator.
+`ironbgpd check <config>` and every start run the same validator. It covers the
+file and the sidecar, not the host (kernel support, bind privileges). A peer
+named in both is a warning, and the file wins.
 
 ### PR-5: Supervise required background tasks and expose meaningful readiness
 
 **Open:** [#532](https://github.com/dbrucknr/ironbgp/issues/532) (some
 long-lived tasks are not watched). Detection, readiness and recovery of a dead
 session task are implemented; failures were injected in process only, never on a
-deployed daemon. Health endpoints are off unless `health_port` is set.
+deployed daemon. Plan around:
+
+- health endpoints are off unless `health_port` is set. Without it the
+  container's health check shows only that the gRPC port is listening;
+- a BGP listener that cannot be bound again after an MD5 key change is logged,
+  not reported as down;
+- with `fib_required = true`, a refused null route is not retried, and a refused
+  unicast route only when the resolving table changes, so `/readyz` can stay not
+  ready until then or until the prefix is written again;
+- a corrupt or newer sidecar, or a damaged FIB journal when routes are
+  installed, stops the start. A damaged route store is set aside.
 
 ### PR-6: Produce sustained-churn and soak evidence
 
@@ -103,8 +134,16 @@ origination ([`lab/soak`](lab/soak/README.md)),
 [#236](https://github.com/dbrucknr/ironbgp/issues/236) for several peers
 ([`just soak`](tools/ironbgp-loadtest/README.md#churn-and-soak-harness-soak)).
 
+No 24-hour run has passed yet. The several-peer runs that passed were up to 15
+minutes, and did not all make today's checks, so none of them counts here. That
+harness does not compare the RIB with the kernel
+([#240](https://github.com/dbrucknr/ironbgp/issues/240)) or test task supervision.
+
 Closes when an uninterrupted run of at least 24 hours passes on a dedicated
-machine, with its workload, version, hardware and records kept.
+machine, with its workload, version, hardware and records kept; memory stays
+bounded, and no task is lost, no healthy peer stalls, no session resets
+unexpectedly and the RIB and kernel agree. A production release also needs a
+longer soak.
 
 ### PR-12: Do not advertise what the host does not forward
 
@@ -114,15 +153,22 @@ kernel refused, or does not hold, is still advertised (RFC 4271 §9.1.3). It is
 visible in metrics and in `/readyz` with `fib_required = true`, but nothing is
 withdrawn from a peer. With `fib_install = false` this gate does not apply.
 
+#318 is a separate defect: a route whose next hop is another of the host's own
+addresses is installed with the host as its gateway (RFC 4271 §5.1.3 forbids it).
+
+Closes when the behaviour is decided for each case in #317, and a test at a peer
+shows each.
+
 ### PR-13: Refuse originations past a configured limit, before any limit removes every route
 
 **Implemented, off until configured**
 ([#621](https://github.com/dbrucknr/ironbgp/issues/621),
 [ADR-093](DECISIONS.md#adr-093--originated-routes-are-limited-per-family-and-a-request-claims-its-places-before-it-is-applied)).
 Set `max_originated_routes_v4` and `_v6` below the receiving router's
-maximum-prefix limit and within the host's memory, and check the router's
-behaviour at its own limit
-([#287](https://github.com/dbrucknr/ironbgp/issues/287)).
+maximum-prefix limit. Measure the daemon's memory at that count with your own
+peers and attributes, and check the router's behaviour at its own limit
+([#287](https://github.com/dbrucknr/ironbgp/issues/287)). The cost of the check
+under a large load is not measured.
 
 ## Required before a broad production recommendation
 
@@ -135,39 +181,56 @@ restart; originated routes do not, and the controller replays them.
 Before a pilot relies on the router keeping routes across a restart:
 
 - set a Forwarding State option. By default the router flushes our routes when
-  the session returns, and a small table can hide this in a test. A crash needs
-  `forwarding_state_after_crash = "replay"` and a replay that ends inside
+  the session returns, and a small table can hide this in a test. For a crash,
+  use `forwarding_state_after_crash = "replay"`, with a replay that ends inside
   `replay_timeout`. Shown at virtual routers only;
+- if you use the route store instead (it stays until #569 removes it), size its
+  disk at about twice the originated table and alert on `originated_store_*`. Its
+  write cost on your disk is not measured;
 - confirm the target router's stale timer (RFC 8538 §4.1). It is the only bound
   on a block withdrawn during an outage if `CompleteReplay` never comes;
 - if a start logs `planned_restart_record_stuck` with "NOT tainted", an operator
-  must delete the record before the next start (ADR-027, "Accepted limitation").
+  must delete the record before the next start. Otherwise a restart can blackhole
+  traffic for longer than the Restart Time (ADR-027, "Accepted limitation").
 
-Also open: [#182](https://github.com/dbrucknr/ironbgp/issues/182) (`AddPeer`
-answers before it is saved), [#569](https://github.com/dbrucknr/ironbgp/issues/569)
+Also open: [#182](https://github.com/dbrucknr/ironbgp/issues/182) (`AddPeer` and
+`RemovePeer` answer before they are saved), [#569](https://github.com/dbrucknr/ironbgp/issues/569)
 (remove the route store). No power-loss test and no hardware router yet.
 
 ### PR-8: Define compatibility, upgrade, and rollback contracts
 
-**Open:** [#238](https://github.com/dbrucknr/ironbgp/issues/238). Rolling back to
-an earlier release drops stored policy.
+**Open:** [#238](https://github.com/dbrucknr/ironbgp/issues/238). There is no
+compatibility contract for the configuration, the sidecar, the API or kernel
+state. Rolling back to an earlier release drops stored policy.
+
+Closes with supported upgrade and rollback paths, tests against the previous
+release's files, and a runbook for both with peers up.
 
 ### PR-9: Harden release artifacts and runtime packaging
 
 **Open:** [#239](https://github.com/dbrucknr/ironbgp/issues/239): checksums,
 signed provenance, an SBOM, scanning, and base images pinned by digest. The
 image already runs as a non-root user (ADR-102); whether `no-new-privileges`
-withholds its file capabilities is not settled.
+withholds its file capabilities is not settled, and the e2e tests and labs still
+run the daemon as root.
 
 ### PR-10: Reconcile observed and actual kernel forwarding state
 
 **Open:** [#240](https://github.com/dbrucknr/ironbgp/issues/240). The kernel-route
 metric counts what the daemon believes it wrote.
 
+Closes when the kernel table is compared with the intended one periodically,
+drift is visible and repaired or alerted on, and tests delete and replace
+installed routes from outside.
+
 ### PR-11: Close remaining error-path ambiguity
 
 **Open:** [#224](https://github.com/dbrucknr/ironbgp/issues/224). A peer that
 refuses the Capabilities parameter is not retried without it (RFC 5492 §3).
+
+Closes when each decode failure a peer can cause has a tested outcome, with the
+NOTIFICATION checked on the wire, and it is documented which failed negotiations
+are retried.
 
 ## Accepted for the pilot: blocks can lapse while the session recovers
 
@@ -208,7 +271,8 @@ A release proposed for production links evidence for each of these:
 Receiving FRR 10.7.1 and BIRD 3.4.1 stored originated next hops as ADR-018 says,
 for IPv4 and IPv6 (2026-12-03,
 [#280](https://github.com/dbrucknr/ironbgp/issues/280)). No hardware router has
-been observed. This record, the dated measurements and the finished exit criteria
+been observed. This shows what was stored, not forwarding, discard, recovery or
+behaviour under load, and closes no gate. This record, the dated measurements and the finished exit criteria
 are in [this page as it was on 2026-12-23](https://github.com/dbrucknr/ironbgp/blob/f21f055de22fb3974c3391b1f38f68c67d5af4b9/PRODUCTION_READINESS.md).
 New evidence goes in its issue ([#291](https://github.com/dbrucknr/ironbgp/issues/291)).
 
