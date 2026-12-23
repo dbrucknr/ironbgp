@@ -584,6 +584,28 @@ impl<A: IpAddress> LocRib<A> {
         }
     }
 
+    /// A bounded part of [`consistency`](Self::consistency), for a check run
+    /// often on a large table: the candidates of [`invariants::SLICE`]
+    /// prefixes, from slice `round` on (successive rounds cover the table),
+    /// each name a slot in use whose peer maps back to it. No recount, so a
+    /// wrong count shows only once it frees a slot still named.
+    ///
+    /// # Errors
+    ///
+    /// What the first inconsistency found is.
+    ///
+    /// [`invariants::SLICE`]: crate::invariants::SLICE
+    pub fn consistency_slice(&self, round: u64) -> Result<(), String> {
+        use crate::invariants::{SLICE, slice_start};
+        let start = slice_start(round, self.candidates.len());
+        for (_, entry) in self.candidates.iter().skip(start).take(SLICE) {
+            for (peer, _) in entry.routes() {
+                self.peers.in_use_by_one_peer(*peer)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Counts one more candidate for `peer` than it holds, so that
     /// [`consistency`](Self::consistency) fails: for the negative controls of
     /// checks built on it. Not for use outside tests.
@@ -2086,3 +2108,72 @@ mod tests {
 #[cfg(test)]
 #[path = "loc_rib_probe_tests.rs"]
 mod probe_tests;
+
+/// The bounded consistency check, and what [`LocRib::consistency`] costs at
+/// a full table, for the `invariants`
+/// feature's documentation. Run with `cargo test --release -p ironbgp-rib
+/// --lib -- --ignored --nocapture consistency_cost`.
+#[cfg(test)]
+mod consistency_checks {
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::Arc,
+        time::Instant,
+    };
+
+    use ironbgp_types::{AsPath, Nlri, Origin};
+
+    use crate::{
+        LocRib, PeerId, RouteBuilder,
+        invariants::SLICE,
+        mutants::{Mutant, activate},
+        oracle::AlwaysReachable,
+    };
+
+    fn route(i: u32) -> Arc<crate::Route<Ipv4Addr>> {
+        let nlri = Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
+        Arc::new(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build())
+    }
+
+    /// A slot freed while candidates still name it (the mutant): every
+    /// slice that reaches one of them fails, and over enough rounds one
+    /// does. Without the mutant every slice passes.
+    #[test]
+    fn slices_find_a_candidate_naming_a_free_slot() {
+        let a = PeerId::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        let n = 3 * u32::try_from(SLICE).unwrap();
+        let build = |rib: &mut LocRib<Ipv4Addr>| {
+            for i in 0..n {
+                rib.insert(a, route(i), &AlwaysReachable);
+            }
+            rib.withdraw(&a, &route(0).nlri, &AlwaysReachable);
+        };
+        let mut rib = LocRib::new();
+        build(&mut rib);
+        assert!((0..4).all(|r| rib.consistency_slice(r).is_ok()));
+        let mut rib = LocRib::new();
+        {
+            let _defect = activate(Mutant::PeerSlotFreedWhileHeld);
+            build(&mut rib);
+        }
+        assert!((0..4).any(|r| rib.consistency_slice(r).is_err()));
+        assert!(rib.consistency().is_err());
+    }
+
+    #[test]
+    #[ignore = "timing, for the record: run in release"]
+    fn consistency_cost() {
+        let mut rib = LocRib::new();
+        for i in 0..1_000_000u32 {
+            let nlri = Nlri::new(Ipv4Addr::from(0x0a00_0000 + (i << 8)), 24).unwrap();
+            let route = Arc::new(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build());
+            for p in 0..4u8 {
+                let peer = PeerId::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, p + 1)));
+                rib.insert(peer, Arc::clone(&route), &AlwaysReachable);
+            }
+        }
+        let t = Instant::now();
+        assert_eq!(rib.consistency(), Ok(()));
+        println!("consistency at 1M prefixes x 4 peers: {:?}", t.elapsed());
+    }
+}

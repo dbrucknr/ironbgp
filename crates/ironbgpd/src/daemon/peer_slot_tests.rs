@@ -87,7 +87,7 @@ fn best(state: &DaemonState) -> Option<Ipv4Addr> {
 }
 
 fn audit(state: &DaemonState) {
-    state.check_loc_ribs();
+    state.check_loc_ribs(0);
     assert_eq!(state.rib.loc_rib.consistency(), Ok(()));
 }
 
@@ -171,7 +171,7 @@ fn the_loc_rib_check_fails_for_a_slot_count_out_of_step() {
     std::sync::Arc::make_mut(&mut state.rib)
         .loc_rib
         .corrupt_peer_slot_for_test(&PeerId::from(IpAddr::V4(A.0)));
-    state.check_loc_ribs();
+    state.check_loc_ribs(0);
 }
 
 /// The originated-route sets match the local-origin candidates through

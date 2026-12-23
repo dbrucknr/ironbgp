@@ -8104,19 +8104,25 @@ attributes are worth sharing beyond the UPDATE.
    session's tables, dropped off the lock (`retire_off_lock`). The next sweep due by count
    may then be far off. So the heartbeat asks `settle_due()` under its read lock: true once
    there has been interner work since the last settle and none since the previous
-   heartbeat. It then sweeps once under the write lock. A table can hold a set longer
+   heartbeat. A settle sweeps one eighth of the table under the write lock (the table is
+   split into 64 shards by hash, and a settle sweeps 8), and a pass over all of it is due on
+   each quiet heartbeat until it is done (`SETTLE_TICKS`, 8): measured in release at
+   224,350 sets, every one in use, 0.23 ms a settle, against 1.6 ms for a whole sweep. Work
+   during a pass restarts it. A table can hold a set longer
    than that (an Adj-RIB-Out whose peer is not reading), and its letting go is not work
    the interner sees, so while the interner holds entries it settles again on quiet
    heartbeats: after 1, then after twice as many each time a retry frees nothing, at most
    `SETTLE_RETRY_MAX` (64) apart, and after 1 again once one frees something. Once routes
-   stop changing, within two heartbeats of the last holder letting go (64 at most), the
+   stop changing, within 9 heartbeats of the last holder letting go (72 at most), the
    interner holds only sets in use; under continuous churn it never settles and the count
-   rule applies. A retry is one O(entries) scan, at most once a heartbeat.
+   rule applies. A retry is a pass, an eighth of the table a heartbeat.
 5. **Observability.** `ironbgpd_rib_shared_attribute_sets{kind}` (received, originated) each
    heartbeat. The soak judge requires it not to grow between rest phases.
-6. **Checks.** With the `invariants` feature, after each settle every Adj-RIB-In route's set
-   must be the interned allocation for its value (`RareAttrsInterner::holds`); a violation is
-   logged at ERROR and panics.
+6. **Checks.** With the `invariants` feature, every Adj-RIB-In route's set must be the
+   interned allocation for its value (`RareAttrsInterner::holds`); a violation is logged at
+   ERROR and panics. Each heartbeat checks 8,192 routes of one Adj-RIB-In in turn, under the
+   read lock; the whole walk runs one heartbeat in 64 when the tables hold at most 100,000
+   routes (`ironbgp_rib::invariants`).
 
 ### Options considered
 
@@ -8187,7 +8193,11 @@ peer's candidates.
    `ironbgpd_rib_peer_slots{afi, state=in_use|allocated}` each heartbeat and judged by
    the soak (no growth at rest). `LocRib::consistency()` recounts the candidates naming
    each slot against its count, the mapping and the free list; with the `invariants`
-   feature the daemon runs it each heartbeat, logs a violation at ERROR and panics.
+   feature the daemon runs it one heartbeat in 64 on tables of at most 100,000 prefixes
+   (it is O(table) under the read lock: 0.67 s at 1M prefixes from 4 peers, release build),
+   and on other heartbeats `consistency_slice`, which checks that the candidates of 8,192
+   prefixes name slots in use that map back to them; it logs a violation at ERROR and
+   panics (`ironbgp_rib::invariants`).
 
 ### Options considered
 

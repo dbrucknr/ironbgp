@@ -1,7 +1,7 @@
 // daemon/route.rs — Route processing: import/export, propagation, MRAI, process_update.
 #[allow(clippy::wildcard_imports)]
 use super::*;
-use ironbgp_rib::RareAttrsInterner;
+use ironbgp_rib::{RareAttrs, RareAttrsInterner};
 use ironbgp_types::IpAddress;
 
 impl DaemonState {
@@ -509,44 +509,112 @@ impl DaemonState {
     /// allocations are equal and none was freed under a route.
     pub(crate) fn settle_received_attrs(&mut self) {
         self.received_attrs.settle();
-        if ironbgp_rib::invariants::ENABLED {
-            self.check_received_attrs();
-        }
     }
 
-    /// See [`settle_received_attrs`](Self::settle_received_attrs). Logs a
-    /// violation at ERROR, then panics.
-    pub(crate) fn check_received_attrs(&self) {
-        let sets_v4 = self.adj_ribs_in.values().flat_map(|rib| {
-            rib.routes()
-                .filter_map(|(n, r)| Some((n.to_string(), r.rare.as_ref()?)))
-        });
-        let sets_v6 = self.adj_ribs_in_v6.values().flat_map(|rib| {
-            rib.routes()
-                .filter_map(|(n, r)| Some((n.to_string(), r.rare.as_ref()?)))
-        });
-        for (nlri, rare) in sets_v4.chain(sets_v6) {
-            if !self.received_attrs.holds(rare) {
-                tracing::error!(prefix = %nlri, ?rare, "invariant violated: a received route's attribute set is not the interned one");
-                ironbgp_rib::invariants::check(false, || {
-                    format!(
-                        "{nlri}: received attribute set {rare:?} is not the interned allocation"
-                    )
-                });
+    /// The checks of an `invariants` build, for heartbeat `tick`
+    /// ([`invariants::tick`](ironbgp_rib::invariants::tick)): every
+    /// Adj-RIB-In route's attribute set is the interned one (ADR-104), and
+    /// each Loc-RIB's peer slots are consistent with its candidates
+    /// (ADR-105). Each tick checks a bounded slice; the whole walk runs when
+    /// [`invariants::full_due`](ironbgp_rib::invariants::full_due).
+    pub(crate) fn check_invariants(&self, tick: u64) {
+        let routes = self.adj_ribs_in.values().map(AdjRibIn::len).sum::<usize>()
+            + self
+                .adj_ribs_in_v6
+                .values()
+                .map(AdjRibIn::len)
+                .sum::<usize>();
+        if ironbgp_rib::invariants::full_due(tick, routes) {
+            self.check_received_attrs();
+        } else {
+            self.check_received_slice(tick);
+        }
+        self.check_loc_ribs(tick);
+    }
+
+    /// One Adj-RIB-In's slice: tick `tick` takes the tables in turn, IPv4
+    /// then IPv6, and each time round them the next slice of each.
+    pub(crate) fn check_received_slice(&self, tick: u64) {
+        use ironbgp_rib::invariants::{SLICE, slice_start};
+        let tables = (self.adj_ribs_in.len() + self.adj_ribs_in_v6.len()) as u64;
+        if tables == 0 {
+            return;
+        }
+        let which = usize::try_from(tick % tables).unwrap_or(0);
+        let round = tick / tables;
+        if let Some(rib) = self.adj_ribs_in.values().nth(which) {
+            let start = slice_start(round, rib.len());
+            for (nlri, route) in rib.routes().skip(start).take(SLICE) {
+                self.check_received_set(nlri, route.rare.as_ref());
+            }
+        } else if let Some(rib) = self
+            .adj_ribs_in_v6
+            .values()
+            .nth(which - self.adj_ribs_in.len())
+        {
+            let start = slice_start(round, rib.len());
+            for (nlri, route) in rib.routes().skip(start).take(SLICE) {
+                self.check_received_set(nlri, route.rare.as_ref());
             }
         }
     }
 
+    /// See [`check_invariants`](Self::check_invariants). Logs a violation at
+    /// ERROR, then panics. A prefix is formatted only for a violation.
+    pub(crate) fn check_received_attrs(&self) {
+        for rib in self.adj_ribs_in.values() {
+            for (nlri, route) in rib.routes() {
+                self.check_received_set(nlri, route.rare.as_ref());
+            }
+        }
+        for rib in self.adj_ribs_in_v6.values() {
+            for (nlri, route) in rib.routes() {
+                self.check_received_set(nlri, route.rare.as_ref());
+            }
+        }
+    }
+
+    fn check_received_set(&self, nlri: &dyn std::fmt::Display, rare: Option<&Arc<RareAttrs>>) {
+        let Some(rare) = rare else {
+            return;
+        };
+        if !self.received_attrs.holds(rare) {
+            tracing::error!(prefix = %nlri, ?rare, "invariant violated: a received route's attribute set is not the interned one");
+            ironbgp_rib::invariants::check(false, || {
+                format!("{nlri}: received attribute set {rare:?} is not the interned allocation")
+            });
+        }
+    }
+
     /// Checks each Loc-RIB's peer slots against a recount of the candidates
-    /// naming them, and its win counts against its winners (ADR-105): every
-    /// heartbeat, in a build with the `invariants` feature. O(table). Logs a
-    /// violation at ERROR, then panics.
-    pub(crate) fn check_loc_ribs(&self) {
-        for (afi, audit) in [
-            ("ipv4", self.rib.loc_rib.consistency()),
-            ("ipv6", self.rib.loc_rib_v6.consistency()),
+    /// naming them, and its win counts against its winners (ADR-105), when
+    /// [`invariants::full_due`](ironbgp_rib::invariants::full_due); otherwise a
+    /// bounded slice of its candidates ([`LocRib::consistency_slice`]). Logs
+    /// a violation at ERROR, then panics.
+    pub(crate) fn check_loc_ribs(&self, tick: u64) {
+        use ironbgp_rib::invariants::full_due;
+        let audit = |len: usize,
+                     full: &dyn Fn() -> Result<(), String>,
+                     slice: &dyn Fn() -> Result<(), String>| {
+            if full_due(tick, len) { full() } else { slice() }
+        };
+        let v4 = &self.rib.loc_rib;
+        let v6 = &self.rib.loc_rib_v6;
+        for (afi, result) in [
+            (
+                "ipv4",
+                audit(v4.len(), &|| v4.consistency(), &|| {
+                    v4.consistency_slice(tick)
+                }),
+            ),
+            (
+                "ipv6",
+                audit(v6.len(), &|| v6.consistency(), &|| {
+                    v6.consistency_slice(tick)
+                }),
+            ),
         ] {
-            if let Err(what) = &audit {
+            if let Err(what) = &result {
                 tracing::error!(afi, %what, "invariant violated: the Loc-RIB's peer slots or win counts");
                 ironbgp_rib::invariants::check(false, || format!("{afi} Loc-RIB: {what}"));
             }
