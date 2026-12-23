@@ -20,6 +20,8 @@
 //     ironbgpd_bgp_fib_routes_installed{afi}                     — routes currently installed in the kernel FIB
 //     ironbgpd_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
 //     ironbgpd_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
+//     ironbgpd_bgp_fib_displacement_removals_requested_total{afi} — learned routes the kernel was asked to remove because an
+//                                                                  originated route was selected over them (ADR-109)
 //     ironbgpd_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
 //     ironbgpd_management_connections                            — management connections open now, of `[daemon.management]
 //                                                                  max_connections`; those still starting are not counted
@@ -824,38 +826,23 @@ pub fn on_originated_routes_refused(afi: &'static str, routes: usize) {
         .increment(routes as u64);
 }
 
-/// Kernel FIB write operation, used only to label
-/// `ironbgpd_bgp_fib_write_failures_total` and to select the sign of the
-/// `ironbgpd_bgp_fib_routes_installed` adjustment in `on_fib_write`.
+/// Kernel FIB write operation, the `op` of
+/// `ironbgpd_bgp_fib_write_failures_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FibOp {
     Install,
-    /// An install over a route the writer already has in the kernel.
-    Replace,
     Blackhole,
     Withdraw,
-    /// A withdrawal that makes sure no route is left where the writer had
-    /// none installed.
-    Clear,
     WithdrawBlackhole,
 }
 
 impl FibOp {
     fn label(self) -> &'static str {
         match self {
-            FibOp::Install | FibOp::Replace => "install",
+            FibOp::Install => "install",
             FibOp::Blackhole => "blackhole",
-            FibOp::Withdraw | FibOp::Clear => "withdraw",
+            FibOp::Withdraw => "withdraw",
             FibOp::WithdrawBlackhole => "withdraw_blackhole",
-        }
-    }
-
-    /// +1 for routes that add a kernel FIB entry, -1 for routes that remove one.
-    fn gauge_delta(self) -> f64 {
-        match self {
-            FibOp::Install | FibOp::Blackhole => 1.0,
-            FibOp::Withdraw | FibOp::WithdrawBlackhole => -1.0,
-            FibOp::Replace | FibOp::Clear => 0.0,
         }
     }
 }
@@ -863,20 +850,44 @@ impl FibOp {
 /// Pre-set `ironbgpd_bgp_fib_routes_installed{afi}` to `0` at daemon
 /// startup, matching `set_loc_rib_sizes`/`update_originated_routes`'s "always a
 /// real zero, never a missing series" convention — otherwise the gauge stays
-/// entirely absent until the first successful `on_fib_write` call, which is
+/// entirely absent until the first kernel write, which is
 /// indistinguishable on a dashboard from "never checked."
 ///
 /// This reflects only *this process's* FIB bookkeeping since startup; it does
 /// not reconcile against any kernel FIB state a prior ironbgpd process may
 /// have left behind (#240).
 pub fn init_fib_routes_installed() {
-    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv4").set(0.0);
-    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv6").set(0.0);
+    set_fib_routes_installed(0, 0);
     set_fib_routes_uninstalled("ipv4", 0);
     set_fib_routes_uninstalled("ipv6", 0);
     set_fib_routes_blocked("ipv4", 0);
     set_fib_routes_blocked("ipv6", 0);
     set_fib_journal_failing(false);
+    for afi in ["ipv4", "ipv6"] {
+        metrics::counter!(FIB_DISPLACEMENTS, "afi" => afi).absolute(0);
+    }
+}
+
+const FIB_DISPLACEMENTS: &str = "ironbgpd_bgp_fib_displacement_removals_requested_total";
+
+/// Count one learned route the daemon asked the kernel to remove because an
+/// originated route, which is not installed, was selected over it (ADR-109).
+/// The request, not its outcome: a removal the kernel refuses is a write
+/// failure, counted by [`on_fib_write_failed`].
+pub fn on_fib_displacement_requested(afi: &'static str) {
+    metrics::counter!(FIB_DISPLACEMENTS, "afi" => afi).increment(1);
+}
+
+/// Set `ironbgpd_bgp_fib_routes_installed{afi}`: the routes the kernel writer
+/// holds, null routes included.
+///
+/// This tracks actual kernel FIB state, as opposed to `loc_rib_prefixes`, which
+/// tracks intended state; persistent divergence between the two is itself a
+/// meaningful signal (the kernel is not converging with Loc-RIB).
+#[allow(clippy::cast_precision_loss)]
+pub fn set_fib_routes_installed(v4: usize, v6: usize) {
+    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv4").set(v4 as f64);
+    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv6").set(v6 as f64);
 }
 
 /// Set `ironbgpd_bgp_fib_journal_failing`: 1 while kernel routes are not
@@ -900,30 +911,14 @@ pub fn set_fib_routes_uninstalled(afi: &'static str, count: usize) {
     metrics::gauge!("ironbgpd_bgp_fib_routes_uninstalled", "afi" => afi).set(count as f64);
 }
 
-/// Records the outcome of one kernel FIB write from `fib::process_batch`.
-///
-/// On success, adjusts `ironbgpd_bgp_fib_routes_installed{afi}` by +1
-/// (install/blackhole) or -1 (withdraw/withdraw_blackhole) — this gauge
-/// tracks actual kernel FIB state, as opposed to `loc_rib_prefixes`, which
-/// tracks intended state; persistent divergence between the two is itself a
-/// meaningful signal (the kernel is not converging with Loc-RIB). On failure,
-/// increments `ironbgpd_bgp_fib_write_failures_total{afi, op}` and leaves
-/// the gauge untouched — nothing actually changed in the kernel.
-#[allow(clippy::cast_precision_loss)]
-pub fn on_fib_write(afi: &'static str, op: FibOp, success: bool) {
-    if success {
-        let delta = op.gauge_delta();
-        if delta != 0.0 {
-            metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => afi).increment(delta);
-        }
-    } else {
-        metrics::counter!(
-            "ironbgpd_bgp_fib_write_failures_total",
-            "afi" => afi,
-            "op" => op.label()
-        )
-        .increment(1);
-    }
+/// Counts a kernel FIB write that failed.
+pub fn on_fib_write_failed(afi: &'static str, op: FibOp) {
+    metrics::counter!(
+        "ironbgpd_bgp_fib_write_failures_total",
+        "afi" => afi,
+        "op" => op.label()
+    )
+    .increment(1);
 }
 
 /// Increment `ironbgpd_bgp_import_policy_rejected_total{peer}` by `count`
@@ -1288,110 +1283,32 @@ mod tests {
     }
 
     #[test]
-    fn init_fib_routes_installed_then_on_fib_write_increments_from_zero() {
+    fn a_failed_fib_write_is_counted_by_family_and_operation() {
         let snap = capture(|| {
-            init_fib_routes_installed();
-            on_fib_write("ipv4", FibOp::Install, true);
+            on_fib_write_failed("ipv4", FibOp::Install);
+            on_fib_write_failed("ipv4", FibOp::Blackhole);
+            on_fib_write_failed("ipv6", FibOp::Withdraw);
+            on_fib_write_failed("ipv6", FibOp::WithdrawBlackhole);
         });
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_routes_installed".to_string(),
-                vec![("afi".to_string(), "ipv4".to_string())]
-            )),
-            Some(&DebugValue::Gauge(1.0.into())),
-            "a startup set(0.0) followed by increment(+1.0) must read 1, not accumulate incorrectly"
-        );
-    }
-
-    #[test]
-    fn on_fib_write_success_increments_routes_installed_gauge() {
-        let snap = capture(|| on_fib_write("ipv4", FibOp::Install, true));
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_routes_installed".to_string(),
-                vec![("afi".to_string(), "ipv4".to_string())]
-            )),
-            Some(&DebugValue::Gauge(1.0.into()))
-        );
-        assert!(
-            !snap.contains_key(&(
-                "ironbgpd_bgp_fib_write_failures_total".to_string(),
-                vec![
-                    ("afi".to_string(), "ipv4".to_string()),
-                    ("op".to_string(), "install".to_string())
-                ]
-            )),
-            "a success must not create a failure-counter series"
-        );
-    }
-
-    #[test]
-    fn on_fib_write_failure_increments_failure_counter_not_gauge() {
-        let snap = capture(|| on_fib_write("ipv6", FibOp::Withdraw, false));
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_write_failures_total".to_string(),
-                vec![
-                    ("afi".to_string(), "ipv6".to_string()),
-                    ("op".to_string(), "withdraw".to_string())
-                ]
-            )),
-            Some(&DebugValue::Counter(1))
-        );
-        assert!(
-            !snap.contains_key(&(
-                "ironbgpd_bgp_fib_routes_installed".to_string(),
-                vec![("afi".to_string(), "ipv6".to_string())]
-            )),
-            "a failure must not move the routes-installed gauge — nothing changed in the kernel"
-        );
-    }
-
-    #[test]
-    fn on_fib_write_withdraw_success_decrements_routes_installed_gauge() {
-        let snap = capture(|| {
-            on_fib_write("ipv4", FibOp::Install, true);
-            on_fib_write("ipv4", FibOp::Install, true);
-            on_fib_write("ipv4", FibOp::Withdraw, true);
-        });
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_routes_installed".to_string(),
-                vec![("afi".to_string(), "ipv4".to_string())]
-            )),
-            Some(&DebugValue::Gauge(1.0.into())),
-            "2 installs then 1 withdraw must net to 1"
-        );
-    }
-
-    #[test]
-    fn on_fib_write_blackhole_ops_use_the_blackhole_label() {
-        let snap = capture(|| on_fib_write("ipv4", FibOp::Blackhole, false));
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_write_failures_total".to_string(),
-                vec![
-                    ("afi".to_string(), "ipv4".to_string()),
-                    ("op".to_string(), "blackhole".to_string())
-                ]
-            )),
-            Some(&DebugValue::Counter(1))
-        );
-    }
-
-    #[test]
-    fn on_fib_write_withdraw_blackhole_ops_use_the_withdraw_blackhole_label() {
-        let snap = capture(|| on_fib_write("ipv6", FibOp::WithdrawBlackhole, false));
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_write_failures_total".to_string(),
-                vec![
-                    ("afi".to_string(), "ipv6".to_string()),
-                    ("op".to_string(), "withdraw_blackhole".to_string())
-                ]
-            )),
-            Some(&DebugValue::Counter(1))
-        );
+        for (afi, op) in [
+            ("ipv4", "install"),
+            ("ipv4", "blackhole"),
+            ("ipv6", "withdraw"),
+            ("ipv6", "withdraw_blackhole"),
+        ] {
+            assert_eq!(
+                snap.get(&(
+                    "ironbgpd_bgp_fib_write_failures_total".to_string(),
+                    vec![
+                        ("afi".to_string(), afi.to_string()),
+                        ("op".to_string(), op.to_string())
+                    ]
+                )),
+                Some(&DebugValue::Counter(1)),
+                "{afi} {op}"
+            );
+        }
+        assert_eq!(snap.len(), 4, "and nothing else: {snap:?}");
     }
 
     #[test]

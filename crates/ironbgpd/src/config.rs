@@ -331,7 +331,8 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub fib_journal: Option<PathBuf>,
-    /// Whether routes are installed into the kernel (Linux only). `false` runs
+    /// Whether learned routes are installed into the kernel (Linux only);
+    /// originated ones never are. `false` runs
     /// the control plane alone: next hops are still resolved against the
     /// kernel table, nothing is written to it, and no journal is needed.
     /// Cannot be `false` with `fib_required = true`.

@@ -345,6 +345,9 @@ so a process that stops anywhere leaves a record naming every route it may hold.
 `FibWrite::prepare` records a batch in one step, and `recover` rewrites a failed ledger from
 what the writer holds.
 
+`FibWrite::held_count` is how many routes the writer holds, by family, counted as it adds and
+removes them; a route whose delete failed counts until `cleanup` removes it.
+
 **Operations.** `NLM_F_REPLACE` is never used. A new route is added with `NLM_F_EXCL`,
 which checks and writes in one step. The writer's own route is changed by appending the new
 one and then deleting the old by all its attributes, so the prefix is never without a route
@@ -372,12 +375,14 @@ Subscribing before the first dump only closes the startup race; it does nothing 
 later losses.
 
 `KernelFib::spawn` therefore runs a supervisor over one `NETLINK_ROUTE` socket that is
-subscribed to IPv4 and IPv6 route notifications and also carries the dumps:
+subscribed to IPv4 and IPv6 route notifications and also carries the dumps. A second
+socket hears of the flushes the kernel does not notify (below):
 
 | Detected | How it surfaces | Cause reported |
 |---|---|---|
 | Notifications dropped | `recvmsg` fails with `ENOBUFS`; `netlink-proto` 0.12 turns it into an `NLMSG_OVERRUN` message | `NotificationsLost` |
-| Connection ended | any other socket error or an undecodable datagram ends `netlink-proto`'s connection task and the notification stream | `ConnectionLost` |
+| IPv4 routes flushed without `RTM_DELROUTE` | a link went down, an IPv4 address was removed, or a nexthop object was deleted | `RoutesFlushed` |
+| Connection ended | any other socket error ends `netlink-proto`'s connection task and the notification stream | `ConnectionLost` |
 | Dump cut short | the reply stream ends without `NLMSG_DONE` (`NLMSG_DONE` forwarding is switched on for this) | `ConnectionLost` |
 | Dump failed | `NLMSG_ERROR`, or a negative error in `NLMSG_DONE` | `DumpFailed(errno)` |
 | Dump may have missed routes | `NLM_F_DUMP_INTR`, or a notification for the same family arriving during that family's dump | `DumpInconsistent` |
@@ -399,6 +404,16 @@ it abandons a running dump (a new dump on that socket would get `EBUSY` from
 and the deadline are checked before every notification, and the supervisor yields to the
 runtime as it works through a long queue.
 
+**Unnotified flushes** (#184). When a link goes down, an interface loses its last IPv4
+address or a nexthop object is deleted, `fib_table_flush` removes the IPv4 routes concerned
+and sends `RTM_DELROUTE` only for those whose preferred source address went. IPv6 notifies
+every one. The messages that imply a flush (`RTM_NEWLINK` without `IFF_UP`, `RTM_DELADDR`,
+`RTM_DELNEXTHOP`) do not say which routes went, or whether any did, so each starts a
+resynchronization. The kernel sends them *before* it flushes, but holds the RTNL mutex until
+it has finished; so each IPv4 dump first asks for one link, which the kernel answers only
+with that mutex (`src/fib/flush.rs`). `ResyncBackoff` spaces the dumps, however fast links
+or addresses come and go.
+
 After a detection the snapshot becomes `Degraded`, the supervisor waits (`ResyncBackoff`:
 100 ms doubling to 10 s by default, applying the notifications it still receives), dumps
 IPv4 then IPv6 into a fresh snapshot, and swaps it in with one move under the write lock.
@@ -419,9 +434,16 @@ recovery, and a reminder when a single-cause outage reaches 4, 8, 16, … retrie
 
 Known limits:
 
-- Changes the kernel never notifies are not detected. In particular, when a link goes
-  down `fib_table_flush` removes the IPv4 routes through it and sends `RTM_DELROUTE` only
-  if their preferred source address was removed.
+- **A link that loses its carrier but is not set down** keeps its routes in the kernel, in
+  both families, marked `linkdown`. The snapshot does not read that mark, so next hops
+  through the link still count as reachable.
+- A flush is noticed, but not what it did to this writer's own routes. If the link is back
+  before the dump, the snapshot looks as it did, and an IPv4 route `FibWriter` installed
+  through it is gone while its caller believes it is there.
+- A multipath IPv4 route with one leg on a link that is down stays in the kernel, and
+  resolves to its first leg even if that is the dead one.
+- A message `netlink-proto` 0.12 cannot decode is logged and skipped (`NetlinkCodec`), so a
+  route notification with one is missed without a resynchronization.
 - There is no periodic verification dump, so a divergence that is never signalled lasts
   until the next detected loss.
 - `FibWriter::bgp_routes` still uses `rtnetlink`'s dump, which cannot tell a

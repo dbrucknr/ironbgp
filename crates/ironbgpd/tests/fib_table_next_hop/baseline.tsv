@@ -58,7 +58,7 @@ default	ibgp	v6	bh	no	no	n/a	-
 default	ibgp	v6	none	no	no	n/a	-
 default	ibgp	v6	mainonly	yes	yes	n/a	main
 default	ibgp	v6	peerdef	yes	yes	n/a	main
-default	orig	v4	none:add-main	yes	yes	-	main
+default	orig	v4	none:add-main	yes	yes	-	-
 default	orig	v4	none:removed	no	no	-	-
 split	orig	v4	conn	yes	yes	yes	-
 split	orig	v4	static	yes	yes	yes	-
@@ -108,7 +108,7 @@ split	ibgp	v6	bh	no	no	n/a	-
 split	ibgp	v6	none	no	no	n/a	-
 split	ibgp	v6	mainonly	yes	yes	n/a	100
 split	ibgp	v6	peerdef	yes	yes	n/a	100
-split	orig	v4	none:add-main	yes	yes	-	100
+split	orig	v4	none:add-main	yes	yes	-	-
 split	orig	v4	none:removed	no	no	-	-
 empty	orig	v4	conn	no	no	no	-
 empty	orig	v4	static	no	no	no	-
@@ -159,7 +159,7 @@ empty	ibgp	v6	none	no	no	n/a	-
 empty	ibgp	v6	mainonly	no	no	n/a	-
 empty	ibgp	v6	peerdef	no	no	n/a	-
 empty	orig	v4	none:add-main	no	no	-	-
-empty	orig	v4	none:add-table100	yes	yes	-	100
+empty	orig	v4	none:add-table100	yes	yes	-	-
 empty	orig	v4	none:removed	no	no	-	-
 covering	orig	v4	conn	yes	yes	yes	-
 covering	orig	v4	static	yes	yes	yes	-

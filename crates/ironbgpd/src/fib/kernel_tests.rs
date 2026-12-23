@@ -223,17 +223,32 @@ fn intended<F: Family>(op: Op) -> Kernel {
     }
 }
 
-/// Returns once the writer has made every call queued so far. The writer takes
-/// what is pending and writes it before taking more, so a marker queued after
-/// it has taken the rest is written after the rest.
+/// Returns once the writer has made every call queued so far.
+///
+/// The writer takes all that is pending at once, writes it in no particular
+/// order, and only then takes more. So a first marker in the kernel shows that
+/// everything queued before it has been taken, in its batch or an earlier
+/// one, and a second, queued after that, is written after the whole of that
+/// batch.
 async fn settle(fib: &FibManager) {
+    marker::<V4>(fib).await;
+    marker::<V4>(fib).await;
+}
+
+/// Queues a route of its own and waits until the kernel has it. By then every
+/// call of an earlier batch has returned, and what the daemon does after a
+/// call, such as publishing the gauge, is done for all of them.
+async fn marker<F: Family>(fib: &FibManager) {
     static MARKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = MARKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let marker = format!("100.{}.{}.0/24", 64 + n / 256, n % 256);
-    tokio::task::yield_now().await;
-    V4::apply(fib, &marker, Op::Blackhole);
+    let marker = if F::FLAG == "-4" {
+        format!("100.{}.{}.0/24", 64 + n / 256, n % 256)
+    } else {
+        format!("fd00:64:{n:x}::/48")
+    };
+    F::apply(fib, &marker, Op::Blackhole);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while kernel("-4", &marker) != Kernel::Blackhole {
+    while kernel(F::FLAG, &marker) != Kernel::Blackhole {
         assert!(Instant::now() < deadline, "the FIB writer did not settle");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
@@ -693,6 +708,74 @@ async fn an_address_of_this_host_is_never_a_gateway<F: Family>(case: usize) {
     ip(&[F::FLAG, "route", "del", F::BEHIND]);
 }
 
+/// Issue #184: a link goes down, and the kernel drops the routes through it,
+/// the daemon's own included. When it is back, so are they: for that the daemon
+/// has to have noticed, and for IPv4 the kernel says nothing.
+async fn routes_come_back_with_their_link<F: Family>(case: usize) {
+    setup();
+    let link = format!("ironbgptest{case}");
+    let (address, gateway) = if F::FLAG == "-4" {
+        (format!("10.{case}.7.1/24"), format!("10.{case}.7.2"))
+    } else {
+        (format!("fd84:{case}::1/64"), format!("fd84:{case}::2"))
+    };
+    // The kernel removes IPv6 addresses with the link, but not IPv4 ones.
+    let up = || {
+        ip(&["link", "set", &link, "up"]);
+        ip(&[F::FLAG, "addr", "replace", &address, "dev", &link]);
+    };
+    ip(&["link", "add", &link, "type", "dummy"]);
+    up();
+    let (kernel_fib, mut changes) = KernelFib::new(TABLE);
+    let oracle = kernel_fib.oracle();
+    let resolver = KernelResolver {
+        oracle: kernel_fib.oracle(),
+        slot: SLOT,
+    };
+    let mut status = kernel_fib.status();
+    tokio::spawn(kernel_fib.spawn());
+    status
+        .wait_for(|s| s.health().is_ready())
+        .await
+        .expect("the table is read");
+    let fib = std::sync::Arc::new(FibManager::new(
+        FibWriter::new(TABLE, METRIC).expect("netlink socket"),
+        resolver,
+    ));
+    let told = std::sync::Arc::clone(&fib);
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            told.on_routing_change();
+        }
+    });
+    let prefix = F::prefix(case);
+    F::apply_via(&fib, &prefix, &gateway);
+    settle(&fib).await;
+    let installed = Kernel::Via(gateway.clone());
+    assert_eq!(kernel(F::FLAG, &prefix), installed);
+
+    ip(&["link", "set", &link, "down"]);
+    assert_eq!(kernel(F::FLAG, &prefix), Kernel::Absent);
+    let reaches = || match gateway.parse().unwrap() {
+        std::net::IpAddr::V4(a) => oracle.is_v4_reachable(a),
+        std::net::IpAddr::V6(a) => oracle.is_v6_reachable(a),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reaches() {
+        assert!(Instant::now() < deadline, "{gateway} still reachable");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    settle(&fib).await;
+
+    up();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while kernel(F::FLAG, &prefix) != installed {
+        assert!(Instant::now() < deadline, "{prefix} did not come back");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ip(&["link", "del", &link]);
+}
+
 /// Tells the writer of routing changes, as the event loop does, until the
 /// kernel holds `want` for `prefix`.
 async fn until(family: &str, prefix: &str, want: &Kernel, fib: &FibManager) {
@@ -702,6 +785,193 @@ async fn until(family: &str, prefix: &str, want: &Kernel, fib: &FibManager) {
         fib.on_routing_change();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// [`settle`] waits for what was queued while the writer was busy with an
+/// earlier batch, which the writer takes together with a marker queued next.
+async fn settle_waits_for_what_a_busy_writer_was_given() {
+    let fib = manager().await;
+    for round in 0..5 {
+        let case = |n: usize| 200 + round * 40 + n;
+        for n in 0..20 {
+            V4::apply(&fib, &V4::prefix(case(n)), Op::Announce(1));
+        }
+        // The writer takes these, and waits for the kernel's first reply.
+        tokio::task::yield_now().await;
+        for n in 20..40 {
+            V4::apply(&fib, &V4::prefix(case(n)), Op::Announce(1));
+            V6::apply(&fib, &V6::prefix(case(n)), Op::Announce(1));
+        }
+        settle(&fib).await;
+        // One look at all of them: the writer does not run meanwhile.
+        for n in 20..40 {
+            let (v4, v6) = (V4::prefix(case(n)), V6::prefix(case(n)));
+            assert_eq!(kernel("-4", &v4), Kernel::Via(V4::gateway(1)), "{v4}");
+            assert_eq!(kernel("-6", &v6), Kernel::Via(V6::gateway(1)), "{v6}");
+        }
+    }
+}
+
+/// Issue #323: the kernel route the daemon added for a learned route goes when
+/// a route originated for its prefix displaces it, the originated one is not
+/// installed, and the learned one is back once that is withdrawn. Both
+/// families, from the daemon's state to the kernel.
+async fn an_originated_route_removes_what_it_displaces() {
+    let fib = std::sync::Arc::new(manager().await);
+    let (via4, via6) = (V4::gateway(1), V6::gateway(1));
+    let mut daemon = crate::daemon::originated_fib_tests::LearnedThenOriginated::new(
+        fib.clone(),
+        (via4.parse().unwrap(), via6.parse().unwrap()),
+    );
+    let held = || [kernel("-4", "10.0.0.0/8"), kernel("-6", "2001:db8:1::/48")];
+    let learned = [Kernel::Via(via4), Kernel::Via(via6)];
+    settle(&fib).await;
+    assert_eq!(held(), learned);
+    for _ in 0..2 {
+        daemon.originate();
+        settle(&fib).await;
+        assert_eq!(held(), [Kernel::Absent, Kernel::Absent]);
+
+        daemon.withdraw();
+        settle(&fib).await;
+        assert_eq!(held(), learned);
+    }
+
+    // Also leaves the namespace, which the other tests share, as it was.
+    daemon.peer_withdraws();
+    settle(&fib).await;
+    assert_eq!(held(), [Kernel::Absent, Kernel::Absent]);
+}
+
+/// The BGP routes the kernel holds for one family.
+fn bgp_routes(family: &str) -> usize {
+    ip(&[family, "route", "show", "proto", "bgp"])
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count()
+}
+
+/// Issue #319: `ironbgpd_bgp_fib_routes_installed` is the number of routes the
+/// daemon holds in the kernel, whatever became of each. After every step it is
+/// compared with what `ip route` lists.
+async fn the_installed_gauge_is_what_the_kernel_holds<F: Family>(case: usize) {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let metrics = recorder.snapshotter();
+    // The writer task runs on this thread.
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    let afi = if F::FLAG == "-4" { "ipv4" } else { "ipv6" };
+    let gauge = || {
+        let all = metrics.snapshot().into_vec();
+        let found = all.into_iter().find_map(|(key, _, _, value)| {
+            let key = key.key();
+            (key.name() == "ironbgpd_bgp_fib_routes_installed"
+                && key.labels().any(|l| l.value() == afi))
+            .then_some(value)
+        });
+        match found {
+            Some(metrics_util::debugging::DebugValue::Gauge(g)) => g.into_inner(),
+            _ => 0.0,
+        }
+    };
+
+    setup();
+    let others = bgp_routes(F::FLAG);
+    let (free, taken, unresolved) = (F::prefix(case), F::prefix(case + 1), F::prefix(case + 2));
+    let metric = METRIC.to_string();
+    let theirs = [
+        F::FLAG,
+        "route",
+        "replace",
+        "blackhole",
+        &taken,
+        "metric",
+        &metric,
+        "proto",
+        "static",
+    ];
+    ip(&theirs);
+    let fib = manager().await;
+
+    let nowhere = if F::FLAG == "-4" {
+        "203.0.113.9"
+    } else {
+        "2001:db8:ffff::9"
+    };
+    // The name, the prefix, and the calls made before the writer runs.
+    // `None` announces a next hop that does not resolve.
+    let steps: [(&str, &String, &[Option<Op>]); 18] = [
+        ("a withdrawal of nothing", &free, &[Some(Op::Withdraw)]),
+        ("installed", &free, &[Some(Op::Announce(1))]),
+        ("blocked", &taken, &[Some(Op::Announce(1))]),
+        ("the blocked one withdrawn", &taken, &[Some(Op::Withdraw)]),
+        ("a blocked null route", &taken, &[Some(Op::Blackhole)]),
+        ("it is released", &taken, &[Some(Op::WithdrawBlackhole)]),
+        ("replaced", &free, &[Some(Op::Announce(2))]),
+        ("unresolved", &unresolved, &[None]),
+        (
+            "the unresolved one withdrawn",
+            &unresolved,
+            &[Some(Op::Withdraw)],
+        ),
+        (
+            "a null route over a unicast one",
+            &free,
+            &[Some(Op::Blackhole)],
+        ),
+        ("the null route again", &free, &[Some(Op::Blackhole)]),
+        (
+            "released and announced at once",
+            &free,
+            &[Some(Op::WithdrawBlackhole), Some(Op::Announce(1))],
+        ),
+        ("no longer resolved", &free, &[None]),
+        ("resolved again", &free, &[Some(Op::Announce(1))]),
+        ("withdrawn", &free, &[Some(Op::Withdraw)]),
+        ("withdrawn again", &free, &[Some(Op::Withdraw)]),
+        ("a null route", &free, &[Some(Op::Blackhole)]),
+        ("released", &free, &[Some(Op::WithdrawBlackhole)]),
+    ];
+    let mut wrong = Vec::new();
+    for (step, prefix, ops) in steps {
+        for op in ops {
+            match op {
+                Some(op) => F::apply(&fib, prefix, *op),
+                None => F::apply_via(&fib, prefix, nowhere),
+            }
+        }
+        settle(&fib).await;
+        // The kernel has the last marker before the writer has published it.
+        // One of the other family shows that it has, and leaves this family's
+        // count alone.
+        if F::FLAG == "-4" {
+            marker::<V6>(&fib).await;
+        } else {
+            marker::<V4>(&fib).await;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let held = (bgp_routes(F::FLAG) - others) as f64;
+        if (gauge() - held).abs() > f64::EPSILON {
+            wrong.push(format!(
+                "{step}: the gauge says {}, the kernel holds {held}",
+                gauge()
+            ));
+        }
+    }
+    // The shutdown that removes every route, the markers included.
+    fib.finish(crate::shutdown::ShutdownMode::Withdraw).await;
+    if gauge() != 0.0 || bgp_routes(F::FLAG) != others {
+        wrong.push(format!("withdrawn at shutdown: the gauge says {}", gauge()));
+    }
+    ip(&[
+        F::FLAG,
+        "route",
+        "del",
+        "blackhole",
+        &taken,
+        "proto",
+        "static",
+    ]);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 macro_rules! kernel_test {
@@ -729,6 +999,30 @@ kernel_test!(
 kernel_test!(
     ipv6_address_of_this_host_is_never_a_gateway,
     an_address_of_this_host_is_never_a_gateway::<V6>(10)
+);
+kernel_test!(
+    settling_waits_for_what_a_busy_writer_was_given,
+    settle_waits_for_what_a_busy_writer_was_given()
+);
+kernel_test!(
+    an_originated_route_removes_the_kernel_route_it_displaces,
+    an_originated_route_removes_what_it_displaces()
+);
+kernel_test!(
+    ipv4_installed_gauge_is_what_the_kernel_holds,
+    the_installed_gauge_is_what_the_kernel_holds::<V4>(400)
+);
+kernel_test!(
+    ipv6_installed_gauge_is_what_the_kernel_holds,
+    the_installed_gauge_is_what_the_kernel_holds::<V6>(400)
+);
+kernel_test!(
+    ipv4_routes_come_back_with_their_link,
+    routes_come_back_with_their_link::<V4>(184)
+);
+kernel_test!(
+    ipv6_routes_come_back_with_their_link,
+    routes_come_back_with_their_link::<V6>(185)
 );
 kernel_test!(
     ipv4_moved_gateway_is_followed,
