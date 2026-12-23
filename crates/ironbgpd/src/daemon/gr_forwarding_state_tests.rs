@@ -41,6 +41,7 @@ use super::last_feasible_tests::{
 };
 use super::{DaemonState, build_local_capabilities};
 use crate::blackhole::BlackholeScope;
+use crate::config::StaleRouteTime;
 use crate::daemon::tests::RecordingFib;
 
 const ROUTE_V4: &str = "10.0.0.0/8";
@@ -99,10 +100,14 @@ fn announced() -> (DaemonState, Receivers, Arc<RecordingFib>) {
 
 /// Re-establishes A with both Multiprotocol capabilities and `gr_caps`.
 fn reestablish(state: &mut DaemonState, gr_caps: &[Capability]) {
-    let mut caps = vec![
-        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
-        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
-    ];
+    let both = [AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST];
+    reestablish_with(state, &both, gr_caps);
+}
+
+/// Re-establishes A with a Multiprotocol capability for each of `mp`, and
+/// `gr_caps`.
+fn reestablish_with(state: &mut DaemonState, mp: &[AfiSafi], gr_caps: &[Capability]) {
+    let mut caps: Vec<Capability> = mp.iter().copied().map(Capability::MultiProtocol).collect();
     caps.extend_from_slice(gr_caps);
     state.on_established(a(), PEER_A, PeerType::External, AS_A, 90, &caps, None);
 }
@@ -234,11 +239,17 @@ fn assert_kept_v6(state: &DaemonState, fib: &RecordingFib, to_b: &[UpdateMessage
 /// expectation (`true`: retained until End-of-RIB; `false`: removed at once).
 /// A retained family is then followed to its End-of-RIB.
 fn check(gr_caps: &[Capability], keep_v4: bool, keep_v6: bool, ctx: &str) {
+    let both = [AfiSafi::IPV4_UNICAST, AfiSafi::IPV6_UNICAST];
+    check_with(&both, gr_caps, keep_v4, keep_v6, ctx);
+}
+
+/// [`check`], with a Multiprotocol capability for each of `mp` only.
+fn check_with(mp: &[AfiSafi], gr_caps: &[Capability], keep_v4: bool, keep_v6: bool, ctx: &str) {
     let (mut state, mut receivers, fib) = announced();
     drop_a(&mut state);
     sent_to(&mut state, &mut receivers, PEER_B);
 
-    reestablish(&mut state, gr_caps);
+    reestablish_with(&mut state, mp, gr_caps);
 
     let to_b = sent_to(&mut state, &mut receivers, PEER_B);
     if keep_v4 {
@@ -328,6 +339,110 @@ fn conflicting_entries_for_one_family_remove_its_routes() {
         true,
         "agreeing duplicates",
     );
+}
+
+/// Issue #315 (ADR-110): a new OPEN that lists both families in Graceful
+/// Restart with F set, but not both as Multiprotocol. The families the session
+/// negotiated follow from RFC 4760 §8 and RFC 5492 §3 ("If either peer has not
+/// advertised it, the capability cannot be used"), and ADR-055 for an OPEN with
+/// no Multiprotocol capability. In the others the peer can neither replace a
+/// stale route nor send the End-of-RIB that §4.2 ends the retention with, so
+/// their stale routes go at once.
+#[test]
+fn a_family_the_new_session_did_not_negotiate_is_removed() {
+    let f_set = [listing(Listed::FSet, Listed::FSet)];
+    let v4 = AfiSafi::IPV4_UNICAST;
+    let v6 = AfiSafi::IPV6_UNICAST;
+    check_with(&[v4], &f_set, true, false, "MP IPv4 only");
+    check_with(&[v6], &f_set, false, true, "MP IPv6 only");
+    check_with(&[], &f_set, true, false, "no MP: a base BGP-4 speaker");
+    check_with(
+        &[AfiSafi::IPV6_MULTICAST],
+        &f_set,
+        false,
+        false,
+        "MP for neither",
+    );
+    // Being negotiated is not enough: the F bit still decides.
+    check_with(
+        &[v4, v6],
+        &[listing(Listed::FClear, Listed::FClear)],
+        false,
+        false,
+        "MP for both, F clear",
+    );
+}
+
+/// The premise of the rule above: an End-of-RIB for a family the session did
+/// not negotiate is discarded (ADR-057), so it could never have ended the
+/// retention.
+/// A later session that negotiates the family again starts from nothing and
+/// learns the route afresh.
+#[test]
+fn a_family_negotiated_again_later_is_learned_afresh() {
+    let (mut state, mut receivers, _fib) = announced();
+    drop_a(&mut state);
+    let f_set = [listing(Listed::FSet, Listed::FSet)];
+    reestablish_with(&mut state, &[AfiSafi::IPV4_UNICAST], &f_set);
+    // Out of its family, so ignored: nothing comes back by it.
+    state.on_route_update(a(), v6_update(ROUTE_V6, &[]));
+    state.on_route_update(a(), eor_v6());
+    assert!(state.adj_ribs_in_v6[&a()].is_empty());
+    assert!(!state.rib.eor_received_v6.contains(&a()));
+
+    drop_a(&mut state);
+    reestablish(&mut state, &f_set);
+    assert!(state.adj_ribs_in_v6[&a()].is_empty());
+    sent_to(&mut state, &mut receivers, PEER_B);
+    state.on_route_update(a(), v6_update(ROUTE_V6, &[]));
+    let route = state.adj_ribs_in_v6[&a()].get(&p6(ROUTE_V6)).unwrap();
+    assert_eq!(route.staleness, Staleness::Fresh);
+    assert!(state.rib.loc_rib_v6.best(&p6(ROUTE_V6)).is_some());
+}
+
+/// Where the routes would be kept longest: no stale timer (`stale_route_time =
+/// 0`, RFC 8538 §4.1's "option to disable the timer"), and the N bit exchanged,
+/// so that a session lost again by a NOTIFICATION does not remove what is
+/// stale already. They still go when the session comes back without the family.
+#[test]
+fn a_family_not_negotiated_is_removed_with_the_timer_disabled_and_the_n_bit() {
+    let (mut state, mut receivers, fib) = announced();
+    state.config_capabilities =
+        build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None);
+    state.set_stale_route_time(a(), StaleRouteTime::from(0));
+    let mut n_bit = listing(Listed::FSet, Listed::FSet);
+    if let Capability::GracefulRestart { restart_flags, .. } = &mut n_bit {
+        *restart_flags = 0x04;
+    }
+    let lose = |state: &mut DaemonState| {
+        let cease = NotificationMessage {
+            error: NotificationError::Cease(CeaseError::AdministrativeReset),
+            data: vec![],
+        };
+        state.on_terminated(a(), TerminationReason::Notification(cease), false);
+    };
+    drop_a(&mut state);
+    reestablish(&mut state, std::slice::from_ref(&n_bit));
+    lose(&mut state);
+    reestablish(&mut state, std::slice::from_ref(&n_bit));
+    lose(&mut state);
+    sent_to(&mut state, &mut receivers, PEER_B);
+    for prefix in [ROUTE_V6, HOLE_V6] {
+        let route = state.adj_ribs_in_v6[&a()].get(&p6(prefix));
+        let staleness = route.map(|r| r.staleness);
+        assert_eq!(
+            staleness,
+            Some(Staleness::GrStale),
+            "precondition: {prefix}"
+        );
+    }
+    assert_eq!(state.gr.next_stale_deadline(), None, "precondition");
+
+    reestablish_with(&mut state, &[AfiSafi::IPV4_UNICAST], &[n_bit]);
+
+    let to_b = sent_to(&mut state, &mut receivers, PEER_B);
+    assert_kept_v4(&state, &fib, &to_b, "negotiated");
+    assert_removed_v6(&state, &fib, &to_b, "not negotiated");
 }
 
 /// RFC 4724 §3 ties the F bit to its own `<AFI, SAFI>`: an F bit set for

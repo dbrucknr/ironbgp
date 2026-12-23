@@ -225,12 +225,14 @@ fn arb_bgp_message() -> impl Strategy<Value = BgpMessage> {
                 // Deduplicate by type code so roundtrip holds (RFC 7606 §7.3
                 // treats duplicates as errors, breaking the encode/decode invariant).
                 let mut seen = std::collections::HashSet::new();
-                // RFC 7606 §5.1: the encoder writes MP_REACH_NLRI first, so
-                // generate it there for the message to decode back unchanged.
-                let (mut attributes, rest): (Vec<_>, Vec<_>) = attributes
+                // The encoder writes MP_REACH_NLRI first (RFC 7606 §5.1) and the
+                // others in ascending order (RFC 4271 §5), so generate them that
+                // way for the message to decode back unchanged.
+                let (mut attributes, mut rest): (Vec<_>, Vec<_>) = attributes
                     .into_iter()
                     .filter(|a| seen.insert(a.type_code()))
                     .partition(|a| matches!(a, PathAttribute::MpReachNlri(_)));
+                rest.sort_by_key(PathAttribute::type_code);
                 attributes.extend(rest);
                 BgpMessage::Update(UpdateMessage {
                     withdrawn,

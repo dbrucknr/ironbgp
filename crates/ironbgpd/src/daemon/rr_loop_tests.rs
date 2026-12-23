@@ -1,4 +1,4 @@
-// daemon/rr_loop_tests.rs — issue #308: a route-reflection loop must not leave
+// daemon/rr_loop_tests.rs — issues #308 and #356: a route-reflection loop must not leave
 // the peer's older route installed, and must not hide the UPDATE's withdrawals.
 //
 // RFC 4456 §8: "A router that recognizes the ORIGINATOR_ID attribute SHOULD
@@ -528,6 +528,135 @@ fn eligible_announcement_after_a_looped_one_is_installed() {
             let to = sent_to(&mut state, &mut rxs, CLIENT_2);
             assert!(to.iter().any(|m| names(m, family, false)), "{case}: {to:?}");
         }
+    }
+}
+
+// ── A speaker with no clients (issue #356) ──────────────────────────────────
+//
+// §8 gives the two checks to different routers. ORIGINATOR_ID: "A router that
+// recognizes the ORIGINATOR_ID attribute SHOULD ignore a route received with
+// its BGP Identifier as the ORIGINATOR_ID", so any internal speaker, a
+// reflector's client included. CLUSTER_LIST: "Using this attribute an RR can
+// identify if the routing information has looped back to the same cluster", so
+// a reflector only.
+
+/// A plain iBGP speaker: internal sessions to `CLIENT` and `CLIENT_2` (here
+/// two reflectors that serve it), and no client of its own. `cluster_id` is
+/// set, to show that the setting alone makes no reflector.
+fn plain_setup(peer_type: PeerType, remote_as: u32) -> (DaemonState, Receivers) {
+    let (mut state, mut rxs) = make_rr_state(LOCAL_AS, CLUSTER_ID, &[], &[CLIENT, CLIENT_2]);
+    assert!(state.rib.rr_clients.is_empty(), "premise: not a reflector");
+    Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::ff".parse().unwrap());
+    let caps = [
+        Capability::FourByteAsn(remote_as),
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+    ];
+    for (ip, id) in [(CLIENT, CLIENT_ID), (CLIENT_2, CLIENT_2_ID)] {
+        state.on_established(IpAddr::V4(ip), id, peer_type, remote_as, 90, &caps, None);
+    }
+    drain(&mut state, &mut rxs);
+    (state, rxs)
+}
+
+/// Our own route comes back from a reflector. It is never stored or selected,
+/// and it still replaces the reflector's older route for the prefix (RFC 4271
+/// §3.1 (b)): the other reflector's route takes over, or, with no other, the
+/// prefix leaves the FIB. §8 says ignore, so no NOTIFICATION.
+#[test]
+fn a_speaker_without_clients_ignores_a_route_it_originated() {
+    for family in FAMILIES {
+        for other_reflector in [false, true] {
+            let case = format!("{family:?} other_reflector={other_reflector}");
+            let (mut state, _rxs) = plain_setup(PeerType::Internal, LOCAL_AS);
+            let fib = with_recording_fib(&mut state);
+            state.on_route_update(IpAddr::V4(CLIENT), announce(family, &[]));
+            if other_reflector {
+                state.on_route_update(IpAddr::V4(CLIENT_2), announce(family, &[]));
+            }
+            assert_eq!(best_source(&state, family), Some(CLIENT_ID), "{case}");
+            clear_fib(&fib);
+
+            let looped = announce(family, &[Loop::OriginatorId.attribute(&state)]);
+            let notification = state.on_route_update(IpAddr::V4(CLIENT), looped);
+
+            assert!(notification.is_none(), "{case}: {notification:?}");
+            assert!(!in_adj_rib_in(&state, CLIENT, family), "{case}: Adj-RIB-In");
+            assert_eq!(
+                best_source(&state, family),
+                other_reflector.then_some(CLIENT_2_ID),
+                "{case}: Loc-RIB"
+            );
+            assert_eq!(
+                fib_changes(&fib, family),
+                vec![(true, other_reflector)],
+                "{case}: FIB"
+            );
+        }
+    }
+}
+
+/// RFC 4271 §9: the withdrawals of a looped UPDATE stand on their own.
+#[test]
+fn a_speaker_without_clients_applies_the_withdrawal_in_a_looped_update() {
+    for family in FAMILIES {
+        let (mut state, _rxs) = plain_setup(PeerType::Internal, LOCAL_AS);
+        let fib = with_recording_fib(&mut state);
+        state.on_route_update(IpAddr::V4(CLIENT), announce(family, &[]));
+        clear_fib(&fib);
+
+        // Withdraws the main prefix, announces the second one.
+        let looped = update(family, &[Loop::OriginatorId.attribute(&state)], true, true);
+        let notification = state.on_route_update(IpAddr::V4(CLIENT), looped);
+
+        assert!(notification.is_none(), "{family:?}: {notification:?}");
+        assert_eq!(best_source(&state, family), None, "{family:?}");
+        // The main prefix is removed, and the second is never installed.
+        assert_eq!(fib_changes(&fib, family), vec![(true, false)], "{family:?}");
+    }
+}
+
+/// Reflected routes that did not start here are what a client's sessions
+/// carry: another router's ORIGINATOR_ID is no loop, and neither is a
+/// CLUSTER_LIST naming our configured CLUSTER_ID or our BGP Identifier (the
+/// default CLUSTER_ID, §7), because a speaker that reflects nothing is not
+/// "an RR" and is in no cluster of its own.
+#[test]
+fn a_speaker_without_clients_keeps_every_other_reflected_route() {
+    for family in FAMILIES {
+        let (mut state, _rxs) = plain_setup(PeerType::Internal, LOCAL_AS);
+        let default_cluster_id = u32::from(state.rib.local_bgp_id);
+        let reflected = announce(
+            family,
+            &[
+                PathAttribute::OriginatorId(NON_CLIENT_ID),
+                PathAttribute::ClusterList(vec![7, CLUSTER_ID, default_cluster_id]),
+            ],
+        );
+
+        let notification = state.on_route_update(IpAddr::V4(CLIENT), reflected);
+
+        assert!(notification.is_none(), "{family:?}: {notification:?}");
+        assert!(in_adj_rib_in(&state, CLIENT, family), "{family:?}");
+        assert_eq!(best_source(&state, family), Some(CLIENT_ID), "{family:?}");
+    }
+}
+
+/// RFC 7606 §7.9: "if the ORIGINATOR_ID attribute is received from an external
+/// neighbor, it SHALL be discarded using the approach of "attribute discard"",
+/// so the route itself stays: an external peer cannot make us ignore a route by
+/// adding our BGP Identifier to it.
+#[test]
+fn our_originator_id_from_an_external_peer_is_no_loop() {
+    const NEIGHBOR_AS: u32 = 65100; // the first AS in `base_attributes`
+    for family in FAMILIES {
+        let (mut state, _rxs) = plain_setup(PeerType::External, NEIGHBOR_AS);
+        let route = announce(family, &[Loop::OriginatorId.attribute(&state)]);
+
+        let notification = state.on_route_update(IpAddr::V4(CLIENT), route);
+
+        assert!(notification.is_none(), "{family:?}: {notification:?}");
+        assert_eq!(best_source(&state, family), Some(CLIENT_ID), "{family:?}");
     }
 }
 

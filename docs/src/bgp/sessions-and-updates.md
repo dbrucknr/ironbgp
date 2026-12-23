@@ -267,6 +267,9 @@ ignore" it if present (§3). The next hop inside MP_REACH_NLRI follows the same
 rules as NEXT_HOP (RFC 4271 §5.1.3). RFC 7606 §5.1 adds that MP_REACH_NLRI or
 MP_UNREACH_NLRI "SHALL be encoded as the very first path attribute", while a
 receiver "MUST still be prepared to receive these fields in any position".
+The other attributes follow "in ascending order of attribute type", a SHOULD for
+the sender (RFC 4271 §5). ironbgpd's encoder does both, whatever order the
+attributes were received in.
 
 ### UPDATE errors: RFC 4271 §6.3 as amended by RFC 7606
 
