@@ -1265,7 +1265,8 @@ pub struct Rejudged {
 /// Graceful Restart), the ledger (and the `CompleteReplay` calls noted in
 /// it), the session capture (decoded again by tshark in `work`, so the
 /// recorded `captures/summary.json` is left alone), the speaker's log (its
-/// starts), the router's final tables (FRR's JSON, or XRd's BMP stream) and
+/// starts), the router's final tables (FRR's or Junos's JSON, or XRd's BMP
+/// stream), its tables during an outage ([`outage`](super::outage)) and
 /// the session count the scenario expected (the recorded `judge.sessions`).
 /// Needs docker for tshark; starts no lab.
 ///
@@ -1328,41 +1329,17 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
         std::fs::read_to_string(run_dir.join("logs/speaker-lost.log")).unwrap_or_default(),
         read("logs/speaker.log")?
     ));
-    let (ribs, filtered) = match kind {
-        router::Kind::Frr => {
-            let mut ribs = BTreeMap::new();
-            let mut filtered = BTreeMap::new();
-            for f in Family::ALL {
-                let afi = f.name();
-                ribs.insert(
-                    f,
-                    super::rib::parse_rib(&read(&format!("router/final-rib-{afi}.json"))?)?,
-                );
-                filtered.insert(
-                    f,
-                    super::rib::parse_filtered(&read(&format!(
-                        "router/final-filtered-{afi}.json"
-                    ))?)?,
-                );
-            }
-            (ribs, filtered)
+    let (ribs, filtered) = if kind == router::Kind::Xrd {
+        router::recorded_xr_tables(&run_dir.join("bmp")).await?
+    } else {
+        let mut ribs = BTreeMap::new();
+        let mut filtered = BTreeMap::new();
+        for f in Family::ALL {
+            let (rib, refused) = router::recorded_family(run_dir, kind, "final", f)?;
+            ribs.insert(f, rib);
+            filtered.insert(f, refused);
         }
-        router::Kind::Xrd => router::recorded_xr_tables(&run_dir.join("bmp")).await?,
-        router::Kind::Vjunos => {
-            let mut ribs = BTreeMap::new();
-            let mut filtered = BTreeMap::new();
-            for f in Family::ALL {
-                let afi = f.name();
-                let (rib, refused) = junos::tables(
-                    f,
-                    &read(&format!("router/final-rib-{afi}.json"))?,
-                    &read(&format!("router/final-received-{afi}.json"))?,
-                )?;
-                ribs.insert(f, rib);
-                filtered.insert(f, refused);
-            }
-            (ribs, filtered)
-        }
+        (ribs, filtered)
     };
     let recorded: Vec<serde_json::Value> =
         serde_json::from_str(&read("judge.json")?).map_err(|e| format!("judge.json: {e}"))?;
@@ -1372,19 +1349,19 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
         .and_then(|c| c["detail"]["expected"].as_u64())
         .and_then(|n| usize::try_from(n).ok())
         .ok_or("judge.json: no judge.sessions expected count")?;
-    let opts_gr = graceful_restart && kind != router::Kind::Xrd;
-    if opts_gr
-        && matches!(
-            reset_of(scenario),
-            checks::Reset::SpeakerRestart
-                | checks::Reset::SpeakerWithdraw
-                | checks::Reset::HoldExpiry
-        )
-    {
-        notes.push(
-            "the router's reads during the outage are not recorded: judge.gr.retained.* judges none"
-                .into(),
-        );
+    let mut outage_reads = Vec::new();
+    if outage_is_read(graceful_restart, kind, scenario) {
+        match super::outage::recorded(run_dir, kind)? {
+            Some((reads, problems)) => {
+                outage_reads = reads;
+                notes.extend(problems);
+            }
+            None => notes.push(format!(
+                "{} missing: the router's reads during the outage are not recorded, and \
+                 judge.gr.retained.* judges none",
+                super::outage::INDEX
+            )),
+        }
     }
     let checks = checks::judge(&Inputs {
         expected: &expected,
@@ -1403,7 +1380,7 @@ pub async fn rejudge(run_dir: &Path, work: &Path) -> Result<Rejudged, String> {
             replays: &replays,
             reset: reset_of(scenario),
             replay_f: scenario.replay_f(),
-            outage_reads: &[],
+            outage_reads: &outage_reads,
             reconcile: scenario.reconciles(),
             replay_timeout: o["replay_timeout"].as_u64().unwrap_or(GR_REPLAY_TIMEOUT),
             replay_margin: scenario != Scenario::SlowReplay,
@@ -1497,10 +1474,14 @@ fn reset_of(s: Scenario) -> checks::Reset {
 /// `judge.gr.retained.*`. `XRd`'s table is its BMP stream, read at the end.
 #[must_use]
 pub fn reads_outage(opts: &Opts) -> bool {
-    opts.graceful_restart
-        && opts.router != router::Kind::Xrd
+    outage_is_read(opts.graceful_restart, opts.router, opts.scenario)
+}
+
+fn outage_is_read(graceful_restart: bool, kind: router::Kind, scenario: Scenario) -> bool {
+    graceful_restart
+        && kind != router::Kind::Xrd
         && matches!(
-            reset_of(opts.scenario),
+            reset_of(scenario),
             checks::Reset::SpeakerRestart
                 | checks::Reset::SpeakerWithdraw
                 | checks::Reset::HoldExpiry
