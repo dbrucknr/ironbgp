@@ -1426,8 +1426,8 @@ pub(super) fn bind_bgp_listener<P: TcpMd5Port>(
 ///
 /// If the socket is replaced and the new one cannot be bound, this retries
 /// every 100 ms, and `health` reports the family's listener down until it is
-/// bound again (see [`listener_outage`](super::listener_outage)). Any other accept error is
-/// about one connection or the process's resources: it is counted and logged,
+/// bound again (see [`listener_outage`]). Any other accept error is about one
+/// connection or the process's resources: it is counted and logged,
 /// and the listener is still up.
 ///
 /// Never returns.
