@@ -716,6 +716,35 @@ fn a_peer_address_must_be_a_host_that_could_answer() {
     }
 }
 
+/// Issue #760. RFC 4291 §2.4: link-local unicast is `1111111010`, fe80::/10,
+/// so febf:: is in it, and fe7f:: and fec0:: (site-local, which §2.5.7 has
+/// treated as global) are not. A connection the peer opens works, so it is no
+/// error. IPv4 link-local (169.254.0.0/16, RFC 3927 §2.1) can be dialled.
+#[test]
+fn a_link_local_ipv6_peer_is_warned_about_and_accepted() {
+    for (address, link_local) in [
+        ("fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+        ("fe80::", true),
+        ("fe80::1", true),
+        ("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true),
+        ("fec0::", false),
+        ("2001:db8::1", false),
+        ("::ffff:169.254.1.2", false),
+        ("169.254.0.1", false),
+        ("169.254.255.254", false),
+    ] {
+        let peer = format!("address = \"{address}\"");
+        assert!(errors("", &[&peer]).is_empty(), "{address}");
+        let found = warnings("", &[&peer]);
+        assert_eq!(found.len(), usize::from(link_local), "{address}: {found:?}");
+        assert_eq!(
+            mentions(&found, "cannot be dialled"),
+            link_local,
+            "{address}: {found:?}"
+        );
+    }
+}
+
 #[test]
 fn a_peer_address_may_appear_only_once() {
     let found = errors("", &["", "remote_as = 65003", "address = \"192.0.2.9\""]);

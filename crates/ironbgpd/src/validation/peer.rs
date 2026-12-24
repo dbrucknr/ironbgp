@@ -69,7 +69,9 @@ pub(super) fn check(peer: &PeerConfig, context: &PeerContext, report: &mut Repor
     // value RFC 9003 §3 or §6 rules out does not parse (issue #341).
 }
 
-/// An address that no peer can have: nothing could answer from it.
+/// An address that no peer can have: nothing could answer from it. And one that
+/// cannot be dialled, which is a warning because the peer can still connect
+/// (issue #760).
 fn check_address(peer: &PeerConfig, report: &mut Report) {
     let why = match peer.address {
         IpAddr::V4(a) if a == Ipv4Addr::UNSPECIFIED => Some("0.0.0.0 is not a host address"),
@@ -83,6 +85,22 @@ fn check_address(peer: &PeerConfig, report: &mut Report) {
     };
     if let Some(why) = why {
         report.error(field(peer, "address"), why);
+    }
+    // RFC 4007 §6: one link-local address "may be in use in more than one
+    // zone", so a node needs "an internal means to identify to which zone a
+    // non-global address belongs". An accepted connection carries its
+    // interface; for a dial nothing gives one. RFC 4291 §2.4: fe80::/10. IPv4
+    // link-local (RFC 3927) is dialled like any other address.
+    if let IpAddr::V6(a) = peer.address
+        && a.is_unicast_link_local()
+    {
+        report.warning(
+            field(peer, "address"),
+            "is an IPv6 link-local address (fe80::/10), which cannot be dialled: it is valid on \
+             one link, and there is no setting to name the interface. The session comes up only \
+             if the peer connects to us; otherwise use an address of the peer that is not \
+             link-local",
+        );
     }
 }
 

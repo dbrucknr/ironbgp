@@ -413,6 +413,30 @@ fn a_peer_in_both_is_a_warning_not_an_error() {
     assert!(stdout(&output).contains("1 warning"), "{}", stdout(&output));
 }
 
+/// Issue #760: `check` says that a peer at an IPv6 link-local address cannot be
+/// dialled, and accepts it, whether the file or the sidecar holds it: a daemon
+/// must start on the peers it saved itself, and the operator must learn which
+/// file to look in. fec0:: is outside fe80::/10 (RFC 4291 §2.4).
+#[test]
+fn check_warns_that_a_link_local_peer_cannot_be_dialled() {
+    let in_file = |address| Site::new(&format!("{BASE}{}{}", ports(), peer(address, 65002, "")));
+    let saved = Site::new(&format!("{BASE}{}", ports()))
+        .with_sidecar("version = 1\n[[peers]]\naddress = \"fe80::2\"\nremote_as = 65002\n");
+    for (site, warnings) in [(in_file("fe80::2"), 1), (saved, 1), (in_file("fec0::2"), 0)] {
+        let from_sidecar = site.dir.path().join("dynamic_peers.toml").exists();
+        let output = site.check();
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{err}");
+        assert_eq!(err.matches("cannot be dialled").count(), warnings, "{err}");
+        assert_eq!(err.contains("dynamic_peers.toml"), from_sidecar, "{err}");
+        assert!(
+            stdout(&output).contains(&format!("{warnings} warning")),
+            "{}",
+            stdout(&output)
+        );
+    }
+}
+
 /// #621: `check` warns that nothing limits originated routes, and still
 /// accepts the configuration.
 #[test]
