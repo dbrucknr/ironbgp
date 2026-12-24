@@ -1328,6 +1328,30 @@ when it is sent. An entry that owes nothing leaves its set the way one never hel
 
 Measuring the cost is left to a quiet benchmark window.
 
+### Amendment (2026-12-24): "the same route" means the same UPDATE to that peer
+
+**Context (#77).** `Route::advertises_same` compared fields that are not encoded, or not toward
+every peer: the kind of source, `next_hop_required`, and toward another AS `CLUSTER_LIST`,
+`ORIGINATOR_ID` (RFC 4456 §8) and non-transitive extended communities (RFC 4360 §6). A change in
+one of them alone sent the peer an UPDATE identical to its last, against RFC 4271 §9.2's "SHOULD
+NOT".
+
+**Decision.** It takes the kind of peer, and ignores what that peer is never sent. Every field is
+classified by destructuring, so a new one does not compile until it is placed. When in doubt it
+says "different": a repeat is harmless, a change never sent is not. The tests hold it to the
+encoder: two routes are the same exactly when their UPDATEs are equal.
+
+**A route sent twice around a ROUTE-REFRESH is accepted (#595).** If a change is pending when the
+request arrives, the pump may send it before the walk reaches the prefix, and the walk then sends
+it again. RFC 2918 §4 owes the peer the whole Adj-RIB-Out, so the only cost is one more copy of
+the routes that were pending. To avoid it the walk would have to skip a prefix because of what
+was sent before it got there. A wrong skip leaves the peer without a route it asked for, as in
+#702, and nothing would correct it.
+
+**The Loc-RIB reports `Announced` when the winning route is stored again, changed or not** (its
+contract, `LocRib::insert`). The comparison above decides what is sent, per peer; a second one
+there would save work only for peers that repeat themselves, which has not been measured.
+
 ---
 
 ## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message
@@ -9150,7 +9174,8 @@ copy of the old one to show the noise. Medians; memory is the peak.
   `the_daemons_own_sharing_defects_are_caught`. 3: `record_tests.rs`,
   `records_go_with_the_last_route_that_uses_them`, `ironbgp-rib/tests/live_records.rs` and
   `ironbgpd/tests/rib_gauges.rs`. 6: three `shared attributes` scenarios and a control in
-  `headtohead --mode reference`.
+  `headtohead --mode reference`. 7: the 15-minute soak with `invariants` passed on 227adfbf,
+  every required check, peak 65 MiB (2026-12-24); the lab is still to come.
 - **Metrics.** `ironbgpd_rib_stored_routes{table}` and `ironbgpd_rib_attribute_records`, from
   counts already kept: no walk at a heartbeat. The records are counted for the whole process as
   they are made and freed. The soak requires them not to grow between rest phases.
