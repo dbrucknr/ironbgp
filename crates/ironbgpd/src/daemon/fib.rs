@@ -58,7 +58,7 @@ fn program_effects<A: IpAddress>(
         };
         if !book.is_blackholed(&nlri) {
             apply(match change {
-                BestPathChange::Announced(n, route) if !installable(&route) => {
+                BestPathChange::Announced(n, route) if !installable(route.view()) => {
                     if let Some(peer) = asked.originated(&n, loc_rib, oracle) {
                         displaced.push((n, peer));
                     }
@@ -92,7 +92,7 @@ fn program_effects<A: IpAddress>(
                     if originated.contains(&n) {
                         asked.learned(n, loc_rib);
                     }
-                    apply(BestPathChange::Announced(n, route.clone()));
+                    apply(BestPathChange::Announced(n, route.to_route()));
                 }
             }
         }
@@ -115,8 +115,8 @@ struct Selection<'a, A: IpAddress> {
 /// peers, and is not an instruction to this host's forwarding table. RFC 4271
 /// §3.2 leaves it to local policy "whether a specific BGP route should be
 /// installed in the Routing Table".
-fn installable<A: IpAddress>(route: &Route<A>) -> bool {
-    route.peer_type != PeerType::Local
+fn installable<A: IpAddress>(route: RouteRef<'_, A>) -> bool {
+    route.peer_type() != PeerType::Local
 }
 
 /// The prefixes whose best path a batch of Loc-RIB mutations removed or

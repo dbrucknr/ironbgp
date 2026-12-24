@@ -116,7 +116,7 @@ proptest! {
     #[test]
     fn prop_select_best_among_is_order_independent(candidates in arb_candidates()) {
         let expected = select_best(&candidates).map(|(p, _)| p);
-        let mut pairs: Vec<_> = candidates.iter().collect();
+        let mut pairs: Vec<_> = candidates.iter().map(|(p, r)| (p, r.view())).collect();
         pairs.sort_by_key(|(p, _)| **p);
         let ascending = select_best_among(pairs.iter().copied(), &AlwaysReachable).map(|(p, _)| p);
         pairs.reverse();
@@ -177,7 +177,7 @@ proptest! {
         }
 
         let (_, winner) = select_best(&candidates).unwrap();
-        prop_assert_eq!(winner.local_pref, Some(LocalPref::new(max_lp)));
+        prop_assert_eq!(winner.local_pref(), Some(LocalPref::new(max_lp)));
     }
 }
 
@@ -216,7 +216,7 @@ proptest! {
         }
 
         let (_, winner) = select_best(&candidates).unwrap();
-        prop_assert_eq!(winner.as_path.path_length(), min_len);
+        prop_assert_eq!(winner.as_path().path_length(), min_len);
     }
 
     /// When all candidates share the same LOCAL_PREF and AS_PATH length but
@@ -253,7 +253,7 @@ proptest! {
         }
 
         let (_, winner) = select_best(&candidates).unwrap();
-        prop_assert_eq!(winner.origin, min_origin);
+        prop_assert_eq!(winner.origin(), min_origin);
     }
 
     /// When all candidates share LOCAL_PREF, AS_PATH length, and ORIGIN but
@@ -290,7 +290,7 @@ proptest! {
         }
 
         let (_, winner) = select_best(&candidates).unwrap();
-        prop_assert_eq!(winner.med, Some(Med::new(min_med)));
+        prop_assert_eq!(winner.med(), Some(Med::new(min_med)));
     }
 
     /// The winner is the same regardless of the order routes are inserted into
@@ -393,7 +393,7 @@ proptest! {
 
         let (_, winner) = select_best(&candidates).unwrap();
         if has_ebgp {
-            prop_assert_eq!(winner.peer_type, PeerType::External);
+            prop_assert_eq!(winner.peer_type(), PeerType::External);
         }
     }
 }
@@ -645,7 +645,7 @@ proptest! {
 
             let actual: HashMap<Nlri<Ipv4Addr>, Route<Ipv4Addr>> = rib
                 .best_routes()
-                .map(|(nlri, route)| (nlri, route.clone()))
+                .map(|(nlri, route)| (nlri, route.to_route()))
                 .collect();
             prop_assert_eq!(&replayed, &actual);
 
@@ -665,7 +665,7 @@ proptest! {
                     Some(winner) => {
                         let selected = feasible.iter().find(|(p, _)| **p == winner);
                         prop_assert!(
-                            selected.is_some_and(|(_, r)| Some(*r) == rib.best(&nlri)),
+                            selected.is_some_and(|(_, r)| Some(r.view()) == rib.best(&nlri)),
                             "{:?}: best route is not a feasible candidate", nlri
                         );
                     }
@@ -786,7 +786,7 @@ proptest! {
         let mut rib: AdjRibIn<Ipv4Addr> = AdjRibIn::new(peer);
         let nlri = route.nlri;
         rib.insert(route.clone());
-        prop_assert_eq!(rib.get(&nlri), Some(&route));
+        prop_assert_eq!(rib.get(&nlri), Some(route.view()));
     }
 
     /// A second insert for the same NLRI returns the displaced route and
@@ -806,8 +806,8 @@ proptest! {
         let nlri = route1.nlri;
         rib.insert(route1.clone());
         let old = rib.insert(route2.clone());
-        prop_assert_eq!(old.as_deref().cloned(), Some(route1));
-        prop_assert_eq!(rib.get(&nlri), Some(&route2));
+        prop_assert_eq!(old.map(|r| r.view().to_route()), Some(route1));
+        prop_assert_eq!(rib.get(&nlri), Some(route2.view()));
     }
 
     /// After `withdraw`, `get()` returns None for that prefix.
@@ -830,7 +830,8 @@ proptest! {
 // ── AdjRibOut ────────────────────────────────────────────────────────────────
 
 proptest! {
-    /// After inserting a route, `get()` returns that exact route.
+    /// After inserting a route, `get()` returns that exact route, but for the
+    /// time it was received, which the table does not keep (ADR-113).
     ///
     /// A lossy insert would cause a different UPDATE to be sent to the peer
     /// than the one export policy produced.
@@ -843,7 +844,8 @@ proptest! {
         let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(peer, PeerType::External);
         let nlri = route.nlri;
         rib.insert(route.clone());
-        prop_assert_eq!(rib.get(&nlri), Some(route));
+        let want = Route { received_at: 0, ..route };
+        prop_assert_eq!(rib.get(&nlri), Some(want));
     }
 
     /// After `withdraw`, `get()` returns None for that prefix.

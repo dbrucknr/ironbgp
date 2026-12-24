@@ -673,13 +673,13 @@ fn in_service(family: Family, state: &DaemonState, fib: &KernelFib) -> Vec<Strin
             .rib
             .loc_rib
             .best_routes()
-            .map(|(n, r)| format!("{n} {:?}", r.next_hop))
+            .map(|(n, r)| format!("{n} {:?}", r.next_hop()))
             .collect(),
         Family::V6 => state
             .rib
             .loc_rib_v6
             .best_routes()
-            .map(|(n, r)| format!("{n} {:?}", r.next_hop))
+            .map(|(n, r)| format!("{n} {:?}", r.next_hop()))
             .collect(),
     };
     loc_rib.sort();
