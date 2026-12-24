@@ -517,14 +517,27 @@ async fn start_free_by(
     start: impl Fn(config::Config) -> Daemon,
 ) -> (Daemon, Ports) {
     let mut first = first.into_iter();
+    let choose = || first.next().unwrap_or_else(ports);
+    start_free_but(&[], choose, extra, start).await
+}
+
+/// [`start_free_by`] on the ports `choose` returns for each try, for a test
+/// that holds one of them itself: a daemon that lost only what `expected`
+/// names (reason codes) is the one the test asked for.
+async fn start_free_but(
+    expected: &[&str],
+    mut choose: impl FnMut() -> Ports,
+    extra: impl Fn(&Ports) -> String,
+    start: impl Fn(config::Config) -> Daemon,
+) -> (Daemon, Ports) {
     let mut conflicts = Vec::new();
     for attempt in 1..=START_ATTEMPTS {
-        let ports = first.next().unwrap_or_else(ports);
+        let ports = choose();
         assert!(
             !extra(&ports).contains("metrics_port"),
             "a metrics exporter installs the process's only recorder: see `in_fresh_process`"
         );
-        match start_once(ports, &extra, &start).await {
+        match start_once(ports, expected, &extra, &start).await {
             Ok(started) => return started,
             Err(conflict) => {
                 eprintln!("start {attempt}: {conflict}; trying other ports");
@@ -539,16 +552,17 @@ async fn start_free_by(
 }
 
 /// One start on `ports`; `Err` says which could not be bound, and the daemon
-/// has been stopped.
+/// has been stopped. One that `expected` names is no conflict.
 async fn start_once(
     ports: Ports,
+    expected: &[&str],
     extra: &impl Fn(&Ports) -> String,
     start: &impl Fn(config::Config) -> Daemon,
 ) -> Result<(Daemon, Ports), String> {
     let lines = extra(&ports);
     let daemon = start(config_with(&ports, &lines));
     let report = daemon.settled().await;
-    match port_conflict(&report, lines.contains("metrics_port")) {
+    match port_conflict(&report, lines.contains("metrics_port"), expected) {
         None => Ok((daemon, ports)),
         Some(conflict) => {
             daemon.run.abort();
@@ -561,8 +575,8 @@ async fn start_once(
 ///
 /// `with_metrics` also counts a metrics exporter that is down: the start is
 /// then given up on in a process of its own, never this one (see
-/// [`in_fresh_process`]).
-fn port_conflict(report: &Report, with_metrics: bool) -> Option<String> {
+/// [`in_fresh_process`]). What `expected` names is not counted.
+fn port_conflict(report: &Report, with_metrics: bool, expected: &[&str]) -> Option<String> {
     const FAILURES: [&str; 3] = [
         "management_server_bind_failed",
         "health_listener_bind_failed",
@@ -573,9 +587,15 @@ fn port_conflict(report: &Report, with_metrics: bool) -> Option<String> {
         "bgp_listener_ipv6_down",
         "metrics_exporter_down",
     ];
-    let failed = report.failed.iter().find(|r| FAILURES.contains(&r.reason));
+    let unexpected = |reason| !expected.contains(&reason);
+    let failed = report
+        .failed
+        .iter()
+        .find(|r| FAILURES.contains(&r.reason) && unexpected(r.reason));
     let degraded = report.degraded.iter().find(|r| {
-        DEGRADED.contains(&r.reason) && (with_metrics || r.reason != "metrics_exporter_down")
+        DEGRADED.contains(&r.reason)
+            && (with_metrics || r.reason != "metrics_exporter_down")
+            && unexpected(r.reason)
     });
     failed
         .or(degraded)
@@ -957,11 +977,33 @@ async fn the_startup_verdict_fails_at_once_when_startup_succeeds() {
     std::panic::resume_unwind(caught.expect_err("startup succeeded"));
 }
 
+/// A daemon on free ports but for the BGP port, which `taken` holds and names
+/// for each try, and which costs it `expected` (a reason code). The first try
+/// is given a management port that is taken too, so that losing a port the test
+/// does not hold, as to another process, is exercised on every run (#253).
+async fn start_with_bgp_port_taken(expected: &str, mut taken: impl FnMut() -> u16) -> Daemon {
+    let (_grpc, grpc) = taken_loopback_port();
+    let mut first = Some(grpc);
+    let choose = || {
+        let mut ports = ports();
+        ports.grpc = first.take().unwrap_or(ports.grpc);
+        ports.bgp = taken();
+        ports
+    };
+    let (daemon, ports) = start_free_but(&[expected], choose, |_| String::new(), start).await;
+    assert_ne!(ports.grpc, grpc, "started on the taken port");
+    daemon
+}
+
 #[tokio::test]
 async fn no_bindable_bgp_listener_fails_startup() {
-    let (_v4, _v6, bgp) = taken_dual_port();
-    let ports = Ports { bgp, ..ports() };
-    let daemon = start(config_with(&ports, ""));
+    let mut held = Vec::new();
+    let choose = || {
+        let (v4, v6, bgp) = taken_dual_port();
+        held.push((v4, v6));
+        bgp
+    };
+    let daemon = start_with_bgp_port_taken(Startup::NoBgpListener.code(), choose).await;
     assert_startup_failure(daemon, Startup::NoBgpListener).await;
 }
 
@@ -983,9 +1025,13 @@ async fn an_optional_fib_without_a_writer_is_degraded() {
 
 #[tokio::test]
 async fn one_listener_down_is_degraded() {
-    let (_taken, bgp) = taken_port();
-    let ports = Ports { bgp, ..ports() };
-    let daemon = start(config_with(&ports, ""));
+    let mut held = Vec::new();
+    let choose = || {
+        let (listener, bgp) = taken_port();
+        held.push(listener);
+        bgp
+    };
+    let daemon = start_with_bgp_port_taken("bgp_listener_ipv4_down", choose).await;
     let report = daemon.ready().await;
     assert!(degraded(&report, "bgp_listener_ipv4_down"), "{report:?}");
     assert!(!degraded(&report, "bgp_listener_ipv6_down"), "{report:?}");
@@ -1174,15 +1220,23 @@ async fn a_listener_not_bound_again_after_add_peer_shows_in_readyz() {
         // No key goes on the socket, so it is never replaced.
         return;
     }
-    let blocker = std::cell::RefCell::new(None);
-    let (daemon, ports) = start_free(|p| {
-        // Beside the listener from before it is bound.
-        let addr = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), p.bgp);
-        *blocker.borrow_mut() = Blocker::beside(addr).ok();
-        format!("health_port = {}", p.health)
-    })
-    .await;
-    let blocker = blocker.into_inner().expect("a port the daemon could bind");
+    let mut blocker = None;
+    let choose = || {
+        // The blocker chooses the port and holds it until the test ends. It
+        // used to take one that `ports` had chosen and released. A process
+        // that another test was starting could still have a copy of that
+        // listener: the blocker was refused, and the daemon, a moment later,
+        // was not (#253).
+        let any = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
+        let blocker = blocker.insert(Blocker::beside(any).expect("a port the system chose"));
+        Ports {
+            bgp: blocker.addr().port(),
+            ..ports()
+        }
+    };
+    let health = |p: &Ports| format!("health_port = {}", p.health);
+    let (daemon, ports) = start_free_but(&[], choose, health, start).await;
+    let blocker = blocker.expect("chosen with the ports");
     daemon.ready().await;
     let readyz = http_get(ports.health, "/readyz").await;
     assert!(readyz.contains(r#""status":"ok""#), "{readyz}");
@@ -1214,7 +1268,7 @@ async fn a_listener_not_bound_again_after_add_peer_shows_in_readyz() {
     assert!(readyz.contains("bgp_listener_ipv4_down"), "{readyz}");
     assert!(!readyz.contains("bgp_listener_ipv6_down"), "{readyz}");
 
-    drop(blocker);
+    blocker.unblock();
     daemon
         .wait_for("recovered", |r| r.status == Status::Ok)
         .await;
@@ -1282,7 +1336,7 @@ async fn start_with_metrics() -> Daemon {
         ports.grpc = taken;
     }
     let lines = |p: &Ports| format!("metrics_port = {}", p.metrics);
-    match start_once(ports, &lines, &start).await {
+    match start_once(ports, &[], &lines, &start).await {
         Ok((daemon, _)) => daemon,
         Err(conflict) => panic!("{PORT_CONFLICT}: {conflict}"),
     }
@@ -2165,7 +2219,7 @@ async fn start_tuned(extra: &str, tune: impl Fn(&mut config::Config)) -> (Daemon
         tune(&mut cfg);
         let daemon = start_with(cfg, Kernel::healthy());
         let report = daemon.settled().await;
-        match port_conflict(&report, false) {
+        match port_conflict(&report, false, &[]) {
             None => return (daemon, ports),
             Some(conflict) => {
                 eprintln!("start {attempt}: {conflict}; trying other ports");
