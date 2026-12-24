@@ -23,8 +23,8 @@ Look first for `connection to the peer failed` in the log. A connection that
 fails before the session is up says why, and when the next attempt is due:
 
 ```text
-INFO session{peer=192.0.2.1 peer_as=64496}: ironbgpd::session: connection to the peer failed peer=192.0.2.1 fsm_state=Connect cause="could not connect: Connection refused (os error 111)" next_attempt="in 120s" failures=1
-INFO session{peer=192.0.2.1 peer_as=64496}: ironbgpd::session: connection to the peer failed peer=192.0.2.1 fsm_state=OpenSent cause="the peer closed the connection" next_attempt="in 120s" failures=2
+INFO session{peer=192.0.2.1 peer_as=64496}: ironbgpd::session: connection to the peer failed peer=192.0.2.1 fsm_state=Connect cause="could not connect: Connection refused (os error 111)" next_attempt="in 104.6s" failures=1
+INFO session{peer=192.0.2.1 peer_as=64496}: ironbgpd::session: connection to the peer failed peer=192.0.2.1 fsm_state=OpenSent cause="the peer closed the connection" next_attempt="in 97.2s" failures=2
 ```
 
 | `cause` | What to check |

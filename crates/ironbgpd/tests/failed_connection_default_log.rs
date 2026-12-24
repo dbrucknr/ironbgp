@@ -70,9 +70,16 @@ fn a_refused_connection_is_logged_with_rust_log_unset() {
         "ironbgpd::session",
         "fsm_state=Connect",
         "cause=\"could not connect: Connection refused (os error 111)\"",
-        "next_attempt=\"in 33s\"",
         "failures=1",
     ] {
         assert!(line.contains(part), "no {part:?} in: {line}");
     }
+    // RFC 4271 §10: `connect_retry_time` times a factor from 0.75 to 1.0, so
+    // 24.75 to 33 s, shown to a tenth of a second.
+    let wait: f64 = line
+        .split_once("next_attempt=\"in ")
+        .and_then(|(_, rest)| rest.split_once("s\""))
+        .and_then(|(wait, _)| wait.parse().ok())
+        .unwrap_or_else(|| panic!("no next attempt in: {line}"));
+    assert!((24.7..=33.0).contains(&wait), "{wait} s in: {line}");
 }

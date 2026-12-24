@@ -89,8 +89,8 @@ Not supported, or not yet: ADD-PATH ([#330](https://github.com/dbrucknr/ironbgp/
 ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), route flap
 damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending BMP
 ([#335](https://github.com/dbrucknr/ironbgp/issues/335)), TCP MD5 for IPv6 peers
-([#188](https://github.com/dbrucknr/ironbgp/issues/188)), timer jitter
-([#206](https://github.com/dbrucknr/ironbgp/issues/206)), peer groups and
+([#188](https://github.com/dbrucknr/ironbgp/issues/188)), jitter on
+`advertisement_interval` ([#206](https://github.com/dbrucknr/ironbgp/issues/206)), peer groups and
 dynamic neighbours ([#245](https://github.com/dbrucknr/ironbgp/issues/245)),
 configuration reload ([#244](https://github.com/dbrucknr/ironbgp/issues/244)),
 RFC 9072 extended OPEN parameters, AS migration (local-as), route-server mode.
@@ -436,8 +436,8 @@ on FRR, Cisco XRd and Juniper vJunos-router):
 **`connect_retry_time = 5` and `automatic_retry_limit = 0`.** After a lost
 session the daemon dials again after `idle_hold_time` (1 s, doubling to 60 s
 for a session that keeps failing). A dial that fails waits
-`connect_retry_time` before the next, 120 s by default, so blocks could be
-missing two more minutes after a router reboot. And after the router refuses
+up to `connect_retry_time` before the next (jitter takes off up to a quarter),
+120 s by default, so blocks could be missing two more minutes after a router reboot. And after the router refuses
 the session with a Cease ten times in a row (say, during maintenance), the
 daemon stops trying until someone calls `StartPeer`. With one router per
 daemon, `0` keeps it trying; this departs from RFC 4486 §4's SHOULD, so pair
@@ -1344,8 +1344,10 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 - The Send Hold Timer (8 minutes, or twice the hold time) is the only thing
   that closes a session to a router that stops reading, and it is not
   configurable ([#205](https://github.com/dbrucknr/ironbgp/issues/205)).
-- No timer jitter ([#206](https://github.com/dbrucknr/ironbgp/issues/206)):
-  two daemons restarted together dial in step.
+- `advertisement_interval` has no jitter
+  ([#206](https://github.com/dbrucknr/ironbgp/issues/206)). KEEPALIVEs and
+  repeated dials do: each interval is cut by up to a quarter at random
+  (RFC 4271 §10). The first dial after a start or a lost session has none.
 - TCP MD5 for IPv6 peers is not supported
   ([#188](https://github.com/dbrucknr/ironbgp/issues/188)).
 - A dead session task is replaced and reported, not prevented

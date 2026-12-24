@@ -44,7 +44,7 @@ Connect │◀──────────────────────
 OpenSent│◀──────────── OPEN "AS 64497, hold 180, X, Y, Z" ──│
         │── KEEPALIVE "your hello is fine" ────────────────▶│
 OpenConf│◀────────────────────── KEEPALIVE "so is yours" ───│
-Estab.  │◀════════ UPDATEs, KEEPALIVEs every 30 s ═════════▶│
+Estab.  │◀════════ UPDATEs, KEEPALIVEs each ≤30 s ═════════▶│
         │                                                   │
         │── NOTIFICATION "Cease: shutting down" ───────────▶│  polite hang-up
         │                   or: silence for 90 s / TCP reset│  line goes dead
@@ -212,10 +212,15 @@ IPv4 unicast is negotiated with it (`fn negotiates_ipv4_unicast` in `capabilitie
 | Timer | Value in ironbgp | What it does |
 |---|---|---|
 | Hold timer | The smaller of the two proposals, or 0 if either proposed 0 (end of `fn validate_open`). Our proposal is `hold_time`, default 90 s (`fn default_hold_time` in `crates/ironbgpd/src/config.rs`) | If nothing arrives for this long, send NOTIFICATION code 4, Hold Timer Expired, and hang up |
-| Keepalive timer | A third of the hold time (`fn keepalive_interval`), as RFC 4271 §4.4 suggests | Send a KEEPALIVE |
-| Connect-retry timer | `connect_retry_time`, default 120 s (`DEFAULT_CONNECT_RETRY_TIME`), never below 1 s (`MIN_CONNECT_RETRY_TIME`) | Paces dialling in Connect and Active |
+| Keepalive timer | A third of the hold time (`fn keepalive_interval`), as RFC 4271 §4.4 suggests, less jitter, but at least 1 s | Send a KEEPALIVE |
+| Connect-retry timer | `connect_retry_time`, default 120 s (`DEFAULT_CONNECT_RETRY_TIME`), less jitter, never below 1 s (`MIN_CONNECT_RETRY_TIME`) | Paces dialling in Connect and Active |
 | Idle hold timer | 1 s, doubling for a peer that keeps failing, up to 60 s (`IdleHoldPolicy`, `fsm/idle_hold.rs`) | How long to stay in Idle before an automatic retry |
 | Send hold timer | The greater of 8 minutes and twice the hold time by default (`SendHoldTime`, RFC 9687) | If *we* cannot send anything to the peer for this long, give up: NOTIFICATION code 8 |
+
+Jitter keeps many sessions from sending or dialling at the same moment. Each
+time one of those two timers is set, its value is multiplied by a new random
+factor from 0.75 to 1.0 (RFC 4271 §10; `TimerJitter`, `transport/jitter.rs`),
+so with a hold time of 90 s a KEEPALIVE goes every 22.5 to 30 s.
 
 A hold time of 0 turns off both the hold and keepalive timers (`fn
 push_timer_actions`): a legal choice, but then only TCP notices a dead peer.

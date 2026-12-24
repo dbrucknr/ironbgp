@@ -22,7 +22,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
 use super::*;
 use crate::fsm::State;
-use crate::transport::{SESSION_LOG_TARGET, session_span};
+use crate::transport::{SESSION_LOG_TARGET, TimerJitter, session_span, spawn_with_jitter};
 
 const FAILED: &str = "connection to the peer failed";
 const PEER_CLOSED: &str = "the peer closed the connection";
@@ -199,13 +199,38 @@ fn config() -> SessionConfig {
     config
 }
 
+/// [`crate::transport::spawn`] without jitter: the tests here say when the
+/// next attempt is due.
+fn spawn(config: SessionConfig) -> SpawnedSessionHandle {
+    let span = session_span(&config);
+    let (mut session, handle) = Session::<FramedBgpTransport>::new(config);
+    session.jitter = TimerJitter::none();
+    session.connect_factory = Some(Box::new(FramedBgpTransport::from_stream));
+    tokio::spawn(session.run().instrument(span));
+    handle
+}
+
+/// [`crate::transport::spawn_with`] without jitter.
+fn spawn_with<T: BgpTransport>(config: SessionConfig, transport: T) -> SpawnedSessionHandle {
+    spawn_with_jitter(config, transport, TimerJitter::none())
+}
+
 /// A session whose dials the test completes.
 fn spawn_held_dials(
     config: SessionConfig,
 ) -> (SpawnedSessionHandle, mpsc::UnboundedReceiver<Dial>) {
+    spawn_held_dials_with(config, TimerJitter::none())
+}
+
+/// [`spawn_held_dials`], with the given jitter.
+pub(super) fn spawn_held_dials_with(
+    config: SessionConfig,
+    jitter: TimerJitter,
+) -> (SpawnedSessionHandle, mpsc::UnboundedReceiver<Dial>) {
     let span = session_span(&config);
     let (mut session, handle) = Session::<FramedBgpTransport>::new(config);
     session.connect_factory = Some(Box::new(FramedBgpTransport::from_stream));
+    session.jitter = jitter;
     let (tx, dials) = mpsc::unbounded_channel();
     session.test_dials = Some(tx);
     tokio::spawn(session.run().instrument(span));
