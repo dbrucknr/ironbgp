@@ -113,7 +113,7 @@ Read each gate's current state at the link, not here.
 |---|---|
 | [PR-1], full-table outbound | A large table works but isn't qualified |
 | [PR-2], management plane | Certificates and client lists are read only at startup, so rotating one is a restart |
-| [PR-3], shutdown | How long the router takes to read a Cease at full table isn't measured. A lost required task sends no NOTIFICATION ([#343]); kernel routes at a stop are proved only in-process ([#342]) |
+| [PR-3], shutdown | How long the router takes to read a Cease at full table isn't measured. A lost required task sends no NOTIFICATION ([#343]) |
 | [PR-5], supervision | A dead session task is replaced, but some background tasks aren't watched yet, and failure injection on a deployed daemon is outstanding |
 | [PR-6] and [#286], soak | The 24-hour run is outstanding |
 | [PR-7], restart | Originated routes are lost, and no hardware router has been observed |
@@ -377,7 +377,6 @@ private.
 [#286]: https://github.com/dbrucknr/ironbgp/issues/286
 [#287]: https://github.com/dbrucknr/ironbgp/issues/287
 [#288]: https://github.com/dbrucknr/ironbgp/issues/288
-[#342]: https://github.com/dbrucknr/ironbgp/issues/342
 [#343]: https://github.com/dbrucknr/ironbgp/issues/343
 [#351]: https://github.com/dbrucknr/ironbgp/issues/351
 [#569]: https://github.com/dbrucknr/ironbgp/issues/569

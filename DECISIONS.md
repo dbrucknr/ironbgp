@@ -732,8 +732,10 @@ of the deadline are operational choices, configurable, and not RFC requirements.
   closing connection has written its NOTIFICATION or given up.
 - Retain without N cannot preserve the peer's routes (RFC 4724 §4: a NOTIFICATION means the
   normal procedures); a close without NOTIFICATION for that case is #340, decided in ADR-026.
-- Real-kernel evidence (IPv4, IPv6, blackholes, retain and restart cleanup, failed writes,
-  journal contents) remains a deployment gate in `PRODUCTION_READINESS.md`.
+- Real-kernel evidence for IPv4, IPv6, blackholes, `retain`, a SIGKILL and the next start's
+  cleanup is in `tools/ironbgp-e2e/tests/shutdown_fib.rs` (added 2026-12-23, issue #342).
+  Removals the kernel refuses during a stop are tested only in-process
+  (`PRODUCTION_READINESS.md`, PR-3).
 
 ---
 
