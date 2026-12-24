@@ -283,7 +283,7 @@ mod tests {
         for (suite, version, count, want) in [
             (Suite::Block, 1, 28, 0x4aa8_3bf4_e00f_c897),
             (Suite::Judge, 1, 54, 0xdb3e_2ba1_390f_fe47),
-            (Suite::Soak, 1, 10, 0x1252_edfe_e349_1187),
+            (Suite::Soak, 1, 10, 0x67af_a392_d0a3_f1d7),
         ] {
             let mut texts = suite.assertions();
             texts.sort();

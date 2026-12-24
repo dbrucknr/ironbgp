@@ -21,3 +21,6 @@ README now says that macOS is not supported, and what is known about it.
 
 New faults `incomplete-record` and `invalid-record` in `just lab-controls` show that a run whose
 assertions all pass fails without a whole, valid record.
+
+The soak no longer fails for ironbgpd's "management requests refused: too many in progress". Its
+bursts cause it on purpose, and a request that is never taken still fails `soak.complete`.
