@@ -59,7 +59,8 @@
 //!
 //! On non-Linux platforms (macOS, used for development) the module compiles but
 //! [`KernelFib::spawn`] is a no-op. The snapshot stays empty and the
-//! daemon falls back to `AlwaysReachable`.
+//! daemon falls back to `AlwaysReachable`. `FibWriter::new` fails with
+//! [`io::ErrorKind::Unsupported`], so no route is ever reported as installed.
 //!
 //! # Startup sequence
 //!
@@ -91,7 +92,9 @@
 //! - waits with [`ResyncBackoff`] delays (applying the notifications it still
 //!   receives), dumps both families again and swaps the result in with a
 //!   single move under the write lock;
-//! - reconnects with the same delays when the connection is gone.
+//! - reconnects with the same delays when the connection is gone;
+//! - compares the snapshot with a dump every [`CheckInterval`] while nothing
+//!   says it is stale, since a few divergences give no sign (ADR-114).
 //!
 //! While degraded, lookups answer from the last snapshot (stale but
 //! flagged); see [`SnapshotHealth`] for why they are not refused. The
@@ -110,8 +113,8 @@ use tokio::sync::watch;
 
 mod health;
 pub use health::{
-    DegradedCause, DumpTimeout, FibStatus, IoFailure, ResyncBackoff, ResyncBackoffError,
-    SnapshotHealth,
+    CheckInterval, DegradedCause, Divergence, DumpTimeout, FibStatus, IoFailure, ResyncBackoff,
+    ResyncBackoffError, SnapshotChecks, SnapshotHealth,
 };
 
 // Generic over the kernel port; on other platforms only the tests instantiate
@@ -128,7 +131,9 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::FibWriter;
 
-#[cfg(not(target_os = "linux"))]
+// The tests cover it on every platform.
+#[cfg(any(not(target_os = "linux"), test))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod stub;
 #[cfg(not(target_os = "linux"))]
 pub use stub::FibWriter;
@@ -148,7 +153,7 @@ pub type BgpRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
 
 /// Capability to write routes into the kernel FIB.
 ///
-/// Implemented by [`FibWriter`] on every supported platform. Callers that
+/// Implemented by [`FibWriter`], which can be opened only on Linux. Callers that
 /// accept `impl FibWrite` (or `W: FibWrite`) receive static dispatch —
 /// the compiler monomorphises the call site and the vtable is never needed.
 ///
@@ -846,6 +851,7 @@ pub struct KernelFib {
     pub(crate) table: u32,
     pub(crate) backoff: ResyncBackoff,
     pub(crate) dump_timeout: DumpTimeout,
+    pub(crate) check_interval: CheckInterval,
     pub(crate) receive_buffer: Option<NonZeroU32>,
 }
 
@@ -871,6 +877,7 @@ impl KernelFib {
             table,
             backoff: ResyncBackoff::DEFAULT,
             dump_timeout: DumpTimeout::DEFAULT,
+            check_interval: CheckInterval::DEFAULT,
             receive_buffer: None,
         }
     }
@@ -984,6 +991,7 @@ impl KernelFib {
             let pacing = supervisor::Pacing {
                 backoff: self.backoff,
                 dump_timeout: self.dump_timeout,
+                check_interval: self.check_interval,
             };
             Err(supervisor::supervise(source, self.shared, pacing).await)
         }
@@ -994,6 +1002,7 @@ impl KernelFib {
                 self.table,
                 self.backoff,
                 self.dump_timeout,
+                self.check_interval,
                 self.receive_buffer,
             );
             Ok(())
@@ -1008,6 +1017,7 @@ pub struct KernelFibBuilder {
     table: u32,
     backoff: ResyncBackoff,
     dump_timeout: DumpTimeout,
+    check_interval: CheckInterval,
     receive_buffer: Option<NonZeroU32>,
 }
 
@@ -1023,6 +1033,13 @@ impl KernelFibBuilder {
     /// replaced. Defaults to [`DumpTimeout::DEFAULT`].
     pub fn dump_timeout(mut self, timeout: DumpTimeout) -> Self {
         self.dump_timeout = timeout;
+        self
+    }
+
+    /// How often the snapshot is compared with the kernel's table while
+    /// nothing says it is stale. Defaults to [`CheckInterval::DEFAULT`].
+    pub fn check_interval(mut self, interval: CheckInterval) -> Self {
+        self.check_interval = interval;
         self
     }
 
@@ -1050,6 +1067,7 @@ impl KernelFibBuilder {
                 table: self.table,
                 backoff: self.backoff,
                 dump_timeout: self.dump_timeout,
+                check_interval: self.check_interval,
                 receive_buffer: self.receive_buffer,
             },
             change_rx,

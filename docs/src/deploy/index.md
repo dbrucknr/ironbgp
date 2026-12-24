@@ -52,7 +52,7 @@ The pages in this part:
 | | Linux | Other platforms (e.g. macOS) |
 |---|---|---|
 | BGP sessions, RIB, policy, management API | yes | yes |
-| Installing routes in the kernel (rtnetlink) | yes: `fib_table`, `next_hop_table`, the [route journal](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#the-route-journal) | no. `fib_required = true` makes startup fail there |
+| Installing routes in the kernel (rtnetlink) | yes: `fib_table`, `next_hop_table`, the [route journal](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#the-route-journal) | no: the daemon warns, installs nothing and reports `kernel_fib_unavailable`. `fib_required = true` makes startup fail there |
 | TCP MD5 (RFC 2385) | yes, IPv4 peers, with a kernel built with `CONFIG_TCP_MD5SIG` | no |
 
 A peer with `md5_password` on a host that cannot enforce it (no

@@ -36,8 +36,8 @@ use netlink_packet_route::{
 };
 
 use super::{
-    FibSnapshot, FibWriter, ImmediateNextHop, apply_del, apply_dumped, apply_new, bgp_route_v4,
-    bgp_route_v6, notification, read_dump, wanted_set,
+    FibSnapshot, FibWriter, ImmediateNextHop, Keep, apply_del, apply_dumped, apply_new,
+    bgp_route_v4, bgp_route_v6, notification, read_dump, wanted_set,
 };
 
 fn route(family: AddressFamily, protocol: RouteProtocol, prefix_len: u8) -> RouteMessage {
@@ -92,7 +92,7 @@ fn a_dump_skips_acks_and_noops() {
         NetlinkMessage::from(RouteNetlinkMessage::NewRoute(v4("10.0.0.0", 8))),
         done(),
     ];
-    let result = block_on(read_dump(stream::iter(msgs), &mut snap, 254));
+    let result = block_on(read_dump(stream::iter(msgs), &mut snap, 254, Keep::All));
     assert!(!result.expect("a complete dump"), "not interrupted");
     assert_eq!(snap.routes_v4().count(), 1);
 }

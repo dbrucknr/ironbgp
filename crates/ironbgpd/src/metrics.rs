@@ -119,6 +119,11 @@
 //     ironbgpd_task_restarts_total{task}          — counter, lost tasks replaced (only peer_session: ADR-032)
 //
 //   Counters
+//     ironbgpd_fib_snapshot_losses_total                         — times notifications of kernel route changes were lost
+//     ironbgpd_fib_snapshot_resyncs_total                        — complete reads of the kernel table, the first included
+//     ironbgpd_fib_snapshot_checks_total{result}                 — comparisons of the snapshot with the kernel (ADR-114);
+//                                                                      result: matched|diverged|inconclusive|failed. No
+//                                                                      series of these three off Linux
 //     ironbgpd_bgp_sessions_established_total{peer}
 //     ironbgpd_bgp_sessions_terminated_total{peer, reason}       — reason: unclean|notification|notification_sent|
 //                                                                      operator_stop|send_hold_timer_expired
@@ -996,6 +1001,28 @@ pub fn set_fib_routes_uninstalled(afi: &'static str, count: usize) {
     metrics::gauge!("ironbgpd_bgp_fib_routes_uninstalled", "afi" => afi).set(count as f64);
 }
 
+/// Set the counts of the kernel FIB snapshot, the daemon's copy of the table
+/// next hops are resolved in: `ironbgpd_fib_snapshot_losses_total`,
+/// `ironbgpd_fib_snapshot_resyncs_total` and
+/// `ironbgpd_fib_snapshot_checks_total{result}`. The supervisor keeps the
+/// totals, so they are set, not added to.
+pub fn set_fib_snapshot_counts(
+    losses: u64,
+    resyncs: u64,
+    checks: ironbgp_sys::fib::SnapshotChecks,
+) {
+    metrics::counter!("ironbgpd_fib_snapshot_losses_total").absolute(losses);
+    metrics::counter!("ironbgpd_fib_snapshot_resyncs_total").absolute(resyncs);
+    for (result, count) in [
+        ("matched", checks.matched),
+        ("diverged", checks.diverged),
+        ("inconclusive", checks.inconclusive),
+        ("failed", checks.failed),
+    ] {
+        metrics::counter!("ironbgpd_fib_snapshot_checks_total", "result" => result).absolute(count);
+    }
+}
+
 /// Counts a kernel FIB write that failed.
 pub fn on_fib_write_failed(afi: &'static str, op: FibOp) {
     metrics::counter!(
@@ -1416,6 +1443,39 @@ mod tests {
                 "afi={afi} must read a real 0 after init, not be missing"
             );
         }
+    }
+
+    #[test]
+    fn the_snapshot_counts_are_published_each_as_itself() {
+        let mut checks = ironbgp_sys::fib::SnapshotChecks::default();
+        let zero = capture(|| set_fib_snapshot_counts(0, 0, checks));
+        assert_eq!(zero.len(), 6, "every series exists at 0: {zero:?}");
+        (checks.matched, checks.diverged) = (3, 4);
+        (checks.inconclusive, checks.failed) = (5, 6);
+        let snap = capture(|| {
+            // Totals: published twice, counted once.
+            set_fib_snapshot_counts(1, 2, checks);
+            set_fib_snapshot_counts(1, 2, checks);
+        });
+        let expected = [
+            ("losses", None, 1),
+            ("resyncs", None, 2),
+            ("checks", Some("matched"), 3),
+            ("checks", Some("diverged"), 4),
+            ("checks", Some("inconclusive"), 5),
+            ("checks", Some("failed"), 6),
+        ];
+        let expected = expected.map(|(what, result, count)| {
+            let labels = result.map(|r| ("result".to_string(), r.to_string()));
+            (
+                (
+                    format!("ironbgpd_fib_snapshot_{what}_total"),
+                    labels.into_iter().collect::<Vec<_>>(),
+                ),
+                DebugValue::Counter(count),
+            )
+        });
+        assert_eq!(snap, HashMap::from(expected));
     }
 
     #[test]

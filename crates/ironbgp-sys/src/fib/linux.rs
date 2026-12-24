@@ -12,7 +12,7 @@ use std::{
 };
 
 use futures::{
-    Stream, StreamExt, TryStreamExt,
+    Stream, StreamExt,
     channel::mpsc::{TryRecvError, UnboundedReceiver},
 };
 use netlink_packet_core::{
@@ -38,8 +38,9 @@ use super::{
     RT_TABLE_LOCAL, RouteMirror, RoutePreference, RouteSlotV4, RouteSlotV6, TableId,
     flush::{FlushFeed, FlushNotice},
     owned::{OwnedRoute, Ownership, RouteCount, RouteLedger, RouteOps},
+    route::{RTN_LOCAL, tracked_kind},
     supervisor::{
-        DumpError, DumpReport, Family, Notification, Received, RereadFilter, RouteFeed,
+        DumpError, DumpReport, Family, Keep, Notification, Received, RereadFilter, RouteFeed,
         RouteSource, RouteUpdate,
     },
 };
@@ -65,7 +66,9 @@ impl FibWriter {
     ///
     /// Returns an I/O error if the netlink socket cannot be created.
     pub fn new(table: u32, metric: u32) -> std::io::Result<Self> {
-        let (conn, handle, _) = rtnetlink::new_connection()?;
+        let (mut conn, handle, _) = rtnetlink::new_connection()?;
+        // For `bgp_routes`; see `read_replies`.
+        conn.set_forward_done(true);
         tokio::spawn(conn);
         Ok(Self {
             kernel: NetlinkRoutes { handle },
@@ -98,11 +101,18 @@ impl FibWriter {
     ///
     /// # Errors
     ///
-    /// Returns an I/O error if the netlink dump fails.
+    /// Returns an I/O error if the netlink dump fails, or ends before the
+    /// kernel has listed every route ([`io::ErrorKind::ConnectionAborted`]),
+    /// or may have missed some ([`io::ErrorKind::Interrupted`]).
     pub async fn bgp_routes(&self) -> io::Result<BgpRoutes> {
-        let v4 = dump_bgp_v4(&self.kernel.handle, self.table).await?;
-        let v6 = dump_bgp_v6(&self.kernel.handle, self.table).await?;
-        Ok((v4, v6))
+        let v4 = list_routes(self.kernel.dump(Family::V4)?, |m| {
+            bgp_route_v4(m, self.table)
+        });
+        let v4 = v4.await?;
+        let v6 = list_routes(self.kernel.dump(Family::V6)?, |m| {
+            bgp_route_v6(m, self.table)
+        });
+        Ok((v4, v6.await?))
     }
 
     /// Makes the writer's route for an IPv4 prefix go to `next_hop`.
@@ -361,6 +371,7 @@ impl RouteFeed for NetlinkFeed {
     fn dump(
         &mut self,
         family: Family,
+        keep: Keep,
     ) -> impl Future<Output = Result<DumpReport, DumpError>> + Send + 'static {
         let barrier = (family == Family::V4).then(|| self.flushes.barrier());
         let mut handle = self.handle.clone();
@@ -374,7 +385,7 @@ impl RouteFeed for NetlinkFeed {
                 .request(dump_request(family))
                 .map_err(|_| DumpError::ConnectionLost)?;
             let mut routes = FibSnapshot::new();
-            let interrupted = read_dump(replies, &mut routes, table).await?;
+            let interrupted = read_dump(replies, &mut routes, table, keep).await?;
             Ok(DumpReport {
                 routes,
                 interrupted,
@@ -492,11 +503,49 @@ pub(super) async fn read_dump(
     replies: impl Stream<Item = NetlinkMessage<RouteNetlinkMessage>>,
     into: &mut FibSnapshot,
     table: u32,
+    keep: Keep,
 ) -> Result<bool, DumpError> {
     read_replies(replies, |route| {
-        apply_dumped(into, route, table);
+        if keep == Keep::All || may_be_used(route) {
+            apply_dumped(into, route, table);
+        }
     })
     .await
+}
+
+/// Whether a dumped message can describe a route that a lookup or the list of
+/// own addresses uses. One for several IPv6 routes always can: it gives the
+/// protocol of the first alone.
+fn may_be_used(msg: &RouteMessage) -> bool {
+    if msg.header.address_family == AddressFamily::Inet6 && multipath(msg).is_some() {
+        return true;
+    }
+    let kind = u8::from(msg.header.kind);
+    kind == RTN_LOCAL || tracked_kind(kind, msg.header.protocol.into()).is_some()
+}
+
+/// The routes of a dump that `pick` takes something from.
+async fn list_routes<T>(
+    replies: impl Stream<Item = NetlinkMessage<RouteNetlinkMessage>>,
+    pick: impl Fn(&RouteMessage) -> Option<T>,
+) -> io::Result<Vec<T>> {
+    let mut out = Vec::new();
+    match read_replies(replies, |route| out.extend(pick(route))).await {
+        Ok(false) => Ok(out),
+        Ok(true) => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the routing table changed while it was listed",
+        )),
+        Err(DumpError::Failed(e)) => Err(e),
+        Err(DumpError::ConnectionLost) => Err(connection_lost()),
+    }
+}
+
+fn connection_lost() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "the netlink connection ended before the kernel had listed every route",
+    )
 }
 
 /// Reads a dump's replies, passing each route to `on_route`, with the
@@ -607,23 +656,7 @@ impl RouteUpdate for NetlinkRouteUpdate {
     }
 }
 
-// ── BGP route dump ────────────────────────────────────────────────────────────
-
-/// Returns `(network, prefix_len)` for every `RTPROT_BGP` IPv4 route in `table`.
-///
-/// This is the inverse of the snapshot's tracking rule: it selects *only* BGP-protocol routes,
-/// which were installed by a previous daemon run and are now stale.
-async fn dump_bgp_v4(handle: &rtnetlink::Handle, table: u32) -> io::Result<Vec<(Ipv4Addr, u8)>> {
-    let mut out = Vec::new();
-    let mut stream = handle
-        .route()
-        .get(RouteMessageBuilder::<Ipv4Addr>::new().build())
-        .execute();
-    while let Some(msg) = stream.try_next().await.map_err(io::Error::other)? {
-        out.extend(bgp_route_v4(&msg, table));
-    }
-    Ok(out)
-}
+// ── BGP routes in a dump ────────────────────────────────────────────────────────────
 
 /// `(network, prefix_len)` of a dumped route, if it is `RTPROT_BGP` and in
 /// `table`.
@@ -643,19 +676,6 @@ fn bgp_route_v4(msg: &RouteMessage, table: u32) -> Option<(Ipv4Addr, u8)> {
         })
         .unwrap_or(Ipv4Addr::UNSPECIFIED);
     Some((network, msg.header.destination_prefix_length))
-}
-
-/// Returns `(network, prefix_len)` for every `RTPROT_BGP` IPv6 route in `table`.
-async fn dump_bgp_v6(handle: &rtnetlink::Handle, table: u32) -> io::Result<Vec<(Ipv6Addr, u8)>> {
-    let mut out = Vec::new();
-    let mut stream = handle
-        .route()
-        .get(RouteMessageBuilder::<Ipv6Addr>::new().build())
-        .execute();
-    while let Some(msg) = stream.try_next().await.map_err(io::Error::other)? {
-        out.extend(bgp_route_v6(&msg, table));
-    }
-    Ok(out)
 }
 
 /// `(network, prefix_len)` of a dumped route, if it is `RTPROT_BGP` and in
@@ -1131,6 +1151,18 @@ impl RouteOps for NetlinkRoutes {
 }
 
 impl NetlinkRoutes {
+    /// Requests every route of `family`.
+    fn dump(
+        &self,
+        family: Family,
+    ) -> io::Result<impl Stream<Item = NetlinkMessage<RouteNetlinkMessage>> + use<>> {
+        let mut handle = self.handle.clone();
+        // This fails only when the connection task has finished.
+        handle
+            .request(dump_request(family))
+            .map_err(|_| connection_lost())
+    }
+
     /// `RTM_NEWROUTE` with `NLM_F_CREATE` and `mode`.
     async fn new_route(&self, route: &OwnedRoute, mode: u16) -> io::Result<()> {
         match self.request(new_route_request(route, mode)?).await? {
@@ -3230,7 +3262,7 @@ mod tests {
         msgs: Vec<NetlinkMessage<RouteNetlinkMessage>>,
     ) -> (Result<bool, DumpError>, FibSnapshot) {
         let mut snap = FibSnapshot::new();
-        let result = block_on(read_dump(stream::iter(msgs), &mut snap, 254));
+        let result = block_on(read_dump(stream::iter(msgs), &mut snap, 254, Keep::All));
         (result, snap)
     }
 
@@ -3258,6 +3290,87 @@ mod tests {
         let (result, snap) = dump_of(msgs);
         assert!(!result.unwrap(), "not interrupted");
         assert_eq!((snap.routes_v4().count(), snap.routes_v6().count()), (1, 1));
+    }
+
+    /// Issue #187: `bgp_routes` took a list cut short for all there is.
+    #[test]
+    fn a_list_of_routes_is_whole_or_an_error() {
+        let list = |msgs| {
+            block_on(list_routes(stream::iter(msgs), |m| bgp_route_v4(m, 254)))
+                .map_err(|e| (e.kind(), e.raw_os_error()))
+        };
+        let routes = || {
+            vec![
+                reply(bgp_v4_msg("10.0.0.0", 8, 254)),
+                reply(igp_v4_msg("10.1.0.0", 16, 10, 254)),
+            ]
+        };
+        let ends_with = |last| list(routes().into_iter().chain([last]).collect());
+        assert_eq!(
+            ends_with(done(0, 0)),
+            Ok(vec![("10.0.0.0".parse().unwrap(), 8)])
+        );
+        assert_eq!(
+            list(routes()),
+            Err((io::ErrorKind::ConnectionAborted, None)),
+            "cut short"
+        );
+        assert_eq!(
+            ends_with(done(0, NLM_F_DUMP_INTR)),
+            Err((io::ErrorKind::Interrupted, None))
+        );
+        let refused = ends_with(done(-libc::ENOBUFS, 0));
+        assert_eq!(refused.unwrap_err().1, Some(libc::ENOBUFS));
+    }
+
+    /// The writer's own socket: a whole list ends with `NLMSG_DONE`, which
+    /// must reach the reader. Reading needs no privilege.
+    #[tokio::test]
+    async fn the_writers_connection_passes_on_the_end_of_a_dump() {
+        let writer = FibWriter::new(254, 20).expect("netlink socket");
+        for _ in 0..50 {
+            match writer.bgp_routes().await {
+                // Another process changed the host's table.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                other => {
+                    other.expect("a complete list");
+                    return;
+                }
+            }
+        }
+        panic!("the host's table never stopped changing");
+    }
+
+    /// A dump for a check leaves out what no lookup uses, but nothing it
+    /// cannot tell.
+    #[test]
+    fn a_dump_for_a_check_keeps_what_a_lookup_can_use() {
+        let mut own = igp_v4_msg("10.0.0.1", 32, 0, 255);
+        own.header.kind = RouteType::Local;
+        let mut multicast = igp_v6_msg("ff00::", 8, 256, 255);
+        multicast.header.kind = RouteType::Multicast;
+        let mut set = ecmp_v6_msg("2001:db8:2::", 48, 10, &[("fe80::1", 2), ("fe80::2", 2)]);
+        set.header.protocol = RouteProtocol::Bgp;
+        let read = |keep| {
+            let msgs = vec![
+                reply(igp_v4_msg("10.0.0.0", 8, 10, 254)),
+                reply(bgp_v4_msg("10.1.0.0", 16, 254)),
+                reply(own.clone()),
+                reply(igp_v6_msg("2001:db8::", 32, 10, 254)),
+                reply(bgp_v6_msg("2001:db8:1::", 48, 254)),
+                reply(set.clone()),
+                reply(multicast.clone()),
+                done(0, 0),
+            ];
+            let mut snap = FibSnapshot::new();
+            block_on(read_dump(stream::iter(msgs), &mut snap, 254, keep)).unwrap();
+            snap
+        };
+        let (all, used) = (read(Keep::All), read(Keep::Used));
+        assert!(all.same_tracked(&used));
+        let sizes = |s: &FibSnapshot| (s.v4.len(), s.local_v4.len(), s.v6.len(), s.local_v6.len());
+        assert_eq!(sizes(&all), (2, 1, 4, 1));
+        assert_eq!(sizes(&used), (1, 1, 3, 0));
     }
 
     #[test]

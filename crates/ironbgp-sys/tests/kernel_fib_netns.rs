@@ -49,8 +49,8 @@ use futures::{StreamExt, TryStreamExt};
 use ironbgp_sys::{
     FibSnapshot, FibWrite, FibWriter, KernelFib, OwnedRoute, RT_TABLE_MAIN, RouteLedger,
     fib::{
-        FibLookup, FibStatus, ImmediateNextHop, InterfaceIndex, KernelFibBuilder, NoNextHop,
-        RejectKind, Resolution, ResyncBackoff,
+        CheckInterval, FibLookup, FibStatus, ImmediateNextHop, InterfaceIndex, KernelFibBuilder,
+        NoNextHop, RejectKind, Resolution, ResyncBackoff,
     },
 };
 use netlink_packet_core::{
@@ -1350,6 +1350,48 @@ async fn notifications_lost_to_enobufs_are_recovered_by_a_resync() {
     let (fresh, _, fresh_task) = start_built_fib(KernelFib::builder(RT_TABLE_MAIN)).await;
     assert_eq!(recovered, routes_in_10_59(&fresh.read().unwrap()));
     fresh_task.abort();
+    task.abort();
+}
+
+/// A snapshot that lacks routes the kernel has, with nothing lost, is found and
+/// repaired by the periodic check (issue #187), against the real dump of a
+/// table that holds every kind of route these tests make.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn a_silent_divergence_from_the_kernel_is_repaired() {
+    let handle = connect();
+    let oif = dummy(&handle, "ironbgptest187").await;
+    let interval = CheckInterval::new(Duration::from_millis(50)).unwrap();
+    let (snap, mut status, task) = start_built_fib(main_table().check_interval(interval)).await;
+    let (v4, v6): (Ipv4Addr, Ipv6Addr) = (
+        "10.187.0.0".parse().unwrap(),
+        "2001:db8:187::".parse().unwrap(),
+    );
+    let before = snap.read().unwrap().clone();
+    add_v4(&handle, v4, 24, oif, 10).await;
+    // Two gateways: an ECMP set, which one dump message describes.
+    ecmp_pair(&handle, v6, oif, [RouteProtocol::Static; 2]).await;
+    let known = |s: &FibSnapshot| (count_v4(s, v4), count_v6(s, v6)) == (1, 2);
+    eventually(&snap, "both known", known).await;
+
+    // As if neither had been notified. The other tests' links go down
+    // meanwhile, and the dump that follows one repairs the snapshot as well:
+    // then there was nothing for a check to find.
+    let found = status.borrow().checks().diverged;
+    for _ in 0..50 {
+        snap.write().unwrap().clone_from(&before);
+        eventually(&snap, "both known again", known).await;
+        if status.borrow().checks().diverged > found {
+            break;
+        }
+    }
+    let checks = status.borrow().checks();
+    assert!(
+        checks.diverged > found,
+        "never found by a check: {checks:?}"
+    );
+    wait_status(&mut status, "recovery", |s| s.health().is_ready()).await;
+    assert!(known(&snap.read().unwrap()));
     task.abort();
 }
 

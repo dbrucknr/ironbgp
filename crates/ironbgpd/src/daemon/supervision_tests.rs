@@ -1525,7 +1525,6 @@ where
         20,
         // Not reached: the record is for a writer.
         super::bootstrap::RouteInstall::Recorded(None),
-        crate::supervision::health::Need::Optional,
         |_, _| Err(io::Error::other("injected: no route writer")),
         track,
     )
@@ -1555,7 +1554,6 @@ where
     (daemon, client(&ports))
 }
 
-#[cfg(target_os = "linux")]
 fn detail<'a>(report: &'a Report, reason: &str) -> &'a str {
     let found = report.degraded.iter().find(|r| r.reason == reason);
     found.and_then(|r| r.detail.as_deref()).unwrap_or("")
@@ -1826,6 +1824,78 @@ async fn without_a_route_writer_or_a_kernel_table_no_route_is_selected() {
         &[],
     )
     .await;
+}
+
+/// Off Linux `FibWriter::new` returns `Unsupported` (issue #65): the daemon
+/// runs, says that nothing is installed, and counts nothing as installed.
+/// Where the FIB is required it does not start.
+#[tokio::test]
+async fn a_platform_without_a_kernel_table_says_nothing_is_installed() {
+    let parts = || {
+        super::bootstrap::open_kernel_fib(
+            config::FibTables {
+                install: 254,
+                next_hop: 254,
+            },
+            20,
+            super::bootstrap::RouteInstall::Recorded(None),
+            |table, metric| {
+                if cfg!(target_os = "linux") {
+                    Err(io::ErrorKind::Unsupported.into())
+                } else {
+                    ironbgp_sys::FibWriter::new(table, metric)
+                }
+            },
+            |_| std::future::pending::<io::Result<()>>(),
+        )
+    };
+    let error = parts().await.writer.err().map(|e| e.kind());
+    assert_eq!(error, Some(io::ErrorKind::Unsupported));
+
+    let start = |cfg| start_on(cfg, parts(), Kernel::without_writer());
+    let (daemon, _) = start_free_by(Vec::new(), |_| String::new(), start).await;
+    let report = daemon.ready().await;
+    let why = detail(&report, "kernel_fib_unavailable");
+    assert!(why.contains("advertised but not installed"), "{why}");
+
+    let daemon = start(config_with(&ports(), "fib_required = true"));
+    assert_startup_failure(daemon, Startup::FibWriter).await;
+}
+
+/// Issue #187: the snapshot's losses, resynchronisations and checks are
+/// published from the start and as they change.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_snapshots_counts_are_published() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let _parts = parts_without_writer(ironbgp_sys::KernelFib::spawn).await;
+            let read_once = async {
+                loop {
+                    let series = snapshotter.snapshot().into_vec();
+                    let counts = |name: &str| -> Vec<String> {
+                        let named = series.iter().filter(|s| s.0.key().name() == name);
+                        named.map(|s| format!("{:?}", s.3)).collect()
+                    };
+                    if counts("ironbgpd_fib_snapshot_resyncs_total") == ["Counter(1)"] {
+                        assert_eq!(counts("ironbgpd_fib_snapshot_losses_total").len(), 1);
+                        assert_eq!(counts("ironbgpd_fib_snapshot_checks_total").len(), 4);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(HANG_GUARD, read_once)
+                .await
+                .expect("the first read of the table was not counted");
+        });
+    });
 }
 
 /// On a real table: a next hop on a link resolves and one no route covers does
