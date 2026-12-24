@@ -39,6 +39,7 @@ Pushing a `v*.*.*` tag triggers three jobs in `.github/workflows/publish.yml`:
 - Writes `SHA256SUMS`, and attests the provenance of all 13 files
 - Creates a GitHub Release at `github.com/dbrucknr/ironbgp/releases/tag/v0.1.0` with the 13 files
 - Auto-generates release notes from merged PRs since the last tag
+- Marks it a pre-release if the version has a hyphen (`v0.2.0-rc1`): it is then neither the "latest" release nor `:latest`
 
 ---
 

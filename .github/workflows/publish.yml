@@ -341,9 +341,14 @@ jobs:
           subject-path: dist/*
 
       # Fails if the release exists. A release is not replaced: delete it first,
-      # or tag a new version (RELEASING.md).
+      # or tag a new version (RELEASING.md). A version with a hyphen is a
+      # pre-release (SemVer 2.0.0, item 9): it must not become the "latest"
+      # release, as its image does not become `:latest`.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        run: |
+          flags=(--verify-tag --generate-notes)
+          if [[ $GITHUB_REF_NAME == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}"
