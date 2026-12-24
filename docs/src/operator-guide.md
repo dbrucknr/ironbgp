@@ -1228,8 +1228,10 @@ with no prefixes left.
 | `1` | Something was not done in time (the `ERROR` line says what), or a second signal |
 | `3` | A `withdraw` stop where a peer had not ended its side of the connection by the deadline, so it may not have read the Cease and may keep our routes as stale until its timer ends. Raise `shutdown_deadline` (and `TimeoutStopSec` above it) |
 
-SIGKILL, a crash or a lost required task sends no NOTIFICATION: a Graceful
-Restart router keeps our routes as stale, as for any lost session.
+SIGKILL and a crash send no NOTIFICATION: a Graceful Restart router keeps our
+routes as stale, as for any lost session. It also does when a required task is
+lost, in either `shutdown_mode`. The daemon then exits with `1`, and may first
+close its sessions, with Cease subcode 0 where that costs no routes.
 ([Stopping ironbgpd](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#stopping-ironbgpd).)
 
 ### Planned restarts and Graceful Restart
@@ -1357,8 +1359,9 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
   (RFC 4271 §10). The first dial after a start or a lost session has none.
 - A dead session task is replaced and reported, not prevented
   ([ADR-032](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)); a
-  lost required task ends the process without NOTIFICATIONs
-  ([#343](https://github.com/dbrucknr/ironbgp/issues/343)).
+  lost required task ends the process, and after some of them without
+  NOTIFICATIONs
+  ([ADR-120](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
 
 **With `fib_install = true` only**
 

@@ -2696,3 +2696,6 @@ fn a_management_handler_panic_exits_the_process_with_an_error_line() {
         "{caught}"
     );
 }
+
+#[path = "lost_task_tests.rs"]
+mod lost_task;

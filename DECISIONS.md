@@ -6242,7 +6242,7 @@ on a session task's panic, which ADR-032 recovers from.
 
 - A defect in a handler ends the daemon, as one in the event loop does, rather
   than leaving the RIB and Adj-RIB-Out in disagreement until a restart. The exit
-  is abrupt, as for any required task (no NOTIFICATION).
+  is abrupt (no NOTIFICATION; ADR-120 keeps it so).
 - Not covered: a panic while a `WatchRoutes` or `WatchPeers` stream is polled for
   its next message, which happens outside the request's future. Those streams
   read state.
@@ -9361,3 +9361,83 @@ a fix in Debian 12.
 - The SBOM does not name C code compiled into a crate (jemalloc, AWS-LC) apart from the
   crate.
 - The provenance says which workflow and commit built a file, not that the commit is good.
+
+---
+
+## ADR-120 — After the loss of a required task the sessions are closed as for a restart, never withdrawn, unless the task may have left the state half-changed
+
+**Date:** 2026-12-24
+**Status:** Accepted (issue #343). That `withdraw` does not apply (decision 2) is a policy choice
+that the owner may want to revisit.
+
+### Context
+
+A stop on a signal runs a sequence (ADR-017): refuse changes, close the sessions, finish the
+kernel routes. An exit because a required task was lost ran none of it. The lost task may be
+what the sequence needs, so running it could hang the exit or hide the failure.
+
+What a peer does when the connection just dies is already right for a daemon that will be
+restarted. RFC 4724 §4.2: a helper "MUST retain the routes received from the peer". A
+NOTIFICATION can take that away. RFC 4724 §4: "the normal BGP procedures MUST be followed when
+the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message". Only
+with "N" exchanged does one other than a Hard Reset leave the routes retained (RFC 8538 §4). For
+a speaker that originates blocking routes, having them dropped is worse than an abrupt end.
+
+### Decision
+
+1. **Each task has its last acts** (`Task::last_acts`).
+
+   | Lost | Last acts | Why |
+   |---|---|---|
+   | Management server, health listener, last BGP listener, RPKI client, kernel route tracking | close the sessions | They accept, serve or read. None changes routes, peers or the kernel |
+   | Event loop, command processor, management handler, RPKI re-evaluation | none | They change routes or peers under a lock that a panic releases rather than poisons (ADR-087). What is half-changed must not be finished in the kernel |
+   | FIB writer | none | Only it can finish the kernel routes |
+
+   The table goes by task, not by whether the task panicked or returned: neither proves that
+   the state is whole.
+2. **It is never a withdrawal, in either `shutdown_mode`.** Sessions get `StopForRestart`
+   (ADR-026) and the kernel routes stay (`Ending::TaskLost`). Which routes every peer and the
+   kernel hold afterwards is what it was before this decision.
+3. **The Cease has subcode 0 and no message.** RFC 4271 §4.5: "If no appropriate Error Subcode
+   is defined, then a zero (Unspecific) value is used". "Administrative Shutdown" would be
+   untrue, and RFC 4486 §4 recommends that a peer damp its retries after it. `shutdown_message`
+   explains a stop that somebody asked for.
+4. **At most 2 s**, or `shutdown_deadline` if that is shorter. It is time in which nothing can
+   restart the daemon. Correctness holds at any value (decision 6).
+5. **Nothing in it can keep the process from exiting with the failure**, status 1, logged last:
+   - a peer, a task or a lock that does not answer: the deadline;
+   - a second loss: the supervisor goes on watching. The tasks that the sequence has return
+     may return; if one panics, or another from the "none" rows is lost, the sequence ends.
+     Both losses are logged, counted and in `/readyz`, and the exit names the first;
+   - a panic, such as on a poisoned lock: caught. Unwinding `main` would exit with 101;
+   - a blocked thread: a thread of its own ends the process 1 s after the deadline, since a
+     runtime whose workers are all blocked fires no timer. On a starved machine it can come
+     before a panic's report, whose backtrace is slow to write; the exit is the same.
+6. **Cut short at any point, it leaves what no sequence leaves.** The connections end. The kernel
+   step is the writer's ordinary batch, with each change in the journal before it is made, so the
+   next start removes what is left, as after a SIGKILL.
+7. **No planned restart is recorded** (ADR-027): the next start clears the Forwarding State bit
+   unless `forwarding_state_after_crash` provides for it.
+
+### Options considered
+
+- **Follow `shutdown_mode`.** In `withdraw`, the default, peers would drop every route on an
+  internal failure from which a restart recovers in seconds.
+- **In `withdraw`, remove the kernel routes but let peers retain ours.** Peers would go on
+  sending traffic to a router that no longer has the routes for it, which is what the order
+  of a stop avoids.
+- **Close the sessions after every loss.** It needs neither the event loop nor the state, so it
+  could be done. A peer would gain a Cease that changes nothing about our routes, and a daemon
+  known to be inconsistent would run for up to 2 s longer.
+
+### Consequences
+
+- What is gained is small and safe: peers with "N" and peers without Graceful Restart are told
+  that the speaker closed the session, connections end cleanly, and kernel changes that were
+  waiting are made. No peer drops a route that it would have kept.
+- With `withdraw` and no restart, kernel routes outlive the daemon, as before.
+- The exit can come up to 2 s later than before, when a peer does not end its side.
+- If the state lock is held throughout, the event loop cannot hand over, no session is closed
+  and the deadline ends the process. A requested stop has the same weakness.
+- Tests: `daemon/lost_task_tests.rs`. Each task is lost in a child process with real sessions,
+  and judged on what the peer read, the exit status and the log.

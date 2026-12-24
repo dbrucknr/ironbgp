@@ -663,9 +663,39 @@ holding its sessions for a replay (`replay_timeout`), a stop does not wait for e
 stale routes are not kept for a session that no longer exists, and a held session has nothing to
 close.
 
-**What this does not cover.** A daemon that exits because a task it cannot run without is lost
-(see [Health and supervision](#health-and-supervision)) stops at once, without a NOTIFICATION,
-and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/ironbgp/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
+**What this does not cover.** SIGKILL and a crash end the daemon at once, without a
+NOTIFICATION, and leave its kernel routes for the next start. SIGHUP is not handled.
+
+### If a required task is lost
+
+A daemon that loses a task it cannot run without (see
+[Health and supervision](#health-and-supervision)) exits with status `1`, and the last line of
+its log is `ironbgpd exiting` with the task and what happened to it. Nobody asked for this end
+and a service manager should start the daemon again, so **it is never a withdrawal, whatever
+`shutdown_mode` says** (ADR-120):
+
+- A Graceful Restart peer keeps our routes as stale, as after a crash. A peer without
+  Graceful Restart drops them.
+- The kernel routes stay, and the next start removes them. If the daemon is not started
+  again, they stay until something removes them.
+- No planned restart is recorded for `forwarding_state_after_restart`.
+
+After the loss of the management server, the health listener, the last BGP listener, the RPKI
+client or kernel route tracking, the daemon first closes its sessions, for at most 2 seconds (or
+`shutdown_deadline` if that is shorter). It refuses changes, applies the kernel changes still
+waiting, and sends:
+
+| Graceful Restart peer **with** "N" | Graceful Restart peer **without** "N" | Peer without Graceful Restart |
+|---|---|---|
+| Cease, subcode 0 (6/0) | No NOTIFICATION, the connection is closed | Cease 6/0 |
+
+`shutdown_message` is not sent: it explains a stop that somebody asked for. A SIGTERM or SIGINT
+during this time changes nothing.
+
+After the loss of any other required task the daemon exits at once and peers see only the
+connection close: the event loop, the command processor, a management handler and the RPKI
+re-evaluation may have left routes or peers half-changed, and only the route writer can finish the
+kernel routes. The log then says `exiting without closing the BGP sessions`, and `why`.
 
 What a peer keeps across a `retain` stop goes when the new process's session comes up, unless a
 Forwarding State setting is on: see [Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md).
@@ -2174,8 +2204,8 @@ restart keeps our routes until its own timers remove them.
 
 ironbgpd has no administrative reset operation, so it never sends Cease / Administrative
 Reset. Stopping the daemon with SIGTERM or SIGINT sends Cease / Administrative Shutdown (see
-[Stopping ironbgpd](#stopping-ironbgpd)); only a crash or SIGKILL sends no NOTIFICATION,
-and leaves peers to retain its routes as for any lost session.
+[Stopping ironbgpd](#stopping-ironbgpd)). A crash or SIGKILL sends no NOTIFICATION, nor does
+the loss of [some required tasks](#if-a-required-task-is-lost), and leaves peers to retain its routes as for any lost session.
 
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.
