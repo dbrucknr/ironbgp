@@ -1545,7 +1545,9 @@ where
             // RFC 8212 §3: an eBGP peer is sent nothing without a policy.
             cfg.peers[0].export_default = Some(config::ExportDefault::Accept);
             // Our next hop for IPv6 routes, which the IPv4 session has none of.
-            cfg.daemon.local_ipv6 = Some("2001:db8::1".parse().unwrap());
+            // No route here uses it: one of our own addresses resolves for an
+            // originated route whatever the kernel table holds (§5.1.3).
+            cfg.daemon.local_ipv6 = Some("2001:db8::ffff".parse().unwrap());
             start_on(cfg, parts_without_writer(track), Kernel::without_writer())
         },
     )
