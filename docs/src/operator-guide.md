@@ -1292,7 +1292,8 @@ the next only after step 4 on the last.
   goes on trying. A refused configuration or file is left as it was, and uses
   nothing up (*tested*): start the old binary.
 - **It starts, but fails later or misbehaves.** Stop it and roll back.
-  `forwarding_state_after_crash = "replay"` still sets the F bit after this. With
+  `forwarding_state_after_crash = "replay"` still sets the F bit after this, if
+  the controller replays in time. With
   `forwarding_state_after_restart` alone, a new version that got past its
   configuration and then **failed** has used up the record of your planned stop
   (*tested*), so the router drops the routes when the old version's session
@@ -1312,8 +1313,8 @@ the next only after step 4 on the last.
 2. If the new version's session came up, first let it finish: `CompleteReplay`
    called, and no stale route left at the router. A router that did not exchange
    the "N" bit with us (IOS-XR) otherwise deletes at the second stop every route
-   still stale from the first (RFC 4724 §4.2, RFC 8538 §4.1). Skip this if the new version is
-   doing harm.
+   still stale from the first (RFC 4724 §4.2, RFC 8538 §4.1). Skip this if the
+   new version is doing harm.
 3. Stop the new daemon, put the old binary back, make the repairs, run `check`
    again, and start it.
 4. The controller replays again, and you check as in step 4 of the upgrade.
