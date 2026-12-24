@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 mod blackhole;
 mod command_line;
+#[cfg(test)]
+mod compatibility_tests;
 mod config;
 mod daemon;
 mod egress;

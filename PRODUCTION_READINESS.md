@@ -205,12 +205,22 @@ router yet.
 
 ### PR-8: Define compatibility, upgrade, and rollback contracts
 
-**Open:** [#238](https://github.com/dbrucknr/ironbgp/issues/238). There is no
-compatibility contract for the configuration, the sidecar, the API or kernel
-state. Rolling back to an earlier release drops stored policy.
+**Open:** [#238](https://github.com/dbrucknr/ironbgp/issues/238).
 
-Closes with supported upgrade and rollback paths, tests against the previous
-release's files, and a runbook for both with peers up.
+**Done:** the [contract](crates/ironbgpd/PERSISTENCE.md#compatibility-between-versions)
+(ADR-116) for the configuration, the sidecar, the FIB journal, the
+planned-restart record, the restart marker, the API and kernel routes: one
+release to the next and back, from the first release after v0.1.0. Committed
+files of today's formats are read by tests, a file of a later version is
+refused, and CI fails on a removed or changed API field. The
+[runbook](docs/src/operator-guide.md#upgrades-and-rollback) covers a rolling
+upgrade, a failed one and a rollback.
+
+**Left:** no release is under the contract yet, so nothing has been tested
+between two versions. Closes when the next release exists, an upgrade from it
+and a rollback to it have been run with both binaries and a session up, and the
+runbook has been rehearsed under load with
+[#288](https://github.com/dbrucknr/ironbgp/issues/288).
 
 ### PR-9: Harden release artifacts and runtime packaging
 
