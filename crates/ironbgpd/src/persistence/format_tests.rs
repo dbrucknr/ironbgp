@@ -326,3 +326,114 @@ fn damaged_policy_entries_are_refused() {
         assert!(error.contains(expected), "{text:?}: {error}");
     }
 }
+
+// ── The committed files (ADR-116) ────────────────────────────────────────────
+
+/// `tests/formats/dynamic_peers-v<version>.toml`: a file an ironbgpd wrote.
+fn committed(version: i64) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/formats/dynamic_peers-v{version}.toml"));
+    std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}. Every version of the sidecar needs a committed file; see \"Changing a \
+             format\" in PERSISTENCE.md",
+            path.display()
+        )
+    })
+}
+
+/// Every version is still read, whole, and is still what is written for the
+/// same contents: a build of that version can read it back.
+#[test]
+fn the_committed_sidecar_of_every_version_reads_and_writes_the_same() {
+    for version in 1..=CURRENT_VERSION {
+        let text = committed(version);
+        let sidecar = decode(&text).unwrap_or_else(|e| panic!("version {version}: {e}"));
+        assert_eq!(sidecar.version.to_string(), format!("version {version}"));
+        assert_eq!(encode(&sidecar.contents).unwrap(), text);
+    }
+}
+
+/// What the committed files mean, written out by hand from `PERSISTENCE.md`
+/// and the README's table of keys.
+#[test]
+fn the_committed_sidecar_means_what_it_did() {
+    let Contents { peers, policies } = decode(&committed(1)).unwrap().contents;
+    assert_eq!(peers.len(), 2);
+    let peer = &peers[0];
+    assert_eq!(peer.address.to_string(), "192.0.2.1");
+    assert_eq!((peer.port, peer.remote_as), (1179, 65099));
+    assert!(matches!(peer.import_default, Some(ImportDefault::Accept)));
+    assert!(matches!(
+        peer.import_default_v6,
+        Some(ImportDefault::Reject)
+    ));
+    assert!(matches!(peer.export_default, Some(ExportDefault::Accept)));
+    assert!(peer.md5_password.is_some() && peer.is_rr_client && peer.next_hop_self);
+    assert_eq!(
+        (peer.hold_time, peer.connect_retry_time),
+        (Some(60), Some(15))
+    );
+    assert_eq!(
+        (
+            peer.max_prefixes_v4,
+            peer.max_prefixes_v6,
+            peer.max_prefixes_restart
+        ),
+        (Some(10), Some(20), Some(30))
+    );
+    assert_eq!(peer.role, Some(PeerRole::Provider));
+    assert!(peer.confederation_member);
+    // 0: stale routes are kept with no limit.
+    assert_eq!(peer.stale_route_time.limit(), None);
+    assert!(peer.blackhole_authorized_prefixes.is_some());
+    assert!(peers[1].import_default.is_none() && peers[1].md5_password.is_none());
+    assert_eq!(
+        policies,
+        [stored(Direction::Import), stored(Direction::Export)]
+    );
+
+    let v2 = decode(&committed(2)).unwrap().contents;
+    assert_eq!(v2.peers[0].advertisement_interval, Some(0));
+
+    let v3 = decode(&committed(3)).unwrap().contents;
+    let peer = &v3.peers[0];
+    assert_eq!(
+        (peer.ebgp_multihop, peer.ttl_security_hops),
+        (Some(2), Some(1))
+    );
+    assert_eq!(
+        (peer.idle_hold_time, peer.max_idle_hold_time),
+        (Some(2), Some(120))
+    );
+    // 0: started again without bound.
+    assert_eq!(peer.automatic_retry_limit, Some(0));
+}
+
+/// The committed files hold every key of their version, so none can be dropped
+/// from the format unseen.
+#[test]
+fn the_committed_sidecars_hold_every_key() {
+    let mut keys: Vec<&str> = PEER_KEYS_V1.to_vec();
+    for (version, added) in [
+        (1, &[][..]),
+        (2, PEER_KEYS_ADDED_V2),
+        (3, PEER_KEYS_ADDED_V3),
+    ] {
+        keys.extend(added);
+        let document: toml::Table = toml::from_str(&committed(version)).unwrap();
+        let peer = document["peers"][0].as_table().unwrap();
+        for key in &keys {
+            assert!(peer.contains_key(*key), "version {version} lacks `{key}`");
+        }
+        assert_eq!(peer.len(), keys.len(), "version {version}");
+    }
+}
+
+/// The version after the current one, whatever that is, is refused as newer.
+#[test]
+fn the_next_version_is_refused_as_newer() {
+    let next = CURRENT_VERSION + 1;
+    let text = committed(1).replacen("version = 1", &format!("version = {next}"), 1);
+    assert_eq!(refused(&text), FormatError::Newer { found: next });
+}

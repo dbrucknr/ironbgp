@@ -93,9 +93,9 @@ pub(super) fn peer_from_request(request: AddPeerRequest) -> Result<PeerConfig, S
         address,
         port,
         remote_as,
-        import_default: import_default_from_proto(import_default),
-        import_default_v6: import_default_v6_from_proto(import_default_v6)?,
-        export_default: export_default_from_proto(export_default),
+        import_default: import_default_from_proto(import_default, "import_default")?,
+        import_default_v6: import_default_from_proto(import_default_v6, "import_default_v6")?,
+        export_default: export_default_from_proto(export_default)?,
         md5_password,
         ebgp_multihop: sixteen_bits("ebgp_multihop", ebgp_multihop)?,
         ttl_security_hops: sixteen_bits("ttl_security_hops", ttl_security_hops)?,
@@ -175,31 +175,37 @@ fn role_from_proto(value: i32) -> Result<Option<PeerRole>, Status> {
     })
 }
 
-fn import_default_from_proto(action: i32) -> Option<ImportDefault> {
-    match PolicyAction::try_from(action).unwrap_or(PolicyAction::Unspecified) {
-        PolicyAction::Accept => Some(ImportDefault::Accept),
-        PolicyAction::Reject => Some(ImportDefault::Reject),
-        PolicyAction::Unspecified => None,
+/// `None` is an unset field. A value this daemon does not know is refused:
+/// read as unset, it would give the peer a default the caller did not ask for.
+fn policy_action(value: i32, field: &str) -> Result<Option<bool>, Status> {
+    match PolicyAction::try_from(value) {
+        Ok(PolicyAction::Accept) => Ok(Some(true)),
+        Ok(PolicyAction::Reject) => Ok(Some(false)),
+        Ok(PolicyAction::Unspecified) => Ok(None),
+        Err(_) => Err(Status::invalid_argument(format!(
+            "{field}: {value} is not a known policy action"
+        ))),
     }
 }
 
-/// Unlike `import_default`, an action this build does not know is refused:
-/// read as unset it would give IPv6 whatever IPv4 has.
-fn import_default_v6_from_proto(action: i32) -> Result<Option<ImportDefault>, Status> {
-    if PolicyAction::try_from(action).is_err() {
-        return Err(Status::invalid_argument(format!(
-            "import_default_v6: {action} is not a known policy action"
-        )));
-    }
-    Ok(import_default_from_proto(action))
+fn import_default_from_proto(value: i32, field: &str) -> Result<Option<ImportDefault>, Status> {
+    Ok(policy_action(value, field)?.map(|accept| {
+        if accept {
+            ImportDefault::Accept
+        } else {
+            ImportDefault::Reject
+        }
+    }))
 }
 
-fn export_default_from_proto(action: i32) -> Option<ExportDefault> {
-    match PolicyAction::try_from(action).unwrap_or(PolicyAction::Unspecified) {
-        PolicyAction::Accept => Some(ExportDefault::Accept),
-        PolicyAction::Reject => Some(ExportDefault::Reject),
-        PolicyAction::Unspecified => None,
-    }
+fn export_default_from_proto(value: i32) -> Result<Option<ExportDefault>, Status> {
+    Ok(policy_action(value, "export_default")?.map(|accept| {
+        if accept {
+            ExportDefault::Accept
+        } else {
+            ExportDefault::Reject
+        }
+    }))
 }
 
 #[cfg(test)]

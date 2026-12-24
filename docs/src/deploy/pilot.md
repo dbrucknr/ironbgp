@@ -117,7 +117,7 @@ Read each gate's current state at the link, not here.
 | [PR-5], supervision | A dead session task is replaced, but some background tasks aren't watched yet, and failure injection on a deployed daemon is outstanding |
 | [PR-6] and [#286], soak | The 24-hour run is outstanding |
 | [PR-7], restart | Originated routes are lost, and no hardware router has been observed |
-| [PR-8], compatibility | None is promised between versions. This page doesn't meet that gate |
+| [PR-8], compatibility | Promised from the first release after v0.1.0 only. No upgrade or rollback between two versions has been rehearsed |
 | [PR-12], kernel routes | Only with `fib_install = true` |
 | [PR-13], limit on originated routes | Off until set. Not shown at the pilot's router |
 | Next hop at the router ([ADR-018]) | Shown at receiving FRR and BIRD, [not at your router][interop]. `GetExportStatus` shows what each peer was sent, not what it installed |

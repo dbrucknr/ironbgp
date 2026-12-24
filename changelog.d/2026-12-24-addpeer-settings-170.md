@@ -15,6 +15,8 @@ would have warned about was only in the daemon's log.
 - **The sidecar has format version 3**, written only when a saved peer has `ebgp_multihop`,
   `ttl_security_hops`, `idle_hold_time`, `max_idle_hold_time` or `automatic_retry_limit`. An older
   build that reads the version refuses such a file as newer; any other file it reads as before.
+- **`AddPeer` refuses an `import_default` or `export_default` value it does not know.** It read one
+  as unset, and gave the peer the default instead.
 - The config reference had `role = "customer"` and `"rs_client"` the wrong way round. RFC 9234 §4
   names the role of the local AS, which is what the daemon did. It also said that KEEPALIVEs are
   sent with a hold time of 0; RFC 4271 §4.4 forbids it.

@@ -232,7 +232,7 @@ file seems to say.
 | Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; one at `::` takes IPv4 too, unless the host's `net.ipv6.bindv6only` is `1`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
 | Graceful Restart | `forwarding_state_after_restart = true` without `graceful_restart_time > 0`, without `replay_timeout > 0`, with `replay_timeout` not below the advertised Restart Time, with `fib_install = true`, or without `shutdown_mode = "retain"`: one error each (RFC 4724 §§3, 4.1, 4.2; ADR-027). The same for `forwarding_state_after_crash`, in either mode (ADR-073 and its amendment) | |
 | Kernel tables | `fib_table` with no `next_hop_table` where one is required; `fib_required` with `fib_install = false` | `fib_table = 255`, the Linux `local` table |
-| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
+| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), that is damaged or in another format version, or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
 
 A peer that the file and the sidecar both name is **not** an error, and is reported as a
 warning: the file wins, as [`PERSISTENCE.md`](PERSISTENCE.md) describes, so it is one
@@ -360,7 +360,9 @@ route costs one sync: about 0.5 ms, measured on a Docker volume.
 
 **At startup**, with routes to be installed (Linux, `fib_install = true`, the default), the
 daemon exits with status 1 before dialling any peer if the journal cannot be read and
-rewritten, or the file at that path is not a journal (it is left as it is) or is damaged:
+rewritten, or the file at that path is not a journal, is in another
+[format version](PERSISTENCE.md#compatibility-between-versions) or is damaged (it is left as it
+is; `ironbgpd check` says so too):
 
 ```text
 cannot use the kernel route journal /etc/ironbgpd.toml.fib-journal: Read-only file system (os error 30). No route is installed that cannot be recorded. Make its directory writable, set [daemon] fib_journal to a writable path (a tmpfs is enough), or set [daemon] fib_install = false to run without installing routes

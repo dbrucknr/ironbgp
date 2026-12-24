@@ -246,7 +246,9 @@ fn a_value_past_16_bits_is_refused_by_name() {
 fn an_enum_value_this_build_does_not_know_is_refused() {
     for (name, request) in [
         ("role: ", with(|r| r.role = 99)),
+        ("import_default: ", with(|r| r.import_default = 99)),
         ("import_default_v6: ", with(|r| r.import_default_v6 = 99)),
+        ("export_default: ", with(|r| r.export_default = 99)),
     ] {
         let refused = peer_from_request(request).err().expect(name);
         assert_eq!(refused.code(), Code::InvalidArgument);

@@ -441,7 +441,8 @@ async fn a_slow_reader_gets_every_line_up_to_the_last_of_a_stop() {
         for (line, sent) in originated.iter().zip(batch(0, ROUTES)) {
             assert!(line.contains(&format!("prefix={} ", sent.prefix)), "{line}");
         }
-        assert!(text.lines().last().unwrap().contains("ironbgpd stopped"));
+        let last = text.lines().last().unwrap();
+        assert!(last.contains("ironbgpd stopped"), "the last line: {last}");
         return;
     }
     panic!("every run lost lines to a stalled reader or machine: {stalls:?}");

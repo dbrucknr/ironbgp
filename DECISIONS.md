@@ -7142,6 +7142,12 @@ second, and refused the rest.) A blocking write shows no progress until all
 of it is taken, so lines are written at most 4 KiB at a time: a reader of a pipe
 that takes less than that in 1 s counts as stalled.
 
+**Lines that wait fill at most half of their level's share** (amended
+2026-12-24). They refill the queue as soon as there is room, so while a batch
+logged they kept the INFO share full, and any other INFO line was dropped with
+the reader in good health: in one test run, all three lines of a stop. The other
+half is left for lines that do not wait.
+
 **The end of the process waits for the queue, for at most 2 s.** The daemon ends
 through `log_output::exit` or `log_output::refuse`, and a panic that unwinds
 `main` flushes as it passes. `process::exit` runs no destructors, so nothing
@@ -9306,6 +9312,137 @@ runs, as in a resynchronisation.
 - A notification delayed by more than a second after its change, on a kernel that sends it
   without the lock, would be taken for a divergence. That costs one extra read of the table
   and a warning.
+
+---
+
+## ADR-115 — Published artifacts are attested by GitHub, list their crates, and are scanned; only a fixable finding stops a release
+
+**Date:** 2026-12-24
+**Status:** Accepted (issue #239, gate PR-9). The scanning policy is this record's
+conservative choice, for the owner to confirm.
+
+### Context
+
+Releases and the container image were published with nothing to check them by. Scanning
+the image showed a second problem: of the image published on 2026-12-24, syft listed 104
+Debian packages and no Rust crate, so a scanner said nothing about the daemon's own
+dependencies. The same scan found 80 High or Critical entries in Debian packages, none with
+a fix in Debian 12.
+
+### Decision
+
+1. **Provenance** is GitHub's artifact attestation (`actions/attest`), signed with a
+   key made for the run and bound to the workflow's identity. There is no key to keep or
+   rotate. The image and every release file have one.
+2. **Release builds use `cargo auditable`**, which embeds the crate list in the binary (a
+   few kB). `sbom.sh` fails if the list is missing, because an SBOM without it looks like a
+   clean one. The image's SBOM is attested; an archive's is a release file, covered by the
+   provenance.
+3. **Scanning** (`vuln-scan.sh`, grype): a High or Critical finding **with a fix** stops a
+   release. On `main` it is a warning, and it fails a weekly scan of `:main`, which also
+   runs cargo-deny's advisories. One without a fix is listed and never fails. No scan runs
+   on pull requests.
+4. **The image is pushed by digest, scanned and attested, and only then tagged.** The
+   GitHub Release is created last, by a job that compiles nothing; the jobs that compile
+   can write nothing.
+5. **Base images are pinned by digest, and the actions that publish by commit.** Dependabot
+   proposes updates. The runtime stage also runs `apt-get upgrade`, uncached when
+   publishing, so a published image has Debian's fixes without waiting for a new base.
+
+### Options considered
+
+- **cosign.** The same keyless signing, with another tool to install and pin.
+- **Failing on every High or Critical finding.** With 80 that have no fix, it would never
+  pass, or its ignore list would be the thing to maintain.
+- **Scanning on pull requests.** Fails changes that did not cause the finding. cargo-deny
+  already does this for crates, on purpose (ADR-085).
+- **Attestations stored in the registry too.** GitHub's API serves them, which `gh` asks by
+  default. On GHCR each would add a tag to every push. Add it if a cluster's admission
+  policy needs it.
+
+### Limits
+
+- Builds are not bit-for-bit reproducible: Debian packages are those of the day. The SBOM
+  says which.
+- The SBOM does not name C code compiled into a crate (jemalloc, AWS-LC) apart from the
+  crate.
+- The provenance says which workflow and commit built a file, not that the commit is good.
+
+---
+
+## ADR-116 — Compatibility is promised between one release and the next, both ways; a file that cannot be honoured in full is refused
+
+**Date:** 2026-12-24
+**Status:** Proposed (#238)
+
+### Context
+
+The daemon reads five files it or an operator wrote earlier (configuration, sidecar, FIB journal,
+planned-restart record, restart marker), and serves an API to clients built from another version.
+Nothing said which versions may meet. What each did with another version's file, observed on
+2026-12-24 with the binary from before this change:
+
+| | Later version | Damaged | `check` |
+|---|---|---|---|
+| Configuration | unknown key refused (ADR-056) | refused | agrees |
+| Sidecar | refused as newer (ADR-056) | refused | agrees |
+| FIB journal | version 2 refused as "not a route journal"; **version 10 taken for another boot's, and replaced with an empty one**, because the header was compared as a prefix. The routes it named would have stayed in the kernel with no owner | a bad line refused | **said ok** |
+| Planned-restart record | **believed, and F set, whatever other lines it had** | F = 0 | not concerned |
+| Restart marker | a restart | a restart | not concerned |
+
+RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding State" bit for an address family in
+the capability can be set only if the forwarding state has indeed been preserved for that address
+family during the restart." RFC 8538 §4 asks both ends to set the bit when a session returns after a
+NOTIFICATION; it does not make a lost state count as preserved. A record this version does not
+fully understand is no evidence of it: a later version might add a line that limits its claim.
+
+Nothing is deployed, and the only release, v0.1.0, is from before the rename. It had other names
+for its files and settings, and it ignores stored policy.
+
+### Decision
+
+1. **The contract covers one release to the next, and back**, from the first release after v0.1.0.
+   Not v0.1.0, not skipped releases, not builds of `main`. Those may work; if a file does not fit,
+   it is refused like any other.
+2. **Refuse rather than read in part.** A start that meets a configuration, sidecar or journal it
+   cannot honour in full exits before binding anything and leaves the file as it was. A record is not
+   believed, which is F = 0, the RFC's default. The marker counts by existing, so its contents never
+   get a meaning.
+3. **`check` answers for every file that can stop a start**, the journal now included. Running the
+   other version's `check` first is the compatibility test an operator can do.
+4. **The journal's version is compared as a number; the record may hold only the line this version
+   writes**, comments aside. The record needs no version number: a line that is not known has the
+   same effect, and an older version then refuses what a newer one adds.
+5. **Kernel routes are never adopted**, by any version: the journal says which to remove.
+6. **The protobuf package only grows.** Rules in
+   [PERSISTENCE.md](crates/ironbgpd/PERSISTENCE.md#changing-the-management-api).
+7. **Files of each format are committed** in `crates/ironbgpd/tests/formats/`. Tests read them and
+   compare what is written now. The API is compared with a text rendering of its descriptor set.
+
+### Alternatives
+
+- **Support skipping releases**, or a fixed period. More combinations than anyone would test, for no
+  known deployment. It can be widened later; a promise cannot be narrowed.
+- **Migrate a newer file on rollback.** An older version cannot know what a newer key means. The
+  backup made before the upgrade is the way back.
+- **Ignore what is not known**, as proto3 does. It drops a setting the operator made, or a limit on a
+  claim, without a word (ADR-056).
+- **`buf breaking`** for the schema. One more tool to install and pin, and it would not cover the
+  list of served features. A test of ours needs only `prost-types`, already a dependency.
+- **Compare with the last tag's schema** instead of a committed file. CI's checkout has no tags, and
+  v0.1.0's schema is in another package.
+
+### Consequences
+
+- A journal in another format stops a start with `fib_install = true` even after a reboot, when its
+  routes are gone. An operator then deletes it.
+- An empty journal, or one cut short inside its header after the version, still counts as holding
+  nothing. No write of ours leaves either (the file is synced, then renamed), and the start warns of
+  BGP routes it has no record of.
+- A field added since the last release is protected only once the snapshot is updated, at the release.
+- **Not shown:** an upgrade or a rollback between two different versions. That needs a second release.
+
+---
 
 ## ADR-117 — `AddPeer` takes the config file's peer settings, and answers with its warnings
 
