@@ -47,6 +47,14 @@
 //                                                                      to its earlier level within 9 heartbeats of the last
 //                                                                      table letting go of a set (72 at most).
 //                                                                      Refreshed each heartbeat
+//     ironbgpd_rib_stored_routes{table}                          — routes stored, both families: table=adj_rib_in, every
+//                                                                      peer's received routes; table=loc_rib, every
+//                                                                      candidate, originated ones included. Refreshed each
+//                                                                      heartbeat
+//     ironbgpd_rib_attribute_records                             — distinct attribute records those routes share
+//                                                                      (ADR-113), counting each until its last holder lets
+//                                                                      go. Returns to its earlier level once the routes that
+//                                                                      used them are withdrawn. Refreshed each heartbeat
 //     ironbgpd_rib_peer_slots{afi, state}                        — Loc-RIB peer indices (ADR-105): state=in_use, peers
 //                                                                      holding a candidate now; state=allocated, the most
 //                                                                      that have at once. In use returns to its earlier
@@ -873,6 +881,16 @@ pub fn set_shared_attribute_sets(received: usize, originated: usize) {
         .set(originated as f64);
 }
 
+/// Publishes how many routes the Adj-RIBs-In and the Loc-RIBs store, both
+/// families, and how many distinct attribute records they share (ADR-113).
+/// Called each heartbeat.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_stored_routes(adj_rib_in: usize, loc_rib: usize, records: usize) {
+    metrics::gauge!("ironbgpd_rib_stored_routes", "table" => "adj_rib_in").set(adj_rib_in as f64);
+    metrics::gauge!("ironbgpd_rib_stored_routes", "table" => "loc_rib").set(loc_rib as f64);
+    metrics::gauge!("ironbgpd_rib_attribute_records").set(records as f64);
+}
+
 /// Publishes each Loc-RIB's peer slots (ADR-105): `(in use, allocated)`
 /// for IPv4 and IPv6. Called each heartbeat.
 #[allow(clippy::cast_precision_loss)]
@@ -1336,6 +1354,25 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn stored_routes_are_published_per_table_and_records_once() {
+        let snap = capture(|| set_stored_routes(50, 40, 3));
+        for (table, value) in [("adj_rib_in", 50.0), ("loc_rib", 40.0)] {
+            assert_eq!(
+                snap.get(&(
+                    "ironbgpd_rib_stored_routes".to_string(),
+                    vec![("table".to_string(), table.to_string())]
+                )),
+                Some(&DebugValue::Gauge(value.into())),
+                "{table}"
+            );
+        }
+        assert_eq!(
+            snap.get(&("ironbgpd_rib_attribute_records".to_string(), vec![])),
+            Some(&DebugValue::Gauge(3.0.into()))
+        );
     }
 
     #[test]

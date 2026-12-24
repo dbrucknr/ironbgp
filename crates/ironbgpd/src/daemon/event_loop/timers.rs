@@ -169,6 +169,19 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
         }
         s.publish_rpki_answer_records();
         crate::metrics::set_shared_attribute_sets(s.received_attrs.len(), s.originated_attrs.len());
+        // Counts the tables keep: O(peers), no walk of a table.
+        crate::metrics::set_stored_routes(
+            s.adj_ribs_in
+                .values()
+                .map(ironbgp_rib::AdjRibIn::len)
+                .sum::<usize>()
+                + s.adj_ribs_in_v6
+                    .values()
+                    .map(ironbgp_rib::AdjRibIn::len)
+                    .sum::<usize>(),
+            s.rib.loc_rib.candidates_len() + s.rib.loc_rib_v6.candidates_len(),
+            ironbgp_rib::live_records(),
+        );
         crate::metrics::set_peer_slots(s.rib.loc_rib.peer_slots(), s.rib.loc_rib_v6.peer_slots());
         if let Some(tick) = ironbgp_rib::invariants::tick() {
             s.check_invariants(tick);
