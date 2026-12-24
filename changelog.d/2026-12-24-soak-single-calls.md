@@ -9,4 +9,5 @@ rest 5 s after a load; FRR was still working through the routes it had
 received. The changes judged at rest now begin once the router has applied a
 block sent behind the load. No limit changed.
 
-Tests: which call a change goes by; a run at 2.9M routes before and after.
+Tests: which call a change goes by; a run without the block behind the load, or
+without one at rest, is not a pass; runs at 2.9M routes before and after.
