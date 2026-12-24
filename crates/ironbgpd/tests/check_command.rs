@@ -413,6 +413,30 @@ fn a_peer_in_both_is_a_warning_not_an_error() {
     assert!(stdout(&output).contains("1 warning"), "{}", stdout(&output));
 }
 
+/// Issue #760: `check` says that a peer at an IPv6 link-local address cannot be
+/// dialled, and accepts it, whether the file or the sidecar holds it: a daemon
+/// must start on the peers it saved itself, and the operator must learn which
+/// file to look in. fec0:: is outside fe80::/10 (RFC 4291 §2.4).
+#[test]
+fn check_warns_that_a_link_local_peer_cannot_be_dialled() {
+    let in_file = |address| Site::new(&format!("{BASE}{}{}", ports(), peer(address, 65002, "")));
+    let saved = Site::new(&format!("{BASE}{}", ports()))
+        .with_sidecar("version = 1\n[[peers]]\naddress = \"fe80::2\"\nremote_as = 65002\n");
+    for (site, warnings) in [(in_file("fe80::2"), 1), (saved, 1), (in_file("fec0::2"), 0)] {
+        let from_sidecar = site.dir.path().join("dynamic_peers.toml").exists();
+        let output = site.check();
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{err}");
+        assert_eq!(err.matches("cannot be dialled").count(), warnings, "{err}");
+        assert_eq!(err.contains("dynamic_peers.toml"), from_sidecar, "{err}");
+        assert!(
+            stdout(&output).contains(&format!("{warnings} warning")),
+            "{}",
+            stdout(&output)
+        );
+    }
+}
+
 /// #621: `check` warns that nothing limits originated routes, and still
 /// accepts the configuration.
 #[test]
@@ -742,6 +766,58 @@ fn a_restart_marker_shared_with_the_planned_restart_record_is_refused_by_both() 
     assert_eq!(started.status.code(), Some(1));
     assert_eq!(stderr(&started), text, "check and start disagree");
     assert!(!shared.exists(), "a refused start created nothing");
+}
+
+/// #569: a configuration that still asks for the originated-route store is
+/// refused by `check` and by a start, in the same words, which name the
+/// replacement and never a silent change of what the operator relied on. The
+/// store file it left is not touched.
+#[test]
+fn a_config_that_asks_for_the_removed_store_is_refused_and_told_what_replaces_it() {
+    let store_mode = "\"replay\": the first OPEN after a crash";
+    let store_path = "Remove this line.";
+    for (setting, says) in [
+        ("forwarding_state_after_crash = true", store_mode),
+        ("forwarding_state_after_crash = \"store\"", store_mode),
+        (
+            "originated_route_store = \"/var/lib/ironbgpd/originated\"",
+            store_path,
+        ),
+        // With the replacement already set: still not ignored.
+        (
+            "forwarding_state_after_crash = \"replay\"\noriginated_route_store = \"x\"",
+            store_path,
+        ),
+    ] {
+        let site = Site::new(&format!(
+            "{BASE}fib_install = false\ngraceful_restart_time = 300\n\
+             restart_marker = \"marker\"\nreplay_timeout = 60\nshutdown_mode = \"retain\"\n\
+             {setting}\n"
+        ));
+        let mut store = site.config().into_os_string();
+        store.push(".originated");
+        fs::write(&store, b"IRONBGP-ORIG\0\x02\x01").unwrap();
+        let before = site.files();
+
+        let checked = site.check();
+        let text = stderr(&checked);
+        assert_eq!(checked.status.code(), Some(1), "{setting}: {text}");
+        for part in [
+            says,
+            "was removed with the originated-route store",
+            "(line ",
+        ] {
+            assert!(text.contains(part), "{setting}: {part:?} not in {text}");
+        }
+        assert!(!text.contains("expected one of"), "{setting}: {text}");
+
+        let started = site
+            .start(Duration::from_secs(30))
+            .expect("a refused start must exit, not run");
+        assert_eq!(started.status.code(), Some(1), "{setting}");
+        assert_eq!(stderr(&started), text, "check and start disagree");
+        assert_eq!(site.files(), before, "{setting}: a file was changed");
+    }
 }
 
 /// The Graceful Restart warnings reach the operator from `check` and from a

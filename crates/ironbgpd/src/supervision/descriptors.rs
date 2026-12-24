@@ -3,7 +3,7 @@
 //!
 //! The listeners that others can flood are each bounded, so the most the
 //! daemon needs can be added up. If the process's limit is lower, a flood can
-//! still leave BGP, the route store or the log without a descriptor, and the
+//! still leave BGP or the log without a descriptor, and the
 //! daemon says so when it starts. It does not refuse to start: that would
 //! withdraw every route over a risk.
 
@@ -12,7 +12,7 @@ use crate::{management::connections::MAX_STARTING, supervision::http};
 /// What does not grow with the configuration: the runtime's own (epoll,
 /// wakers, signals), the standard streams, listeners, the kernel's routing
 /// sockets, RPKI and BMP connections, and the files written now and then (the
-/// sidecar, the route store and its compaction, the journals), with room to
+/// sidecar, the journals, the restart record and marker), with room to
 /// spare. An idle daemon has about 25 open.
 const OWN: usize = 64;
 
@@ -52,7 +52,7 @@ fn warn_below(limit: u64, management_connections: usize, peers: usize) {
             max_connections = management_connections,
             peers,
             "the limit on open file descriptors is lower than this configuration can need: a \
-             flood of connections could leave BGP sessions and the route store without one. \
+             flood of connections could leave BGP sessions without one. \
              Raise it (systemd: LimitNOFILE), or lower [daemon.management] max_connections"
         );
     }
@@ -64,8 +64,8 @@ mod tests {
     use crate::log_capture::capture;
 
     const WARNING: &str = "the limit on open file descriptors is lower than this configuration \
-                           can need: a flood of connections could leave BGP sessions and the \
-                           route store without one. Raise it (systemd: LimitNOFILE), or lower \
+                           can need: a flood of connections could leave BGP sessions without \
+                           one. Raise it (systemd: LimitNOFILE), or lower \
                            [daemon.management] max_connections";
 
     #[test]

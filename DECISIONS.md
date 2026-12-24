@@ -1328,6 +1328,30 @@ when it is sent. An entry that owes nothing leaves its set the way one never hel
 
 Measuring the cost is left to a quiet benchmark window.
 
+### Amendment (2026-12-24): "the same route" means the same UPDATE to that peer
+
+**Context (#77).** `Route::advertises_same` compared fields that are not encoded, or not toward
+every peer: the kind of source, `next_hop_required`, and toward another AS `CLUSTER_LIST`,
+`ORIGINATOR_ID` (RFC 4456 §8) and non-transitive extended communities (RFC 4360 §6). A change in
+one of them alone sent the peer an UPDATE identical to its last, against RFC 4271 §9.2's "SHOULD
+NOT".
+
+**Decision.** It takes the kind of peer, and ignores what that peer is never sent. Every field is
+classified by destructuring, so a new one does not compile until it is placed. When in doubt it
+says "different": a repeat is harmless, a change never sent is not. The tests hold it to the
+encoder: two routes are the same exactly when their UPDATEs are equal.
+
+**A route sent twice around a ROUTE-REFRESH is accepted (#595).** If a change is pending when the
+request arrives, the pump may send it before the walk reaches the prefix, and the walk then sends
+it again. RFC 2918 §4 owes the peer the whole Adj-RIB-Out, so the only cost is one more copy of
+the routes that were pending. To avoid it the walk would have to skip a prefix because of what
+was sent before it got there. A wrong skip leaves the peer without a route it asked for, as in
+#702, and nothing would correct it.
+
+**The Loc-RIB reports `Announced` when the winning route is stored again, changed or not** (its
+contract, `LocRib::insert`). The comparison above decides what is sent, per peer; a second one
+there would save work only for peers that repeat themselves, which has not been measured.
+
 ---
 
 ## ADR-024 — `RemovePeer` sends Cease / Peer De-configured, without the shutdown message
@@ -1442,8 +1466,8 @@ built one by one from management requests, so nothing shared them.
   policy) copies them as before. The interner's own reference only means that a copy that
   would otherwise have been made in place is now made by `Arc::make_mut`.
 - Persistence and replay are unchanged: originated routes are ephemeral and never stored.
-  (Superseded in part by ADR-073: with `forwarding_state_after_crash` on they are stored, as
-  evidence for the F bit, and still never restored.)
+  (ADR-073 stored them for a time, as evidence for the F bit, never restored; its amendment
+  of 2026-12-24 removed that store.)
 
 ### Open question: received routes
 
@@ -1889,8 +1913,9 @@ that counted every start as a restart while `forwarding_state_after_crash` was o
    flushed is left in place, so that a later start still has a chance to see it.
 8. **Unavailable detection degrades the start; it does not stop it.** That is how the daemon
    treats every other piece of restart state: an unwritable planned-restart record warns and
-   degrades (decision 1 above), and an unusable originated-route store clears F and degrades
-   (ADR-073). Failing the start would turn a disk fault into a BGP outage over a signalling bit,
+   degrades (decision 1 above), and an unusable originated-route store cleared F and degraded
+   (ADR-073, until the store was removed). Failing the start would turn a disk fault into a BGP
+   outage over a signalling bit,
    and its fallback, R = 0, is the behaviour before #531.
 9. **A start refused at its configuration creates no marker; any start that gets past it
    does,** before it binds a listener. A start that then fails (a port it cannot bind) leaves the
@@ -3397,7 +3422,9 @@ not hold: a batch kept the store's journal for all of its holds. A batch now tak
 journal for one hold at a time; see "Amendment: one hold at a time with the store too" at
 the end. *Amended 2026-12-13 (#548, ADR-088):* with the store, a batch of originations writes
 all its entries first and no longer holds the journal while it applies; a single change still
-waits for at most one hold, at the state lock.
+waits for at most one hold, at the state lock. *Amended 2026-12-24 (#569):* the store is
+removed (ADR-073), and with it the journal, those two amendments and their metrics. Decision 1
+holds as first written.
 
 ### Context
 
@@ -3460,7 +3487,8 @@ of 100 ms.
    the replay hold and End-of-RIB (ADR-019, #282) are unchanged. *Later:* with
    `forwarding_state_after_crash` on, ADR-073 writes every accepted change to the
    originated-route store, one hold at a time (amendment below). That store is evidence
-   for the F bit only; nothing is originated from it after a restart.
+   for the F bit only; nothing is originated from it after a restart. *Removed
+   2026-12-24 (#569).*
 7. **Metrics.** Each hold is one sample of `ironbgpd_state_lock_hold_seconds{kind}`
    (`grpc_originate_batch`, `grpc_withdraw_batch`, and the read holds of the check,
    `grpc_originate_batch_check`), so the histogram's count is the number of holds and
@@ -4568,6 +4596,9 @@ seventeen tables can split several.
 **Date:** 2026-12-08
 **Status:** Accepted (issue #282, the owner's decision of 2026-12-08). Partially amends
 ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
+***Amended 2026-12-24 (#569): the store is removed.*** F = 1 after a crash comes from
+`forwarding_state_after_crash = "replay"` alone. Decisions 1 to 5 describe what was removed; what
+holds now is in "Option 2 as built" and "Amendment: the store is removed", at the end.
 *Amended 2026-12-13:* what F = 1 after a crash must establish, and retiring the store (option 2, F = 1 by configuration); see the end.
 *Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
 is believed only once confirmed; see "Amendment: a new store is confirmed before it is
@@ -5033,6 +5064,44 @@ the binary with SIGKILL; `daemon::replay_forwarding_tests`), and the negative co
 End-of-RIB at the timeout (`Mutant::EndOfRibAtTimeout`, and the same change made by hand against
 the binary; both caught). Still to do: the XRd scenario, the router's stale timer, then removing
 the store.
+
+### Amendment: the store is removed (#569, 2026-12-24)
+
+The last step of the amendment of 2026-12-13. The condition it set is met: the XRd scenario ran
+with SIGKILL and no route in the replay was removed or installed again at the router
+(`sigkill-replay`, 2026-12-14; its control `sigkill-replay-timeout` had F = 0 and the routes not
+yet replayed flushed). A finite stale timer at the target router remains a check for each
+deployment (`docs/src/deploy/pilot.md`).
+
+**Removed:** the store and its format, `[daemon] originated_route_store`, the `"store"` mode, the
+`originated_store_*` reasons on `/readyz`, the `ironbgpd_originated_store_*` metrics and
+`ironbgpd_single_change_waited_past_one_hold_total`, which counted waits at the store's journal
+only. ADR-088 goes with it, and so do ADR-064's two amendments for the store. A single change
+again takes one lock, the state lock.
+
+**What stays true,** re-read in RFC 4724 §4.1 and RFC 8538 §4.1 on 2026-12-24: F = 1 on a first
+OPEN after a crash only with the setting ("Unless allowed via configuration") and only if
+`CompleteReplay` released the hold before any session started; End-of-RIB never without
+`CompleteReplay` (ADR-062). ADR-027's planned restart is unchanged.
+
+**A configuration that asks for the store is refused**, at startup and by `ironbgpd check`, with a
+message that names the replacement:
+- `"store"` and `true` are not taken for `"replay"`. The two differ where it matters: the store
+  gave F = 1 however long the replay took, and `"replay"` gives F = 0 once `replay_timeout` has
+  passed. An operator has to see that and check the timeout against the time a replay takes.
+- `originated_route_store` is refused whatever the mode. Ignoring it would leave an operator
+  believing in a file nothing writes.
+
+**A store file left on disk is never read, changed or removed.** Earlier versions removed a
+leftover store at each start with the mode off, because a stale one that a later start believes
+sets F = 1 on false evidence. This version cannot make that error, but a rollback to an earlier
+one can. So a start, and `check`, warn while a file is at the old default path and say to delete
+it. A file that `originated_route_store` put elsewhere is not found; the refusal of that key says
+to delete the file it names.
+
+**Given up:** F = 1 after a crash whose replay outlasts `replay_timeout`. The cost is that the
+router removes the blocks not yet replayed when the session returns, as with the setting off. The
+remedy is a longer `replay_timeout`, within the Restart Time.
 
 ---
 
@@ -6189,7 +6258,8 @@ on a session task's panic, which ADR-032 recovers from.
 ## ADR-088 — The originated-route store flushes by group commit; originations are written ahead and applied in lock order
 
 **Date:** 2026-12-13
-**Status:** Accepted (issue #548). Amends ADR-073 decision 2 ("appended and flushed under a
+**Status:** Superseded 2026-12-24 (#569): the store is removed (ADR-073, "Amendment: the store
+is removed"), and nothing below is in the code. Accepted 2026-12-13 (issue #548). Amended ADR-073 decision 2 ("appended and flushed under a
 lock held from before it is applied until after") and ADR-064's amendment of 2026-12-12
 (#523, "one hold at a time with the store too"). ADR-073's guarantee is unchanged.
 
@@ -6857,8 +6927,8 @@ Two properties of the write path make a plain "count, then apply" wrong:
 
 - a batch is checked whole, then applied in many holds of the state lock, with other
   changes between them (ADR-064);
-- with the originated-route store, a single change waits for a flush between its check
-  and its apply (ADR-088).
+- with the originated-route store, a single change waited for a flush between its check
+  and its apply (ADR-088; the store has since been removed, #569).
 
 ### Decision
 
@@ -7071,6 +7141,12 @@ batches in progress at most, that kept the API to about four answers a
 second, and refused the rest.) A blocking write shows no progress until all
 of it is taken, so lines are written at most 4 KiB at a time: a reader of a pipe
 that takes less than that in 1 s counts as stalled.
+
+**Lines that wait fill at most half of their level's share** (amended
+2026-12-24). They refill the queue as soon as there is room, so while a batch
+logged they kept the INFO share full, and any other INFO line was dropped with
+the reader in good health: in one test run, all three lines of a stop. The other
+half is left for lines that do not wait.
 
 **The end of the process waits for the queue, for at most 2 s.** The daemon ends
 through `log_output::exit` or `log_output::refuse`, and a panic that unwinds
@@ -9150,7 +9226,8 @@ copy of the old one to show the noise. Medians; memory is the peak.
   `the_daemons_own_sharing_defects_are_caught`. 3: `record_tests.rs`,
   `records_go_with_the_last_route_that_uses_them`, `ironbgp-rib/tests/live_records.rs` and
   `ironbgpd/tests/rib_gauges.rs`. 6: three `shared attributes` scenarios and a control in
-  `headtohead --mode reference`.
+  `headtohead --mode reference`. 7: the 15-minute soak with `invariants` passed on 227adfbf,
+  every required check, peak 65 MiB (2026-12-24); the lab is still to come.
 - **Metrics.** `ironbgpd_rib_stored_routes{table}` and `ironbgpd_rib_attribute_records`, from
   counts already kept: no walk at a heartbeat. The records are counted for the whole process as
   they are made and freed. The soak requires them not to grow between rest phases.
@@ -9235,3 +9312,58 @@ runs, as in a resynchronisation.
 - A notification delayed by more than a second after its change, on a kernel that sends it
   without the lock, would be taken for a divergence. That costs one extra read of the table
   and a warning.
+
+---
+
+## ADR-115 — Published artifacts are attested by GitHub, list their crates, and are scanned; only a fixable finding stops a release
+
+**Date:** 2026-12-24
+**Status:** Accepted (issue #239, gate PR-9). The scanning policy is this record's
+conservative choice, for the owner to confirm.
+
+### Context
+
+Releases and the container image were published with nothing to check them by. Scanning
+the image showed a second problem: of the image published on 2026-12-24, syft listed 104
+Debian packages and no Rust crate, so a scanner said nothing about the daemon's own
+dependencies. The same scan found 80 High or Critical entries in Debian packages, none with
+a fix in Debian 12.
+
+### Decision
+
+1. **Provenance** is GitHub's artifact attestation (`actions/attest`), signed with a
+   key made for the run and bound to the workflow's identity. There is no key to keep or
+   rotate. The image and every release file have one.
+2. **Release builds use `cargo auditable`**, which embeds the crate list in the binary (a
+   few kB). `sbom.sh` fails if the list is missing, because an SBOM without it looks like a
+   clean one. The image's SBOM is attested; an archive's is a release file, covered by the
+   provenance.
+3. **Scanning** (`vuln-scan.sh`, grype): a High or Critical finding **with a fix** stops a
+   release. On `main` it is a warning, and it fails a weekly scan of `:main`, which also
+   runs cargo-deny's advisories. One without a fix is listed and never fails. No scan runs
+   on pull requests.
+4. **The image is pushed by digest, scanned and attested, and only then tagged.** The
+   GitHub Release is created last, by a job that compiles nothing; the jobs that compile
+   can write nothing.
+5. **Base images are pinned by digest, and the actions that publish by commit.** Dependabot
+   proposes updates. The runtime stage also runs `apt-get upgrade`, uncached when
+   publishing, so a published image has Debian's fixes without waiting for a new base.
+
+### Options considered
+
+- **cosign.** The same keyless signing, with another tool to install and pin.
+- **Failing on every High or Critical finding.** With 80 that have no fix, it would never
+  pass, or its ignore list would be the thing to maintain.
+- **Scanning on pull requests.** Fails changes that did not cause the finding. cargo-deny
+  already does this for crates, on purpose (ADR-085).
+- **Attestations stored in the registry too.** GitHub's API serves them, which `gh` asks by
+  default. On GHCR each would add a tag to every push. Add it if a cluster's admission
+  policy needs it.
+
+### Limits
+
+- Builds are not bit-for-bit reproducible: Debian packages are those of the day. The SBOM
+  says which.
+- The SBOM does not name C code compiled into a crate (jemalloc, AWS-LC) apart from the
+  crate.
+- The provenance says which workflow and commit built a file, not that the commit is good.

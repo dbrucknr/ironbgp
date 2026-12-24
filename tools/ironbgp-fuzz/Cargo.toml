@@ -20,22 +20,6 @@ ironbgp-rib     = { path = "../../crates/ironbgp-rib", features = ["model"] }
 bytes              = "1"
 tokio-util         = { version = "0.7", features = ["codec"] }
 
-# Daemon modules compiled by path (`originated_store`, `fib_journal`): what
-# they and the generated management types use. ironbgpd is a binary crate, so
-# it cannot be a dependency; see build.rs.
-crc32fast          = "1"
-libc               = "0.2"
-metrics            = "0.24"
-prost              = "0.14"
-prost-types        = "0.14"
-tokio              = { version = "1", features = ["sync", "rt"] }
-tonic              = "0.14"
-tonic-prost        = "0.14"
-tracing            = "0.1"
-
-[build-dependencies]
-tonic-prost-build  = "0.14"
-
 # session codec targets
 [[bin]]
 name = "session_framing"
@@ -81,13 +65,6 @@ doc = false
 [[bin]]
 name = "open_negotiation"
 path = "fuzz_targets/open_negotiation.rs"
-test = false
-doc = false
-
-# The originated-route store as a start reads it (ADR-073, #501)
-[[bin]]
-name = "originated_store"
-path = "fuzz_targets/originated_store.rs"
 test = false
 doc = false
 

@@ -1343,10 +1343,10 @@ async fn replace(ctx: &mut Ctx<'_>) -> Result<(), String> {
 }
 
 /// ironbgpd applies a batch in runs of 16 entries
-/// (`crates/ironbgpd/src/daemon/outbound_queue.rs`, TIME_CHECK) and, with
-/// its route store on, journals 16,384 at a time (`grpc_batch.rs`,
-/// WRITE_CHUNK). One RPC each per family crosses both; the next RPC, sent
-/// at once, changes the prefixes on either side of each boundary.
+/// (`crates/ironbgpd/src/daemon/outbound_queue.rs`, TIME_CHECK) and at most
+/// 4,096 a hold (HOLD_PREFIXES). One RPC each per family crosses both; the
+/// next RPC, sent at once, changes the prefixes on either side of each
+/// boundary.
 async fn batch_boundary(ctx: &mut Ctx<'_>) -> Result<(), String> {
     let saved = ctx.driver.batch;
     ctx.driver.batch = usize::MAX;

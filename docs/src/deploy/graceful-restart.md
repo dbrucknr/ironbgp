@@ -65,11 +65,10 @@ automatic_retry_limit = 0             # default 10; alert on a session that stay
 | `replay_timeout` | Sessions open before the controller has sent the set again, and the next setting is refused |
 | `forwarding_state_after_crash = "replay"` | The router drops what it kept as soon as the session returns. Despite its name, the setting covers planned restarts too. It works only if `CompleteReplay` arrives **before** `replay_timeout` |
 
-`forwarding_state_after_restart` (planned restarts only) and
-`forwarding_state_after_crash = "store"` are narrower alternatives; you don't
-need them with `"replay"`
+`forwarding_state_after_restart` (planned restarts only) is a narrower
+alternative; you don't need it with `"replay"`
 ([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)).
-Use any of the three only if the routes' next hops forward, or discard, without
+Use either only if the routes' next hops forward, or discard, without
 this host. No check can see that for you.
 
 **The price:** a route the controller withdraws while the daemon is down stays

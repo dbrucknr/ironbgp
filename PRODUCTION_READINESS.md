@@ -128,7 +128,7 @@ deployed daemon. Plan around:
   unicast route only when the resolving table changes, so `/readyz` can stay not
   ready until then or until the prefix is written again;
 - a corrupt or newer sidecar, or a damaged FIB journal when routes are
-  installed, stops the start. A damaged route store is set aside.
+  installed, stops the start.
 
 ### PR-6: Produce sustained-churn and soak evidence
 
@@ -193,9 +193,6 @@ Before a pilot relies on the router keeping routes across a restart:
   the session returns, and a small table can hide this in a test. For a crash,
   use `forwarding_state_after_crash = "replay"`, with a replay that ends inside
   `replay_timeout`. Shown at virtual routers only;
-- if you use the route store instead (it stays until #569 removes it), size its
-  disk at about twice the originated table and alert on `originated_store_*`. Its
-  write cost on your disk is not measured;
 - confirm the target router's stale timer (RFC 8538 §4.1). It is the only bound
   on a block withdrawn during an outage if `CompleteReplay` never comes;
 - if a start logs `planned_restart_record_stuck` with "NOT tainted", an operator
@@ -203,8 +200,8 @@ Before a pilot relies on the router keeping routes across a restart:
   traffic for longer than the Restart Time (ADR-027, "Accepted limitation").
 
 `AddPeer` answers once the peer is saved and added (#182, ADR-111); `RemovePeer`
-still answers before its removal is saved. Also open: [#569](https://github.com/dbrucknr/ironbgp/issues/569)
-(remove the route store). No power-loss test and no hardware router yet.
+still answers before its removal is saved. No power-loss test and no hardware
+router yet.
 
 ### PR-8: Define compatibility, upgrade, and rollback contracts
 
@@ -217,8 +214,11 @@ release's files, and a runbook for both with peers up.
 
 ### PR-9: Harden release artifacts and runtime packaging
 
-**Open:** [#239](https://github.com/dbrucknr/ironbgp/issues/239): checksums,
-signed provenance, an SBOM, scanning, and base images pinned by digest. The
+**Open:** [#239](https://github.com/dbrucknr/ironbgp/issues/239). The publish
+workflow makes checksums, signed provenance and SBOMs, scans what it publishes,
+and builds from base images pinned by digest (ADR-115), but it has not run yet:
+the gate needs one image and one release published by it and checked with the
+[documented commands](docs/src/deploy/index.md#verifying-what-you-downloaded). The
 image already runs as a non-root user (ADR-102); whether `no-new-privileges`
 withholds its file capabilities is not settled, and the e2e tests and labs still
 run the daemon as root.

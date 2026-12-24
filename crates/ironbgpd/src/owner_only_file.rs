@@ -44,11 +44,6 @@ pub struct Restricted {
 pub(crate) trait Disk: Send + Sync {
     /// Flushes a file's contents to stable storage.
     fn sync_file(&self, file: &fs::File) -> io::Result<()>;
-    /// Flushes a file's data (`fdatasync`): what the originated-route
-    /// store's group commit calls (ADR-088).
-    fn sync_data(&self, file: &fs::File) -> io::Result<()> {
-        file.sync_data()
-    }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     /// Flushes a directory, which is what makes a new name in it durable.
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;

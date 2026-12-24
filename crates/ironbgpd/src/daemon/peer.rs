@@ -216,8 +216,6 @@ impl DaemonState {
         // release — unlike ordinary disconnect-with-reconnect-expected
         // (`on_terminated`), this peer has left the configured set entirely.
         self.recompute_selection_deferral();
-        // Nor can it keep the originated-route store unconfirmed (#501).
-        self.confirm_store_if_every_peer_was_told();
         // Last, under the state lock: whatever is recorded for the peer after
         // this is dropped, and `AddPeer` waits for the lock.
         crate::metrics::remove_peer(peer_ip);
@@ -314,45 +312,6 @@ impl DaemonState {
         }
     }
 
-    /// Confirms an originated-route store this start did not believe, once
-    /// every configured peer has had a session with this process (#501,
-    /// ADR-073).
-    ///
-    /// Such a store holds none of the routes an earlier process originated,
-    /// and a peer that has not had a session since may still retain them as
-    /// stale. A session with this process began with an OPEN whose F bit was
-    /// clear (`store_awaits_confirmation` is set only then), and RFC 4724
-    /// §4.2 has the peer, on such an OPEN, "immediately remove all the stale
-    /// routes from the peer that it is retaining". Established means the peer
-    /// answered that OPEN. Once every peer has, no peer holds a route from
-    /// before this process, and the store holds every route this process
-    /// originated: a later start may believe it.
-    ///
-    /// A peer being removed is not waited for; nor can a peer this process
-    /// was never configured with be. Either keeps what it retained for no
-    /// longer than the Restart Time it was given (RFC 4724 §4.2). So this is
-    /// checked again when a peer leaves the awaited set (`RemovePeer`, and
-    /// the removal at `Retired`), not only when one is Established.
-    pub(super) fn confirm_store_if_every_peer_was_told(&mut self) {
-        if !self.store_awaits_confirmation {
-            return;
-        }
-        let every_peer_told = self
-            .session_peers
-            .keys()
-            .filter(|peer| !self.pending_removal.contains(peer))
-            .all(|&peer| {
-                self.established_peers.history(peer) == SessionHistory::EstablishedSinceStart
-            });
-        if !every_peer_told {
-            return;
-        }
-        self.store_awaits_confirmation = false;
-        if let Some(store) = self.originated_store.clone() {
-            tokio::spawn(async move { store.confirm().await });
-        }
-    }
-
     /// Whether our OPENs carry a Graceful Restart capability with a Restart
     /// Time, so that a peer keeps our routes when the session is lost (RFC 4724
     /// §4.2).
@@ -387,7 +346,6 @@ impl DaemonState {
         self.established_peers.record(peer_ip);
         self.prefix_restarts
             .established(peer_ip, tokio::time::Instant::now());
-        self.confirm_store_if_every_peer_was_told();
         // A replacement for a dead session task has recovered (ADR-032).
         self.clear_dead_session(peer_ip);
 
@@ -1217,11 +1175,6 @@ pub(super) async fn run_command_processor<H, F, P>(
                     let mut s = crate::lock_timing::write_timed(&state, "peer_remove").await;
                     let marked =
                         s.adj_ribs_in.contains_key(&peer_ip) && s.pending_removal.insert(peer_ip);
-                    if marked {
-                        // The peer is no longer waited for: it may have been
-                        // the last that kept the store unconfirmed (#501).
-                        s.confirm_store_if_every_peer_was_told();
-                    }
                     marked.then(|| stop_senders.lock().unwrap().get(&peer_ip).cloned())
                 };
 

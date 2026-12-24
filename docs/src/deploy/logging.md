@@ -160,8 +160,7 @@ replaced speaker did. On the target `ironbgpd::route`:
 
 The summary is written at most once every 10 s, and only when something
 changed, so at most 8,640 lines a day whatever the controller does. Every
-change is counted in exactly one summary. It includes the routes restored
-from the originated-route store at a start.
+change is counted in exactly one summary.
 
 To turn on the per-route lines and nothing else:
 

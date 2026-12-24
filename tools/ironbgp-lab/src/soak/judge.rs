@@ -68,7 +68,7 @@ pub fn requires(id: &str, p: &Params, l: &Limits) -> String {
             l.rss_growth_pct, l.operating_days, l.rss_budget_factor
         ),
         RESOURCES => format!(
-            "Between the same thirds, open descriptors grow by at most {} and threads by at most {}, and the shared attribute sets at rest by at most {} (when the build publishes them). Nothing is left to send at the end of a quiet phase. No origination is refused. The state directory stays under {} bytes and holds no route store.",
+            "Between the same thirds, open descriptors grow by at most {} and threads by at most {}, and the shared attribute sets at rest by at most {} (when the build publishes them). Nothing is left to send at the end of a quiet phase. No origination is refused. The state directory stays under {} bytes.",
             l.fd_growth, l.thread_growth, l.structure_growth, l.state_bytes
         ),
         LOGS => "Every WARN and ERROR type is on the reviewed list, within its count; no line was lost; every line can be read.".into(),
@@ -1153,21 +1153,10 @@ fn resources(
         Some(n) if n > l.state_bytes => bad.push(format!("{n} bytes, over {}", l.state_bytes)),
         Some(_) => {}
     }
-    let stores: BTreeSet<&String> = samples
-        .iter()
-        .flat_map(|s| &s.state_files)
-        .filter(|f| f.contains("originated"))
-        .collect();
-    if !stores.is_empty() {
-        bad.push(format!("an originated-route store: {stores:?}"));
-    }
     out.check(
         RESOURCES,
         "state directory",
-        format!(
-            "at most {} bytes; no route store in this mode, so none is compacted",
-            most.unwrap_or(0)
-        ),
+        format!("at most {} bytes", most.unwrap_or(0)),
         &bad,
     );
 

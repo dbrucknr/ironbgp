@@ -135,7 +135,8 @@ version of their own beyond `0.1.0`.
 
 **Container image.** Every push to `main` publishes
 `ghcr.io/dbrucknr/ironbgp:main` and an immutable `ghcr.io/dbrucknr/ironbgp:sha-<commit>`.
-Pin the `sha-` tag in production. The image runs `ironbgpd` as its entrypoint,
+Pin the digest in production, after
+[verifying it](deploy/index.md#verifying-what-you-downloaded). The image runs `ironbgpd` as its entrypoint,
 so its argument is the configuration path:
 
 ```sh
@@ -199,7 +200,7 @@ sudo install -o root -g ironbgpd -m 0640 ironbgpd.toml /etc/ironbgpd/ironbgpd.to
 | `/etc/ironbgpd/ironbgpd.toml` | The configuration. May hold TCP MD5 passwords in clear text; the daemon never changes its mode, so keep it `0640` | you |
 | `/etc/ironbgpd/dynamic_peers.toml` | The **sidecar**: peers added and policy changed over the API. Always beside the configuration file, under this name. Written mode `0600` | the daemon |
 | `/etc/ironbgpd/tls/` | Management API certificates and key ([section 4](#4-secure-it)) | you |
-| `/var/lib/ironbgpd/` | Optional state: the planned-restart record and originated-route store, if you turn those features on | the daemon |
+| `/var/lib/ironbgpd/` | Optional state: the restart marker and the planned-restart record, if you turn those features on | the daemon |
 
 The daemon replaces its files by writing a new file and renaming it, so what
 must be writable is the **directory**: the configuration directory must be
@@ -461,6 +462,7 @@ again over the API has only the limits that request gives.
 | If… | Set |
 |---|---|
 | the router is more than one IP hop away | `ebgp_multihop = <hops>` on the peer. An eBGP session sends at TTL 1 otherwise and never connects |
+| the router has only an IPv6 link-local address (`fe80::…`) on the link | nothing in ironbgpd: it cannot dial that address, because there is no setting to name the interface, so the router must open the connection. `check` and the start warn about it, and `AddPeer` adds the peer with a WARN in the daemon's log. Connections from that address are accepted on every interface. Prefer an address that is not link-local |
 | the router uses GTSM | `ttl_security_hops = 1` on the peer (instead of `ebgp_multihop`) |
 | the router requires TCP MD5 | `md5_password` on the peer ([section 4](#4-secure-it)) |
 | you announce IPv6 routes over this IPv4 session | `local_ipv6 = "<this host's IPv6 address>"` in `[daemon]`. Without it an IPv4 session is sent no IPv6 route that needs our address, with a WARN at session up and `ironbgpd_bgp_ipv6_next_hop_missing{peer}` = 1 |
@@ -1279,6 +1281,7 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | `PERMISSION_DENIED` | The client's certificate name is not in `write_clients` | Check the `management request denied` WARN for the names it carried |
 | Peer `Idle`, `ironbgpd_sessions_held` is 1 | `replay_timeout` holds sessions until `CompleteReplay` | Expected after a start; the controller must call it, or the timeout starts them |
 | Peer stays `Idle`/connecting, router shows no attempt | Firewall, or the router is more than one hop away (eBGP sends at TTL 1) | Check reachability both ways; set `ebgp_multihop` |
+| `could not connect: Invalid argument` for a peer at an `fe80::` address | An IPv6 link-local address cannot be dialled: ironbgpd has no setting to name the interface | Have the router open the connection, or use an address that is not link-local on both ends |
 | `NOTIFICATION received … OPEN Message Error/Bad Peer AS` | `local_as` / `remote_as` disagree with the router | Compare both ends |
 | `refusing to connect to <peer>: TCP MD5 is required but cannot be enforced` | MD5 set, but not enforceable here (not Linux, or no kernel support) | Run on a kernel with MD5, or remove the password on both ends |
 | MD5 session never connects | Password mismatch: the kernel drops the unsigned or wrongly signed SYN without a reply | Compare the passwords on both ends |

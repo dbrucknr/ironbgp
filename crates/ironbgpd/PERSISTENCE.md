@@ -36,7 +36,7 @@ Every mutating RPC, what its response reports in `persistence`, and what the nex
 | `SoftReset` | `NONE` | nothing to keep | |
 | `StartPeer` | `EPHEMERAL` | the release of a held-down session | A restarted daemon starts every session anyway |
 | `CompleteReplay` | `EPHEMERAL` | sessions are held again (with `replay_timeout`) | `a_replay_completed_for_an_earlier_process_releases_nothing` ([`tests/replay_gate.rs`](tests/replay_gate.rs)) |
-| `OriginateRoute` | `EPHEMERAL` | **not originated** (with `forwarding_state_after_crash`, written to the originated-route store first, as evidence for the F bit only: see below) | `originated_routes_are_lost_and_the_instance_id_changes` |
+| `OriginateRoute` | `EPHEMERAL` | **not originated** | `originated_routes_are_lost_and_the_instance_id_changes` |
 | `OriginateRoutes` | `EPHEMERAL` | **not originated** | same |
 | `WithdrawOriginatedRoute` | `EPHEMERAL` | nothing is originated either way | same |
 | `WithdrawOriginatedRoutes` | `EPHEMERAL` | nothing is originated either way | same |
@@ -185,11 +185,10 @@ less than that long ago waits until the interval ends. Withdrawals are not delay
 **At the limit** (`max_originated_routes_v4`/`_v6`, ADR-093) an origination that would pass it
 is refused whole with `RESOURCE_EXHAUSTED`, and nothing of it is applied; withdrawals are always
 accepted, so withdraw before originating. The limit is compared with what this process has
-originated, which is nothing at a start: the originated-route store is never put back in the
-table, so a limit lowered below the previous table does not stop a start, but the part of a replay
-that passes it is refused. Those blocks are not in place. Don't call `CompleteReplay` while part
-of the set is refused, unless the peers are meant to drop it: End-of-RIB removes what was not
-replayed.
+originated, which is nothing at a start, so a limit lowered below the previous table does not stop
+a start, but the part of a replay that passes it is refused. Those blocks are not in place. Don't
+call `CompleteReplay` while part of the set is refused, unless the peers are meant to drop it:
+End-of-RIB removes what was not replayed.
 
 **Replacing a block by others that overlap it** (a /24 by its halves, or the reverse): originate
 the new routes, wait for the answer, then withdraw the old. The daemon sends a peer the withdrawal
@@ -480,11 +479,10 @@ as the flush would have removed it. At 3M the difference is the dump, about 5 s 
 
 ### Setting the F bit after a crash (opt-in)
 
-Off by default. ADR-073 in [`DECISIONS.md`](../../DECISIONS.md) and its amendment have the RFC
-reasoning. Two modes, both refused without `graceful_restart_time > 0`, `replay_timeout > 0` and
-below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`.
-
-#### `"replay"`: by configuration
+Off by default. ADR-073's amendments in [`DECISIONS.md`](../../DECISIONS.md) have the RFC
+reasoning. `forwarding_state_after_crash = "replay"` is refused without `graceful_restart_time > 0`,
+`replay_timeout > 0` and below the advertised Restart Time, `fib_install = false` and
+`shutdown_mode = "retain"`. Nothing is written to disk.
 
 How to set it: [Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md#the-ironbgpd-configuration).
 Why the claim is safe, and what the router does:
@@ -495,52 +493,29 @@ Why the claim is safe, and what the router does:
 | `CompleteReplay` before the timeout | 1 | after the initial update |
 | The timeout (log: WARN `their first OPENs clear the Forwarding State bit`) | 0, for the life of the process, a peer added later included | withheld until a `CompleteReplay` (ADR-062) |
 
-**The worst case,** the same as an intact store's: a route the controller withdrew while the
-daemon was down stays at the peer until our End-of-RIB, or until the peer's stale timer if the
-controller never calls `CompleteReplay` (ADR-062 decision 4). RFC 8538 §4.1 lets a router
-disable its stale timer, so this mode is safe only where the receiving router's stale timer is
-enabled and finite: verify it, and record the value, for each deployment.
+**The worst case:** a route the controller withdrew while the daemon was down stays at the peer
+until our End-of-RIB, or until the peer's stale timer if the controller never calls
+`CompleteReplay` (ADR-062 decision 4). RFC 8538 §4.1 lets a router disable its stale timer, so this
+mode is safe only where the receiving router's stale timer is enabled and finite: verify it, and
+record the value, for each deployment.
 
-#### `"store"` (or `true`): on the evidence of a durable store
+#### Coming from a version with the originated-route store
 
-ADR-073's amendment retires this mode once `"replay"` has been shown in the restart lab (#569).
-With it, every origination and withdrawal the API accepts is appended to the
-**originated-route store** and flushed to disk: an origination before it is applied, a
-withdrawal after, so the store never lacks a route the daemon originates. A start reads the store
-before any session; if every record is intact and the store is confirmed (below), the first
-OPEN to each peer sets F for IPv4 and IPv6 unicast, whether the previous process was stopped or
-killed. That is the evidence RFC 4724 §4.1 asks for: the routes this speaker had originated, all
-of them, survived the restart.
+Earlier versions had a second mode, `"store"` (or `true`), which kept a copy of the originated
+routes on disk. It is gone (#569), and a configuration that asks for it is refused at startup and
+by `ironbgpd check`:
 
-**A new store is confirmed before it is believed** (#501). A start that finds no store, or one
-it cannot believe, begins a new one, which holds none of the routes a peer may still retain from
-an earlier process. The new store is marked unconfirmed, and becomes confirmed once every
-configured peer has had a session with this process: its first OPEN cleared F, so the peer
-removed what it retained (RFC 4724 §4.2). Log: INFO `the originated-route store is confirmed`.
-Until then, a crash or a start that fails (a port in use, say) leaves a store the next start
-does not believe. A session whose first OPEN set F because of a planned restart
-(`forwarding_state_after_restart`) tells the peer nothing, and does not confirm it. A configured
-peer that never comes up keeps it unconfirmed for the life of the process.
+- `forwarding_state_after_crash = "store"` or `true`: set `"replay"`. The difference: `"store"` set
+  F whether or not the controller finished its replay in time; `"replay"` clears F if
+  `replay_timeout` passes before `CompleteReplay`. Check that `replay_timeout` is long enough for
+  your whole table first.
+- `originated_route_store`: remove the line.
 
-What it does **not** do: the stored routes are not originated again and are not sent to any
-peer. The controller replays as always (the table is empty to it, `daemon_instance_id` changes,
-responses still say `EPHEMERAL`), and End-of-RIB waits for `CompleteReplay` (ADR-062).
-
-| At start | F | Log, `/readyz` |
-|---|---|---|
-| Store read intact and confirmed (a torn last record, an append a crash cut short, is dropped) | 1 | INFO `read intact` |
-| Store read intact, not confirmed: the start that began it ended before every peer had a session | 0 | WARN `did not believe the store before it` |
-| No store (first start, or one removed) | 0 | WARN `there is no originated-route store` |
-| A record damaged | 0 | ERROR; `originated_store_corrupt`; the file is kept at `<path>.corrupt` |
-| Unreadable, or not a regular file (a symlink is not followed) | 0 | ERROR; `originated_store_unusable` |
-| A write failed in the previous process (it invalidated the store) | 0 | as no store, plus the previous process's `originated_store_failed` |
-
-A failed write (a full disk) does not refuse the change: the store is invalidated, so the next
-start claims nothing, and stays off for this process. With any other value of the setting (off,
-or `"replay"`), each start removes a store at the path, so turning `"store"` on later cannot
-reuse a stale one. `CompleteReplay`
-compacts the store to the current routes; it is also compacted as it grows. Size its disk for
-about twice the originated table.
+The daemon never touches a store file an earlier version left. If one is at the old default path
+(`<config>.originated`), startup and `check` warn. **Delete it, and in any case before going back
+to that version**: it no longer matches what was originated, and the old version could set F
+because of it. Delete `<config>.originated.corrupt` too, if it is there. A store that
+`originated_route_store` put elsewhere is not looked for.
 
 ## The sidecar
 

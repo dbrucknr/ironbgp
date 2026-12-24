@@ -17,9 +17,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const LIMITS: &str = "max_originated_routes_v4 = 3\nmax_originated_routes_v6 = 1\n";
 const REFUSED: &str = "ironbgpd_originated_routes_refused_total{afi=\"ipv4\"}";
-/// What `forwarding_state_after_crash = "store"` needs.
-const STORE: &str = "replay_timeout = 60\nfib_install = false\nshutdown_mode = \"retain\"\n\
-                         forwarding_state_after_crash = \"store\"\n";
 
 fn prefixes(range: std::ops::Range<u8>) -> Vec<String> {
     range.map(|i| format!("198.18.{i}.0/24")).collect()
@@ -211,33 +208,25 @@ async fn a_controller_reads_the_limits_and_learns_them_from_a_refusal() {
     assert_ne!(second.daemon_instance_id, first.daemon_instance_id);
 }
 
-/// A limit lowered below the table and a restart: the store (ADR-073) holds
-/// more routes than the new limit allows, and none of them is originated from
-/// it, so the process starts, empty and ready. The controller's replay past
+/// A limit lowered below the table and a restart: the process starts, empty
+/// and ready, since no originated route survives a restart. The controller's replay past
 /// the limit is refused like any change, and says so; one that fits is taken.
 #[tokio::test]
-async fn a_limit_lowered_below_the_stored_table_refuses_the_replay_and_not_the_start() {
+async fn a_limit_lowered_below_the_table_refuses_the_replay_and_not_the_start() {
     let peer = FakePeer::bind().await;
     let mut site = Site::new(peer.table(""));
     site.choose_health_port = true;
-    site.daemon_lines = format!("{STORE}max_originated_routes_v4 = 3\n");
+    site.daemon_lines = "max_originated_routes_v4 = 3\n".to_owned();
     let mut daemon = site.start().await;
     originate(&mut daemon, &prefixes(0..3)).await.unwrap();
     daemon.kill();
-    let stored = std::fs::read(site.originated_store()).unwrap();
 
-    site.daemon_lines = format!("{STORE}max_originated_routes_v4 = 2\n");
+    site.daemon_lines = "max_originated_routes_v4 = 2\n".to_owned();
     let mut daemon = site.start().await;
 
     assert_eq!(daemon.originated().await.1, Vec::<String>::new());
     let answer = readyz(&daemon).await;
     assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
-    assert!(
-        std::fs::read(site.originated_store())
-            .unwrap()
-            .starts_with(&stored),
-        "what the store held is kept until CompleteReplay"
-    );
     assert_refused(
         originate(&mut daemon, &prefixes(0..3)).await,
         &[

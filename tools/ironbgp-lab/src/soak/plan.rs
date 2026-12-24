@@ -67,8 +67,7 @@ pub struct Limits {
     /// phases. Absent from plans written before it: 0.
     #[serde(default)]
     pub structure_growth: f64,
-    /// Bytes of ironbgpd's state directory. With
-    /// `forwarding_state_after_crash = "replay"` there is no route store.
+    /// Bytes of ironbgpd's state directory.
     pub state_bytes: u64,
     /// Seconds from a block or unblock at rest to its effect on traffic.
     pub traffic_secs: f64,
