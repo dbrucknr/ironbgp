@@ -72,10 +72,11 @@ jobs:
       - run: cargo test --workspace --exclude ironbgp-e2e --doc
       # Live-kernel FIB tests (issue #56). They add and delete real routes, so
       # they run as root inside a throwaway network namespace, never in the
-      # runner's own. Only the test binary runs under sudo, not cargo.
-      - name: Kernel FIB tests (network namespace)
+      # runner's own. Only the test binary runs under sudo, not cargo. The TCP
+      # MD5 one (issue #188) needs two links with the same link-local address.
+      - name: Kernel tests (network namespace)
         run: |
-          for test in kernel_fib_netns kernel_fib_flush_netns; do
+          for test in kernel_fib_netns kernel_fib_flush_netns tcp_md5_link_local_netns; do
             bin=$(cargo test -p ironbgp-sys --test "$test" --no-run --message-format=json \
               | jq -r "select(.target.name == \"$test\" and .executable != null) | .executable")
             sudo unshare --net -- "$bin" --ignored

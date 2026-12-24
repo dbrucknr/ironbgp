@@ -2,8 +2,8 @@
 //!
 //! A successful `setsockopt` is not evidence of protection, so these tests
 //! open real TCP connections over loopback and watch what the kernel does
-//! with them. Both ends are `127.0.0.1`, so a key "for 127.0.0.1" on the
-//! listener and on the client covers both directions. No privileges or
+//! with them. Both ends are `127.0.0.1`, or both `::1` (issue #188), so a key
+//! for that address on the listener and on the client covers both directions. No privileges or
 //! network namespace are needed: `TCP_MD5SIG` is a per-socket option.
 //!
 //! Expected behaviour, from the primary sources:
@@ -22,6 +22,9 @@
 //! - Linux `net/ipv4/tcp_ipv4.c`: `__tcp_md5_do_add` updates a pre-existing
 //!   entry for the same address (key rotation); a zero key length goes to
 //!   `tcp_md5_do_del`, which returns `-ENOENT` when there is no key.
+//! - Linux `net/ipv6/tcp_ipv6.c`: `tcp_v6_rcv` calls the same
+//!   `tcp_inbound_hash`, and `tcp_v6_parse_md5_keys` the same add and delete.
+//!   An IPv4-mapped address is stored as `AF_INET` with prefix length 32.
 //!
 //! **Kernel support.** Kernels built without `CONFIG_TCP_MD5SIG` (Docker
 //! Desktop's `LinuxKit` kernel, for one) reject the option. There the
@@ -32,7 +35,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsFd;
 use std::time::Duration;
 
@@ -42,7 +45,39 @@ use ironbgp_sys::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
-const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const LOOPBACK_V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+/// Runs each test once with both ends on `127.0.0.1` and once on `::1`: the
+/// kernel's IPv4 and IPv6 TCP each have their own key parsing, lookup and
+/// hashing (`net/ipv4/tcp_ipv4.c`, `net/ipv6/tcp_ipv6.c`).
+macro_rules! on_both_families {
+    ($($test:ident),* $(,)?) => {
+        mod ipv4 {
+            $(#[tokio::test]
+            async fn $test() {
+                super::$test(super::LOOPBACK_V4).await;
+            })*
+        }
+        mod ipv6 {
+            $(#[tokio::test]
+            async fn $test() {
+                super::$test(super::LOOPBACK_V6).await;
+            })*
+        }
+    };
+}
+
+on_both_families!(
+    matching_keys_connect_and_exchange_data,
+    unsigned_client_cannot_reach_keyed_listener,
+    wrong_key_cannot_connect,
+    signed_client_cannot_reach_unkeyed_listener,
+    reinstalling_replaces_the_key,
+    removing_the_key_stops_enforcement,
+    keys_of_1_and_80_bytes_are_enforced_at_their_length,
+    unsupported_kernel_is_never_reported_as_enforced,
+);
 
 /// How long to wait for a handshake. A loopback handshake takes well under a
 /// millisecond; a dropped SYN never gets any answer, so the exact value only
@@ -55,9 +90,20 @@ fn key(s: &str) -> TcpMd5Key {
 
 /// Returns `true` if this kernel enforces TCP MD5. If it does not, checks
 /// that the adapter said so precisely, and fails when running under CI.
-fn kernel_supports_md5(test: &str) -> bool {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
-    match install_tcp_md5_key(probe.as_fd(), LOOPBACK, &key("probe")) {
+fn kernel_supports_md5(loopback: IpAddr, test: &str) -> bool {
+    if let Err(e) = std::net::TcpListener::bind((loopback, 0)) {
+        assert!(
+            loopback.is_ipv6() && std::env::var_os("CI").is_none(),
+            "{test}: bind {loopback}: {e}"
+        );
+        eprintln!("SKIP {test}: no IPv6 loopback: {e}");
+        return false;
+    }
+    // Always asked with an IPv4 key. One kernel option covers both families,
+    // so a refusal of IPv6 alone is a defect for the test to find, not a host
+    // to skip.
+    let probe = std::net::TcpListener::bind((LOOPBACK_V4, 0)).expect("bind probe");
+    match install_tcp_md5_key(probe.as_fd(), LOOPBACK_V4, &key("probe")) {
         Ok(()) => true,
         Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Kernel { errno })) => {
             assert!(
@@ -79,11 +125,11 @@ fn kernel_supports_md5(test: &str) -> bool {
     }
 }
 
-/// A loopback listener with an optional key for 127.0.0.1.
-async fn listener(md5: Option<&TcpMd5Key>) -> (TcpListener, SocketAddr) {
-    let l = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+/// A listener on `loopback` with an optional key for that address.
+async fn listener(loopback: IpAddr, md5: Option<&TcpMd5Key>) -> (TcpListener, SocketAddr) {
+    let l = TcpListener::bind((loopback, 0)).await.expect("bind");
     if let Some(k) = md5 {
-        install_tcp_md5_key(l.as_fd(), LOOPBACK, k).expect("install listener key");
+        install_tcp_md5_key(l.as_fd(), loopback, k).expect("install listener key");
     }
     let addr = l.local_addr().unwrap();
     (l, addr)
@@ -93,9 +139,13 @@ async fn listener(md5: Option<&TcpMd5Key>) -> (TcpListener, SocketAddr) {
 /// within [`CONNECT_WAIT`]; panics on a refused or failed connect, which
 /// would mean the kernel answered instead of silently dropping.
 async fn connect(addr: SocketAddr, md5: Option<&TcpMd5Key>) -> Option<TcpStream> {
-    let s = TcpSocket::new_v4().unwrap();
+    let loopback = addr.ip();
+    let s = match loopback {
+        IpAddr::V4(_) => TcpSocket::new_v4().unwrap(),
+        IpAddr::V6(_) => TcpSocket::new_v6().unwrap(),
+    };
     if let Some(k) = md5 {
-        install_tcp_md5_key(s.as_fd(), LOOPBACK, k).expect("install client key");
+        install_tcp_md5_key(s.as_fd(), loopback, k).expect("install client key");
     }
     match tokio::time::timeout(CONNECT_WAIT, s.connect(addr)).await {
         Ok(Ok(stream)) => Some(stream),
@@ -113,13 +163,12 @@ async fn accepted(l: &TcpListener) -> bool {
 
 /// Matching keys on both ends: the handshake completes and data flows both
 /// ways (every segment is signed and verified, RFC 2385 §2.0).
-#[tokio::test]
-async fn matching_keys_connect_and_exchange_data() {
-    if !kernel_supports_md5("matching_keys_connect_and_exchange_data") {
+async fn matching_keys_connect_and_exchange_data(loopback: IpAddr) {
+    if !kernel_supports_md5(loopback, "matching_keys_connect_and_exchange_data") {
         return;
     }
     let k = key("bgp-shared-secret");
-    let (l, addr) = listener(Some(&k)).await;
+    let (l, addr) = listener(loopback, Some(&k)).await;
     let mut client = connect(addr, Some(&k))
         .await
         .expect("matching keys must connect");
@@ -137,12 +186,11 @@ async fn matching_keys_connect_and_exchange_data() {
 /// Listener has a key, client sends unsigned segments: the SYN is dropped
 /// (`TCP_MD5NOTFOUND`) with no reply, so the connect times out (RFC 2385
 /// §4.1) and nothing is accepted.
-#[tokio::test]
-async fn unsigned_client_cannot_reach_keyed_listener() {
-    if !kernel_supports_md5("unsigned_client_cannot_reach_keyed_listener") {
+async fn unsigned_client_cannot_reach_keyed_listener(loopback: IpAddr) {
+    if !kernel_supports_md5(loopback, "unsigned_client_cannot_reach_keyed_listener") {
         return;
     }
-    let (l, addr) = listener(Some(&key("bgp-shared-secret"))).await;
+    let (l, addr) = listener(loopback, Some(&key("bgp-shared-secret"))).await;
     assert!(
         connect(addr, None).await.is_none(),
         "unsigned SYN must be dropped"
@@ -152,12 +200,11 @@ async fn unsigned_client_cannot_reach_keyed_listener() {
 
 /// Wrong key: the digest comparison fails (`TCP_MD5FAILURE`) and the segment
 /// is dropped without a response (RFC 2385 §2.0).
-#[tokio::test]
-async fn wrong_key_cannot_connect() {
-    if !kernel_supports_md5("wrong_key_cannot_connect") {
+async fn wrong_key_cannot_connect(loopback: IpAddr) {
+    if !kernel_supports_md5(loopback, "wrong_key_cannot_connect") {
         return;
     }
-    let (l, addr) = listener(Some(&key("right-key"))).await;
+    let (l, addr) = listener(loopback, Some(&key("right-key"))).await;
     assert!(
         connect(addr, Some(&key("wrong-key"))).await.is_none(),
         "wrongly signed SYN must be dropped"
@@ -169,12 +216,11 @@ async fn wrong_key_cannot_connect() {
 /// SYN (`TCP_MD5UNEXPECTED`). The client's key does not depend on the peer
 /// agreeing (RFC 2385 §2.0: "the absence of the option in the SYN,ACK
 /// segment must not cause the sender to disable its sending of signatures").
-#[tokio::test]
-async fn signed_client_cannot_reach_unkeyed_listener() {
-    if !kernel_supports_md5("signed_client_cannot_reach_unkeyed_listener") {
+async fn signed_client_cannot_reach_unkeyed_listener(loopback: IpAddr) {
+    if !kernel_supports_md5(loopback, "signed_client_cannot_reach_unkeyed_listener") {
         return;
     }
-    let (l, addr) = listener(None).await;
+    let (l, addr) = listener(loopback, None).await;
     assert!(
         connect(addr, Some(&key("only-client-has-it")))
             .await
@@ -186,13 +232,12 @@ async fn signed_client_cannot_reach_unkeyed_listener() {
 
 /// Installing a second key for the same peer replaces the first
 /// (`__tcp_md5_do_add`: "Pre-existing entry - just update that one").
-#[tokio::test]
-async fn reinstalling_replaces_the_key() {
-    if !kernel_supports_md5("reinstalling_replaces_the_key") {
+async fn reinstalling_replaces_the_key(loopback: IpAddr) {
+    if !kernel_supports_md5(loopback, "reinstalling_replaces_the_key") {
         return;
     }
-    let (l, addr) = listener(Some(&key("old-key"))).await;
-    install_tcp_md5_key(l.as_fd(), LOOPBACK, &key("new-key")).expect("rotate");
+    let (l, addr) = listener(loopback, Some(&key("old-key"))).await;
+    install_tcp_md5_key(l.as_fd(), loopback, &key("new-key")).expect("rotate");
 
     assert!(
         connect(addr, Some(&key("old-key"))).await.is_none(),
@@ -207,20 +252,19 @@ async fn reinstalling_replaces_the_key() {
 /// `remove_tcp_md5_key` really deletes the key: afterwards an unsigned
 /// client connects. Removing it again fails with `NotFound`, since
 /// `tcp_md5_do_del` returns `-ENOENT` when there is no key to delete.
-#[tokio::test]
-async fn removing_the_key_stops_enforcement() {
-    if !kernel_supports_md5("removing_the_key_stops_enforcement") {
+async fn removing_the_key_stops_enforcement(loopback: IpAddr) {
+    if !kernel_supports_md5(loopback, "removing_the_key_stops_enforcement") {
         return;
     }
-    let (l, addr) = listener(Some(&key("temporary"))).await;
-    remove_tcp_md5_key(l.as_fd(), LOOPBACK).expect("remove installed key");
+    let (l, addr) = listener(loopback, Some(&key("temporary"))).await;
+    remove_tcp_md5_key(l.as_fd(), loopback).expect("remove installed key");
 
     assert!(
         connect(addr, None).await.is_some(),
         "unsigned client must connect once the key is removed"
     );
 
-    match remove_tcp_md5_key(l.as_fd(), LOOPBACK) {
+    match remove_tcp_md5_key(l.as_fd(), loopback) {
         Err(TcpMd5Error::Os(e)) => {
             assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
         }
@@ -231,20 +275,22 @@ async fn removing_the_key_stops_enforcement() {
 /// The kernel reads the whole of `tcpm_keylen`, at both ends of the accepted
 /// range (`tcp_v4_parse_md5_keys` refuses more than `TCP_MD5SIG_MAXKEYLEN`):
 /// keys of 1 and 80 bytes connect, and 80 bytes are not read as 79.
-#[tokio::test]
-async fn keys_of_1_and_80_bytes_are_enforced_at_their_length() {
-    if !kernel_supports_md5("keys_of_1_and_80_bytes_are_enforced_at_their_length") {
+async fn keys_of_1_and_80_bytes_are_enforced_at_their_length(loopback: IpAddr) {
+    if !kernel_supports_md5(
+        loopback,
+        "keys_of_1_and_80_bytes_are_enforced_at_their_length",
+    ) {
         return;
     }
     for k in [key("k"), key(&"x".repeat(80))] {
-        let (_l, addr) = listener(Some(&k)).await;
+        let (_l, addr) = listener(loopback, Some(&k)).await;
         assert!(
             connect(addr, Some(&k)).await.is_some(),
             "a matching key must connect"
         );
     }
 
-    let (l, addr) = listener(Some(&key(&"x".repeat(80)))).await;
+    let (l, addr) = listener(loopback, Some(&key(&"x".repeat(80)))).await;
     assert!(
         connect(addr, Some(&key(&"x".repeat(79)))).await.is_none(),
         "a key one byte short must not be accepted"
@@ -255,11 +301,12 @@ async fn keys_of_1_and_80_bytes_are_enforced_at_their_length() {
 /// On a kernel without TCP MD5, both operations say so precisely, never
 /// `Ok(())`. Runs on every Linux kernel: where MD5 is supported it checks
 /// that install and remove succeed instead.
-#[tokio::test]
-async fn unsupported_kernel_is_never_reported_as_enforced() {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let install = install_tcp_md5_key(l.as_fd(), LOOPBACK, &key("k"));
-    let remove = remove_tcp_md5_key(l.as_fd(), LOOPBACK);
+async fn unsupported_kernel_is_never_reported_as_enforced(loopback: IpAddr) {
+    let l = TcpSocket::new_v4().unwrap();
+    let l6 = TcpSocket::new_v6().unwrap();
+    let l = if loopback.is_ipv4() { l } else { l6 };
+    let install = install_tcp_md5_key(l.as_fd(), loopback, &key("k"));
+    let remove = remove_tcp_md5_key(l.as_fd(), loopback);
     match (install, remove) {
         (Ok(()), Ok(())) => {}
         (
@@ -271,4 +318,42 @@ async fn unsupported_kernel_is_never_reported_as_enforced() {
         }
         other => panic!("inconsistent or unexpected outcome: {other:?}"),
     }
+}
+
+/// An IPv4-mapped peer (`::ffff:127.0.0.1`) speaks IPv4 on an IPv6 socket.
+/// `tcp_v6_parse_md5_keys` stores its key under the IPv4 address, so the key
+/// is enforced on those segments in both directions, against an ordinary IPv4
+/// socket at the other end, and removed under the same address.
+#[tokio::test]
+async fn a_key_for_an_ipv4_mapped_peer_is_enforced() {
+    if !kernel_supports_md5(LOOPBACK_V4, "a_key_for_an_ipv4_mapped_peer_is_enforced") {
+        return;
+    }
+    let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    let (right, wrong) = (key("right-key"), key("wrong-key"));
+
+    // Dialled: `connect` puts the key on an IPv6 socket for `::ffff:127.0.0.1`.
+    let (_keyed, keyed) = listener(LOOPBACK_V4, Some(&right)).await;
+    let (_unkeyed, unkeyed) = listener(LOOPBACK_V4, None).await;
+    let to = |addr: SocketAddr| SocketAddr::new(mapped, addr.port());
+    assert!(connect(to(keyed), Some(&right)).await.is_some());
+    assert!(connect(to(keyed), Some(&wrong)).await.is_none());
+    assert!(connect(to(keyed), None).await.is_none());
+    assert!(connect(to(unkeyed), Some(&right)).await.is_none());
+
+    // Accepted, on a dual-stack listener.
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    socket.set_only_v6(false).unwrap();
+    socket
+        .bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())
+        .unwrap();
+    install_tcp_md5_key(socket.as_fd(), mapped, &right).expect("install for a mapped peer");
+    socket.listen(16).unwrap();
+    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+    let v4 = SocketAddr::new(LOOPBACK_V4, port);
+    assert!(connect(v4, None).await.is_none());
+    assert!(connect(v4, Some(&wrong)).await.is_none());
+    assert!(connect(v4, Some(&right)).await.is_some());
+    remove_tcp_md5_key(socket.as_fd(), mapped).expect("remove for a mapped peer");
+    assert!(connect(v4, None).await.is_some());
 }

@@ -127,7 +127,7 @@ Expected results come from the kernel's source and netlink(7), not from the code
 
 | Live-kernel tests | Run |
 |---|---|
-| `crates/ironbgp-sys/tests/kernel_fib_netns.rs`: real routes in a throwaway namespace; `kernel_fib_flush_netns.rs`: links going down, in another | In CI. [Locally](docs/src/commands/build-test.md#kernel-fib-tests); on macOS, below |
+| `crates/ironbgp-sys/tests/kernel_fib_netns.rs`: real routes in a throwaway namespace; `kernel_fib_flush_netns.rs`: links going down, in another; `tcp_md5_link_local_netns.rs`: a TCP MD5 key for one link-local address on two links | In CI. [Locally](docs/src/commands/build-test.md#kernel-fib-tests); on macOS, below |
 | `crates/ironbgpd/src/fib/kernel_tests.rs`: the asynchronous writer, read back with `ip route` | **By hand only**, below |
 | [`crates/ironbgpd/tests/fib_table_next_hop/run.sh`](crates/ironbgpd/tests/fib_table_next_hop/README.md): the daemon between BIRD peers, for each setting of the two tables | **By hand only**; needs Docker. Its baseline records open gaps: read its README before updating a row |
 
@@ -150,14 +150,15 @@ docker run --rm --network none --cap-add NET_ADMIN \
 A bug that accepts a wrong key, or reports a key as installed when it isn't, lets a spoofed session
 through. So:
 
-- All `unsafe` code in the workspace is in `ironbgp-sys`; every other crate forbids it. MD5's is one
-  function, `set_md5sig_v4` in `src/tcp/linux.rs`.
+- All `unsafe` code in the workspace is in `ironbgp-sys`; every other crate forbids it. MD5's is in
+  `src/tcp/linux.rs`.
 - Each layer has its own tests: the key and password types, secrecy (no `Debug` form or error shows a
   password), the errno adapter, the session policy, the sidecar, and the listener, where a key is
   installed before `listen()` and a connection queued before a key change is closed.
 - Enforcement is proved on a live kernel over loopback, without privileges:
   `crates/ironbgp-sys/tests/tcp_md5_loopback.rs`,
-  `crates/ironbgp-session/tests/listener_md5_loopback.rs` and `daemon::listener_md5_tests`. Without
+  `crates/ironbgp-session/tests/listener_md5_loopback.rs` and `daemon::listener_md5_tests`, each over
+  `127.0.0.1` and over `::1`. Without
   kernel support they check the `Unsupported` report and skip, but **with `CI` set they fail**, so CI
   can't pass without proving it. The end-to-end MD5 tests (`auth.rs`) run only with `CI` set.
 
@@ -166,9 +167,8 @@ through. So:
 | Linux with `CONFIG_TCP_MD5SIG` | `Ok(())`, no capability needed | Connects; the kernel drops unsigned and wrongly signed SYNs |
 | Linux without it (Docker Desktop) | `Unsupported(Kernel { .. })` | Refuses to connect, and closes the peer's connections |
 | macOS and others | `Unsupported(Platform)` | The same |
-| An IPv6 peer, anywhere | `Unsupported(Ipv6Peer)` | The same |
 
-With `best-effort`, the last three connect **unauthenticated**, with a warning.
+With `best-effort`, the last two connect **unauthenticated**, with a warning.
 
 ## Fuzz testing
 

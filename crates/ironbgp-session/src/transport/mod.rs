@@ -6970,9 +6970,10 @@ mod tests {
         use super::super::tcp_md5::tests::{FakePort, enforced, kernel_unsupported};
         use super::super::tcp_md5::{Md5Enforcement, TcpMd5Auth};
         use super::super::ttl::SessionTtl;
+        use super::failed_connection_log::Lines;
 
         fn auth(enforcement: Md5Enforcement) -> TcpMd5Auth {
-            TcpMd5Auth::new("k".parse().unwrap(), enforcement)
+            TcpMd5Auth::new("hunter2".parse().unwrap(), enforcement)
         }
 
         async fn accepted(l: &TcpListener) -> bool {
@@ -6984,8 +6985,11 @@ mod tests {
         /// RFC 5925 §8 / RFC 2385 §2.0: with MD5 required and the host
         /// unable to enforce it, the connect fails before any SYN is sent,
         /// so the peer never sees an unauthenticated connection attempt.
+        /// The session reports the failed connect only as `TcpFailed`, so the
+        /// line logged here is what tells the operator why.
         #[tokio::test]
         async fn required_but_unenforceable_never_connects() {
+            let mut lines = Lines::capture_paused();
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = l.local_addr().unwrap();
             let port = FakePort::new(kernel_unsupported);
@@ -7002,6 +7006,16 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
             assert_eq!(*port.installs.lock().unwrap(), vec![addr.ip()]);
             assert!(!accepted(&l).await, "no connection may reach the peer");
+            let logged = lines.taken();
+            let refusal = logged
+                .iter()
+                .find(|line| line.message().contains("cannot be enforced"))
+                .expect("the refusal must be logged");
+            assert_eq!(refusal.level, tracing::Level::ERROR);
+            assert_eq!(refusal.fields["peer"], "127.0.0.1");
+            assert_eq!(refusal.fields["reason"], "kernel");
+            // At any level, in any field.
+            assert!(!format!("{logged:?} {err} {err:?}").contains("hunter2"));
         }
 
         /// The explicit `BestEffort` opt-in connects without enforcement.

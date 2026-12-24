@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{Report, Subject, asn, graceful_restart};
-use crate::config::{DaemonConfig, PeerConfig, TcpMd5EnforcementConfig};
+use crate::config::{DaemonConfig, PeerConfig};
 
 /// What the daemon around a peer decides about whether the peer makes sense.
 #[derive(Debug, Clone, Copy)]
@@ -19,8 +19,6 @@ pub(crate) struct PeerContext {
     pub(crate) local_as: u32,
     /// RFC 5065 AS Confederation Identifier, if the speaker is in one.
     pub(crate) confederation_id: Option<u32>,
-    /// What happens to a peer whose TCP MD5 key the host cannot enforce.
-    pub(crate) md5_enforcement: TcpMd5EnforcementConfig,
     /// The RFC 4724 Restart Time this speaker advertises, in seconds (`0`:
     /// peers keep none of our routes after a loss).
     pub(crate) graceful_restart_time: u16,
@@ -31,7 +29,6 @@ impl PeerContext {
         Self {
             local_as: daemon.local_as,
             confederation_id: daemon.confederation_id,
-            md5_enforcement: daemon.tcp_md5_enforcement,
             graceful_restart_time: daemon.graceful_restart_time,
         }
     }
@@ -65,7 +62,6 @@ pub(super) fn check(peer: &PeerConfig, context: &PeerContext, report: &mut Repor
     check_timers(peer, report);
     check_idle_hold(peer, context, report);
     check_connect_retry(peer, context, report);
-    check_md5(peer, context, report);
     check_ttl(peer, context, report);
     check_peer_type(peer, context, report);
     check_limits(peer, report);
@@ -189,30 +185,6 @@ fn check_connect_retry(peer: &PeerConfig, context: &PeerContext, report: &mut Re
                 graceful_restart::PAGE
             ),
         );
-    }
-}
-
-/// A TCP MD5 key that the daemon already knows it cannot enforce.
-///
-/// The kernel's TCP MD5 option takes no IPv6 peer here (`TcpMd5Unsupported::
-/// Ipv6Peer` in the session crate). Under `required`, RFC 5925 §8 leaves no
-/// option but to refuse the connection, so the session never comes up; under
-/// `best-effort` it comes up unauthenticated.
-fn check_md5(peer: &PeerConfig, context: &PeerContext, report: &mut Report) {
-    if peer.md5_password.is_none() || !peer.address.is_ipv6() {
-        return;
-    }
-    match context.md5_enforcement {
-        TcpMd5EnforcementConfig::Required => report.error(
-            field(peer, "md5_password"),
-            "TCP MD5 cannot be enforced toward an IPv6 peer, and [daemon] tcp_md5_enforcement \
-             is \"required\" (RFC 5925 §8), so this session could never connect",
-        ),
-        TcpMd5EnforcementConfig::BestEffort => report.warning(
-            field(peer, "md5_password"),
-            "TCP MD5 cannot be enforced toward an IPv6 peer, and [daemon] tcp_md5_enforcement \
-             is \"best-effort\": this session connects WITHOUT authentication",
-        ),
     }
 }
 

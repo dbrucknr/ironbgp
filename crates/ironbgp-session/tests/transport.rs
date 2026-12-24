@@ -1389,9 +1389,11 @@ async fn test_raw_unrecognized_well_known_attribute_sends_real_notification_byte
 /// A session whose required TCP MD5 key cannot be enforced must say why it
 /// is not connecting. The connect error itself is folded into `TcpFailed`
 /// by the session loop, so the diagnostic has to be logged where the policy
-/// decides. An IPv6 peer is unenforceable everywhere (`Platform` on macOS,
-/// `Ipv6Peer` on Linux), so this runs on every OS. The address is from the
-/// documentation range and is never dialled.
+/// decides. A key is unenforceable off Linux whatever the peer
+/// (`Platform`); on Linux it depends on the kernel, so there
+/// `required_but_unenforceable_never_connects` checks the line with a fake
+/// one. The address is from the documentation range and is never dialled.
+#[cfg(not(target_os = "linux"))]
 #[tokio::test]
 async fn required_md5_failure_is_logged_by_running_session() {
     use ironbgp_session::transport::tcp_md5::TcpMd5Auth;
@@ -1456,7 +1458,7 @@ async fn required_md5_failure_is_logged_by_running_session() {
 
     assert!(logs.contains("2001:db8::1"), "peer missing: {logs}");
     assert!(
-        logs.contains("reason=\"platform\"") || logs.contains("reason=\"ipv6_peer\""),
+        logs.contains("reason=\"platform\""),
         "reason missing: {logs}"
     );
     handle.stop().await;

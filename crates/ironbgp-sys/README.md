@@ -86,7 +86,7 @@ adapter, so callers can test their policy with a fake.
 | Empty key | `TcpMd5Key` construction fails (`TcpMd5KeyError::Empty`) | Linux `tcp_v4_parse_md5_keys`: zero `tcpm_keylen` → `tcp_md5_do_del` (delete) |
 | Key over 80 bytes | `TcpMd5KeyError::TooLong` | `TCP_MD5SIG_MAXKEYLEN 80`; kernel returns `EINVAL` |
 | Non-Linux build | `Err(Unsupported(Platform))` | no adapter |
-| IPv6 peer | `Err(Unsupported(Ipv6Peer))` | not implemented yet |
+| Peer of another family than the socket | `Err(Os(e))`, `EINVAL` | `tcp_v4_parse_md5_keys`, `tcp_v6_parse_md5_keys` |
 | `ENOPROTOOPT` / `EOPNOTSUPP` | `Err(Unsupported(Kernel { errno }))` | `do_tcp_setsockopt`: `TCP_MD5SIG` only handled under `CONFIG_TCP_MD5SIG`, else `-ENOPROTOOPT` |
 | `remove` with no key installed | `Err(Os(e))`, `e.kind() == NotFound` | `tcp_md5_do_del` returns `-ENOENT` |
 | Other OS error | `Err(Os(e))` | |
@@ -99,13 +99,22 @@ segments".
 Docker Desktop's `LinuxKit` kernel is built with `# CONFIG_TCP_MD5SIG is not set`, so
 there every install reports `Unsupported(Kernel { errno: ENOPROTOOPT })`.
 
-### Why a local `TcpMd5Sig` struct instead of `libc::tcp_md5sig`
+### IPv6 peers
 
-`libc::tcp_md5sig` is not exposed on all Linux target architectures in all `libc`
-versions (notably absent on `aarch64` in `libc 0.2.x`), so `src/tcp/linux.rs` defines
-it locally. Its middle bytes use an older padding layout that only encodes the same
-`tcpm_keylen` as `<linux/tcp.h>` on little-endian targets; issue #60 tracks mirroring the
-UAPI exactly.
+The kernel takes the same option with a `sockaddr_in6`, on an IPv6 socket. A key is for an
+address, without a scope:
+
+- For a **link-local** peer it applies on every link. `tcp_v6_parse_md5_keys` ignores
+  `sin6_scope_id`, and `TCP_MD5SIG_EXT` ties a key only to a VRF. Another host with that
+  address on another link needs the key too.
+- For an **IPv4-mapped** peer the kernel stores it under the IPv4 address and checks the
+  IPv4 segments of that socket. An IPv4 listener needs its own key.
+
+### The struct
+
+`struct tcp_md5sig` comes from `linux-raw-sys`, generated from the UAPI headers, since `libc`
+does not have it on every target. Compile-time assertions hold its size and offsets to
+`<linux/tcp.h>`.
 
 ### Linux permissions
 
@@ -457,14 +466,14 @@ Known limits:
 
 ## Unsafe code audit
 
-All `unsafe` for TCP MD5 lives in `crates/ironbgp-sys/src/tcp/linux.rs`, in
-`set_md5sig_v4` (approximately 60 lines). The socket is passed as a `BorrowedFd`, so it
+All `unsafe` for TCP MD5 lives in `crates/ironbgp-sys/src/tcp/linux.rs`. The socket is passed as a `BorrowedFd`, so it
 is guaranteed open for the duration of the call. The unsafe surface is:
 
-1. Constructing a `TcpMd5Sig` struct by zero-initialising and filling fields — safe
-   because `MaybeUninit::zeroed()` is valid for `#[repr(C)]` structs with no padding
-   invariants, and every field is set before use.
-2. Calling `setsockopt` via `libc::setsockopt` with a pointer to that struct — safe
+1. Zero-initialising a `tcp_md5sig` (`md5sig`) — safe because it is a C struct of integers
+   and byte arrays, for which zero is a valid value.
+2. Copying a `sockaddr_in` or `sockaddr_in6` into its address field (`put_address`) — safe
+   because neither has padding and both fit, which is asserted at compile time.
+3. Calling `setsockopt` via `libc::setsockopt` with a pointer to that struct — safe
    because the pointer is valid for the struct's lifetime and the size is correct.
 
 The FIB code uses `rtnetlink`, which handles its own kernel communication; no `unsafe`
@@ -480,9 +489,13 @@ cargo test -p ironbgp-sys
 
 # Live TCP MD5 enforcement over loopback (Linux, no privileges needed)
 cargo test -p ironbgp-sys --test tcp_md5_loopback
+
+# The same for one link-local address on two links (needs a network namespace)
+cargo test -p ironbgp-sys --test tcp_md5_link_local_netns --no-run
+sudo unshare --net -- <test binary> --ignored
 ```
 
-`tests/tcp_md5_loopback.rs` opens real connections and checks that matching keys connect
+`tests/tcp_md5_loopback.rs` opens real connections over IPv4 and IPv6 and checks that matching keys connect
 while unsigned, wrongly signed and unexpectedly signed SYNs are dropped, that a second
 install replaces the key, and that `remove_tcp_md5_key` really stops enforcement. On a
 kernel without `CONFIG_TCP_MD5SIG` (Docker Desktop) these tests check that `Unsupported`

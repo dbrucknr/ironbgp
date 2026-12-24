@@ -246,8 +246,7 @@ acceptable restoration time is _not yet set_. Conditions and failure modes: the
 
 ## Not implemented
 
-Treat one of these as a blocking gate if your deployment needs it: TCP MD5 for
-IPv6 peers, ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), dynamic
+Treat one of these as a blocking gate if your deployment needs it: ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), dynamic
 neighbors and peer groups, AS-path regular expressions, sending BMP
 ([#335](https://github.com/dbrucknr/ironbgp/issues/335)), full confederation
 membership, route flap damping. Two-byte-only peers (RFC 6793) are implemented
