@@ -129,6 +129,7 @@ Expected results come from the kernel's source and netlink(7), not from the code
 |---|---|
 | `crates/ironbgp-sys/tests/kernel_fib_netns.rs`: real routes in a throwaway namespace; `kernel_fib_flush_netns.rs`: links going down, in another; `tcp_md5_link_local_netns.rs`: a TCP MD5 key for one link-local address on two links | In CI. [Locally](docs/src/commands/build-test.md#kernel-fib-tests); on macOS, below |
 | `crates/ironbgpd/src/fib/kernel_tests.rs`: the asynchronous writer, read back with `ip route` | **By hand only**, below |
+| `next_hops_resolve_and_follow_the_kernel_without_a_route_writer` in `crates/ironbgpd/src/daemon/supervision_tests.rs`: the daemon on a real table when the route writer cannot be opened | **By hand only**: the first commands below, with that name in place of `fib::kernel_tests` |
 | [`crates/ironbgpd/tests/fib_table_next_hop/run.sh`](crates/ironbgpd/tests/fib_table_next_hop/README.md): the daemon between BIRD peers, for each setting of the two tables | **By hand only**; needs Docker. Its baseline records open gaps: read its README before updating a row |
 
 Tests in one namespace run in parallel: use your own prefixes and interfaces (prefixed
@@ -282,7 +283,7 @@ code comments cite these numbers.
 |---|---|
 | A failure seen once, a retry | [1](#1-a-failure-seen-once-is-evidence-not-noise), [18](#18-a-harness-retry-must-leave-no-trace-the-test-can-see) |
 | A negative control or a mutant | [2](#2-every-assertion-needs-a-control-that-makes-it-fail), [16](#16-a-negative-controls-margin-must-come-from-the-defect), [22](#22-a-mutant-is-seen-only-on-the-thread-that-activated-it) |
-| Time, latency or a deadline | [5](#5-measure-the-quantity-you-mean), [7](#7-wait-on-an-observation-never-on-a-sleep-or-a-yield-count), [13](#13-a-latency-bound-measures-the-scheduler-not-the-design), [14](#14-performance-evidence-names-its-build), [17](#17-when-a-wait-has-two-deadlines-test-that-the-configured-one-decides) |
+| Time, latency or a deadline | [5](#5-measure-the-quantity-you-mean), [7](#7-wait-on-an-observation-never-on-a-sleep-or-a-yield-count), [13](#13-a-latency-bound-measures-the-scheduler-not-the-design), [14](#14-performance-evidence-names-its-build), [17](#17-when-a-wait-has-two-deadlines-test-that-the-configured-one-decides), [27](#27-a-paused-clock-stops-only-tokios) |
 | Concurrency, locks or ordering | [7](#7-wait-on-an-observation-never-on-a-sleep-or-a-yield-count), [15](#15-a-fix-to-an-ordering-invariant-needs-a-model-of-every-path), [19](#19-test-a-bound-with-every-lock-that-stands-in-front-of-it), [25](#25-compare-stamps-only-within-one-locks-order) |
 | A size or a bound | [11](#11-a-value-chosen-because-the-tests-pass-is-a-smell), [12](#12-a-test-that-passes-the-bound-must-judge-what-happens-past-it), [17](#17-when-a-wait-has-two-deadlines-test-that-the-configured-one-decides), [19](#19-test-a-bound-with-every-lock-that-stands-in-front-of-it) |
 | A peer, or readiness | [4](#4-a-test-peer-must-behave-like-a-real-peer), [26](#26-healthy-has-to-mean-what-the-test-does-next) |
@@ -599,3 +600,14 @@ to leave Idle (#253).
 
 **Check.** Does the check observe the event the next step needs, or an earlier one? Stretch the gap between
 them on purpose, and run the old and the new check.
+
+### 27. A paused clock stops only tokio's
+
+**Rule.** A deadline that a tokio timer waits for is a `tokio::time::Instant`, compared with
+`tokio::time::Instant::now()`. `std::time::Instant` keeps running in a test that pauses the clock.
+
+**Seen.** The Restart Time deadline came from the standard library's clock and its timer ran on tokio's.
+Under load the setup took over a second, and the deadline fell after the moment the test checked (#253).
+
+**Check.** Does a paused-clock test reach `std::time::Instant::now()`, or an `Instant` turned into tokio's
+with `.into()`? Put `tokio::time::advance` or a real delay before the step.

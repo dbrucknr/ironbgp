@@ -291,7 +291,7 @@ These names are stable; search and alert on them.
 | `routes` | What became of the peer's routes at `session down`: `withdrawn`, or kept as stale for Graceful Restart (`stale_ipv4`, `stale_ipv6`, `stale_ipv4_ipv6`, with `restart_time` in seconds) |
 | `fsm_state` | The session's state when a NOTIFICATION was received on its own connection, or when a connection failed |
 | `cause` | Why a connection failed: the operating system's error, or what the peer did |
-| `next_attempt` | When this daemon tries the connection again: `in 120s` (the time left on the timer that is armed), `under way`, or `not scheduled` |
+| `next_attempt` | When this daemon tries the connection again: `in 120s` (the time left on the timer that is armed, after jitter, so for `connect_retry_time = 120` it is 90 to 120 s), `under way`, or `not scheduled` |
 | `failures` | Failed connections since the session was started or was last Established, this one included |
 | `type_code` | A malformed path attribute's type code, as received |
 | `action` | What RFC 7606 asks for that error: `treat_as_withdraw`, `attribute_discard` or `session_reset`. The same values as the metric's label |

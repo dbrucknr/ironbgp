@@ -379,8 +379,8 @@ pub enum FsmOutput {
     /// (Re)start the connect-retry timer. The interval carried is always the
     /// FSM's 120 s constant, and the transport does not use it: it waits
     /// [`SessionConfig::connect_retry_time`](crate::transport::SessionConfig),
-    /// never less than
-    /// [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
+    /// less jitter ([`TimerJitter`](crate::transport::TimerJitter)), never less
+    /// than [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
     StartConnectRetryTimer(Duration),
     /// Cancel the connect-retry timer.
     StopConnectRetryTimer,
@@ -397,7 +397,8 @@ pub enum FsmOutput {
     StopHoldTimer,
     /// (Re)start the keepalive timer. This is a one-shot timer; the FSM
     /// re-emits this action each time [`FsmInput::KeepaliveTimerExpired`]
-    /// is processed.
+    /// is processed. The transport takes jitter off the value each time
+    /// ([`TimerJitter`](crate::transport::TimerJitter)).
     StartKeepaliveTimer(Duration),
     /// Cancel the keepalive timer.
     StopKeepaliveTimer,

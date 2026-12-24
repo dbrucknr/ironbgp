@@ -330,7 +330,7 @@ impl Shared {
     /// The comparison runs under a read lock (this task is the only writer),
     /// the swap is a move under the write lock, and the old snapshot is freed
     /// after the lock is released.
-    fn install(&self, mut fresh: FibSnapshot) {
+    pub(super) fn install(&self, mut fresh: FibSnapshot) {
         let first = self.status_tx.borrow().resyncs == 0;
         // Only tracked routes matter to lookups: a full BGP table that moved
         // between dumps must not wake every watcher.
@@ -387,7 +387,7 @@ impl Shared {
         });
     }
 
-    fn ready(&self) {
+    pub(super) fn ready(&self) {
         let since = wall_clock();
         self.status_tx
             .send_modify(|s| s.health = SnapshotHealth::Ready { since });

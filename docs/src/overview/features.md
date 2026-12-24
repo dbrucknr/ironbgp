@@ -40,8 +40,8 @@ labels for each crate's maturity; the protocol coverage of each is its
 | `ironbgp-rpki`, `ironbgp-sys`, `ironbgp-credentials` | — | RTR client and ROA cache; Linux kernel routes and TCP MD5; secret types. See the [crate map](../how/crates.md) |
 
 Interoperability is tested in containers against GoBGP, BIRD and FRR
-([End-to-end tests](../commands/e2e.md)), and for BMP by replaying a GoBGP
-capture. It has not yet been tested against the target router software
+([End-to-end tests](../commands/e2e.md)), and for BMP by replaying GoBGP
+and FRR captures. It has not yet been tested against the target router software
 ([#287](https://github.com/dbrucknr/ironbgp/issues/287)).
 
 ### Compared with other BGP daemons

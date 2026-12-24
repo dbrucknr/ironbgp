@@ -271,7 +271,8 @@ next_hop_table = 254
 
 The daemon adds no `ip rule`; add the rule that makes the kernel consult table 100.
 
-What resolves a next hop, in `next_hop_table`:
+What resolves a next hop, in `next_hop_table`, whether or not routes are installed or can be
+(`fib_install = false`, or no route writer):
 
 - Connected, static and IGP routes do; policy routing rules are not followed, and only
   that one table is looked at ([#186](https://github.com/dbrucknr/ironbgp/issues/186)).
@@ -711,10 +712,10 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_originated_route_limit` | Gauge | `afi` | `max_originated_routes_v4`/`_v6`. No series for a family without a limit |
 | `ironbgpd_originated_routes_refused_total` | Counter | `afi` | New routes not originated because their call would have passed the family's limit (ADR-093). The call is refused whole; its routes of a family that had room are not counted. A call sent again and refused again counts again |
 | `ironbgpd_bgp_fib_routes_installed` | Gauge | `afi` | Routes the daemon holds in the kernel, null routes included: what its writer installed and has not removed. One that could not be deleted counts until it is |
-| `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or is this host, or the install was refused. Originated routes are not counted: they are never installed. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
+| `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or is this host, or the install was refused. Originated routes are not counted: they are never installed. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes. No series if the route writer could not be opened (`kernel_fib_unavailable`): nothing is installed then, and nothing counts it |
 | `ironbgpd_bgp_fib_displacement_removals_requested_total` | Counter | `afi` | Learned routes the daemon asked the kernel to remove because an originated route, which is not installed, was selected over them (ADR-109). The request, not its outcome: a removal the kernel refuses is in `ironbgpd_bgp_fib_write_failures_total`. Not counted: a learned route its peer withdrew, or whose next hop stopped resolving |
 | `ironbgpd_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
-| `ironbgpd_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
+| `ironbgpd_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone. No series without a route writer, as above |
 | `ironbgpd_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
 | `ironbgpd_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
 | `ironbgpd_bgp_unnegotiated_family_discarded_total` | Counter | `peer`, `family`, `kind` | Parts of received UPDATEs discarded because the session did not negotiate their address family (ADR-057): one per NLRI or Withdrawn Routes field, `MP_REACH_NLRI`, `MP_UNREACH_NLRI` or End-of-RIB. `family`: `ipv4_unicast`, `ipv6_unicast`, `ipv4_multicast`, `ipv6_multicast`, `other` (every other AFI/SAFI, including the families whose encodings are not implemented, such as EVPN and VPN); `kind`: `announcement`, `withdrawal`, `end_of_rib`. No series until the first discard |
@@ -2094,7 +2095,8 @@ When a session ends without being stopped on purpose (the peer closes it, sends 
 the hold timer expires, an OPEN is rejected), the session waits in Idle for `idle_hold_time`
 (1 s by default) and then dials the peer again (RFC 4271 §8.1.1 `IdleHoldTime`). It refuses the
 peer's own connections while it waits (§8.2.2). A dial that fails is retried every
-`connect_retry_time` (120 s by default), and a connection from the peer is accepted meanwhile.
+`connect_retry_time` (120 s by default), less up to a quarter at random (RFC 4271 §10 jitter), and
+a connection from the peer is accepted meanwhile.
 
 The wait is damped (`DampPeerOscillations`): each restart after a session that lasted under a
 minute, or never established, doubles it, up to `max_idle_hold_time` (60 s). A session that stays

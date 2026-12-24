@@ -138,8 +138,10 @@ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.10
 - **Hold time 90, keepalive 30.** ironbgpd takes the smaller offer
   (`self.config.hold_time.min(peer.hold_time)`, in the hold-time negotiation
   of [`crates/ironbgp-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/fsm/mod.rs)),
-  and sends a KEEPALIVE every third of it (`fn keepalive_interval`, the
-  interval RFC 4271 §10 suggests).
+  and sends a KEEPALIVE at least every third of it (`fn keepalive_interval`,
+  the interval RFC 4271 §10 suggests). FRR reports its own interval; ironbgpd
+  cuts each of its own by up to a quarter at random (§10's jitter), so its
+  KEEPALIVEs come every 22.5 to 30 seconds.
 - **Capabilities** are the optional features listed in OPEN
   ([capability](../../glossary.md#capability), RFC 5492). ironbgpd's list
   is built by `fn build_local_capabilities` in

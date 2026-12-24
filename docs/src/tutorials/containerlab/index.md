@@ -199,7 +199,7 @@ BGP neighbor is 198.51.100.2, remote AS 64496, local AS 64497, external link
   session, and so on.
 - **Hold time** is the lower of the two offers: ironbgpd offered 90
   seconds, FRR 180. If either side hears nothing for 90 seconds it closes the
-  session; [KEEPALIVE](../../glossary.md#keepalive) messages every 30 seconds
+  session; [KEEPALIVE](../../glossary.md#keepalive) messages at least every 30 seconds
   prevent that ([hold time](../../glossary.md#hold-time)).
 - **Graceful Restart** is advertised by ironbgpd, but with a restart time
   of 0: the router should not keep ironbgpd's routes if the session drops.

@@ -425,9 +425,9 @@ fn no_graceful_restart_on_an_originating_speaker_is_a_warning() {
 }
 
 /// RFC 4724 §4.2: the peer deletes our routes one Restart Time after the loss.
-/// The second dial is at `idle_hold_time` (1 s by default) plus
-/// `connect_retry_time` (120 s by default, RFC 4271 §10), with no jitter, so
-/// by hand: 1 + 118 = 119 is inside 120, and 1 + 119 = 120 is not.
+/// The second dial is at the latest at `idle_hold_time` (1 s by default) plus
+/// `connect_retry_time` (120 s by default, RFC 4271 §10, whose jitter only
+/// shortens it), so by hand: 1 + 118 = 119 is inside 120, and 1 + 119 = 120 is not.
 #[test]
 fn a_connect_retry_time_that_outlasts_the_restart_time_is_a_warning() {
     const SUBJECT: &str = "[[peers]] 192.0.2.1 connect_retry_time";
@@ -495,7 +495,7 @@ fn a_replay_timeout_that_leaves_no_time_to_reconnect_is_a_warning() {
         &hold(115),
         &[GR_PEER],
         SUBJECT,
-        &["leaves 5 s of the 120 s", "192.0.2.1 alone costs 5 s"],
+        &["leaves 5 s of the 120 s", "192.0.2.1 alone costs up to 5 s"],
     );
     assert_one_warning(&hold(119), &[GR_PEER], SUBJECT, &["leaves 1 s"]);
     // The slowest peer decides.
@@ -504,7 +504,7 @@ fn a_replay_timeout_that_leaves_no_time_to_reconnect_is_a_warning() {
         &hold(60),
         &[GR_PEER, slow],
         SUBJECT,
-        &["leaves 60 s", "192.0.2.9 alone costs 60 s"],
+        &["leaves 60 s", "192.0.2.9 alone costs up to 60 s"],
     );
     assert_silent(&hold(59), &[GR_PEER, slow]);
 
