@@ -404,7 +404,7 @@ fn a_damaged_or_newer_sidecar_stops_the_start() {
     let cases = [
         ("", "no `peers` list"),
         ("[[peers]]\naddress = \"192.0.2.", "not valid TOML"),
-        ("version = 3\npeers = []\n", "newer than this ironbgpd"),
+        ("version = 4\npeers = []\n", "newer than this ironbgpd"),
         (
             "version = 1\n[[peers]]\naddress = \"192.0.2.20\"\nremote_as = 0\n",
             "AS 0",
