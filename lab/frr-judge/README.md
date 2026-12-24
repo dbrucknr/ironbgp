@@ -507,6 +507,8 @@ Each run writes `$IRONBGP_LAB_OUT/<name>` (default
 
 ## Reading a result
 
+- `record.json`: the summary that is kept
+  ([the record](../README.md#the-record)).
 - `results.json`: every assertion with its outcome and evidence; `failures`
   lists what failed, by verdict name.
 - `judge.json`: each verdict's detail: counts, the first ten missing or extra

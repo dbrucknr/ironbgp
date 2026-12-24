@@ -201,13 +201,14 @@ where
                     max_prefixes_v4,
                     max_prefixes_v6,
                     max_prefixes_restart,
+                    settings,
                 } => {
                     let ip: IpAddr = peer.parse().map_err(|_| {
                         ironbgp_client::error::ClientError::Rpc(tonic::Status::invalid_argument(
                             format!("'{peer}' is not a valid IP address"),
                         ))
                     })?;
-                    client
+                    let added = client
                         .add_peer(AddPeerParams {
                             address: ip,
                             remote_as,
@@ -221,9 +222,26 @@ where
                             max_prefixes_v4,
                             max_prefixes_v6,
                             max_prefixes_restart,
+                            hold_time: settings.hold_time,
+                            connect_retry_time: settings.connect_retry_time,
+                            stale_route_time: settings.stale_route_time,
+                            role: settings.role,
+                            confederation_member: settings.confederation_member,
+                            blackhole_authorized_prefixes: settings.blackhole_authorized_prefixes,
+                            ebgp_multihop: settings.ebgp_multihop,
+                            ttl_security_hops: settings.ttl_security_hops,
+                            import_default_v6: settings.import_default_v6.map(Decision::as_bool),
+                            next_hop_self: settings.next_hop_self,
+                            shutdown_message: settings.shutdown_message,
+                            idle_hold_time: settings.idle_hold_time,
+                            max_idle_hold_time: settings.max_idle_hold_time,
+                            automatic_retry_limit: settings.automatic_retry_limit,
                         })
                         .await?;
                     outln!("Peer {ip} added.");
+                    for warning in &added.warnings {
+                        eprintln!("warning: {warning}");
+                    }
                     eprintln!("{SAVED_UNLESS_STATIC}");
                 }
                 PeerCommands::Remove { peer } => {

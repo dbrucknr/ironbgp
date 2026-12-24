@@ -15,10 +15,12 @@ use ironbgp_lab::ceos::Ceos;
 use ironbgp_lab::evidence::RunDir;
 use ironbgp_lab::frr::Frr;
 use ironbgp_lab::lab::Lab;
+use ironbgp_lab::record;
 use ironbgp_lab::router::Receiver;
 use ironbgp_lab::scenario::{
     self, Control, Expect, Fault, Params, Run, Settings, describe_failures, judge_case,
 };
+use ironbgp_lab::summary;
 use ironbgp_lab::verdict::Failure;
 
 #[derive(Parser)]
@@ -155,6 +157,32 @@ enum Command {
         #[arg(long)]
         no_baseline: bool,
     },
+    /// What the evidence records of one commit show, by category, scenario
+    /// and router, and what nothing shows (`lab/README.md`, "The record").
+    /// Exits 1 when a run directory has no valid record.
+    Records {
+        /// Directories of run directories, records, or files of records
+        /// (`.jsonl`); default the directory runs are created in.
+        paths: Vec<PathBuf>,
+        /// The commit, or anything git can resolve to one.
+        #[arg(long, default_value = "HEAD")]
+        commit: String,
+        /// Also writes the commit's records to this new file, one a line, to
+        /// be attached to a release. A record made on another topology than
+        /// the repository's is left out.
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Makes the record of a finished run again from its run directory, as
+    /// the run did at its end; a soak is judged again first, with this
+    /// build. Exits 1 when the record would be incomplete or invalid.
+    Record {
+        #[arg(long)]
+        dir: PathBuf,
+        /// A new file; default `record.json` in the run directory.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Judges a soak's run directory again, offline, with this build, and
     /// prints the report. The directory is left as it is.
     SoakJudge {
@@ -195,14 +223,14 @@ struct JudgeArgs {
     /// bound, not a performance target: above a 30 s
     /// `advertisement_interval` (ironbgpd has none by default, ADR-091), on
     /// a machine that is not quiet.
-    #[arg(long, default_value_t = 60.0)]
+    #[arg(long, default_value_t = ironbgp_lab::judge::run::LATENCY_LIMIT)]
     latency_limit: f64,
     /// Seconds from a withdrawal to its UPDATE on the wire, and the most a
     /// session reset may follow a withdrawal and stand in for it. Tighter:
     /// ironbgpd sends withdrawals without an MRAI hold, which RFC 4271
     /// §9.2.1.1 would allow; set it to the latency limit to judge by the RFC
     /// alone.
-    #[arg(long, default_value_t = 10.0)]
+    #[arg(long, default_value_t = ironbgp_lab::judge::run::WITHDRAW_LIMIT)]
     withdraw_limit: f64,
     /// Seconds to wait for the session to be Established; `XRd`'s and vJunos's
     /// boot is in it, so their default is 900.
@@ -816,6 +844,64 @@ fn soak_judge(dir: &Path) -> Result<bool, String> {
     Ok(j.passed)
 }
 
+/// `ironbgp-lab records`: whether everything found was a valid record.
+async fn records(paths: &[PathBuf], commit: &str, export: Option<&Path>) -> Result<bool, String> {
+    let default = [std::env::var_os("IRONBGP_LAB_OUT")
+        .map_or_else(|| std::env::temp_dir().join("ironbgp-lab"), PathBuf::from)];
+    let mut found = summary::Found::default();
+    for p in if paths.is_empty() { &default } else { paths } {
+        found.read(p)?;
+    }
+    let repo = repo_root()?.display().to_string();
+    let rev = format!("{commit}^{{commit}}");
+    let commit = ironbgp_lab::evidence::output("git", &["-C", &repo, "rev-parse", &rev]).await?;
+    let commit = commit.trim();
+    print!("{}", summary::render(&found, commit));
+    if let Some(path) = export {
+        let (text, left) = summary::export(&found, commit)?;
+        new_file(path, text.as_bytes())?;
+        println!("\n{} record(s) in {}", text.lines().count(), path.display());
+        for run in left {
+            println!("left out, not on a topology of the repository: {run}");
+        }
+    }
+    Ok(found.bad.is_empty())
+}
+
+fn new_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    std::fs::File::create_new(path)
+        .and_then(|mut f| f.write_all(contents))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `ironbgp-lab record`.
+async fn record_again(dir: &Path, out: Option<&Path>) -> Result<bool, String> {
+    let out = out.map_or_else(|| dir.join(record::RECORD), Path::to_owned);
+    if out.exists() {
+        return Err(format!(
+            "{} exists; give a new file with --out",
+            out.display()
+        ));
+    }
+    let soak = if dir.join(ironbgp_lab::soak::records::PLAN).is_file() {
+        let judged = ironbgp_lab::soak::judge::judge(dir)?;
+        Some(serde_json::to_value(judged).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let by = record::judging_revision(&repo_root()?).await?;
+    let made = record::build(dir, &by, soak.as_ref())
+        .map_err(|e| format!("no valid record of {}: {e}", dir.display()))?;
+    record::write(&made, &out)?;
+    println!(
+        "{}: the run {}",
+        out.display(),
+        if made.passed { "passed" } else { "failed" }
+    );
+    Ok(true)
+}
+
 fn repo_root() -> Result<PathBuf, String> {
     let o = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -989,6 +1075,14 @@ async fn one_run(
     let lab = Lab::new(name.clone(), topology, env);
     let facts = scenario::environment(&settings, &lab).await;
     dir.write_json("run.json", &facts);
+    let identity = record::identify(
+        &settings.repo,
+        &settings.lab_dir,
+        &settings.speaker_image,
+        scenario::what(&settings),
+    )
+    .await?;
+    dir.write_json(record::IDENTITY, &identity);
     println!(
         "run {name}: control {control:?}, fault {fault:?}, evidence in {}",
         dir.root.display()
@@ -1039,6 +1133,12 @@ async fn main() -> ExitCode {
             fault,
             no_baseline,
         } => status(soak_controls(&soak, &fault, !no_baseline).await),
+        Command::Records {
+            paths,
+            commit,
+            export,
+        } => status(records(&paths, &commit, export.as_deref()).await),
+        Command::Record { dir, out } => status(record_again(&dir, out.as_deref()).await),
         Command::SoakJudge { dir } => status(soak_judge(&dir)),
         Command::Run {
             common,
@@ -1143,18 +1243,12 @@ async fn controls(common: &Common) -> ExitCode {
             .unwrap_or_default();
         cases.push((name, c, None));
     }
-    for f in [
-        Fault::KillSender,
-        Fault::KillSink,
-        Fault::KillCapture,
-        Fault::KillFibmon,
-        Fault::SkipAssertion,
-    ] {
+    for f in Fault::value_variants() {
         let name = f
             .to_possible_value()
             .map(|v| v.get_name().to_owned())
             .unwrap_or_default();
-        cases.push((name, Control::None, Some(f)));
+        cases.push((name, Control::None, Some(*f)));
     }
     let mut table = Vec::new();
     let mut ok = true;

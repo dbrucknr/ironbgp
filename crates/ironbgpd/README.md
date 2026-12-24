@@ -232,7 +232,7 @@ file seems to say.
 | Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; one at `::` takes IPv4 too, unless the host's `net.ipv6.bindv6only` is `1`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
 | Graceful Restart | `forwarding_state_after_restart = true` without `graceful_restart_time > 0`, without `replay_timeout > 0`, with `replay_timeout` not below the advertised Restart Time, with `fib_install = true`, or without `shutdown_mode = "retain"`: one error each (RFC 4724 §§3, 4.1, 4.2; ADR-027). The same for `forwarding_state_after_crash`, in either mode (ADR-073 and its amendment) | |
 | Kernel tables | `fib_table` with no `next_hop_table` where one is required; `fib_required` with `fib_install = false` | `fib_table = 255`, the Linux `local` table |
-| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
+| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), that is damaged or in another format version, or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
 
 A peer that the file and the sidecar both name is **not** an error, and is reported as a
 warning: the file wins, as [`PERSISTENCE.md`](PERSISTENCE.md) describes, so it is one
@@ -360,7 +360,9 @@ route costs one sync: about 0.5 ms, measured on a Docker volume.
 
 **At startup**, with routes to be installed (Linux, `fib_install = true`, the default), the
 daemon exits with status 1 before dialling any peer if the journal cannot be read and
-rewritten, or the file at that path is not a journal (it is left as it is) or is damaged:
+rewritten, or the file at that path is not a journal, is in another
+[format version](PERSISTENCE.md#compatibility-between-versions) or is damaged (it is left as it
+is; `ironbgpd check` says so too):
 
 ```text
 cannot use the kernel route journal /etc/ironbgpd.toml.fib-journal: Read-only file system (os error 30). No route is installed that cannot be recorded. Make its directory writable, set [daemon] fib_journal to a writable path (a tmpfs is enough), or set [daemon] fib_install = false to run without installing routes
@@ -446,7 +448,7 @@ blackhole_authorized_prefixes = ["192.0.2.0/24", "2001:db8:100::/40"]
   4724 §4.2), re-judged by the same rules, and removed at End-of-RIB if not refreshed or when the
   Restart Time expires.
 - Must be a non-empty list of canonical prefixes (no host bits); an empty list or `192.0.2.5/24`
-  is a config error. Peers added over gRPC have no BLACKHOLE agreement.
+  is a config error.
 
 ### Full example
 
@@ -1516,7 +1518,7 @@ daemon. Other sessions are never interrupted.
 
 | Field | Required | Description |
 |---|---|---|
-| `address` | ✓ | IPv4 or IPv6 address of the new peer. An IPv6 link-local one is accepted, with a warning in the daemon's log only: ironbgpd cannot dial it |
+| `address` | ✓ | IPv4 or IPv6 address of the new peer. An IPv6 link-local one is accepted, with a warning: ironbgpd cannot dial it |
 | `remote_as` | ✓ | Remote AS number. AS 0 and AS 23456 (AS_TRANS) are rejected. AS 0 is also refused in the config file (`local_as`, `confederation_id`, `remote_as`). |
 | `port` | — | TCP port; defaults to 179 |
 | `import_default` | — | `POLICY_ACTION_ACCEPT` or `POLICY_ACTION_REJECT`; defaults to RFC 8212 (reject for eBGP, accept for iBGP) |
@@ -1526,10 +1528,23 @@ daemon. Other sessions are never interrupted.
 | `max_prefixes_v4`, `max_prefixes_v6` | — | The most prefixes of that family the peer may send; one more closes the session with Cease / Maximum Number of Prefixes Reached (RFC 4486 §4), as for the config keys. Unset: no limit; `0` is accepted with a logged warning. Listed in `GetFeatures` as `FEATURE_PEER_MAX_PREFIXES` |
 | `max_prefixes_restart` | — | Seconds after such a Cease at which the session starts again; unset or `0` keeps it down until `StartPeer`. Over 65535 → `INVALID_ARGUMENT` |
 | `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `ironbgp-client` takes an `Md5Password`, which cannot be empty, and the CLI rejects `--md5-password ""` |
+| `hold_time` | — | Hold Time for our OPEN, in seconds: `0` (no hold timer, no KEEPALIVEs) or 3–65535. Unset: `[daemon] hold_time`. Like every field below, `FEATURE_PEER_SETTINGS` in `GetFeatures` |
+| `connect_retry_time`, `idle_hold_time`, `max_idle_hold_time`, `automatic_retry_limit` | — | The reconnect settings, as the config keys. `automatic_retry_limit = 0` is no limit |
+| `stale_route_time` | — | RFC 8538 §4.1 stale timer in seconds; `0` turns it off, unset is 180 |
+| `role` | — | `BGP_ROLE_PROVIDER`, `_RS`, `_RS_CLIENT`, `_CUSTOMER` or `_PEER`: what **this daemon** is to the peer (RFC 9234 §4). eBGP only |
+| `confederation_member` | — | The peer is in another Member-AS of `[daemon] confederation_id`, which must be set |
+| `blackhole_authorized_prefixes` | — | The RFC 7999 agreement: the prefixes the peer may blackhole within. Empty: no agreement |
+| `ebgp_multihop`, `ttl_security_hops` | — | The TTL settings, as the config keys; not both |
+| `import_default_v6` | — | `import_default` for IPv6 alone; unset follows it |
+| `next_hop_self` | — | iBGP: send our own address as next hop |
+| `shutdown_message` | — | RFC 9003 text for this peer; `""` sends none, unset uses `[daemon] shutdown_message` |
 
 `AddPeer` is idempotent — calling it for an already-configured peer is a no-op.
 It takes nothing from the config file: a peer the file names, removed and added again,
-has only the settings the request gives (its prefix limits included) until the next restart.
+has only the settings the request gives until the next restart, and the defaults for the rest.
+Every peer setting of the config file is there except `is_rr_client`: which peers are route
+reflection clients is fixed at startup. The same rules apply as to the file, and the response's
+`warnings` say what `ironbgpd check` would warn about in the peer.
 `RemovePeer` returns `NOT_FOUND` if the address is not a configured peer.
 
 `AddPeer` answers once the peer is saved and in the routing state (`FEATURE_PEER_ADD_CONFIRMED`

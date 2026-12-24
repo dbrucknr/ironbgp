@@ -307,6 +307,14 @@ pub enum Capability {
     ///
     /// Carries the sender's full 32-bit ASN. When both peers advertise this,
     /// `AS_PATH` uses 4-byte ASNs and `AS_TRANS` substitution is not needed.
+    ///
+    /// If an OPEN has several, the first is the sender's AS, and the others
+    /// are ignored unless one of them is 0, which is refused (RFC 7607 §2).
+    /// RFC 5492 §4 leaves repeats with different values to "the document
+    /// introducing the new capability", and RFC 6793 does not describe them.
+    /// They are no error here, as no RFC makes them one. An expected peer AS
+    /// ([`FsmConfig::peer_as`](crate::fsm::FsmConfig::peer_as)) is compared
+    /// with the first.
     FourByteAsn(u32),
 
     /// BGP Role (RFC 9234 §4, code 9).

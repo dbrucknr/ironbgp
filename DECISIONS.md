@@ -9370,6 +9370,240 @@ a fix in Debian 12.
 
 ---
 
+## ADR-116 — Compatibility is promised between one release and the next, both ways; a file that cannot be honoured in full is refused
+
+**Date:** 2026-12-24
+**Status:** Proposed (#238)
+
+### Context
+
+The daemon reads five files it or an operator wrote earlier (configuration, sidecar, FIB journal,
+planned-restart record, restart marker), and serves an API to clients built from another version.
+Nothing said which versions may meet. What each did with another version's file, observed on
+2026-12-24 with the binary from before this change:
+
+| | Later version | Damaged | `check` |
+|---|---|---|---|
+| Configuration | unknown key refused (ADR-056) | refused | agrees |
+| Sidecar | refused as newer (ADR-056) | refused | agrees |
+| FIB journal | version 2 refused as "not a route journal"; **version 10 taken for another boot's, and replaced with an empty one**, because the header was compared as a prefix. The routes it named would have stayed in the kernel with no owner | a bad line refused | **said ok** |
+| Planned-restart record | **believed, and F set, whatever other lines it had** | F = 0 | not concerned |
+| Restart marker | a restart | a restart | not concerned |
+
+RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding State" bit for an address family in
+the capability can be set only if the forwarding state has indeed been preserved for that address
+family during the restart." RFC 8538 §4 asks both ends to set the bit when a session returns after a
+NOTIFICATION; it does not make a lost state count as preserved. A record this version does not
+fully understand is no evidence of it: a later version might add a line that limits its claim.
+
+Nothing is deployed, and the only release, v0.1.0, is from before the rename. It had other names
+for its files and settings, and it ignores stored policy.
+
+### Decision
+
+1. **The contract covers one release to the next, and back**, from the first release after v0.1.0.
+   Not v0.1.0, not skipped releases, not builds of `main`. Those may work; if a file does not fit,
+   it is refused like any other.
+2. **Refuse rather than read in part.** A start that meets a configuration, sidecar or journal it
+   cannot honour in full exits before binding anything and leaves the file as it was. A record is not
+   believed, which is F = 0, the RFC's default. The marker counts by existing, so its contents never
+   get a meaning.
+3. **`check` answers for every file that can stop a start**, the journal now included. Running the
+   other version's `check` first is the compatibility test an operator can do.
+4. **The journal's version is compared as a number; the record may hold only the line this version
+   writes**, comments aside. The record needs no version number: a line that is not known has the
+   same effect, and an older version then refuses what a newer one adds.
+5. **Kernel routes are never adopted**, by any version: the journal says which to remove.
+6. **The protobuf package only grows.** Rules in
+   [PERSISTENCE.md](crates/ironbgpd/PERSISTENCE.md#changing-the-management-api).
+7. **Files of each format are committed** in `crates/ironbgpd/tests/formats/`. Tests read them and
+   compare what is written now. The API is compared with a text rendering of its descriptor set.
+
+### Alternatives
+
+- **Support skipping releases**, or a fixed period. More combinations than anyone would test, for no
+  known deployment. It can be widened later; a promise cannot be narrowed.
+- **Migrate a newer file on rollback.** An older version cannot know what a newer key means. The
+  backup made before the upgrade is the way back.
+- **Ignore what is not known**, as proto3 does. It drops a setting the operator made, or a limit on a
+  claim, without a word (ADR-056).
+- **`buf breaking`** for the schema. One more tool to install and pin, and it would not cover the
+  list of served features. A test of ours needs only `prost-types`, already a dependency.
+- **Compare with the last tag's schema** instead of a committed file. CI's checkout has no tags, and
+  v0.1.0's schema is in another package.
+
+### Consequences
+
+- A journal in another format stops a start with `fib_install = true` even after a reboot, when its
+  routes are gone. An operator then deletes it.
+- An empty journal, or one cut short inside its header after the version, still counts as holding
+  nothing. No write of ours leaves either (the file is synced, then renamed), and the start warns of
+  BGP routes it has no record of.
+- A field added since the last release is protected only once the snapshot is updated, at the release.
+- **Not shown:** an upgrade or a rollback between two different versions. That needs a second release.
+
+---
+
+## ADR-117 — `AddPeer` takes the config file's peer settings, and answers with its warnings
+
+**Date:** 2026-12-24. **Issue:** #170.
+
+### Context
+
+`AddPeer` carried a part of what a `[[peers]]` entry can say. A peer added over the API had the
+defaults for the rest (hold time, reconnect timers, stale timer, role, TTL, confederation
+membership, blackhole agreement), and what `ironbgpd check` would have warned about was only in
+the daemon's log.
+
+### Decision
+
+- **Every peer key of the file is in the request, except `is_rr_client`.** A test reads the keys
+  from the parser and fails when one is missing. Which peers are route reflection clients, and
+  with it whether this speaker reflects at all, is fixed when the daemon starts.
+- **One meaning, one set of rules.** The request becomes the same `PeerConfig` as a file entry and
+  passes the same validation. Unset is kept apart from 0 wherever 0 means something; a value that
+  does not fit is refused, not cut.
+- **Nothing comes from the file's entry for the address.** A setting left out has its default, as
+  for the prefix limits (#712). A mixture would depend on a file the caller may not see. The file
+  applies again at the next start.
+- **The response has the warnings** of that peer's validation. They do not fail the call. Warnings
+  about `[daemon]` as a whole are not included.
+- **One feature flag**, `FEATURE_PEER_SETTINGS`. An older daemon ignores fields it does not know
+  and would report success, so the client asks first and sends nothing to one without it.
+- **Sidecar version 3**, for `ebgp_multihop`, `ttl_security_hops`, `idle_hold_time`,
+  `max_idle_hold_time` and `automatic_retry_limit`. Before, no caller could set these, and the
+  version 1 key list did not have them: a file holding one would have been refused at the next
+  start by the build that wrote it. A file is written in the oldest version that has its keys.
+
+### Consequences
+
+- A build that reads the sidecar's version but not version 3 refuses to start on a version 3 file.
+  Files without those five keys it loads, and applies.
+- A saved peer is validated against `[daemon]` at each start. Removing `confederation_id` while
+  the sidecar holds a member stops the start, with the sidecar named.
+- In proto3 an empty `blackhole_authorized_prefixes` cannot be told from an unset one. Both mean
+  no agreement.
+- `send_hold_time` is not a setting of the file (#205), so it is not one here.
+
+---
+
+## ADR-118 — One small record per lab run, kept with the release it is about
+
+**Date:** 2026-12-24  
+**Status:** Accepted (#291, #276)
+
+### Context
+
+A claim that a commit is ready rests on runs of the block lab, the route judge and the soak.
+Each wrote its results in a form of its own, none was checked for being whole, and the run
+directories are on whichever machine ran them: a day's soak is 12 GB, and CI's artifacts expire.
+Nothing said which scenarios had not been run on a commit, and a result from before an assertion
+changed looked like one from after.
+
+### Decision
+
+- **One record per run, the same for all three**: `record.json`, schema `ironbgp-lab.record/1`
+  ([fields](lab/README.md#the-record)). It is made from the files each part already writes, which
+  keep their formats, so the record is one more reader of them and not a fourth format to write.
+- **It fails closed.** A field that is missing, unknown or not what it should be, a verdict that
+  contradicts its assertions, or a missing capture or log fails the run. What is needed about the
+  checkout, image, topology and host is found out before anything is deployed.
+- **Assertions and scenarios have versions.** Records of different versions, router versions or
+  workloads are counted apart. A test pins each suite's assertion names, and the soak's agreed
+  limits, to its version; a change in what an assertion means is for the author and reviewer.
+- **Records are attached to the GitHub release they are about**, as one `.jsonl` file. A release
+  is what a promotion is decided on, its assets do not expire, and adding one changes no commit.
+  Until there is a release, they stay in the run directories.
+- **Raw files may be deleted.** The record holds the SHA-256 of each. CI keeps its own for 30 days.
+- **An operator's records stay with the operator.** Runs on a topology outside the repository are
+  not exported, and a record holds no host name, path or private image name.
+- **A record counts for one commit only**: the checkout and the image must be of it, without
+  changes. The image is tied to its commit by the tag the `just` recipes give it.
+
+### Alternatives
+
+- **Records in the repository.** Committing the record of a commit makes a new commit, for which
+  there is no record; and the repository grows with every run.
+- **A branch or repository of records.** One more place to find and look after.
+- **CI artifacts only.** They expire, and the soak and the licensed routers do not run in CI.
+- **A JSON Schema file.** A second definition that can disagree with the types that read and write
+  the record, and it could not say that a verdict agrees with its assertions.
+
+### Limits
+
+- The tag is the recipe's word, not proof of what is in the image.
+- A record is not signed. Whoever can edit the release can replace it.
+- What implementations were observed to do differently (#289's comparisons) has no field: nothing
+  produces it yet. Adding one makes the next schema version.
+
+---
+
+## ADR-119 — The Partial bit is kept as one octet beside the attributes a route shares
+
+**Date:** 2026-12-24  
+**Status:** Accepted (#511)
+
+### Context
+
+RFC 4271 §5: "If a path with a recognized, transitive optional attribute is accepted and
+passed along to other BGP peers and the Partial bit in the Attribute Flags octet is set to 1
+by some previous AS, it MUST NOT be set back to 0 by the current AS." The decoder read
+AGGREGATOR, COMMUNITIES, EXTENDED_COMMUNITIES, LARGE_COMMUNITY and ONLY_TO_CUSTOMER into
+types without flags, and the encoder wrote them all with the bit clear.
+
+No later RFC changes the clause. RFC 7606 §3(c) changes which flags make an attribute
+malformed, to "the Optional or Transitive bits", so a Partial bit is never an error. RFC
+1997, 4360, 5701, 8092, 6793 and 9234 say nothing about the bit of the attributes they
+define.
+
+The same section, of an attribute attached on the way: "If they are not attached by the
+originator, the Partial bit in the Attribute Flags octet is set to 1." And: "All optional
+attributes (both transitive and non-transitive), MAY be updated (if appropriate) by BGP
+speakers in the path", with nothing said of the bit then.
+
+### Decision
+
+| Attribute | Received and passed on | Attached or changed here |
+|---|---|---|
+| AGGREGATOR | the bit received; partial too if it was taken from a partial AS4_AGGREGATOR (RFC 6793 §4.2.3) | never attached to a received route |
+| COMMUNITIES, EXTENDED_COMMUNITIES, LARGE_COMMUNITY | the bit received | attached by policy to a received route that has none: 1. Values added, removed or replaced: the bit stays. Attribute removed: the bit goes with it |
+| ONLY_TO_CUSTOMER | the bit received | attached to a received route (RFC 9234 §5): 1 |
+| AS4_PATH, AS4_AGGREGATOR | constructed for each two-octet peer (RFC 6793 §4.2.2), so always attached here | received route: 1. Originated route: 0 |
+| Any of these on a route originated here | — | 0: we are the originator |
+| Not recognised (IPv6 extended communities, RFC 5701, among them) | always 1, as before | — |
+
+- **Where it is kept.** `PartialBits`, one octet with a bit for each attribute, is a field of
+  `RareAttrs`. That record exists for every route with one of these attributes, and the octet
+  fits in its padding: `RareAttrs` is 152 bytes with and without it, `RouteAttrs` 72, and a
+  stored IPv4 route 16. A route with none of them stores nothing.
+- **On the message.** `PathAttribute::PartialBits` stands beside the attributes in an UPDATE's
+  list, only when a bit is set. It is not an attribute, and is never written.
+- **A change of a bit alone is advertised.** `Route::advertises_same` compares the bits of the
+  attributes the peer is sent, and UPDATEs group by them.
+
+### Alternatives
+
+- **A flags field in each attribute's variant**, or one on `UpdateMessage`: the type would
+  force every reader to see it, but several hundred constructions would change for a bit that
+  is almost always clear.
+- **Always 1 for what a policy attaches, originated or not**, or always 0 as the encoder did:
+  each contradicts §5 for one of the two kinds. BIRD follows it (`bgp_export_attr`, "Set
+  partial bit if new opt-trans attribute is attached to non-local route", read 2026-12-24);
+  FRR keeps a received bit and leaves an attached attribute's clear.
+- **Storing the bits of a received AS4_PATH and AS4_AGGREGATOR.** The attributes themselves
+  are merged away, and the rule for constructed ones already gives a value that never clears
+  a bit.
+
+### Limits
+
+- A prefix whose best route changes between an originated and a received one, equal in all a
+  peer is sent, is not sent again. For a two-octet peer that leaves the Partial bit of
+  AS4_PATH and AS4_AGGREGATOR as it was first sent.
+- Two routes that differ only in a Partial bit no longer share a `RareAttrs`.
+- The bit is not shown by the management API.
+
+---
+
 ## ADR-120 — After the loss of a required task the sessions are closed as for a restart, never withdrawn, unless the task may have left the state half-changed
 
 **Date:** 2026-12-24

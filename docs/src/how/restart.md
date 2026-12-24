@@ -86,11 +86,13 @@ router's own stale timer (RFC 8538 §4.1, suggested 180 s).
 
 ## What a start does, in order
 
-1. **Reads the configuration and the sidecar.** A damaged or newer sidecar
-   stops the start, leaving the file as it was.
+1. **Reads the configuration, the sidecar and, with `fib_install`, the FIB
+   journal.** One that is damaged or in a newer format stops the start,
+   leaving the file as it was
+   ([what versions promise each other](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#compatibility-between-versions)).
 2. **Takes the planned-restart record** (`planned_restart::take`), whatever
    the settings: removes it, flushes its directory, and believes it only if
-   the removal succeeded, it says `state = planned`, and it is no older than
+   the removal succeeded, it says `state = planned` and nothing else, and it is no older than
    the Restart Time this configuration advertises. A record that cannot be
    removed is tainted so no later start believes it, and this start reports
    `planned_restart_record_stuck`

@@ -454,6 +454,7 @@ mod tests {
             otc: _,
             unknown: _,
             next_hop_required: _,
+            partial: _,
         } = &base;
         let variants = [
             base.clone(),
@@ -508,6 +509,10 @@ mod tests {
             },
             RareAttrs {
                 next_hop_required: true,
+                ..base.clone()
+            },
+            RareAttrs {
+                partial: ironbgp_types::PartialBits::COMMUNITIES,
                 ..base.clone()
             },
         ];

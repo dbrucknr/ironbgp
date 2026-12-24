@@ -31,6 +31,10 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'edited' }}
 
+# Nothing here writes to the repository, whatever its default for the token is.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -286,8 +290,10 @@ jobs:
     # 30, not 20: a change to Cargo.lock invalidates the cached dependency
     # layer of the ironbgpd image, which then builds in ~11.5 min instead
     # of ~6, and the job (tests ~5.5 min, setup and post steps ~3) ran past
-    # 20 (#326).
-    timeout-minutes: 30
+    # 20 (#326). 35 since the lab's runs (~4 min) were added (#276).
+    timeout-minutes: 35
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -472,6 +478,48 @@ jobs:
           grep "FAILED: the route did not reach the router's table" /tmp/refused.log
           demo down
           test -z "$(docker ps -aq --filter label=containerlab)"
+
+      # The lab's own harness (lab/README.md, "CI"): ten block-and-unblock
+      # cycles that must pass, then a run whose probe sink is killed, which
+      # must fail and say so.
+      - name: Block and unblock ten times
+        id: lab
+        env:
+          IRONBGP_LAB_OUT: ${{ runner.temp }}/ironbgp-lab
+        run: |
+          # The recipes' form of tag, which ties a run's record to the commit.
+          tag="ironbgp-lab:$(git rev-parse --short HEAD)-$(date +%s)"
+          docker tag ironbgp-e2e:latest "$tag"
+          mkdir -p "$IRONBGP_LAB_OUT"
+          cargo build -p ironbgp-lab
+          lab() { sg clab_admins -c "target/debug/ironbgp-lab run --speaker-image $tag $*"; }
+          lab --cycles 10
+          if lab --fault kill-sink; then
+            echo "the run passed although its probe sink was killed"; exit 1
+          fi
+          jq -e 'select(.identity.what.control == "kill-sink") | .assertions[]
+                 | select(.id == "harness.helpers") | .outcome == "fail"' \
+            "$IRONBGP_LAB_OUT"/*/record.json
+          test -z "$(docker ps -aq --filter label=containerlab)"
+
+      # The next two also after a failure: that is when they are needed.
+      - name: Upload the lab evidence
+        if: ${{ !cancelled() && steps.lab.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lab-evidence
+          path: ${{ runner.temp }}/ironbgp-lab
+          if-no-files-found: error
+          retention-days: 30
+
+      # Fails if a run left no valid record.
+      - name: Summarise the lab records
+        if: ${{ !cancelled() && steps.lab.outcome != 'skipped' }}
+        run: |
+          status=0
+          target/debug/ironbgp-lab records "$RUNNER_TEMP/ironbgp-lab" >/tmp/records.txt || status=$?
+          { echo '```'; cat /tmp/records.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   # ── Fuzz ────────────────────────────────────────────────────────────────────
   fuzz:

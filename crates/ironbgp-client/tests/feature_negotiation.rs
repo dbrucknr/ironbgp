@@ -21,7 +21,7 @@ use ironbgp_client::{
     DaemonClient, IronbgpClient,
     error::ClientError,
     types::{
-        AddPeerParams, DaemonInstanceId, NextHopRequirement, Origin, OriginateRouteParams,
+        AddPeerParams, BgpRole, DaemonInstanceId, NextHopRequirement, Origin, OriginateRouteParams,
         OriginatedNextHop,
     },
 };
@@ -254,18 +254,9 @@ fn route(requirement: NextHopRequirement) -> OriginateRouteParams {
 
 fn peer(v4: OriginatedNextHop, v6: OriginatedNextHop) -> AddPeerParams {
     AddPeerParams {
-        address: "10.0.0.1".parse().unwrap(),
-        remote_as: 65001,
-        port: None,
-        import_default: None,
-        export_default: None,
-        md5_password: None,
         originated_next_hop_v4: v4,
         originated_next_hop_v6: v6,
-        advertisement_interval: None,
-        max_prefixes_v4: None,
-        max_prefixes_v6: None,
-        max_prefixes_restart: None,
+        ..AddPeerParams::new("10.0.0.1".parse().unwrap(), 65001)
     }
 }
 
@@ -296,7 +287,7 @@ async fn each_dependent_request(features: impl Fn() -> Option<Features>) -> Vec<
 
     for (v4, v6) in [(PRESERVE, REWRITE), (REWRITE, PRESERVE)] {
         let (mut client, received) = daemon(features()).await;
-        let result = client.add_peer(peer(v4, v6)).await;
+        let result = client.add_peer(peer(v4, v6)).await.map(drop);
         outcomes.push((
             format!("AddPeer {v4:?}/{v6:?}: {result:?}"),
             received.count() > 0,
@@ -309,7 +300,7 @@ async fn each_dependent_request(features: impl Fn() -> Option<Features>) -> Vec<
         let (mut client, received) = daemon(features()).await;
         let mut params = peer(REWRITE, REWRITE);
         params.advertisement_interval = Some(interval);
-        let result = client.add_peer(params).await;
+        let result = client.add_peer(params).await.map(drop);
         outcomes.push((
             format!("AddPeer advertisement_interval {interval}: {result:?}"),
             received.count() > 0,
@@ -331,13 +322,70 @@ async fn each_dependent_request(features: impl Fn() -> Option<Features>) -> Vec<
         params.max_prefixes_v4 = v4;
         params.max_prefixes_v6 = v6;
         params.max_prefixes_restart = restart;
-        let result = client.add_peer(params).await;
+        let result = client.add_peer(params).await.map(drop);
         outcomes.push((
             format!("AddPeer max_prefixes {v4:?}/{v6:?}/{restart:?}: {result:?}"),
             received.count() > 0,
         ));
     }
+
+    for (setting, params) in each_peer_setting() {
+        let (mut client, received) = daemon(features()).await;
+        let result = client.add_peer(params).await.map(drop);
+        outcomes.push((
+            format!("AddPeer {setting}: {result:?}"),
+            received.count() > 0,
+        ));
+    }
     outcomes
+}
+
+/// Each `FEATURE_PEER_SETTINGS` setting on its own (issue #170), at a value
+/// that is easily taken for unset where there is one: 0 and "" mean something
+/// for these.
+fn each_peer_setting() -> Vec<(&'static str, AddPeerParams)> {
+    fn with(set: impl FnOnce(&mut AddPeerParams)) -> AddPeerParams {
+        let mut params = peer(REWRITE, REWRITE);
+        set(&mut params);
+        params
+    }
+    vec![
+        ("hold_time", with(|p| p.hold_time = Some(0))),
+        (
+            "connect_retry_time",
+            with(|p| p.connect_retry_time = Some(5)),
+        ),
+        ("stale_route_time", with(|p| p.stale_route_time = Some(0))),
+        ("role", with(|p| p.role = Some(BgpRole::Provider))),
+        (
+            "confederation_member",
+            with(|p| p.confederation_member = true),
+        ),
+        (
+            "blackhole_authorized_prefixes",
+            with(|p| p.blackhole_authorized_prefixes = vec!["192.0.2.0/24".into()]),
+        ),
+        ("ebgp_multihop", with(|p| p.ebgp_multihop = Some(2))),
+        ("ttl_security_hops", with(|p| p.ttl_security_hops = Some(1))),
+        (
+            "import_default_v6",
+            with(|p| p.import_default_v6 = Some(false)),
+        ),
+        ("next_hop_self", with(|p| p.next_hop_self = true)),
+        (
+            "shutdown_message",
+            with(|p| p.shutdown_message = Some(String::new())),
+        ),
+        ("idle_hold_time", with(|p| p.idle_hold_time = Some(2))),
+        (
+            "max_idle_hold_time",
+            with(|p| p.max_idle_hold_time = Some(2)),
+        ),
+        (
+            "automatic_retry_limit",
+            with(|p| p.automatic_retry_limit = Some(0)),
+        ),
+    ]
 }
 
 fn is_unsupported(outcome: &str) -> bool {
@@ -374,12 +422,42 @@ async fn a_daemon_that_lists_the_features_is_sent_the_requests() {
             proto::Feature::PeerOriginatedNextHop,
             proto::Feature::PeerAdvertisementInterval,
             proto::Feature::PeerMaxPrefixes,
+            proto::Feature::PeerSettings,
         ])))
     };
     for (outcome, sent) in each_dependent_request(all).await {
         assert!(outcome.contains("Ok(())"), "{outcome}");
         assert!(sent, "{outcome}");
     }
+}
+
+/// A daemon from just before `FEATURE_PEER_SETTINGS` lists everything else. It
+/// is sent none of the settings, and still a peer without them.
+#[tokio::test]
+async fn a_daemon_without_the_peer_settings_is_sent_only_peers_without_them() {
+    let before = || {
+        Some(Features(Ok(vec![
+            proto::Feature::PeerOriginatedNextHop,
+            proto::Feature::PeerAdvertisementInterval,
+            proto::Feature::PeerMaxPrefixes,
+            proto::Feature::PeerAddConfirmed,
+        ])))
+    };
+    for (setting, params) in each_peer_setting() {
+        let (mut client, received) = daemon(before()).await;
+        let error = client.add_peer(params).await.expect_err(setting);
+        assert!(
+            matches!(error, ClientError::Unsupported(_)),
+            "{setting}: {error:?}"
+        );
+        assert_eq!(received.count(), 0, "{setting}");
+    }
+    let (mut client, received) = daemon(before()).await;
+    let mut params = peer(PRESERVE, REWRITE);
+    params.advertisement_interval = Some(5);
+    params.max_prefixes_v4 = Some(10);
+    client.add_peer(params).await.expect("an older setting");
+    assert_eq!(received.count(), 1);
 }
 
 /// Each feature covers only its own requests.

@@ -1244,18 +1244,8 @@ async fn a_listener_not_bound_again_after_add_peer_shows_in_readyz() {
     blocker.block();
     client(&ports)
         .add_peer(AddPeerParams {
-            address: "192.0.2.51".parse().unwrap(),
-            remote_as: 65051,
-            port: None,
-            import_default: None,
-            export_default: None,
             md5_password: Some(ironbgp_client::types::Md5Password::new("k").unwrap()),
-            originated_next_hop_v4: Default::default(),
-            originated_next_hop_v6: Default::default(),
-            advertisement_interval: None,
-            max_prefixes_v4: None,
-            max_prefixes_v6: None,
-            max_prefixes_restart: None,
+            ..AddPeerParams::new("192.0.2.51".parse().unwrap(), 65051)
         })
         .await
         .unwrap();
@@ -1374,20 +1364,7 @@ async fn a_command_processor_panic_is_fatal_and_named() {
     daemon.ready().await;
     let mut client = client(&ports);
     // The session factory panics for this peer, inside the processor.
-    let doomed = AddPeerParams {
-        address: DOOMED_PEER.parse().unwrap(),
-        remote_as: 65099,
-        port: None,
-        import_default: None,
-        export_default: None,
-        md5_password: None,
-        originated_next_hop_v4: Default::default(),
-        originated_next_hop_v6: Default::default(),
-        advertisement_interval: None,
-        max_prefixes_v4: None,
-        max_prefixes_v6: None,
-        max_prefixes_restart: None,
-    };
+    let doomed = AddPeerParams::new(DOOMED_PEER.parse().unwrap(), 65099);
     // Retried while the server is still starting to accept.
     while client.list_peers().await.is_err() {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2517,20 +2494,7 @@ async fn a_session_that_never_closes_is_reported_at_the_deadline() {
     assert!(unmet(&report, "shutting_down"), "{report:?}");
     let mut client = client(&ports);
     let refused = client
-        .add_peer(AddPeerParams {
-            address: "192.0.2.50".parse().unwrap(),
-            remote_as: 65050,
-            port: None,
-            import_default: None,
-            export_default: None,
-            md5_password: None,
-            originated_next_hop_v4: Default::default(),
-            originated_next_hop_v6: Default::default(),
-            advertisement_interval: None,
-            max_prefixes_v4: None,
-            max_prefixes_v6: None,
-            max_prefixes_restart: None,
-        })
+        .add_peer(AddPeerParams::new("192.0.2.50".parse().unwrap(), 65050))
         .await
         .expect_err("a change was accepted during shutdown");
     assert!(refused.to_string().contains("shutting down"), "{refused}");

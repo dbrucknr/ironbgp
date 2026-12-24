@@ -31,7 +31,7 @@ use ironbgp_session::message::{
 use ironbgp_session::transport::TerminationReason;
 use ironbgp_types::{
     AfiSafi, AsPath, AsPathSegment, Asn, Community, IpAddress, LargeCommunity, LocalPref, Med,
-    NextHop, Nlri, Origin, PeerType,
+    NextHop, Nlri, Origin, PartialBits, PeerType,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree as _;
@@ -326,6 +326,11 @@ fn old_policy<A: IpAddress>(rules: Rules, route: &mut OldRoute<A>) -> bool {
         Rules::AcceptAll => true,
         Rules::Tag => {
             let rare = Arc::make_mut(route.rare.get_or_insert_with(Arc::default));
+            // RFC 4271 §5: an optional transitive attribute "not attached by
+            // the originator" is partial; one that was there is updated.
+            if rare.communities.is_empty() && route.peer_type != PeerType::Local {
+                rare.partial.set(PartialBits::COMMUNITIES, true);
+            }
             if !rare.communities.contains(&IMPORT_TAG) {
                 rare.communities.push(IMPORT_TAG);
             }
@@ -356,6 +361,8 @@ struct Attrs {
     community: u8,
     large: bool,
     aggregate: bool,
+    /// The community attributes it has are received with the Partial bit.
+    partial: bool,
 }
 
 const PLAIN: Attrs = Attrs {
@@ -366,6 +373,7 @@ const PLAIN: Attrs = Attrs {
     community: 1,
     large: false,
     aggregate: false,
+    partial: false,
 };
 
 impl Attrs {
@@ -393,6 +401,11 @@ impl Attrs {
         if self.large {
             rare.large_communities = vec![LargeCommunity::new(LOCAL_AS, 1, 2)].into();
         }
+        if self.partial {
+            rare.partial
+                .set(PartialBits::COMMUNITIES, self.community > 0);
+            rare.partial.set(PartialBits::LARGE_COMMUNITIES, self.large);
+        }
         rare
     }
 
@@ -417,6 +430,9 @@ impl Attrs {
         }
         if !rare.large_communities.is_empty() {
             attrs.push(PathAttribute::LargeCommunities(rare.large_communities));
+        }
+        if !rare.partial.is_empty() {
+            attrs.push(PathAttribute::PartialBits(rare.partial));
         }
         attrs
     }
@@ -571,9 +587,10 @@ fn attrs() -> impl Strategy<Value = Attrs> {
         0u8..3,
         any::<bool>(),
         prop_oneof![4 => Just(false), 1 => Just(true)],
+        prop_oneof![4 => Just(false), 1 => Just(true)],
     )
         .prop_map(
-            |(origin, extra_hops, med, local_pref, community, large, aggregate)| Attrs {
+            |(origin, extra_hops, med, local_pref, community, large, aggregate, partial)| Attrs {
                 origin,
                 extra_hops,
                 med,
@@ -581,6 +598,7 @@ fn attrs() -> impl Strategy<Value = Attrs> {
                 community,
                 large,
                 aggregate,
+                partial,
             },
         )
 }
@@ -588,7 +606,7 @@ fn attrs() -> impl Strategy<Value = Attrs> {
 /// Attributes that are `PLAIN`, or differ from it in one attribute: routes
 /// that nearly share a record.
 fn nearly_plain() -> impl Strategy<Value = Attrs> {
-    (0u8..8).prop_map(|which| {
+    (0u8..9).prop_map(|which| {
         let mut attrs = PLAIN;
         match which {
             0 => attrs.origin = Origin::Egp,
@@ -598,6 +616,7 @@ fn nearly_plain() -> impl Strategy<Value = Attrs> {
             4 => attrs.community = 2,
             5 => attrs.large = true,
             6 => attrs.aggregate = true,
+            7 => attrs.partial = true,
             _ => {}
         }
         attrs
@@ -667,7 +686,9 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(peer, rules)| Op::Policy { peer, rules }),
         3 => (any::<bool>(), prefixes(4), 0u8..4, any_attrs())
             .prop_map(|(v6, prefixes, next_hop, attrs)| Op::Originate {
-                v6, prefixes, next_hop, attrs,
+                v6, prefixes, next_hop,
+                // An originator's attributes are complete.
+                attrs: Attrs { partial: false, ..attrs },
             }),
         1 => (any::<bool>(), prefixes(4))
             .prop_map(|(v6, prefixes)| Op::WithdrawOriginated { v6, prefixes }),
@@ -1640,7 +1661,7 @@ fn one(peer: usize, prefix: u8, attrs: Attrs) -> Op {
 #[test]
 fn routes_that_share_attributes_change_one_at_a_time() {
     let mut ops: Vec<Op> = (0..PEERS.len()).flat_map(mixed).collect();
-    let changes: [fn(&mut Attrs); 7] = [
+    let changes: [fn(&mut Attrs); 8] = [
         |a| a.origin = Origin::Incomplete,
         |a| a.extra_hops = 2,
         |a| a.med = Some(1),
@@ -1648,6 +1669,7 @@ fn routes_that_share_attributes_change_one_at_a_time() {
         |a| a.community = 2,
         |a| a.large = true,
         |a| a.aggregate = true,
+        |a| a.partial = true,
     ];
     for peer in [0, 2, 3] {
         for change in changes {

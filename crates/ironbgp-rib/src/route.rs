@@ -4,7 +4,7 @@ use ipnetx::interfaces::IpAddress;
 use ironbgp_policy::BgpRoute;
 use ironbgp_types::{
     Aggregator, AsPath, Asn, Community, ExtendedCommunity, LargeCommunities, LargeCommunity,
-    LocalPref, Med, NextHop, Nlri, Origin, PeerType, UnknownAttribute,
+    LocalPref, Med, NextHop, Nlri, Origin, PartialBits, PeerType, UnknownAttribute,
 };
 
 /// Whether a route is current or is being retained across a peer restart,
@@ -256,7 +256,19 @@ pub struct RareAttrs {
     /// is selected instead is exported as usual. See
     /// [`RouteAttrs::next_hop_required`].
     pub next_hop_required: bool,
+    /// Which of the attributes above are sent with the Partial bit set. RFC
+    /// 4271 §5: once "set to 1 by some previous AS, it MUST NOT be set back to
+    /// 0 by the current AS". Names only attributes the route carries, so that
+    /// equal routes are equal here too; `unknown` ones need no entry, being
+    /// always sent with it (ADR-119). [`BgpRoute`]'s setters keep it: they
+    /// drop the bit of an attribute they remove, and set that of one they
+    /// attach to a route this speaker did not originate.
+    pub partial: PartialBits,
 }
+
+// ADR-119: the Partial bits fit in what was padding.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<RareAttrs>() == 152);
 
 impl RareAttrs {
     /// Wraps these attributes for sharing among routes, or `None` when every
@@ -283,6 +295,7 @@ impl RareAttrs {
             otc,
             unknown,
             next_hop_required: _,
+            partial,
         } = self;
         let leaves_as = to == PeerType::External;
         let reflection_sent = !leaves_as && to != PeerType::ConfedMember;
@@ -301,6 +314,15 @@ impl RareAttrs {
             && (*extended_communities == other.extended_communities
                 || (leaves_as
                     && extended(extended_communities) == extended(&other.extended_communities)))
+            && (*partial == other.partial || {
+                // The bit of an attribute left off is not sent.
+                let ignored = if extended(extended_communities).is_empty() {
+                    PartialBits::EXTENDED_COMMUNITIES
+                } else {
+                    PartialBits::NONE
+                };
+                partial.union(ignored) == other.partial.union(ignored)
+            })
     }
 }
 
@@ -451,6 +473,18 @@ impl RouteAttrs {
             && *med == other.med
     }
 
+    /// Notes that this speaker is giving the route the attribute `which`, which
+    /// it did not have if `absent`. RFC 4271 §5, of a new optional transitive
+    /// attribute: "If they are not attached by the originator, the Partial bit
+    /// in the Attribute Flags octet is set to 1." The originator of a
+    /// [`Local`](PeerType::Local) route is this speaker. An attribute that was
+    /// there is updated, not attached, and keeps its bit (ADR-119).
+    fn note_attached(&mut self, which: PartialBits, absent: bool) {
+        if absent && self.peer_type != PeerType::Local {
+            self.rare_mut().partial.set(which, true);
+        }
+    }
+
     /// The `ORIGINATOR_ID` this route carries (RFC 4456 §8), if any.
     #[must_use]
     #[inline]
@@ -529,6 +563,13 @@ impl<A: IpAddress> Route<A> {
     /// containing the same BGP route as was previously advertised." When in
     /// doubt the answer is `false`: a route sent again is harmless, a change
     /// never sent is not.
+    ///
+    /// The Partial bits count ([`RareAttrs::partial`]). One change of a bit
+    /// does not: a two-octet peer's `AS4_PATH` and `AS4_AGGREGATOR` are sent
+    /// partial for a received route and complete for an originated one, so
+    /// replacing one by the other, equal in all else, would change that bit
+    /// alone. This speaker's peers of that kind are not known here, and to any
+    /// other the route would be a repeat (ADR-119).
     #[must_use]
     pub fn advertises_same(&self, other: &Self, to: PeerType) -> bool {
         self.nlri == other.nlri
@@ -553,6 +594,7 @@ static RARE_DEFAULT: RareAttrs = RareAttrs {
     otc: None,
     unknown: Vec::new(),
     next_hop_required: false,
+    partial: PartialBits::NONE,
 };
 
 impl<A: IpAddress> BgpRoute for Route<A> {
@@ -607,9 +649,13 @@ impl<A: IpAddress> BgpRoute for Route<A> {
             if let Some(r) = &mut self.rare
                 && !r.communities.is_empty()
             {
-                Arc::make_mut(r).communities.clear();
+                let r = Arc::make_mut(r);
+                r.communities.clear();
+                r.partial.set(PartialBits::COMMUNITIES, false);
             }
         } else {
+            let absent = self.communities().is_empty();
+            self.note_attached(PartialBits::COMMUNITIES, absent);
             self.rare_mut().communities = c;
         }
     }
@@ -619,9 +665,13 @@ impl<A: IpAddress> BgpRoute for Route<A> {
             if let Some(r) = &mut self.rare
                 && !r.large_communities.is_empty()
             {
-                Arc::make_mut(r).large_communities.clear();
+                let r = Arc::make_mut(r);
+                r.large_communities.clear();
+                r.partial.set(PartialBits::LARGE_COMMUNITIES, false);
             }
         } else {
+            let absent = self.large_communities().is_empty();
+            self.note_attached(PartialBits::LARGE_COMMUNITIES, absent);
             self.rare_mut().large_communities = c.into();
         }
     }
@@ -631,9 +681,13 @@ impl<A: IpAddress> BgpRoute for Route<A> {
             if let Some(r) = &mut self.rare
                 && !r.extended_communities.is_empty()
             {
-                Arc::make_mut(r).extended_communities.clear();
+                let r = Arc::make_mut(r);
+                r.extended_communities.clear();
+                r.partial.set(PartialBits::EXTENDED_COMMUNITIES, false);
             }
         } else {
+            let absent = self.extended_communities().is_empty();
+            self.note_attached(PartialBits::EXTENDED_COMMUNITIES, absent);
             self.rare_mut().extended_communities = c;
         }
     }
@@ -644,7 +698,15 @@ impl<A: IpAddress> BgpRoute for Route<A> {
         if otc.is_none() && self.rare.is_none() {
             return; // no allocation needed to represent "already absent"
         }
-        self.rare_mut().otc = otc;
+        if otc.is_some() {
+            let absent = self.otc().is_none();
+            self.note_attached(PartialBits::ONLY_TO_CUSTOMER, absent);
+        }
+        let rare = self.rare_mut();
+        rare.otc = otc;
+        if otc.is_none() {
+            rare.partial.set(PartialBits::ONLY_TO_CUSTOMER, false);
+        }
     }
 }
 
@@ -835,6 +897,14 @@ impl<A: IpAddress> RouteBuilder<A> {
     #[must_use]
     pub fn unknown_attribute(mut self, attr: UnknownAttribute) -> Self {
         self.rare_mut().unknown.push(attr);
+        self
+    }
+
+    /// Sets which of the route's attributes have the Partial bit
+    /// ([`RareAttrs::partial`]). Name only attributes the route is given.
+    #[must_use]
+    pub fn partial(mut self, bits: PartialBits) -> Self {
+        self.rare_mut().partial = bits;
         self
     }
 
@@ -1242,6 +1312,74 @@ mod tests {
             route.rare.as_ref().unwrap(),
             shared.as_ref().unwrap()
         ));
+    }
+
+    /// RFC 4271 §5 on what a policy does to an optional transitive attribute:
+    /// attached to a route from elsewhere it is partial ("If they are not
+    /// attached by the originator, the Partial bit ... is set to 1"), to one
+    /// originated here it is not; updated ("MAY be updated"), it keeps the bit
+    /// it has, since one set "MUST NOT be set back to 0"; removed, it leaves
+    /// none.
+    #[test]
+    fn a_policy_attaches_updates_and_removes_the_partial_bit_with_the_attribute() {
+        use ironbgp_policy::BgpRoute;
+        use ironbgp_types::{Asn, ExtendedCommunity, LargeCommunity};
+        /// Gives the attribute its `n`th value, or removes it.
+        type Set = fn(&mut Route<Ipv4Addr>, Option<u16>);
+        let attributes: [(PartialBits, Set); 4] = [
+            (PartialBits::COMMUNITIES, |r, n| {
+                r.set_communities(
+                    n.map(|n| Community::from_parts(65000, n))
+                        .into_iter()
+                        .collect(),
+                );
+            }),
+            (PartialBits::LARGE_COMMUNITIES, |r, n| {
+                let value = n.map(|n| LargeCommunity::new(65000, 1, n.into()));
+                r.set_large_communities(value.into_iter().collect());
+            }),
+            (PartialBits::EXTENDED_COMMUNITIES, |r, n| {
+                let value = n.map(|n| ExtendedCommunity::route_target_as2(65000, n.into()));
+                r.set_extended_communities(value.into_iter().collect());
+            }),
+            (PartialBits::ONLY_TO_CUSTOMER, |r, n| {
+                r.set_otc(n.map(|n| Asn::new(n.into())));
+            }),
+        ];
+        for (which, set) in attributes {
+            for from in [
+                PeerType::External,
+                PeerType::Internal,
+                PeerType::ConfedMember,
+                PeerType::Local,
+            ] {
+                let attached = if from == PeerType::Local {
+                    PartialBits::NONE
+                } else {
+                    which
+                };
+                let mut route = RouteBuilder::new(nlri("10.0.0.0/8"), Origin::Igp, AsPath::new())
+                    .peer_type(from)
+                    .build();
+                set(&mut route, Some(1));
+                assert_eq!(
+                    route.rare_or_default().partial,
+                    attached,
+                    "{which:?} {from:?}"
+                );
+
+                // As received, with the bit and without it.
+                for received in [which, PartialBits::NONE] {
+                    route.rare_mut().partial = received;
+                    set(&mut route, Some(2));
+                    assert_eq!(route.rare_or_default().partial, received, "updated");
+                    set(&mut route, None);
+                    assert_eq!(*route.rare_or_default(), RareAttrs::default(), "removed");
+                    set(&mut route, Some(3));
+                    assert_eq!(route.rare_or_default().partial, attached, "attached anew");
+                }
+            }
+        }
     }
 
     #[test]

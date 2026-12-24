@@ -26,18 +26,10 @@ use tokio_stream::StreamExt as _;
 /// accept-all import and export policy).
 fn gobgp_peer_params(gobgp_ip: std::net::Ipv4Addr) -> AddPeerParams {
     AddPeerParams {
-        address: IpAddr::V4(gobgp_ip),
-        remote_as: 65001,
         port: Some(179),
         import_default: Some(true),
         export_default: Some(true),
-        md5_password: None,
-        originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
-        originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
-        advertisement_interval: None,
-        max_prefixes_v4: None,
-        max_prefixes_v6: None,
-        max_prefixes_restart: None,
+        ..AddPeerParams::new(IpAddr::V4(gobgp_ip), 65001)
     }
 }
 
