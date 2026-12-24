@@ -847,7 +847,27 @@ impl Drop for Daemon {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A failure at the peer's end ("the daemon never dialled the peer")
+        // cannot say why. The daemon's log can, and goes with the test's
+        // directory (#253).
+        if std::thread::panicking() {
+            eprintln!("{}", last_lines(&log, LOG_LINES_ON_FAILURE));
+        }
     }
+}
+
+/// How much of the daemon's log a failed test prints.
+const LOG_LINES_ON_FAILURE: usize = 200;
+
+/// The last `n` lines of a daemon's log, under a heading that says how many
+/// were left out.
+pub fn last_lines(log: &str, n: usize) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let left_out = lines.len().saturating_sub(n);
+    format!(
+        "--- the daemon's log ({left_out} earlier lines left out) ---\n{}",
+        lines[left_out..].join("\n")
+    )
 }
 
 // ── The peer on loopback ─────────────────────────────────────────────────────

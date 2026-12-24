@@ -14,7 +14,9 @@ pub(crate) struct GracefulRestartState {
     ///
     /// Present while ironbgpd holds stale routes from an uncleanly-terminated
     /// GR-capable peer.  Removed on re-establishment or deadline expiry.
-    pub(crate) deadlines: HashMap<IpAddr, Instant>,
+    ///
+    /// On tokio's clock, as the timer that waits for it is.
+    pub(crate) deadlines: HashMap<IpAddr, tokio::time::Instant>,
     /// The IPv4 routes held stale when the peer's session came back: what its
     /// End-of-RIB is awaited for. Taken from the Adj-RIB-In at
     /// re-establishment; cleared on End-of-RIB, deadline expiry, or peer
@@ -101,7 +103,7 @@ impl GracefulRestartState {
     }
 
     /// Earliest deadline across all active GR windows, or `None` when empty.
-    pub(crate) fn earliest_deadline(&self) -> Option<Instant> {
+    pub(crate) fn earliest_deadline(&self) -> Option<tokio::time::Instant> {
         self.deadlines.values().copied().min()
     }
 
@@ -113,7 +115,7 @@ impl GracefulRestartState {
     }
 
     /// Drain all peers whose deadline has passed.  Returns their addresses.
-    pub(crate) fn drain_expired(&mut self, now: Instant) -> Vec<IpAddr> {
+    pub(crate) fn drain_expired(&mut self, now: tokio::time::Instant) -> Vec<IpAddr> {
         let mut expired = Vec::new();
         self.deadlines.retain(|ip, &mut d| {
             if d <= now {
