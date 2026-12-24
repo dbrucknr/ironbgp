@@ -199,7 +199,7 @@ sudo install -o root -g ironbgpd -m 0640 ironbgpd.toml /etc/ironbgpd/ironbgpd.to
 | `/etc/ironbgpd/ironbgpd.toml` | The configuration. May hold TCP MD5 passwords in clear text; the daemon never changes its mode, so keep it `0640` | you |
 | `/etc/ironbgpd/dynamic_peers.toml` | The **sidecar**: peers added and policy changed over the API. Always beside the configuration file, under this name. Written mode `0600` | the daemon |
 | `/etc/ironbgpd/tls/` | Management API certificates and key ([section 4](#4-secure-it)) | you |
-| `/var/lib/ironbgpd/` | Optional state: the planned-restart record and originated-route store, if you turn those features on | the daemon |
+| `/var/lib/ironbgpd/` | Optional state: the restart marker and the planned-restart record, if you turn those features on | the daemon |
 
 The daemon replaces its files by writing a new file and renaming it, so what
 must be writable is the **directory**: the configuration directory must be

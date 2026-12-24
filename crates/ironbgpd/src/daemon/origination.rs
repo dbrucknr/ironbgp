@@ -1,7 +1,7 @@
 // daemon/origination.rs — Local route origination and withdrawal.
+use super::originated_limit::Key;
 #[allow(clippy::wildcard_imports)]
 use super::*;
-use crate::originated_store::Key;
 
 impl DaemonState {
     /// How many routes of each family are originated now, IPv4 first.

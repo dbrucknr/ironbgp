@@ -560,17 +560,17 @@ fn memory_growth_fails_memory_and_warm_up_does_not() {
 }
 
 #[test]
-fn descriptor_growth_and_a_store_fail_resources() {
+fn descriptor_growth_a_large_state_directory_and_a_backlog_fail_resources() {
     let fds = Change {
         sample: Some(|i, s| s["process"][rec::FDS] = json!(15 + i / 20)),
         ..Change::default()
     };
     fails_only("fds", &fds, judge::RESOURCES);
-    let store = Change {
-        sample: Some(|_, s| s["state_files"] = json!(["ironbgpd.toml.originated"])),
+    let state = Change {
+        sample: Some(|_, s| s["state_bytes"] = json!(1024 * 1024 + 1)),
         ..Change::default()
     };
-    fails_only("store", &store, judge::RESOURCES);
+    fails_only("state", &state, judge::RESOURCES);
     let backlog = Change {
         sample: Some(|_, s| s["daemon"]["ironbgpd_bgp_outbound_pending_prefixes"] = json!(3)),
         ..Change::default()

@@ -125,8 +125,8 @@ pub struct Gr<'a> {
     /// "replay"`, ADR-073's amendment). Without it RFC 4724 §4.1 applies
     /// alone: "Unless allowed via configuration, the "Forwarding State" bit
     /// ... can be set only if the forwarding state has indeed been
-    /// preserved", which an originate-only speaker with no route store
-    /// never shows (ADR-027 and ADR-073 are both opt-in). The scenario's
+    /// preserved", which an originate-only speaker never
+    /// shows (ADR-027 and ADR-073 are both opt-in). The scenario's
     /// configuration decides it, never a mutant's.
     pub replay_f: bool,
     /// The router's table read while the session was down, with the time

@@ -316,17 +316,9 @@ pub(crate) struct DaemonState {
     pub(crate) peer_persistence: PeerPersistence,
     /// Where they are saved, with policy changes; `None` saves nothing.
     pub(crate) sidecar: Option<DynamicPeerStore>,
-    /// The originated-route store (ADR-073): every change to the originated
-    /// routes is written to it before it is applied. `None` keeps none.
-    pub(crate) originated_store: Option<crate::originated_store::OriginatedStore>,
     /// Where a management handler that panics is reported; the supervisor
     /// watches it as a required task (ADR-087).
     pub(crate) handler_panics: crate::management::HandlerPanics,
-    /// The store was begun, or kept, unconfirmed by this start, and every
-    /// first OPEN this process sends clears F: it is confirmed once every
-    /// configured peer has had a session with this process (#501). Cleared
-    /// when that is asked for.
-    pub(crate) store_awaits_confirmation: bool,
     /// Whether an OPEN to a peer this process has not yet had a session with
     /// may set the Forwarding State bit (ADR-027, ADR-073): only then can such
     /// a peer still hold routes of an earlier process stale (RFC 4724 §4.2),
@@ -665,9 +657,7 @@ impl DaemonState {
             peer_tx,
             peer_persistence: PeerPersistence::default(),
             sidecar: None,
-            originated_store: None,
             handler_panics: crate::management::HandlerPanics::default(),
-            store_awaits_confirmation: false,
             first_open_may_preserve: false,
             policy_ledger,
             instance_id: DaemonInstanceId::generate(),

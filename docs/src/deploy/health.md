@@ -72,7 +72,6 @@ the next start removes them). Run it under systemd with
 | `metrics_exporter_down` | degraded | `/metrics` is gone | |
 | `planned_restart_record_unwritable`, `_stuck`, `_not_a_file`, `_not_durable` | degraded | the planned-restart record of ADR-027 could not be used, so this start cleared the Forwarding State bit | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
 | `replay_incomplete` | degraded | the replay timeout started the sessions and the controller has not called `CompleteReplay` since: [End-of-RIB](../glossary.md#end-of-rib) is withheld (ADR-062) | [Restart and persistence](../how/restart.md) |
-| `originated_store_corrupt`, `originated_store_unusable`, `originated_store_failed` | degraded | with `forwarding_state_after_crash = "store"`, the originated-route store was damaged, could not be read or removed, or a write to it failed; this start (or, for `_failed`, the next) clears the Forwarding State bit (ADR-073) | [Restart and persistence](../how/restart.md) |
 | `restart_detection_unavailable` | degraded | the restart marker (`restart_marker`) could not be read, created or flushed, so this start cannot tell a restart from a first start: the first OPENs have the Restart State bit clear as a fallback, which breaks RFC 4724 §4.1 if this is a restart (#531). `ironbgpd_gr_restart_detection{state="unavailable"}` is 1 | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
 | `originated_routes_near_limit` | degraded | a family has originated at least `originated_routes_warn_percent` (default 90) of `max_originated_routes_v4`/`_v6`. Nothing is wrong with the routes already originated, and the daemon stays ready; past the limit, new routes are refused (ADR-093) | [Troubleshooting](troubleshooting.md#near-the-limit-on-originated-routes) |
 
@@ -140,10 +139,6 @@ The ones to graph first:
 | `ironbgpd_bgp_listener_bind_failures_total` | `afi` | failed attempts to bind the BGP listener again after a TCP MD5 key change, about ten a second while it lasts. Also shows an outage too short for `ironbgpd_health_degraded`, which is refreshed once a second |
 | `ironbgpd_bgp_accept_errors_total` | `afi` | failed accepts on a BGP listener that is up, for example at the process's descriptor limit |
 | `ironbgpd_state_lock_hold_seconds`, `ironbgpd_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
-| `ironbgpd_originated_store_journal_wait_seconds` | `kind` | with `forwarding_state_after_crash = "store"`, how long a single `OriginateRoute` (`grpc_originate`) or `WithdrawOriginatedRoute` (`grpc_withdraw`) waited for the originated-route store's lock: at most one hold of a withdraw batch, or one write of an origination batch (#523, ADR-088) |
-| `ironbgpd_originated_store_syncs_total` | — | with `forwarding_state_after_crash = "store"`, flushes (`fdatasync`) of the originated-route store finished. One flush covers every write made before it began (group commit, ADR-088); a change is answered once one covers it |
-| `ironbgpd_originated_store_writes_per_sync` | — | histogram of the writes each of those flushes covered: near 1 means the disk keeps up with the changes, larger means flushes are shared |
-| `ironbgpd_single_change_waited_past_one_hold_total` | `kind` | single changes that waited for that lock through more than one hold of a batch, which the design rules out; each is also logged at WARN. No series until one does |
 
 Not every series exists from the start:
 

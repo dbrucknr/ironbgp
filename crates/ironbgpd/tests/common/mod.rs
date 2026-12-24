@@ -206,27 +206,6 @@ impl Site {
         })
     }
 
-    /// Where the daemon keeps its originated-route store (ADR-073):
-    /// `[daemon] originated_route_store`, or the configuration file's path
-    /// with `.originated` appended. A relative path is the daemon's working
-    /// directory's, which is this process's.
-    pub fn originated_store(&self) -> PathBuf {
-        let set = toml::from_str::<toml::Table>(&format!("[daemon]\n{}", self.daemon_lines))
-            .ok()
-            .and_then(|table| {
-                table
-                    .get("daemon")?
-                    .get("originated_route_store")?
-                    .as_str()
-                    .map(PathBuf::from)
-            });
-        set.unwrap_or_else(|| {
-            let mut path = self.config().into_os_string();
-            path.push(".originated");
-            path.into()
-        })
-    }
-
     /// Where the daemon keeps its restart marker (#531): `[daemon]
     /// restart_marker` if the test sets it, otherwise `restart-marker` in the
     /// site's directory, which [`Site::write_config`] sets (validation
@@ -342,10 +321,9 @@ impl Site {
         let mut conflicts = Vec::new();
         for attempt in 1..=START_ATTEMPTS {
             let record = RecordBeforeStart::take(self.planned_restart_record());
-            let store = StoreBeforeStart::take(&self.originated_store());
             // The attempt creates the marker if there was none; a retry must
             // start as the test arranged, not as a restart.
-            let marker = StoreBeforeStart::take(&self.restart_marker());
+            let marker = FileBeforeStart::take(&self.restart_marker());
             match self.try_start(call_api).await {
                 Ok(daemon) => return daemon,
                 Err(conflict) => {
@@ -359,7 +337,6 @@ impl Site {
                     {
                         record.put_back();
                     }
-                    store.put_back();
                     marker.put_back();
                 }
             }
@@ -602,24 +579,15 @@ impl RecordBeforeStart {
     }
 }
 
-/// The originated-route store as it was before one start, for the harness to
-/// put back if it gives up on that start because a port it chose was taken.
-///
-/// The daemon reads the store before it binds its management port, and acts
-/// on what it finds (ADR-073): it continues an intact store with a mark,
-/// moves a damaged one to `<path>.corrupt`, invalidates one it cannot read,
-/// and begins a new one in place of all but the first. A start that then
-/// cannot bind a port has left a store for the next attempt that is not the
-/// one the test arranged: after a first start, or a damaged or unreadable
-/// store, the retry would read the new store intact and set the Forwarding
-/// State bit. Putting the store back as it was makes the retry the start the
-/// test asked for, as [`RecordBeforeStart`] does for the planned-restart
-/// record. (A `.corrupt` file the attempt left is replaced by the retry's,
-/// which holds the same bytes.)
+/// A file the daemon may create before it binds its management port, as it was
+/// before one start, for the harness to put back if it gives up on that start
+/// because a port it chose was taken: the restart marker (#531). A first start
+/// that cannot bind a port has left a marker, and the retry would be a restart,
+/// not the first start the test asked for.
 ///
 /// Only a regular file, or its absence, is kept. Anything else at the path
 /// (a directory, a symlink) is not this harness's to keep, and is left alone.
-pub struct StoreBeforeStart {
+pub struct FileBeforeStart {
     path: PathBuf,
     was: Was,
 }
@@ -630,7 +598,7 @@ enum Was {
     NotOurs,
 }
 
-impl StoreBeforeStart {
+impl FileBeforeStart {
     pub fn take(path: &Path) -> Self {
         let was = match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Was::Absent,
@@ -645,7 +613,7 @@ impl StoreBeforeStart {
         }
     }
 
-    /// Puts the store back as it was. Called only once the daemon that acted
+    /// Puts the file back as it was. Called only once the daemon that acted
     /// on it has exited.
     pub fn put_back(self) {
         if matches!(self.was, Was::NotOurs) {
