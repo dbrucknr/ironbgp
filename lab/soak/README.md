@@ -23,8 +23,7 @@ in every report. This page is how to run it and how each verdict is reached.
 ironbgpd originates only, with Graceful Restart set up as the
 [operator's guide](../../docs/src/operator-guide.md#the-api-driven-origination-profile) has it:
 `forwarding_state_after_crash = "replay"`, a `restart_marker`, and an
-originated-route limit that fits the controller's list. There is no
-route store in this mode.
+originated-route limit that fits the controller's list.
 
 The runner is `ironbgp-lab soak` (`tools/ironbgp-lab/src/soak`). It is part
 of `ironbgp-lab` because it shares what keeps that tool's route judge

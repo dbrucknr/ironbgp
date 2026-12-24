@@ -490,24 +490,9 @@ pub(crate) enum Mutant {
     PageInOneHold,
 
     // grpc_batch.rs
-    /// A management batch holds the originated-route store's journal from
-    /// before its first hold until after its last, as before #523: a single
-    /// change waits for the whole batch.
-    BatchHoldsJournal,
     /// A management batch panics in its first hold, after its first run is
     /// applied (#528): the state is left half-changed.
     BatchPanicsAfterARun,
-    /// A withdrawal, single or batch, is answered without waiting for the
-    /// flush that covers its record (ADR-088): a power cut can lose an
-    /// acknowledged change.
-    StoreAnswersBeforeFlush,
-    /// An origination is applied without waiting for the flush that covers
-    /// its record (ADR-088): a power cut can lose a route a peer was sent.
-    StoreAppliesBeforeFlush,
-    /// A batch of originations with the store writes each hold's entries
-    /// just before that hold and waits for a flush that covers them, as #536
-    /// did: one flush a hold, the regression ADR-088 fixed (counted-cost).
-    StoreFlushPerHold,
 
     // management/catch_panic.rs
     /// The management server's catch-panic layer lets a panic through, as
@@ -527,16 +512,6 @@ pub(crate) enum Mutant {
     // management/request_limits.rs
     /// Withdrawals and originations take places from the same lanes.
     WithdrawalsShareLanes,
-
-    // originated_store.rs
-    /// An origination written ahead and overtaken by a later-written change
-    /// to its prefix (dirty, ADR-088) is applied as it is, not written
-    /// again: the file's last record of the prefix is then not the change
-    /// the RIB applied last.
-    StoreDirtyNotRewritten,
-    /// A flush that fails is taken for one that succeeded (ADR-088): the
-    /// store stays on and is believed after a lost write.
-    StoreFlushFailureIgnored,
 
     // outbound.rs
     /// Every announcement is preceded by a withdrawal of its prefix, in an

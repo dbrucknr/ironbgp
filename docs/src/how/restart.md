@@ -13,8 +13,8 @@ sends the routes again. What the routers do with our routes in the meantime
 depends on how the old process ended (a `withdraw` stop, a `retain` stop or
 a crash), on Graceful Restart, and on whether the new process can claim
 that its forwarding state was preserved (the F bit). Two opt-in settings let
-it make that claim, each only on evidence: a record written by a planned stop,
-or an intact on-disk copy of the routes it had originated. Without them, a
+it make that claim: after a planned stop that left a record, or after any
+restart once the controller has replayed. Without them, a
 router following RFC 4724 drops our routes the moment the new session opens,
 and gets them back as the replay arrives.
 
@@ -30,7 +30,7 @@ The protocol rules behind each step, with the RFC text, are on
 | Configuration file | read again | the file |
 | Peers added or removed with `AddPeer`, `RemovePeer` (not named in the config file) | restored | the sidecar, `dynamic_peers.toml` |
 | `SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy` | restored | the sidecar |
-| Originated routes (`OriginateRoute(s)`) | **gone**: the table starts empty, `daemon_instance_id` changes, and the API reports them as `EPHEMERAL` | nowhere that is read back (see the store below) |
+| Originated routes (`OriginateRoute(s)`) | **gone**: the table starts empty, `daemon_instance_id` changes, and the API reports them as `EPHEMERAL` | nowhere |
 | Routes learned from peers, counters, sessions | rebuilt from the peers | |
 | A peer held down by its maximum-prefix limit | released | |
 | Kernel routes the previous process installed (`fib_install`) | **removed** at startup, before any session, and learned again | `fib_journal` names them |
@@ -88,20 +88,16 @@ router's own stale timer (RFC 8538 §4.1, suggested 180 s).
    removed is tainted so no later start believes it, and this start reports
    `planned_restart_record_stuck`
    ([ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
-3. **Reads the originated-route store**, with `forwarding_state_after_crash =
-   "store"` (`set_up_originated_store`); with any other value, removes any
-   store at the path, so a later start cannot believe a stale one. See
-   [The originated-route store](#the-originated-route-store).
-4. **Binds** the management API, the BGP listeners and the health and metrics
+3. **Binds** the management API, the BGP listeners and the health and metrics
    listeners, and, with `fib_install`, **removes the kernel routes**
    `fib_journal` names. A failure here exits before any session is attempted.
-5. **Holds the sessions**, if `replay_timeout > 0`: no peer is dialled and an
+4. **Holds the sessions**, if `replay_timeout > 0`: no peer is dialled and an
    incoming connection is closed without an OPEN, until the controller calls
    `CompleteReplay` or the timeout passes. Otherwise starts them now
    (`replay::start_initial`).
 
-Steps 2 and 3 decide the F bit of every first OPEN this process sends, before
-any session exists.
+Step 2, and how the hold in step 4 ends, decide the F bit of every first OPEN
+this process sends, before any session starts.
 
 ## The first OPEN: R and F
 
@@ -129,12 +125,10 @@ apart from F: a first start in `"replay"` mode can have F = 1 with R = 0.
 | any | neither opt-in setting | 0 |
 | `retain` stop that completed, record believed | `forwarding_state_after_restart` | **1** |
 | `withdraw` stop, crash, abandoned stop, or a record not believed | `forwarding_state_after_restart` only | 0 |
-| any (stop or crash), store read intact | `forwarding_state_after_crash = "store"` | **1** |
-| any, store missing, damaged, unreadable or invalidated | `forwarding_state_after_crash = "store"` only | 0 |
 | any, `CompleteReplay` released the hold before any session | `forwarding_state_after_crash = "replay"` | **1** |
 | any, the replay timeout released the hold | `forwarding_state_after_crash = "replay"` only | 0 |
 
-F is set when either setting has its evidence. Every later OPEN to a peer this
+F is set when either setting has its condition. Every later OPEN to a peer this
 process has already been Established with has F = 1 and R = 0: the process
 kept running, so nothing it held was lost (RFC 8538 §4, "both BGP speakers
 SHOULD set their Forwarding State bit to 1").
@@ -155,15 +149,12 @@ that allowance: "set the Forwarding State bit to 1 after a planned restart,
 and to 0 in all other cases". `forwarding_state_after_restart` is that
 sentence (ADR-027).
 
-`forwarding_state_after_crash = "store"` goes further and rests on a definition
-([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
-For a speaker that installs nothing, its forwarding state for the routes it
-advertised is the set of routes it had originated. **Preserved** means: that
-set, every route a peer could have been sent, was on stable storage, and the
-new process read all of it back, intact, before any session existed. It holds
-that set as stale until its own route selection, which for originated routes
-is the controller's replay, ends with `CompleteReplay`; then the stale part is
-dropped and End-of-RIB is sent. Anything less is not preservation.
+`forwarding_state_after_crash = "replay"` uses the allowance for every restart
+([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store),
+amendment, option 2). A Graceful Restart router that sees F = 1 relies on two
+things: the whole current set arrives before End-of-RIB, which ADR-062
+guarantees by never sending End-of-RIB without `CompleteReplay`; and its own
+stale timer (RFC 8538 §4.1) removes the rest if End-of-RIB never comes.
 
 F = 1 does **not** mean the new process sends the old routes. It means "keep
 what you have from me until my End-of-RIB". The routes the router ends up with
@@ -250,33 +241,10 @@ End-of-RIB instead of until the reconnection. That trade, with its bounds, is
 measured in
 [PERSISTENCE.md, Setting the F bit after a planned restart](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in).
 
-### Crash with `forwarding_state_after_crash = "store"`
-
-```text
- controller        ironbgpd (old → new)                router
-     │─── OriginateRoutes ─▶ write + fdatasync to the store, then apply
-     │                      UPDATEs ───────────────▶
-     │                      SIGKILL: no NOTIFICATION
-     │                      TCP closes ────────────▶ keeps our routes, stale
-     │                      start: read the store, intact; mark it stale;
-     │                      hold sessions
-     │─── replay ─────────▶ (written to the store as well)
-     │─── CompleteReplay ──▶ drop the stale part of the store; sessions start
-     │                      OPEN (F = 1) ──────────▶ keeps the stale routes
-     │                      UPDATEs, End-of-RIB ───▶ as for a planned restart
-```
-
-A crash looks to the router exactly like the planned restart above. The
-stored routes are never sent: the router already has them.
-
 ### Crash with `forwarding_state_after_crash = "replay"`
 
-The same claim on configuration alone (RFC 4724 §4.1, "Unless allowed via
-configuration"; ADR-073's amendment, option 2, #569). Nothing is written to
-disk. The claim rests on what a Graceful Restart router relies on when it sees
-F = 1: the whole current set before End-of-RIB, which ADR-062 guarantees by
-never sending End-of-RIB without `CompleteReplay`, and its own stale timer
-(RFC 8538 §4.1) if End-of-RIB never comes.
+Nothing is written to disk. To the router the crash looks like the planned
+restart above.
 
 ```text
  controller        ironbgpd (old → new)                router
@@ -296,43 +264,10 @@ they are spawned: they are spawned with F = 0 and given F = 1 just before
 they start, if `CompleteReplay` released them. If the replay timeout releases
 them instead, F stays 0 for every session of the process, a peer added later
 included, and the router removes what it kept as the session returns; End-of-RIB
-still waits for `CompleteReplay`. The worst case is the store's: a block the
+still waits for `CompleteReplay`. The worst case: a block the
 controller withdrew while the daemon was down stays at the router until our
 End-of-RIB, or until the router's stale timer if the controller never calls
 `CompleteReplay`.
-
-## The originated-route store
-
-`crates/ironbgpd/src/originated_store.rs`, at
-`[daemon] originated_route_store` (default: the configuration file's path with
-`.originated` appended). Only with `forwarding_state_after_crash = "store"`
-(or `true`); any other value removes a store left at the path:
-
-- **Never short of the table.** Every accepted origination is appended and
-  flushed (`fdatasync`) **before** it is applied; every withdrawal **after**.
-  Whatever cuts a request off, the store holds every route the table does,
-  and perhaps more. A refused request writes nothing.
-- **Checked on read.** Records carry a CRC-32. A start believes the file only
-  if every record is good. A record cut short at the very end is an append a
-  crash interrupted before its flush, so before it was applied: it is dropped
-  and the rest believed. Damage anywhere else moves the file to
-  `<path>.corrupt`; F = 0 and `originated_store_corrupt`.
-- **A failed write does not refuse the change.** Blocks matter more than the
-  claim: the store is invalidated (emptied, then removed), stays off for this
-  process, and the next start has F = 0. This process reports
-  `originated_store_failed`.
-- **A start that read it intact** marks everything in it as stale;
-  `CompleteReplay` compacts the store without the stale part. It is also
-  compacted as it grows. Size its disk for about twice the originated table.
-
-Measured at 2.9M IPv4 /24s on an NVMe workstation disk: about 9 ms per
-10,000-route batch to write, 162 MB on disk, 0.47 s to read back at start
-(ADR-073, Measured).
-
-- **A new store is confirmed before it is believed** (#501): only once every
-  configured peer has had a session with the process that began it. Until then
-  the next start has F = 0
-  ([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#store-or-true-on-the-evidence-of-a-durable-store)).
 
 ## What is not claimed
 
@@ -363,8 +298,7 @@ Measured at 2.9M IPv4 /24s on an NVMe workstation disk: about 9 ms per
 | The replay hold and End-of-RIB ordering | [`tests/replay_gate.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/replay_gate.rs) (`a_replay_slower_than_the_timeout_gets_its_end_of_rib_from_complete_replay`, `without_complete_replay_end_of_rib_is_never_sent`, `a_replay_completed_for_an_earlier_process_releases_nothing`) |
 | What each stop sends to each kind of peer, and exit status 3 | [`tests/shutdown.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/shutdown.rs) |
 | F after a planned stop, and everything that is not one | [`tests/forwarding_state_after_restart.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_restart.rs) (`a_crash_after_a_planned_restart_claims_nothing`, `a_record_that_cannot_be_removed_is_not_reused_once_tainted`, `a_record_older_than_the_restart_time_claims_nothing`) |
-| F after a crash, and every store outcome | [`tests/forwarding_state_after_crash.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_crash.rs); the store itself in `crates/ironbgpd/src/originated_store_tests.rs` |
-| F after a crash by configuration (`"replay"`): the replay first, the timeout first, a controller gone mid-replay, refused without `replay_timeout` | [`tests/forwarding_state_after_crash_replay.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_crash_replay.rs); the commands each session is given in `crates/ironbgpd/src/daemon/replay_forwarding_tests.rs` |
+| F after a crash (`"replay"`): the replay first, the timeout first, a controller gone mid-replay, consecutive crashes, a planned restart, a store file an earlier version left, refused without `replay_timeout` | [`tests/forwarding_state_after_crash_replay.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_crash_replay.rs); the commands each session is given in `crates/ironbgpd/src/daemon/replay_forwarding_tests.rs` |
 | At a GoBGP peer: retained routes, partial replay, Restart Time expiry while held | [`tests/gr_restart_gobgp.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/gr_restart_gobgp.rs) |
 | At GoBGP in Docker: a `retain` stop with and without N | [`tools/ironbgp-e2e/tests/graceful_restart_phase2.rs`](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-e2e/tests/graceful_restart_phase2.rs) |
 | At BIRD: planned restart, crash, setting off | [`tools/ironbgp-e2e/tests/forwarding_state_bird.rs`](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-e2e/tests/forwarding_state_bird.rs) |

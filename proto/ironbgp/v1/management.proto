@@ -917,9 +917,8 @@ message OriginateRouteRequest {
 message OriginateRouteResponse {
   /// Always EPHEMERAL: the route is not in the table after a restart, and the
   /// controller must originate it again. This holds with
-  /// forwarding_state_after_crash too: its originated-route store is read at
-  /// start only as evidence for the Graceful Restart F bit, never put back in
-  /// the table or advertised (ADR-073 decision 5).
+  /// forwarding_state_after_crash too: the Graceful Restart F bit it sets
+  /// speaks for the routes the peer retained, and restores none here.
   Persistence persistence = 1;
   /// The next hop in each peer's Adj-RIB-Out entry for the prefix as this
   /// call returns: an observation, not a delivery receipt, and possibly a

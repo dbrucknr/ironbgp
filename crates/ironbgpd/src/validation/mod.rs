@@ -28,7 +28,7 @@ mod report;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use host::{Host, OsHost, Paths, Replaced, check_paths};
+pub(crate) use host::{Host, OsHost, Paths, Replaced, check_paths, removed_store};
 pub(crate) use peer::{PeerContext, validate_peer};
 pub(crate) use report::{Report, Subject};
 
