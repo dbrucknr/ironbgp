@@ -7096,6 +7096,12 @@ second, and refused the rest.) A blocking write shows no progress until all
 of it is taken, so lines are written at most 4 KiB at a time: a reader of a pipe
 that takes less than that in 1 s counts as stalled.
 
+**Lines that wait fill at most half of their level's share** (amended
+2026-12-24). They refill the queue as soon as there is room, so while a batch
+logged they kept the INFO share full, and any other INFO line was dropped with
+the reader in good health: in one test run, all three lines of a stop. The other
+half is left for lines that do not wait.
+
 **The end of the process waits for the queue, for at most 2 s.** The daemon ends
 through `log_output::exit` or `log_output::refuse`, and a panic that unwinds
 `main` flushes as it passes. `process::exit` runs no destructors, so nothing

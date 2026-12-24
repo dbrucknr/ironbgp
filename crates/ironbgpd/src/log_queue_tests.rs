@@ -409,6 +409,43 @@ fn back_pressure_loses_nothing_while_the_reader_reads() {
     assert_eq!(pipe.lines(), expected);
 }
 
+/// Lines that wait for room leave some for lines that do not: a batch that
+/// logs as fast as the reader takes it must not cost the daemon's other lines
+/// (ADR-094, "Per-route lines wait for a slow reader").
+#[test]
+fn lines_that_wait_leave_room_for_one_that_does_not() {
+    let pipe = Pipe::closed();
+    let queue = queue(400, &pipe);
+    log(&queue, Level::INFO, "writing");
+    pipe.wait_until_blocked();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            with_back_pressure(|| {
+                for n in 0..100 {
+                    log(&queue, Level::DEBUG, &format!("route {n:04}"));
+                }
+            });
+        });
+        // The batch has queued all it may once it stops adding.
+        let mut before = 0;
+        loop {
+            std::thread::sleep(STALLED / 20);
+            let waiting = queue.usage().waiting;
+            if waiting == before && waiting > 8 {
+                break;
+            }
+            before = waiting;
+        }
+        log(&queue, Level::INFO, "ironbgpd stopped");
+        pipe.set(|p| p.closed = false);
+    });
+    assert!(queue.flush(SOON));
+    assert_eq!(queue.usage().lost, Lost::default());
+    let lines = pipe.lines();
+    assert_eq!(lines.len(), 102);
+    assert!(lines.contains(&"ironbgpd stopped".to_owned()));
+}
+
 /// With a reader that has stopped, back-pressure waits once, for `STALLED`,
 /// and the rest of the lines are dropped and counted without waiting.
 #[test]
