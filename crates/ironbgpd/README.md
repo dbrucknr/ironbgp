@@ -153,7 +153,7 @@ remote_as = 65001
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `address` | IP address | **required** | Peer's IPv4 or IPv6 address. Its family is the session's transport; which address families are exchanged is negotiated separately (RFC 4760) |
+| `address` | IP address | **required** | Peer's IPv4 or IPv6 address. Its family is the session's transport; which address families are exchanged is negotiated separately (RFC 4760). An IPv6 link-local address (`fe80::/10`) is accepted with a warning: there is no setting to name its interface, so ironbgpd cannot dial it, and the session comes up only if the peer connects. IPv4 link-local (`169.254.0.0/16`) has no such limit |
 | `remote_as` | `u32` | **required** | Expected remote AS number |
 | `port` | `u16` | `179` | TCP port to connect to |
 | `import_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any import policy term. eBGP defaults to reject per RFC 8212 |
@@ -226,7 +226,7 @@ file seems to say.
 | AS numbers | `local_as`, `confederation_id` and `remote_as` of `0` (RFC 7607 §2) or `23456`, `AS_TRANS` (RFC 6793 §3) | `local_as` of `65535` or `4294967295`, the "Last ASNs" (RFC 7300 §5: "MAY" warn, "SHOULD NOT" treat as an error); `confederation_id` equal to `local_as` |
 | BGP Identifier | `0.0.0.0` (RFC 6286 §2.1) | |
 | Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time`, `idle_hold_time` or `max_idle_hold_time` of `0`, which the session would raise to 1 s; `max_idle_hold_time` below `idle_hold_time`; `idle_hold_time` not under `graceful_restart_time` (RFC 4724 §4.2) | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than the advertised (clamped) Restart Time |
-| Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit |
+| Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | an IPv6 link-local address (`fe80::/10`), which ironbgpd cannot dial, so the peer must connect to it; `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit |
 | Session TTL | `ebgp_multihop` outside 1–255, or on an iBGP peer; `ttl_security_hops` outside 1–254, or on a build other than Linux; the two together (RFC 5082 §3: GTSM sends at 255) | |
 | Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
 | Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; one at `::` takes IPv4 too, unless the host's `net.ipv6.bindv6only` is `1`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
@@ -1486,7 +1486,7 @@ daemon. Other sessions are never interrupted.
 
 | Field | Required | Description |
 |---|---|---|
-| `address` | ✓ | IPv4 or IPv6 address of the new peer |
+| `address` | ✓ | IPv4 or IPv6 address of the new peer. An IPv6 link-local one is accepted, with a warning in the daemon's log only: ironbgpd cannot dial it |
 | `remote_as` | ✓ | Remote AS number. AS 0 and AS 23456 (AS_TRANS) are rejected. AS 0 is also refused in the config file (`local_as`, `confederation_id`, `remote_as`). |
 | `port` | — | TCP port; defaults to 179 |
 | `import_default` | — | `POLICY_ACTION_ACCEPT` or `POLICY_ACTION_REJECT`; defaults to RFC 8212 (reject for eBGP, accept for iBGP) |
