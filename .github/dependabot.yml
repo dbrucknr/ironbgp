@@ -1,0 +1,37 @@
+# Keeps pinned things from going stale: the digests of the published image's
+# base images, and the commit SHAs that publish.yml and vulnerability-scan.yml
+# pin actions to. Rust crates are not listed: cargo-deny fails CI on an advisory
+# (deny.toml, ADR-085), and Dependabot's security updates are a repository
+# setting that needs no entry here.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /tools/ironbgp-e2e
+    schedule:
+      interval: weekly
+    # Only the images that Dockerfile.ironbgpd builds from; the other
+    # Dockerfiles here build test peers at chosen versions.
+    allow:
+      - dependency-name: debian
+      - dependency-name: rust
+    # The builder stays on the minimum supported Rust version: a new digest of
+    # the same tag, never a newer Rust.
+    ignore:
+      - dependency-name: rust
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+    groups:
+      base-images:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A hijacked release of an action is usually found within days.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

@@ -9312,3 +9312,58 @@ runs, as in a resynchronisation.
 - A notification delayed by more than a second after its change, on a kernel that sends it
   without the lock, would be taken for a divergence. That costs one extra read of the table
   and a warning.
+
+---
+
+## ADR-115 — Published artifacts are attested by GitHub, list their crates, and are scanned; only a fixable finding stops a release
+
+**Date:** 2026-12-24
+**Status:** Accepted (issue #239, gate PR-9). The scanning policy is this record's
+conservative choice, for the owner to confirm.
+
+### Context
+
+Releases and the container image were published with nothing to check them by. Scanning
+the image showed a second problem: of the image published on 2026-12-24, syft listed 104
+Debian packages and no Rust crate, so a scanner said nothing about the daemon's own
+dependencies. The same scan found 80 High or Critical entries in Debian packages, none with
+a fix in Debian 12.
+
+### Decision
+
+1. **Provenance** is GitHub's artifact attestation (`actions/attest`), signed with a
+   key made for the run and bound to the workflow's identity. There is no key to keep or
+   rotate. The image and every release file have one.
+2. **Release builds use `cargo auditable`**, which embeds the crate list in the binary (a
+   few kB). `sbom.sh` fails if the list is missing, because an SBOM without it looks like a
+   clean one. The image's SBOM is attested; an archive's is a release file, covered by the
+   provenance.
+3. **Scanning** (`vuln-scan.sh`, grype): a High or Critical finding **with a fix** stops a
+   release. On `main` it is a warning, and it fails a weekly scan of `:main`, which also
+   runs cargo-deny's advisories. One without a fix is listed and never fails. No scan runs
+   on pull requests.
+4. **The image is pushed by digest, scanned and attested, and only then tagged.** The
+   GitHub Release is created last, by a job that compiles nothing; the jobs that compile
+   can write nothing.
+5. **Base images are pinned by digest, and the actions that publish by commit.** Dependabot
+   proposes updates. The runtime stage also runs `apt-get upgrade`, uncached when
+   publishing, so a published image has Debian's fixes without waiting for a new base.
+
+### Options considered
+
+- **cosign.** The same keyless signing, with another tool to install and pin.
+- **Failing on every High or Critical finding.** With 80 that have no fix, it would never
+  pass, or its ignore list would be the thing to maintain.
+- **Scanning on pull requests.** Fails changes that did not cause the finding. cargo-deny
+  already does this for crates, on purpose (ADR-085).
+- **Attestations stored in the registry too.** GitHub's API serves them, which `gh` asks by
+  default. On GHCR each would add a tag to every push. Add it if a cluster's admission
+  policy needs it.
+
+### Limits
+
+- Builds are not bit-for-bit reproducible: Debian packages are those of the day. The SBOM
+  says which.
+- The SBOM does not name C code compiled into a crate (jemalloc, AWS-LC) apart from the
+  crate.
+- The provenance says which workflow and commit built a file, not that the commit is good.
