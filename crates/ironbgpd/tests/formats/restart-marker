@@ -1,0 +1,4 @@
+# Written by ironbgpd at its first start. Its existence tells every later
+# start that this speaker has run before, so that its OPENs set the
+# Restart State bit (RFC 4724 §4.1). Removing it makes the next start
+# count as a first start.

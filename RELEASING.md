@@ -54,6 +54,13 @@ Pushing a `v*.*.*` tag triggers three jobs in `.github/workflows/publish.yml`:
    - `MINOR` (`v0.2.0`) — new features, backwards-compatible
    - `MAJOR` (`v1.0.0`) — breaking changes (not yet; project is pre-1.0)
 
+   Set it in `crates/ironbgpd/Cargo.toml` and `crates/ironbgp/Cargo.toml` too: it is what `ironbgpd --version` prints, and what tells an operator which binary is which.
+
+   Then protect what this release adds to the management API, and commit the changed file with it ([why](crates/ironbgpd/PERSISTENCE.md#changing-the-management-api)):
+   ```bash
+   UPDATE_API_SNAPSHOT=1 cargo test -p ironbgpd --bin ironbgpd the_api_still_has
+   ```
+
 4. **Create and push the tag from main:**
    ```bash
    git checkout main

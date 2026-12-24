@@ -16,9 +16,7 @@ use std::{process::Command, time::Duration};
 
 use ironbgp_client::{
     DaemonClient,
-    types::{
-        AddPeerParams, Origin, OriginateRouteParams, OriginatedNextHop, PeerType, SessionState,
-    },
+    types::{AddPeerParams, Origin, OriginateRouteParams, PeerType, SessionState},
 };
 use ironbgp_e2e::{
     GOBGPD_BGP_PORT, Harness, container_logs_plain, gobgp_end_of_rib_received,
@@ -244,18 +242,10 @@ async fn eor_after_full_table_dump_does_not_cause_session_reset() {
     }
     h.client
         .add_peer(AddPeerParams {
-            address: h.peer.into(),
-            remote_as: 65001,
             port: Some(GOBGPD_BGP_PORT),
             import_default: Some(true),
             export_default: Some(true),
-            md5_password: None,
-            originated_next_hop_v4: OriginatedNextHop::Rewrite,
-            originated_next_hop_v6: OriginatedNextHop::Rewrite,
-            advertisement_interval: None,
-            max_prefixes_v4: None,
-            max_prefixes_v6: None,
-            max_prefixes_restart: None,
+            ..AddPeerParams::new(h.peer.into(), 65001)
         })
         .await
         .expect("add_peer");

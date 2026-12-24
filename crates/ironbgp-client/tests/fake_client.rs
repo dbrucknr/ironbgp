@@ -12,12 +12,12 @@ use ironbgp_client::{
     BoxStream, DaemonClient, OriginatedPages,
     error::ClientError,
     types::{
-        AddPeerParams, AdvertisedNextHop, DaemonInstanceId, EndOfRibStatus, ExpectedScope,
-        ExportDelivery, ExportEligibility, ExportFamilyScope, ExportPending, ExportReadback,
-        ExportScope, ExportStatus, Origin, OriginateRouteParams, OriginateRoutesOutcome,
-        OriginatedRoutes, OriginatedRoutesPage, OriginationLimits, PeerEvent, PeerState, PeerType,
-        PolicyDirection, Prefix, ReplayOutcome, RoaValidity, Route, RouteEvent, RouteSource,
-        RpkiStatus, StoredPolicy,
+        AddPeerOutcome, AddPeerParams, AdvertisedNextHop, DaemonInstanceId, EndOfRibStatus,
+        ExpectedScope, ExportDelivery, ExportEligibility, ExportFamilyScope, ExportPending,
+        ExportReadback, ExportScope, ExportStatus, Origin, OriginateRouteParams,
+        OriginateRoutesOutcome, OriginatedRoutes, OriginatedRoutesPage, OriginationLimits,
+        PeerEvent, PeerState, PeerType, PolicyDirection, Prefix, ReplayOutcome, RoaValidity, Route,
+        RouteEvent, RouteSource, RpkiStatus, StoredPolicy,
     },
 };
 
@@ -182,7 +182,7 @@ impl DaemonClient for Fake {
     async fn watch_peers(&mut self) -> Result<BoxStream<PeerEvent>, ClientError> {
         unimplemented!()
     }
-    async fn add_peer(&mut self, _: AddPeerParams) -> Result<(), ClientError> {
+    async fn add_peer(&mut self, _: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
         unimplemented!()
     }
     async fn remove_peer(&mut self, _: IpAddr) -> Result<(), ClientError> {

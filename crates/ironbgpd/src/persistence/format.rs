@@ -21,10 +21,12 @@
 //! The format written before it had no `version` key. It is still read, and
 //! the next write produces version 1.
 //!
-//! Version 2 adds the peer key `advertisement_interval` (ADR-091). A file is
-//! written as version 2 only when an entry sets it, so a rollback to a build
-//! that reads only version 1 is refused (as newer) only when it would lose
-//! that setting.
+//! Version 2 adds the peer key `advertisement_interval` (ADR-091). Version 3
+//! adds `ebgp_multihop`, `ttl_security_hops`, `idle_hold_time`,
+//! `max_idle_hold_time` and `automatic_retry_limit` (ADR-117). A file is
+//! written in the oldest version that has every key its entries set, so a
+//! rollback to a build that reads only that version is refused (as newer) only
+//! when it would lose a setting.
 //!
 //! Reading is all or nothing: a file with anything in it that this build
 //! cannot honour is refused, so a peer is never silently left out. No error
@@ -41,7 +43,7 @@ use super::policy::StoredPolicy;
 use crate::config::{PeerConfig, describe_toml_error};
 
 /// The newest version [`encode`] writes, and [`decode`] reads.
-const CURRENT_VERSION: i64 = 2;
+const CURRENT_VERSION: i64 = 3;
 
 /// Every key a version 1 (or unversioned) entry may hold.
 const PEER_KEYS_V1: &[&str] = &[
@@ -71,19 +73,58 @@ const PEER_KEYS_V1: &[&str] = &[
 /// The keys version 2 adds to [`PEER_KEYS_V1`].
 const PEER_KEYS_ADDED_V2: &[&str] = &["advertisement_interval"];
 
+/// The keys version 3 adds. The config file had them before `AddPeer` could
+/// set them, so no sidecar did.
+const PEER_KEYS_ADDED_V3: &[&str] = &[
+    "ebgp_multihop",
+    "ttl_security_hops",
+    "idle_hold_time",
+    "max_idle_hold_time",
+    "automatic_retry_limit",
+];
+
 /// The format a sidecar was read in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FormatVersion {
     /// Written before the format had a version.
     Unversioned,
     V1,
     V2,
+    V3,
 }
 
 impl FormatVersion {
     /// Whether an entry of this version may hold `key`.
     fn allows(self, key: &str) -> bool {
-        PEER_KEYS_V1.contains(&key) || (self == Self::V2 && PEER_KEYS_ADDED_V2.contains(&key))
+        PEER_KEYS_V1.contains(&key)
+            || (self >= Self::V2 && PEER_KEYS_ADDED_V2.contains(&key))
+            || (self >= Self::V3 && PEER_KEYS_ADDED_V3.contains(&key))
+    }
+
+    /// The oldest version that can hold everything `peer` sets.
+    fn needed_for(peer: &PeerConfig) -> Self {
+        if peer.ebgp_multihop.is_some()
+            || peer.ttl_security_hops.is_some()
+            || peer.idle_hold_time.is_some()
+            || peer.max_idle_hold_time.is_some()
+            || peer.automatic_retry_limit.is_some()
+        {
+            Self::V3
+        } else if peer.advertisement_interval.is_some() {
+            Self::V2
+        } else {
+            Self::V1
+        }
+    }
+
+    /// The `version` key of a file written in it.
+    fn number(self) -> i64 {
+        match self {
+            // Never written: the next write of such a file is version 1 or later.
+            Self::Unversioned | Self::V1 => 1,
+            Self::V2 => 2,
+            Self::V3 => CURRENT_VERSION,
+        }
     }
 }
 
@@ -93,6 +134,7 @@ impl fmt::Display for FormatVersion {
             Self::Unversioned => f.write_str("unversioned"),
             Self::V1 => f.write_str("version 1"),
             Self::V2 => f.write_str("version 2"),
+            Self::V3 => f.write_str("version 3"),
         }
     }
 }
@@ -150,6 +192,7 @@ pub(crate) fn decode(text: &str) -> Result<Sidecar, FormatError> {
         None => FormatVersion::Unversioned,
         Some(toml::Value::Integer(1)) => FormatVersion::V1,
         Some(toml::Value::Integer(2)) => FormatVersion::V2,
+        Some(toml::Value::Integer(3)) => FormatVersion::V3,
         Some(toml::Value::Integer(found)) if found > CURRENT_VERSION => {
             return Err(FormatError::Newer { found });
         }
@@ -256,15 +299,13 @@ pub(crate) fn encode(contents: &Contents) -> Result<String, FormatError> {
     }
     // The oldest version that holds everything, so that a rollback is refused
     // only when it would lose a setting.
-    let version = if contents
+    let version = contents
         .peers
         .iter()
-        .any(|p| p.advertisement_interval.is_some())
-    {
-        CURRENT_VERSION
-    } else {
-        1
-    };
+        .map(FormatVersion::needed_for)
+        .max()
+        .unwrap_or(FormatVersion::V1)
+        .number();
     toml::to_string(&Document {
         version,
         peers: &contents.peers,

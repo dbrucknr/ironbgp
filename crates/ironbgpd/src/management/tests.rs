@@ -367,22 +367,10 @@ async fn every_mutation(client: &mut IronbgpClient) -> Outcomes {
             "AddPeer",
             DaemonClient::add_peer(
                 client,
-                AddPeerParams {
-                    address: "10.0.0.9".parse().unwrap(),
-                    remote_as: 65009,
-                    port: None,
-                    import_default: None,
-                    export_default: None,
-                    md5_password: None,
-                    originated_next_hop_v4: Default::default(),
-                    originated_next_hop_v6: Default::default(),
-                    advertisement_interval: None,
-                    max_prefixes_v4: None,
-                    max_prefixes_v6: None,
-                    max_prefixes_restart: None,
-                },
+                AddPeerParams::new("10.0.0.9".parse().unwrap(), 65009),
             )
-            .await,
+            .await
+            .map(drop),
         ),
         ("RemovePeer", client.remove_peer(IpAddr::V4(PEER)).await),
         // The batch first: the single withdrawal then repeats it harmlessly.
@@ -843,19 +831,13 @@ async fn the_daemon_lists_the_features_the_client_checks_for() {
     DaemonClient::add_peer(
         &mut client,
         AddPeerParams {
-            address: "10.0.0.9".parse().unwrap(),
-            remote_as: 65009,
-            port: None,
-            import_default: None,
-            export_default: None,
-            md5_password: None,
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::Preserve,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::Preserve,
-            advertisement_interval: None,
             // Refused by the client unless FEATURE_PEER_MAX_PREFIXES is listed.
             max_prefixes_v4: Some(1_000),
-            max_prefixes_v6: None,
-            max_prefixes_restart: None,
+            // And this one unless FEATURE_PEER_SETTINGS is.
+            hold_time: Some(30),
+            ..AddPeerParams::new("10.0.0.9".parse().unwrap(), 65009)
         },
     )
     .await

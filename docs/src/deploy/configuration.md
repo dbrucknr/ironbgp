@@ -155,7 +155,8 @@ ironbgpd check /etc/ironbgpd/config.toml
 
 Exit status 0 means the configuration may be started; warnings, if any, are
 on stderr. Exit status 1 lists every error found. The check reads the saved
-peers in the sidecar too, since the daemon runs both together. It cannot know
+peers in the sidecar too, since the daemon runs both together, and the route
+journal if there is one. It cannot know
 whether the kernel supports TCP MD5 or route writes, or whether the daemon's
 user may bind port 179; those show up at startup
 ([Checking a configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#checking-a-configuration)).

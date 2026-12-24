@@ -1,0 +1,118 @@
+# Every key of the configuration file, each with a value that is not its
+# default. It must always be read (ADR-116; src/compatibility_tests.rs). Add a
+# new key here; never change or remove a line.
+[daemon]
+local_as = 64500
+bgp_id = "192.0.2.10"
+hold_time = 60
+grpc_port = 50052
+metrics_port = 9179
+metrics_address = "127.0.0.2"
+fib_required = false
+health_port = 9180
+health_address = "127.0.0.3"
+bgp_port = 1179
+local_ipv6 = "2001:db8::10"
+cluster_id = 7
+confederation_id = 64999
+fib_table = 100
+next_hop_table = 254
+fib_metric = 30
+fib_journal = "/run/i/journal"
+fib_install = false
+graceful_restart_time = 120
+restarting = true
+restart_marker = "/var/lib/i/marker"
+selection_deferral_time = 5
+replay_timeout = 60
+forwarding_state_after_restart = true
+planned_restart_record = "/var/lib/i/planned"
+forwarding_state_after_crash = "replay"
+max_originated_routes_v4 = 1000
+max_originated_routes_v6 = 500
+originated_routes_warn_percent = 80
+tcp_md5_enforcement = "best-effort"
+shutdown_deadline = 20
+shutdown_mode = "retain"
+shutdown_message = "planned stop"
+
+[daemon.management]
+address = "127.0.0.4"
+reflection = true
+allow_insecure = true
+max_connections = 32
+
+[daemon.management.tls]
+certificate = "server.pem"
+private_key = "server.key"
+client_ca = "clients.pem"
+read_clients = ["dns:dashboard.example"]
+write_clients = ["dns:controller.example", "uri:spiffe://example/controller"]
+
+[daemon.rpki]
+host = "192.0.2.30"
+port = 8282
+reject_invalid = true
+reject_invalid_on_export = true
+max_answer_records = 1000000
+
+[[peers]]
+address = "192.0.2.1"
+port = 1790
+remote_as = 64501
+import_default = "accept"
+import_default_v6 = "reject"
+export_default = "accept"
+md5_password = "fixture"
+ebgp_multihop = 4
+next_hop_self = true
+originated_next_hop_v4 = "preserve"
+originated_next_hop_v6 = "rewrite"
+hold_time = 30
+shutdown_message = "peer stop"
+connect_retry_time = 5
+advertisement_interval = 0
+idle_hold_time = 2
+max_idle_hold_time = 40
+automatic_retry_limit = 0
+max_prefixes_v4 = 100
+max_prefixes_v6 = 50
+max_prefixes_restart = 30
+stale_route_time = 200
+role = "provider"
+blackhole_authorized_prefixes = ["192.0.2.0/24", "2001:db8::/32"]
+
+[[peers]]
+address = "192.0.2.2"
+remote_as = 64502
+ttl_security_hops = 1
+import_default = "reject"
+export_default = "reject"
+originated_next_hop_v4 = "rewrite"
+originated_next_hop_v6 = "preserve"
+role = "customer"
+
+[[peers]]
+address = "192.0.2.3"
+remote_as = 64503
+role = "peer"
+
+[[peers]]
+address = "192.0.2.4"
+remote_as = 64504
+role = "rs"
+
+[[peers]]
+address = "192.0.2.5"
+remote_as = 64505
+role = "rs_client"
+
+[[peers]]
+address = "192.0.2.6"
+remote_as = 64500
+is_rr_client = true
+
+[[peers]]
+address = "2001:db8::7"
+remote_as = 64507
+confederation_member = true

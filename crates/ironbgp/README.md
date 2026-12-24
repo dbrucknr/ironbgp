@@ -149,6 +149,16 @@ ironbgp peer add 10.0.0.3 --remote-as 65003 \
 | `--export-default` | — | `accept` or `reject`. Omit for RFC 8212 default. |
 | `--md5-password` | — | RFC 2385 TCP MD5 authentication password, 1–80 bytes |
 | `--originated-next-hop-v4`, `--originated-next-hop-v6` | — | `rewrite` (default) or `preserve`: the NEXT_HOP of an IPv4 or IPv6 route this daemon originates, toward this peer. See [`route originate`](#route-originate-prefix---next-hop-address---med-n---exact-next-hop) |
+| `--advertisement-interval`, `--max-prefixes-v4`, `--max-prefixes-v6`, `--max-prefixes-restart`, `--hold-time`, `--connect-retry-time`, `--stale-route-time`, `--ebgp-multihop`, `--ttl-security-hops`, `--idle-hold-time`, `--max-idle-hold-time`, `--automatic-retry-limit` | — | A number, as the config key of that name |
+| `--role` | — | `provider`, `rs`, `rs_client`, `customer` or `peer`: what this daemon is to the peer (RFC 9234) |
+| `--import-default-v6` | — | `accept` or `reject` for IPv6 alone. Omit to follow `--import-default` |
+| `--blackhole-authorized-prefixes` | — | The prefixes the peer may blackhole within (RFC 7999), separated by commas |
+| `--shutdown-message` | — | RFC 9003 text for an Administrative Shutdown |
+| `--confederation-member`, `--next-hop-self` | — | Flags, as the config keys |
+
+An option left out has its default, also when the config file has an entry for the address.
+What `ironbgpd check` would warn about is printed to stderr as `warning: …`; the peer is added
+and the exit status is 0.
 
 The peer is a positional argument because `--address` is the daemon's endpoint
 URL on every subcommand (see [Global options](#global-options)). `peer add --address 10.0.0.3`,
