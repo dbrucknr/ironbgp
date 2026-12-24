@@ -223,6 +223,12 @@ impl Shared {
             let routes: Vec<_> = members(ask, size)
                 .filter_map(|i| self.route(c.set, i, c.version))
                 .collect();
+            if by_single_call(c) {
+                for route in routes {
+                    client.originate_route(route).await.map_err(Sent::from)?;
+                }
+                return Ok(());
+            }
             let want = routes.len();
             let got = client.originate_routes(routes).await.map_err(Sent::from)?;
             if got.count as usize != want {
@@ -232,6 +238,15 @@ impl Shared {
             let prefixes: Vec<_> = members(ask, size)
                 .map(|i| net(c.set, i).to_string())
                 .collect();
+            if by_single_call(c) {
+                for prefix in &prefixes {
+                    client
+                        .withdraw_originated_route(prefix)
+                        .await
+                        .map_err(Sent::from)?;
+                }
+                return Ok(());
+            }
             client
                 .withdraw_originated_routes(prefixes)
                 .await
@@ -701,6 +716,14 @@ pub async fn complete_replay(client: &mut IronbgpClient) -> Result<(), String> {
     }
 }
 
+/// Whether `c` goes by `OriginateRoute` or `WithdrawOriginatedRoute`, as a
+/// controller sends one block or unblock. ironbgpd puts only those ahead of a
+/// batch's backlog, whatever the batch's size (ADR-082): one route sent as a
+/// batch waits behind the load, and its latency is not a single change's.
+fn by_single_call(c: Change) -> bool {
+    c.count == 1 && c.set != Set::Bulk
+}
+
 fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -732,6 +755,26 @@ mod tests {
             tonic::Status::failed_precondition("instance"),
         ] {
             assert!(matches!(sent(s), Sent::Failed(_)));
+        }
+    }
+
+    /// ADR-082: "the urgent lane follows the method". The soak's first hour at
+    /// 2.9M routes sent each single change as a batch of one, and judged how
+    /// long it waited behind the load (2026-12-24).
+    #[test]
+    fn a_single_change_goes_by_the_single_call_and_bulk_work_by_the_batch() {
+        for announce in [true, false] {
+            for set in [Set::Pool, Set::Held, Set::Toggle] {
+                assert!(by_single_call(one(set, announce)), "{set:?}");
+            }
+            // The last batch of a load may hold one route; the pool goes in
+            // one batch at the end.
+            assert!(!by_single_call(one(Set::Bulk, announce)));
+            let pool = Change {
+                count: 2,
+                ..one(Set::Pool, announce)
+            };
+            assert!(!by_single_call(pool));
         }
     }
 
