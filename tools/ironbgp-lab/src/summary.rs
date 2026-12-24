@@ -1,7 +1,7 @@
 //! `ironbgp-lab records`: what the evidence records found say about one
 //! commit, by category, scenario and router, and what nothing shows (#291).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -121,6 +121,10 @@ pub fn not_counted(r: &Record) -> Option<String> {
     if i.harness.dirty {
         return Some("the checkout had changes".into());
     }
+    // A later judgement of the run replaces the first one's verdicts.
+    if r.judged_by.ends_with("-dirty") {
+        return Some("judged by a checkout with changes".into());
+    }
     match &i.speaker.built_from {
         None => Some("the image's tag does not say what it was built from".into()),
         Some(b) if b.dirty => Some("the image was built with changes".into()),
@@ -138,7 +142,37 @@ struct Group {
     scenario_version: u32,
     catalogue_version: u32,
     router_version: String,
+    /// In words, which leave most of the parameters out.
     workload: String,
+    /// Every parameter but the seed, by name.
+    parameters: BTreeMap<String, String>,
+}
+
+impl Group {
+    /// The workload, with the parameters that tell it from the others of
+    /// `all` that are described in the same words.
+    fn described(&self, all: &BTreeMap<Self, (usize, usize)>) -> String {
+        let mut text = self.workload.clone();
+        let alike: Vec<_> = all.keys().filter(|g| g.workload == self.workload).collect();
+        let names: BTreeSet<_> = alike.iter().flat_map(|g| g.parameters.keys()).collect();
+        for name in names {
+            let mine = self.parameters.get(name);
+            if alike.iter().any(|g| g.parameters.get(name) != mine) {
+                let _ = write!(text, ", {name} {}", mine.map_or("not given", |v| v));
+            }
+        }
+        text
+    }
+}
+
+/// What a record's run was asked to do. The seed only orders the same work.
+fn parameters(r: &Record) -> BTreeMap<String, String> {
+    let all = r.identity.what.parameters.as_object();
+    all.into_iter()
+        .flatten()
+        .filter(|(name, _)| *name != "seed")
+        .map(|(name, value)| (name.clone(), value.to_string()))
+        .collect()
 }
 
 /// The summary for `commit`, a full commit ID.
@@ -175,6 +209,7 @@ pub fn render(found: &Found, commit: &str) -> String {
                 .clone()
                 .unwrap_or_else(|| "version not read".into()),
             workload,
+            parameters: parameters(r),
         };
         let n = groups
             .entry(cell)
@@ -217,7 +252,7 @@ pub fn render(found: &Found, commit: &str) -> String {
                     if passed == runs { "PASS" } else { "FAIL" },
                     cell.scenario,
                     cell.implementation,
-                    g.workload,
+                    g.described(groups),
                     g.router_version,
                     g.scenario_version,
                     g.catalogue_version
@@ -341,11 +376,38 @@ mod tests {
             assert_eq!(text.matches("1 of 1 passed").count(), 2, "{text}");
             assert!(!text.contains("of 2 passed"), "{text}");
         }
+        // Another seed is the same work.
         let same = render(
-            &found(vec![record("a", |_| {}), record("b", |_| {})]),
+            &found(vec![
+                record("a", |_| {}),
+                record("b", |r| r.identity.what.parameters["seed"] = 2.into()),
+            ]),
             &commit(),
         );
         assert!(same.contains("2 of 2 passed"), "{same}");
+    }
+
+    /// Codex on #776: `--routes-v6`, or a soak's rate, is not in the words the
+    /// workload is described in, and one load's pass is not another's.
+    #[test]
+    fn runs_of_another_load_in_the_same_words_are_told_apart() {
+        let v6 = |r: &mut Record| r.identity.what.parameters["routes_v6"] = 5000.into();
+        let failed = |r: &mut Record| r.passed = false;
+        let text = render(
+            &found(vec![record("a", v6), record("b", failed)]),
+            &commit(),
+        );
+        let line = |start: &str| {
+            text.lines()
+                .find(|l| l.trim_start().starts_with(start))
+                .unwrap_or_else(|| panic!("no {start}: {text}"))
+        };
+        assert!(line("PASS block").contains(", routes_v6 5000;"), "{text}");
+        assert!(
+            line("FAIL block").contains(", routes_v6 not given;"),
+            "{text}"
+        );
+        assert!(!text.contains("of 2 passed"), "{text}");
     }
 
     #[test]
@@ -361,6 +423,10 @@ mod tests {
                 "not the lab's limits",
             ),
             (|r| r.identity.harness.dirty = true, "checkout had changes"),
+            (
+                |r| r.judged_by += "-dirty",
+                "judged by a checkout with changes",
+            ),
             (|r| r.identity.speaker.built_from = None, "does not say"),
             (
                 |r| r.identity.speaker.built_from.as_mut().unwrap().dirty = true,

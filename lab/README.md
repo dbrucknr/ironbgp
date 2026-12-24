@@ -332,10 +332,11 @@ just lab-records --commit v0.4.0 evidence-v0.4.0.jsonl
 ```
 
 For each category it lists how many runs of each scenario passed against each
-router, apart for each version, router version and workload, then every scenario
-and router with no record: the gaps. A record is shown but not counted if it is
-a negative control, was judged by other limits, or was made with uncommitted
-changes or an image not built from that commit. The exit status is 1 if a run
+router, apart for each version, router version and set of parameters (the seed
+aside), then every scenario and router with no record: the gaps. A record is
+shown but not counted if it is a negative control, was judged by other limits or
+by a checkout with uncommitted changes, or was made with such changes or an
+image not built from that commit. The exit status is 1 if a run
 directory has no valid record; a gap is not an error.
 
 ### Keeping records
