@@ -19,10 +19,12 @@ use super::plan::{self, Limits, Params, Plan};
 use super::records::{self as rec, End, ProcessEvent};
 use super::router::Router;
 use super::workload::{Shared, complete_replay};
+use crate::catalogue::{Category, SOAK, Suite, router_name};
 use crate::evidence::{RunDir, first_line};
 use crate::exec::{docker_exec, now, run};
 use crate::judge::router::Kind;
 use crate::lab::{Helper, Lab};
+use crate::record::{self, What};
 use crate::verdict::Failure;
 
 /// `ironbgp-lab soak`'s parameters. The defaults are the 15-minute stage at
@@ -288,6 +290,10 @@ pub async fn soak(
     if let Some(e) = dir.write_errors.first() {
         return Err(e.clone());
     }
+    // Found out now: a run that could not have a record is not started.
+    let what = what(a, &plan, &name);
+    let identity = record::identify(repo, &lab_dir, &a.speaker_image, what).await?;
+    dir.write_json(record::IDENTITY, &identity);
     free_space(&dir.root, plan.disk_limit).await?;
     eprintln!("soak: run directory {}", dir.root.display());
 
@@ -313,7 +319,51 @@ pub async fn soak(
         return Err(e.clone());
     }
     destroyed?;
+    record::finish(&root, repo).await.map_err(|e| {
+        format!(
+            "{e}\nThe run is judged ({}); once the cause is gone, make its record with \
+             `ironbgp-lab record --dir {}`",
+            root.join("report.md").display(),
+            root.display()
+        )
+    })?;
     Ok((judged, root))
+}
+
+/// The version of the soak's workload: raised when a cycle does something
+/// else.
+const SCENARIO_VERSION: u32 = 1;
+
+/// What the run's evidence record says about it.
+fn what(a: &Args, plan: &Plan, run: &str) -> What {
+    let p = &plan.params;
+    let other_limits = if plan.limits == Limits::agreed(p) {
+        vec![]
+    } else {
+        vec!["not the agreed ones (plan.json)".to_owned()]
+    };
+    What {
+        run: run.to_owned(),
+        category: Category::SustainedLoad,
+        suite: Suite::Soak,
+        scenario: SOAK.into(),
+        scenario_version: SCENARIO_VERSION,
+        implementation: router_name(a.router).into(),
+        workload: format!("{} routes for {} s", p.routes, p.duration),
+        seed: Some(p.seed),
+        parameters: json!(p),
+        control: plan.fault.clone(),
+        other_limits,
+    }
+}
+
+/// What a record needs from the lab while it is up.
+async fn describe(lab: &Lab, router: &Router, dir: &RunDir) -> Result<(), String> {
+    let images = record::node_images(lab).await?;
+    let mut dir = RunDir::existing(&dir.root);
+    dir.write_json(record::IMAGES, &images);
+    dir.write(record::ROUTER_VERSION, router.version().await?);
+    dir.write_errors.first().cloned().map_or(Ok(()), Err)
 }
 
 /// What the topology file reads. `stall` is the log-loss fault's.
@@ -406,6 +456,8 @@ async fn deployed(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+
+    describe(lab, &router, dir).await?;
 
     let rate = plan.params.probe_rate.to_string();
     let to = [HELD, HELD_CONTROL, TOGGLE, TOGGLE_CONTROL].map(|a| a.to_string());

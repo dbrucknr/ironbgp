@@ -9260,3 +9260,54 @@ runs, as in a resynchronisation.
 - A notification delayed by more than a second after its change, on a kernel that sends it
   without the lock, would be taken for a divergence. That costs one extra read of the table
   and a warning.
+
+---
+
+## ADR-118 — One small record per lab run, kept with the release it is about
+
+**Date:** 2026-12-24  
+**Status:** Accepted (#291, #276)
+
+### Context
+
+A claim that a commit is ready rests on runs of the block lab, the route judge and the soak.
+Each wrote its results in a form of its own, none was checked for being whole, and the run
+directories are on whichever machine ran them: a day's soak is 12 GB, and CI's artifacts expire.
+Nothing said which scenarios had not been run on a commit, and a result from before an assertion
+changed looked like one from after.
+
+### Decision
+
+- **One record per run, the same for all three**: `record.json`, schema `ironbgp-lab.record/1`
+  ([fields](lab/README.md#the-record)). It is made from the files each part already writes, which
+  keep their formats, so the record is one more reader of them and not a fourth format to write.
+- **It fails closed.** A field that is missing, unknown or not what it should be, a verdict that
+  contradicts its assertions, or a missing capture or log fails the run. What is needed about the
+  checkout, image, topology and host is found out before anything is deployed.
+- **Assertions and scenarios have versions.** Records of different versions, router versions or
+  workloads are counted apart. A test pins each suite's assertion names, and the soak's agreed
+  limits, to its version; a change in what an assertion means is for the author and reviewer.
+- **Records are attached to the GitHub release they are about**, as one `.jsonl` file. A release
+  is what a promotion is decided on, its assets do not expire, and adding one changes no commit.
+  Until there is a release, they stay in the run directories.
+- **Raw files may be deleted.** The record holds the SHA-256 of each. CI keeps its own for 30 days.
+- **An operator's records stay with the operator.** Runs on a topology outside the repository are
+  not exported, and a record holds no host name, path or private image name.
+- **A record counts for one commit only**: the checkout and the image must be of it, without
+  changes. The image is tied to its commit by the tag the `just` recipes give it.
+
+### Alternatives
+
+- **Records in the repository.** Committing the record of a commit makes a new commit, for which
+  there is no record; and the repository grows with every run.
+- **A branch or repository of records.** One more place to find and look after.
+- **CI artifacts only.** They expire, and the soak and the licensed routers do not run in CI.
+- **A JSON Schema file.** A second definition that can disagree with the types that read and write
+  the record, and it could not say that a verdict agrees with its assertions.
+
+### Limits
+
+- The tag is the recipe's word, not proof of what is in the image.
+- A record is not signed. Whoever can edit the release can replace it.
+- What implementations were observed to do differently (#289's comparisons) has no field: nothing
+  produces it yet. Adding one makes the next schema version.

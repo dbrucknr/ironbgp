@@ -42,6 +42,23 @@ pub enum Kind {
     Vjunos,
 }
 
+/// The line of `show version` with the software and its version, or its first
+/// line if none looks like that: what the router says, in its own words.
+fn version_line(kind: Kind, text: &str) -> Result<String, String> {
+    let marker = match kind {
+        Kind::Frr => "FRRouting ",
+        Kind::Xrd => "Cisco IOS XR Software",
+        Kind::Vjunos => "Junos: ",
+    };
+    let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines()
+        .find(|l| l.starts_with(marker))
+        .or_else(|| lines().next())
+        // FRR adds the container's name and the kernel in brackets.
+        .map(|l| l.split(" (").next().unwrap_or(l).to_owned())
+        .ok_or_else(|| "show version said nothing".to_owned())
+}
+
 /// Where XRd's BMP client connects: the management network's gateway, the
 /// runner's own address on it (`lab/xrd-judge/topology.clab.yml`).
 pub const BMP_LISTEN: &str = "198.51.100.254:11019";
@@ -134,6 +151,15 @@ impl Router {
             return Err(format!("router rejected {cmd:?}: {}", out.trim()));
         }
         Ok(out)
+    }
+
+    /// What the router says it is, on one line.
+    ///
+    /// # Errors
+    ///
+    /// When the router cannot be asked or its answer names no version.
+    pub async fn version(&self) -> Result<String, String> {
+        version_line(self.kind, &self.cli("show version").await?)
     }
 
     /// Session state and prefix counts per family.
@@ -1139,6 +1165,19 @@ pub async fn recorded_xr_tables(bmp_dir: &Path) -> Result<Tables, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_is_the_routers_own_line() {
+        let frr = "\nFRRouting 10.7.1_git (router) on Linux(7.2).\nCopyright\n";
+        assert_eq!(
+            version_line(Kind::Frr, frr).unwrap(),
+            "FRRouting 10.7.1_git"
+        );
+        let junos = "Hostname: r\nModel: x\nJunos: 26.2R1\n";
+        assert_eq!(version_line(Kind::Vjunos, junos).unwrap(), "Junos: 26.2R1");
+        assert_eq!(version_line(Kind::Xrd, "\nOther 1\nb").unwrap(), "Other 1");
+        assert!(version_line(Kind::Xrd, " \n").is_err());
+    }
 
     #[test]
     fn a_failed_read_is_not_the_routers_detection() {

@@ -63,6 +63,15 @@ optional. No verdict reads it.
 
 `ironbgp-lab soak-judge --dir RUN_DIR` judges the records again.
 
+A finished run ends by writing `record.json`, the summary that is kept when the
+captures are not ([the record](../README.md#the-record)). What it needs to say
+about the run is found out before anything is deployed, so a day's run cannot
+fail for the want of it. If it cannot be written at the end, the run fails; once
+the cause is gone, `ironbgp-lab record --dir RUN_DIR` judges the run again and
+writes it. A run made before there were records can still be judged with
+`soak-judge`, but can have no record: the hash of its topology and the router's
+version were not kept.
+
 ## What a run does
 
 After one block that stays for the whole run, cycles repeat until the time is
