@@ -78,10 +78,10 @@ use the image's `:main` or `:sha-<commit>` tag
 
 ### Verifying what you downloaded
 
-> **Not run yet against ironbgp's own files.** Publishing with checksums,
-> provenance and an SBOM starts with the first image pushed, and the first release
-> tagged, after 2026-12-24. Images pushed earlier, and v0.1.0, have none of the
-> three, and the `gh` commands below fail on them.
+> **Only the image's commands have been run against ironbgp's own files**
+> (2026-12-24, the first image published this way). No release has been tagged
+> since. Images pushed earlier, and v0.1.0, have no provenance, SBOM or checksums,
+> and the `gh` commands below fail on them.
 
 Each published image and release file has a signed record of the workflow run
 and commit that built it (GitHub's
