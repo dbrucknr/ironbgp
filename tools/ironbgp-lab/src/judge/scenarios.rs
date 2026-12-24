@@ -1653,6 +1653,27 @@ fn churn_step(n4: usize, n6: usize, v: u16, offset: usize) -> Vec<(Family, Vec<R
         .collect()
 }
 
+/// The removals of the table's own routes that the controller decides while
+/// the speaker is down (`speaker-outage`, `host-loss`): each family's last
+/// two.
+fn removed_in_outage(n4: usize, n6: usize) -> Vec<Req> {
+    [(Family::Ipv4, n4), (Family::Ipv6, n6)]
+        .into_iter()
+        .flat_map(|(f, n)| [n - 1, n - 2].map(|i| Req::Withdraw(large(f, i))))
+        .collect()
+}
+
+/// `churn_step` once the speaker is back, clear of `removed_in_outage`: it
+/// changes only `0..n - 2`, and its new prefix is `large(f, n + 1)`. The
+/// router drops a route removed in the outage without an UPDATE, at the next
+/// session's End-of-RIB (RFC 4724 §4.2) or with the old session, and only
+/// the table read at the end of the run shows that it did. Announcing the
+/// prefix again before that read would hide a route the router had kept
+/// (`judge.latency.session_end`: "unconfirmed").
+fn churn_after_outage(n4: usize, n6: usize) -> Vec<(Family, Vec<Req>)> {
+    churn_step(n4 - 2, n6 - 2, 3, 0)
+}
+
 /// A table, then the link cut for a sixth of the negotiated hold time
 /// (`long`: the hold time plus 15 s), with two rounds of changes inside the
 /// cut, then changes after it.
@@ -1825,11 +1846,7 @@ async fn speaker_outage(ctx: &mut Ctx<'_>, reconcile: bool) -> Result<(), String
             "the speaker was back before the routes' expiry: no expiry inside the outage".into(),
         );
     }
-    let mut gone = Vec::new();
-    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
-        gone.push(Req::Withdraw(large(f, n - 1)));
-        gone.push(Req::Withdraw(large(f, n - 2)));
-    }
+    let gone = removed_in_outage(n4, n6);
     let mut removed: Vec<Req> = gone.clone();
     removed.extend(expiring.iter().map(|p| Req::Withdraw(*p)));
     ctx.driver.decide("withdraw-in-outage", gone)?;
@@ -1857,7 +1874,7 @@ async fn speaker_outage(ctx: &mut Ctx<'_>, reconcile: bool) -> Result<(), String
     }
     ctx.wait_session(120.0).await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    for (_, reqs) in churn_step(n4 - 2, n6 - 2, 1, 0) {
+    for (_, reqs) in churn_after_outage(n4, n6) {
         ctx.step("after-outage", reqs).await?;
     }
     Ok(())
@@ -2119,11 +2136,7 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
         "host-loss",
         &format!("speaker container {old_container} destroyed"),
     )?;
-    let mut gone = Vec::new();
-    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
-        gone.push(Req::Withdraw(large(f, n - 1)));
-        gone.push(Req::Withdraw(large(f, n - 2)));
-    }
+    let gone = removed_in_outage(n4, n6);
     ctx.driver.decide("withdraw-in-outage", gone)?;
     tokio::time::sleep(Duration::from_secs_f64((expires_at - now()).max(0.0))).await;
     if now() >= lost_at + down {
@@ -2245,11 +2258,7 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
         router_down_at,
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
-    // Churn clear of the prefixes withdrawn while the host was down
-    // (`large(f, n - 1)`, `large(f, n - 2)`): announcing one again before
-    // the router's table is read would leave its withdrawal unconfirmed
-    // (`judge.latency.session_end`). The new prefix is `large(f, n + 2)`.
-    for (_, reqs) in churn_step(n4 + 1, n6 + 1, 1, 0) {
+    for (_, reqs) in churn_after_outage(n4, n6) {
         ctx.step("after-host-loss", reqs).await?;
     }
     Ok(())
@@ -2696,6 +2705,31 @@ mod tests {
             for (_, reqs) in churn_step(2000, 500, v, usize::from(v)) {
                 let mut seen = std::collections::HashSet::new();
                 assert!(reqs.iter().all(|r| seen.insert(r.prefix())));
+            }
+        }
+    }
+
+    /// A route removed during the outage leaves the router without an UPDATE,
+    /// so only the table read at the end confirms it: nothing after the
+    /// outage may ask for its prefix again. From the smallest table the
+    /// scenarios accept; past `churn_step`'s 100 prefixes the size no longer
+    /// matters.
+    #[test]
+    fn churn_after_an_outage_leaves_the_outages_removals_alone() {
+        for n4 in 2..=120 {
+            for n6 in [2, 3, n4, 500] {
+                let removed: Vec<Net> = removed_in_outage(n4, n6).iter().map(Req::prefix).collect();
+                assert_eq!(removed.len(), 4);
+                for (f, reqs) in churn_after_outage(n4, n6) {
+                    let n = if f == Family::Ipv4 { n4 } else { n6 };
+                    for r in &reqs {
+                        assert!(!removed.contains(&r.prefix()), "{n} {f:?}: {r:?}");
+                    }
+                    // Still a new route, one the table never held.
+                    let fresh = |r: &Req| (0..n).all(|i| large(f, i) != r.prefix());
+                    let new = reqs.iter().filter(|r| fresh(r)).count();
+                    assert_eq!(new, 1, "{n} {f:?}");
+                }
             }
         }
     }

@@ -384,7 +384,10 @@ impl Loop {
     fn a_notifications(&mut self) -> Vec<NotificationMessage> {
         std::iter::from_fn(|| self.a_commands.try_recv().ok())
             .filter_map(|c| match c {
-                SessionCommand::Notification(n) | SessionCommand::AutomaticStop(n) => Some(n),
+                SessionCommand::Notification(n)
+                | SessionCommand::AutomaticStop {
+                    notification: n, ..
+                } => Some(n),
                 _ => None,
             })
             .collect()
