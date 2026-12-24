@@ -60,7 +60,6 @@ has a control beside it: a mutant that puts the regression back and must make th
 
 | Counted | Bound | Test |
 |---|---|---|
-| Store flushes for 2.9M routes in batches of 100,000 | One per write of `WRITE_CHUNK` entries, and a tenth of the batch's holds (ADR-088) | `grpc::batch_tests::a_load_of_2_9m_routes_flushes_far_fewer_times_than_it_holds_the_lock` |
 | UPDATEs for a batch of 20,000 routes | The fewest RFC 4271 §4.3 allows for what each pump sends, in at most `ceil(n / HOLD_PREFIXES)` pumps a run (ADR-022, ADR-068) | `daemon::outbound_packing_tests::a_batch_of_later_changes_packs_each_pump_to_the_size_limit` |
 | UPDATEs for one change | One; none if nothing changed (RFC 4271 §3.1, §9.2) | `one_change_sends_exactly_one_update` |
 | Attribute allocations for 10,000 routes with one set | One in the Loc-RIB, one in each Adj-RIB-Out (ADR-025) | `daemon::origination_interning_tests::a_load_with_one_attribute_set_holds_one_allocation_of_it` |
@@ -100,7 +99,7 @@ address, hold the port closed there (`hold_closed`, `Site::metrics_closed_at`), 
 answer for it.
 
 A retry must be the start the test asked for (lesson 18). `Site::start` puts back the planned-restart
-record and the originated-route store; a new state file needs the same.
+record and the restart marker; a new state file needs the same.
 
 ### A second loopback address
 
@@ -194,12 +193,12 @@ Each target's source says what its oracle checks.
 | `rtr_pdu`, `bmp_stream` | RTR PDUs from a cache; a BMP stream |
 | `client_convert` | Daemon responses, as `ironbgp-client` converts them |
 | `prefix_text` | Prefix text in a gRPC request |
-| `originated_store`, `fib_journal` | The daemon's state files: damage is never half believed |
+| `fib_journal` | The daemon's record of its kernel routes: damage is never half believed |
 
 The seed corpus in `tools/ironbgp-fuzz/corpus/` gives valid starting points that mutation would hardly
-find (the 16-octet marker, a record checksum). What the fuzzer adds isn't committed.
-`originated_store` and `fib_journal` compile daemon modules by `#[path]`, since `ironbgpd` is a binary
-crate, so the fuzz crate needs `protoc`.
+find (the 16-octet marker). What the fuzzer adds isn't committed.
+`fib_journal` compiles its daemon module by `#[path]`, since `ironbgpd` is a binary crate. The fuzz
+crate needs `protoc`, for `client_convert`.
 
 ### Nightly and Homebrew
 
@@ -519,7 +518,7 @@ process.
 **Rule.** "Waits for one hold" is true only if nothing the caller takes *before* that lock is held longer.
 Run the test in each configuration that adds such a step, and count at the step it queues on first.
 
-**Seen.** A bound was tested without the originated-route store. With it, a change waited for the whole
+**Seen.** A bound was tested without the originated-route store (since removed). With it, a change waited for the whole
 batch on the store's journal, 386 ms against 3 ms, and the state lock's trace showed no wait (#523).
 
 **Check.** What does the caller take before the lock the test traces? Which settings add a step?

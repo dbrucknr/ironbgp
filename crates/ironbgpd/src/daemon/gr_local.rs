@@ -113,13 +113,6 @@ impl LocalRestartBits {
 /// be to set the Forwarding State bit to 1 after a planned restart, and to 0
 /// in all other cases." ADR-027.
 ///
-/// Or, ADR-073: the operator allowed it after any restart
-/// (`forwarding_state_after_crash = "store"`, with the same conditions)
-/// **and** this start read the originated-route store intact before any
-/// session, so the forwarding state of the routes the previous process
-/// originated "has indeed been preserved" (§4.1): this process holds it,
-/// marked stale, until the controller's replay replaces it.
-///
 /// Or, ADR-073's amendment (option 2): the operator allowed it after any
 /// restart by configuration alone (`forwarding_state_after_crash =
 /// "replay"`, §4.1 "Unless allowed via configuration", with the same
@@ -133,17 +126,15 @@ pub(super) fn first_open_forwarding(
     after_restart: bool,
     previous: PreviousStop,
     after_crash: CrashForwarding,
-    store: StoreRead,
     replay: Replay,
 ) -> ForwardingState {
     let planned = after_restart && previous == PreviousStop::Planned;
-    let preserved = after_crash == CrashForwarding::Store && store == StoreRead::Intact;
     let configured = after_crash == CrashForwarding::Replay;
     #[cfg(test)]
     let configured =
         configured || super::mutants::active(super::mutants::Mutant::ClaimWithoutSetting);
     let replayed = configured && replay == Replay::CompletedBeforeSessions;
-    if planned || preserved || replayed {
+    if planned || replayed {
         ForwardingState::Preserved
     } else {
         ForwardingState::NotPreserved
@@ -235,15 +226,6 @@ impl From<ForwardingState> for FirstOpenForwarding {
             replayed: f,
         }
     }
-}
-
-/// What this start found in the originated-route store (ADR-073).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StoreRead {
-    /// Read whole and intact before any session.
-    Intact,
-    /// Missing, damaged, unreadable, or not looked at (the setting is off).
-    NotIntact,
 }
 
 /// How the replay hold (`replay_timeout`) ended, as far as a session about to
@@ -367,7 +349,6 @@ mod tests {
                     allowed,
                     previous,
                     CrashForwarding::Off,
-                    StoreRead::NotIntact,
                     Replay::NotCompletedBeforeSessions
                 ),
                 expected,
@@ -376,91 +357,45 @@ mod tests {
         }
     }
 
-    /// ADR-073 and its amendment, every combination: F needs a setting
-    /// **and** its condition. The planned-restart record for one; for the
-    /// crash setting, the store read intact in `"store"` mode, and
-    /// `CompleteReplay` before any session in `"replay"` mode. A store read
-    /// intact is no ground in `"replay"` mode, nor a replay in `"store"` mode,
-    /// and with the setting off neither is (RFC 4724 §4.1: "Unless allowed
-    /// via configuration, the "Forwarding State" bit ... can be set only if
-    /// the forwarding state has indeed been preserved").
+    /// ADR-073's amendment, every combination: F needs a setting **and** its
+    /// condition. The planned-restart record for one; `CompleteReplay` before
+    /// any session for the crash setting. With the setting off a completed
+    /// replay is no ground (RFC 4724 §4.1: "Unless allowed via configuration,
+    /// the "Forwarding State" bit ... can be set only if the forwarding state
+    /// has indeed been preserved").
     #[test]
     fn first_open_forwarding_after_a_crash_needs_the_setting_and_its_condition() {
         use PreviousStop::{Planned, Unknown};
-        let modes = [
-            CrashForwarding::Off,
-            CrashForwarding::Store,
-            CrashForwarding::Replay,
-        ];
-        let replays = [
-            Replay::CompletedBeforeSessions,
-            Replay::NotCompletedBeforeSessions,
-        ];
         let mut preserved = 0;
         for after_restart in [true, false] {
             for previous in [Planned, Unknown] {
-                for after_crash in modes {
-                    for store in [StoreRead::Intact, StoreRead::NotIntact] {
-                        for replay in replays {
-                            // The rule, stated independently of the function.
-                            let by_record = after_restart && matches!(previous, Planned);
-                            let by_store = matches!(after_crash, CrashForwarding::Store)
-                                && matches!(store, StoreRead::Intact);
-                            let by_replay = matches!(after_crash, CrashForwarding::Replay)
-                                && matches!(replay, Replay::CompletedBeforeSessions);
-                            let expected = if by_record || by_store || by_replay {
-                                preserved += 1;
-                                ForwardingState::Preserved
-                            } else {
-                                ForwardingState::NotPreserved
-                            };
-                            assert_eq!(
-                                first_open_forwarding(
-                                    after_restart,
-                                    previous,
-                                    after_crash,
-                                    store,
-                                    replay
-                                ),
-                                expected,
-                                "{after_restart} {previous:?} {after_crash:?} {store:?} {replay:?}"
-                            );
-                        }
+                for after_crash in [CrashForwarding::Off, CrashForwarding::Replay] {
+                    for replay in [
+                        Replay::CompletedBeforeSessions,
+                        Replay::NotCompletedBeforeSessions,
+                    ] {
+                        // The rule, stated independently of the function.
+                        let by_record = after_restart && matches!(previous, Planned);
+                        let by_replay = matches!(after_crash, CrashForwarding::Replay)
+                            && matches!(replay, Replay::CompletedBeforeSessions);
+                        let expected = if by_record || by_replay {
+                            preserved += 1;
+                            ForwardingState::Preserved
+                        } else {
+                            ForwardingState::NotPreserved
+                        };
+                        assert_eq!(
+                            first_open_forwarding(after_restart, previous, after_crash, replay),
+                            expected,
+                            "{after_restart} {previous:?} {after_crash:?} {replay:?}"
+                        );
                     }
                 }
             }
         }
-        // 48 cases: 12 by the record alone (one of four record cases, times
-        // 12), plus, of the 36 others, 6 by the store and 6 by the replay.
-        assert_eq!(preserved, 24);
-    }
-
-    /// The `"replay"` mode on its own: a hold released by the timeout, or
-    /// not yet released, gives F = 0, whatever the store says.
-    #[test]
-    fn replay_mode_claims_only_after_complete_replay_before_the_sessions() {
-        for store in [StoreRead::Intact, StoreRead::NotIntact] {
-            assert_eq!(
-                first_open_forwarding(
-                    false,
-                    PreviousStop::Unknown,
-                    CrashForwarding::Replay,
-                    store,
-                    Replay::NotCompletedBeforeSessions
-                ),
-                ForwardingState::NotPreserved
-            );
-            assert_eq!(
-                first_open_forwarding(
-                    false,
-                    PreviousStop::Unknown,
-                    CrashForwarding::Replay,
-                    store,
-                    Replay::CompletedBeforeSessions
-                ),
-                ForwardingState::Preserved
-            );
-        }
+        // 16 cases: 4 by the record (one of four record cases, times 4), plus,
+        // of the 12 others, 3 by the replay.
+        assert_eq!(preserved, 7);
     }
 
     const DETECTIONS: [Detection; 4] = [

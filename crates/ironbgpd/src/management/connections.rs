@@ -1,9 +1,8 @@
 //! Which connections the management server takes, and for how long (ADR-096,
 //! #624).
 //!
-//! Every connection costs a file descriptor, and BGP, the route store and the
-//! log need descriptors too. So the number of management connections is
-//! bounded, in two pools that cannot take each other's places:
+//! Every connection costs a file descriptor, and BGP and the log need
+//! descriptors too. So the number of management connections is bounded, in two pools that cannot take each other's places:
 //!
 //! - **Starting**: accepted, and not yet shown to be a client. A connection
 //!   leaves this pool when its TLS handshake (with mutual TLS) has finished

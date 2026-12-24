@@ -336,8 +336,8 @@ COPY --chmod=755 tools/ironbgp-e2e/ironbgpd-healthcheck.sh /usr/local/bin/ironbg
 # can be set before the container first starts and `runAsUser` and
 # `runAsNonRoot` checks have a number to compare. The daemon writes its state
 # beside its configuration file unless told otherwise (`fib_journal`,
-# `planned_restart_record`, `originated_route_store`, and the sidecar of
-# dynamic peers, which has no setting), so the user owns /etc/ironbgpd, where
+# `planned_restart_record`, and the sidecar of dynamic peers, which has no
+# setting), so the user owns /etc/ironbgpd, where
 # a configuration file mounted on its own then keeps that state, and
 # /var/lib/ironbgpd, for state that must outlive the container
 # (`restart_marker`).
