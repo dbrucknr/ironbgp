@@ -1,30 +1,38 @@
 name: Publish
 
-# Pushes an ironbgpd image to GHCR on every merge to main and on semver tags.
+# Pushes an ironbgpd image to GHCR on every merge to main and on semver tags,
+# and on a tag also publishes a GitHub Release with the binaries.
 #
-# Tags produced:
-#   ghcr.io/dbrucknr/ironbgp:main          — every main push (type=ref,event=branch; not :latest)
-#   ghcr.io/dbrucknr/ironbgp:v1.2.3        — on tag v1.2.3
-#   ghcr.io/dbrucknr/ironbgp:v1.2          — on tag v1.2.3 (minor alias)
+# Image tags produced:
+#   ghcr.io/dbrucknr/ironbgp:main          — every main push
+#   ghcr.io/dbrucknr/ironbgp:1.2.3         — on tag v1.2.3 (no leading "v")
+#   ghcr.io/dbrucknr/ironbgp:1.2           — on tag v1.2.3 (minor alias)
+#   ghcr.io/dbrucknr/ironbgp:latest        — on a tag that is not a pre-release
 #   ghcr.io/dbrucknr/ironbgp:sha-<short>   — every push (immutable reference)
 #
 # The image is built for linux/amd64 (GitHub-hosted runners) only. Multi-arch
 # (linux/arm64) can be added later with QEMU once the project stabilises.
 #
-# Required secrets: none — GITHUB_TOKEN is sufficient for GHCR.
-# Required repository settings: Settings → Actions → "Allow GitHub Actions to
-# create and approve pull requests" does not apply here, but the default
-# GITHUB_TOKEN must have packages:write permission — enable via
-# Settings → Actions → General → Workflow permissions → "Read and write".
+# What is published can be checked (#239, ADR-115; how: docs/src/deploy/index.md):
+#   - signed build provenance for the image and for every release file, made by
+#     GitHub's artifact attestations. The signing key is made for the run and
+#     bound to this workflow's identity, so there is no key or secret to keep;
+#   - an SBOM: attested for the image, a release file for each archive;
+#   - SHA256SUMS over the release files;
+#   - a scan for known vulnerabilities, which stops a release if a High or
+#     Critical one has a fix (.github/scripts/vuln-scan.sh says the policy).
+#
+# Required secrets: none — GITHUB_TOKEN is sufficient. Each job asks for the
+# permissions it needs, and the jobs that compile code can write nothing. This
+# workflow never runs for a pull request. Actions are pinned to a commit, because
+# a tag can be moved; Dependabot updates them (.github/dependabot.yml).
 
 on:
   push:
     branches: [main]
     tags: ["v*.*.*"]
 
-permissions:
-  contents: write # release job needs write to create releases and upload assets
-  packages: write
+permissions: {}
 
 env:
   REGISTRY: ghcr.io
@@ -35,15 +43,22 @@ jobs:
     name: Build & push ironbgpd
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # push the image
+      id-token: write # the identity the attestations are signed with
+      attestations: write # store the attestations
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -52,7 +67,7 @@ jobs:
       # Derive tags and OCI labels from git metadata.
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -70,25 +85,76 @@ jobs:
       # also has mock-* stages used only by e2e; target: ironbgpd pins
       # this build to the real daemon image regardless of how those stages
       # are ordered or renamed in the future.
-      - name: Build and push
-        uses: docker/build-push-action@v7
+      #
+      # Pushed by digest, with no tag: the steps below scan and attest exactly
+      # these bytes, and only then does a tag point at them.
+      - name: Build and push, untagged
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: tools/ironbgp-e2e/Dockerfile.ironbgpd
           target: ironbgpd
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             CARGO_PROFILE=release
           cache-from: type=gha,scope=publish-ironbgpd
           cache-to: type=gha,mode=max,scope=publish-ironbgpd
+          # The runtime stage installs Debian's current security fixes; from the
+          # cache it would keep the packages of the day it was cached.
+          no-cache-filters: ironbgpd
           platforms: linux/amd64
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Install grype
+        id: grype
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
+      - name: SBOM
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        run: .github/scripts/sbom.sh "registry:$IMAGE" image.spdx.json ironbgpd ironbgp tokio
+
+      # A release stops here. On main a finding is a warning: the merge did not
+      # cause it, and the weekly scan fails on it (vulnerability-scan.yml).
+      - name: Scan for vulnerabilities
+        env:
+          GRYPE: ${{ steps.grype.outputs.cmd }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          MODE: ${{ github.ref_type == 'tag' && 'gate' || 'report' }}
+        run: .github/scripts/vuln-scan.sh "$MODE" "Image $GITHUB_REF_NAME" "registry:$IMAGE"
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: image.spdx.json
+
+      - name: Tag the image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mapfile -t tags <<<"$TAGS"
+          .github/scripts/tag-image.sh "$IMAGE" "$DIGEST" "${tags[@]}"
 
   # ── Binary releases ──────────────────────────────────────────────────────────
   #
-  # Builds fully-static musl binaries (Linux) and native binaries (macOS) and
-  # uploads them to a GitHub Release when a semver tag is pushed (e.g. v0.1.0).
+  # Builds fully-static musl binaries (Linux) and native binaries (macOS) when a
+  # semver tag is pushed (e.g. v0.1.0). The `release` job below publishes them.
   #
   # Targets:
   #   x86_64-unknown-linux-musl   — statically linked, no glibc dependency
@@ -100,14 +166,19 @@ jobs:
   # pre-configured Docker container.  Cross.toml at the workspace root tells cross
   # to install protoc before building (prost-build shells out to it at compile time).
   #
+  # `cargo auditable` embeds the list of crates in each binary, for the SBOM and
+  # the scan; for the `cross` build, Cross.toml puts it in the container.
+  #
   # To cut a release:
   #   git tag v0.1.0 && git push origin v0.1.0
   #
-  release:
-    name: Release — ${{ matrix.target }}
+  build:
+    name: Build — ${{ matrix.target }}
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -130,12 +201,17 @@ jobs:
             daemon: false
 
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          targets: ${{ matrix.target }}
+          persist-credentials: false
+
+      # The version ci.yml lints and tests with, not whatever is newest that day.
+      - name: Install Rust toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target "$TARGET"
+          rustup default 1.99.0
 
       # ── Linux: native x86_64-musl ────────────────────────────────────────────
       # musl-tools provides the musl-gcc wrapper; protobuf-compiler provides protoc.
@@ -144,14 +220,20 @@ jobs:
         run: .github/scripts/apt-install.sh --no-install-recommends musl-tools protobuf-compiler
 
       # ── Linux: aarch64-musl via cross ────────────────────────────────────────
-      # taiki-e/install-action downloads a pre-built cross binary — much faster
-      # than `cargo install cross`.  Cross reads Cross.toml to install protoc inside
+      # taiki-e/install-action downloads pre-built binaries — much faster than
+      # `cargo install` — and checks their SHA-256.  Cross reads Cross.toml to install protoc inside
       # its container before the build runs.
       - name: Install cross
         if: matrix.use_cross
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cross
+          tool: cross@0.2.5
+
+      - name: Install cargo-auditable
+        if: ${{ !matrix.use_cross }}
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-auditable@0.7.8
 
       # ── macOS ────────────────────────────────────────────────────────────────
       # Homebrew protobuf provides the protoc binary.  Apple's Xcode toolchain
@@ -166,22 +248,26 @@ jobs:
         if: matrix.daemon
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          TARGET: ${{ matrix.target }}
+          USE_CROSS: ${{ matrix.use_cross }}
         run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }} -p ironbgpd
+          if [ "$USE_CROSS" = "true" ]; then
+            cross build --locked --release --target "$TARGET" -p ironbgpd
           else
-            cargo build --release --target ${{ matrix.target }} -p ironbgpd
+            cargo auditable build --locked --release --target "$TARGET" -p ironbgpd
           fi
 
       # ── Build ironbgp CLI (all targets) ───────────────────────────────────
       - name: Build ironbgp CLI
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          TARGET: ${{ matrix.target }}
+          USE_CROSS: ${{ matrix.use_cross }}
         run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }} -p ironbgp
+          if [ "$USE_CROSS" = "true" ]; then
+            cross build --locked --release --target "$TARGET" -p ironbgp
           else
-            cargo build --release --target ${{ matrix.target }} -p ironbgp
+            cargo auditable build --locked --release --target "$TARGET" -p ironbgp
           fi
 
       # ── Package into .tar.gz archives ────────────────────────────────────────
@@ -191,28 +277,73 @@ jobs:
       #   sudo mv ironbgpd /usr/local/bin/
       - name: Package
         shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          DAEMON: ${{ matrix.daemon }}
         run: |
-          TAG="${{ github.ref_name }}"
-          TARGET="${{ matrix.target }}"
           BIN_DIR="target/${TARGET}/release"
-
-          if [ "${{ matrix.daemon }}" = "true" ]; then
+          if [ "$DAEMON" = "true" ]; then
             tar -czf "ironbgpd-${TAG}-${TARGET}.tar.gz" -C "${BIN_DIR}" ironbgpd
           fi
           tar -czf "ironbgp-${TAG}-${TARGET}.tar.gz" -C "${BIN_DIR}" ironbgp
 
-      # ── Upload to GitHub Release ──────────────────────────────────────────────
-      # softprops/action-gh-release creates the release if it doesn't exist and
-      # appends files — concurrent matrix jobs all upload to the same release safely.
-      - name: Upload ironbgpd binary
-        if: matrix.daemon
-        uses: softprops/action-gh-release@v3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          generate_release_notes: true
-          files: ironbgpd-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          name: archives-${{ matrix.target }}
+          path: "*.tar.gz"
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Upload ironbgp CLI binary
-        uses: softprops/action-gh-release@v3
+  # ── GitHub Release ───────────────────────────────────────────────────────────
+  #
+  # Runs only when every build and the image succeeded, so a release is whole or
+  # absent. It is the only job that can write to the repository, and it compiles
+  # nothing.
+  release:
+    name: Release
+    needs: [publish, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the release
+      id-token: write # the identity the attestation is signed with
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          generate_release_notes: true
-          files: ironbgp-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archives-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Install grype
+        id: grype
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
+      # Six archives: the daemon for two targets, the CLI for four.
+      - name: SBOMs, vulnerability gate, SHA256SUMS
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          GRYPE: ${{ steps.grype.outputs.cmd }}
+        run: .github/scripts/release-assets.sh dist 6
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      # Fails if the release exists. A release is not replaced: delete it first,
+      # or tag a new version (RELEASING.md).
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
