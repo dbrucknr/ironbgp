@@ -29,6 +29,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Its version is the Rust version: which one lints and tests, and which is
+    # the oldest supported (the MSRV job), is chosen by hand.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
     # A hijacked release of an action is usually found within days.
     cooldown:
       default-days: 7

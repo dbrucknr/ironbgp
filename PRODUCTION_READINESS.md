@@ -216,8 +216,9 @@ release's files, and a runbook for both with peers up.
 
 **Open:** [#239](https://github.com/dbrucknr/ironbgp/issues/239). The publish
 workflow makes checksums, signed provenance and SBOMs, scans what it publishes,
-and builds from base images pinned by digest (ADR-115), but it has not run yet:
-the gate needs one image and one release published by it and checked with the
+and builds from base images pinned by digest (ADR-115). The first image was
+published and checked on 2026-12-24; the gate still needs one release published by
+it and checked with the
 [documented commands](docs/src/deploy/index.md#verifying-what-you-downloaded). The
 image already runs as a non-root user (ADR-102); whether `no-new-privileges`
 withholds its file capabilities is not settled, and the e2e tests and labs still
