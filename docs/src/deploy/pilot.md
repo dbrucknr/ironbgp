@@ -198,9 +198,10 @@ nothing else shows a stopped peer ([#667]).
 
 **`connect_retry_time` of 5 to 10 s.** It paces only dials that fail. At the default, 120 s, one
 dial into a rebooting router can leave blocks missing for two more minutes. It is also how long one
-TCP handshake may take: 5 s leaves room for the SYN and two retransmissions (at about 1 s and 3 s,
-[RFC 6298]), 10 s for a third. Timers have no jitter ([#206]), so two daemons restarted together
-dial in step.
+TCP handshake may take. Jitter takes up to a quarter off each wait, at random ([RFC 4271] §10), so
+that daemons restarted together do not keep dialling in step: 5 s is 3.75 to 5 s, which leaves room
+for the SYN and two retransmissions (at about 1 s and 3 s, [RFC 6298]), and 10 s is 7.5 to 10 s,
+room for a third (at about 7 s).
 
 ## Roll out
 
@@ -370,7 +371,6 @@ private.
 [RFC 8654]: https://www.rfc-editor.org/rfc/rfc8654.html
 [#188]: https://github.com/dbrucknr/ironbgp/issues/188
 [#205]: https://github.com/dbrucknr/ironbgp/issues/205
-[#206]: https://github.com/dbrucknr/ironbgp/issues/206
 [#277]: https://github.com/dbrucknr/ironbgp/issues/277
 [#284]: https://github.com/dbrucknr/ironbgp/issues/284
 [#285]: https://github.com/dbrucknr/ironbgp/issues/285

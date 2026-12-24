@@ -2091,7 +2091,8 @@ When a session ends without being stopped on purpose (the peer closes it, sends 
 the hold timer expires, an OPEN is rejected), the session waits in Idle for `idle_hold_time`
 (1 s by default) and then dials the peer again (RFC 4271 §8.1.1 `IdleHoldTime`). It refuses the
 peer's own connections while it waits (§8.2.2). A dial that fails is retried every
-`connect_retry_time` (120 s by default), and a connection from the peer is accepted meanwhile.
+`connect_retry_time` (120 s by default), less up to a quarter at random (RFC 4271 §10 jitter), and
+a connection from the peer is accepted meanwhile.
 
 The wait is damped (`DampPeerOscillations`): each restart after a session that lasted under a
 minute, or never established, doubles it, up to `max_idle_hold_time` (60 s). A session that stays

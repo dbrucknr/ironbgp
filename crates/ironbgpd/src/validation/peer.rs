@@ -176,10 +176,10 @@ fn check_connect_retry(peer: &PeerConfig, context: &PeerContext, report: &mut Re
         report.warning(
             field(peer, "connect_retry_time"),
             format!(
-                "is {}{}: if the first dial after a lost session fails, the next comes {second} s \
-                 after the loss, when the peer has already dropped our routes ({restart} s, \
-                 graceful_restart_time). Set it well below that in the peer's [[peers]] entry, \
-                 such as 5, or raise graceful_restart_time; see {}",
+                "is {}{}: if the first dial after a lost session fails, the next can come \
+                 {second} s after the loss, when the peer has already dropped our routes \
+                 ({restart} s, graceful_restart_time). Set it well below that in the peer's \
+                 [[peers]] entry, such as 5, or raise graceful_restart_time; see {}",
                 peer.connect_retry().as_secs(),
                 if peer.connect_retry_time.is_none() {
                     " (the default)"

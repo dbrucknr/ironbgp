@@ -51,7 +51,7 @@ meanwhile: it stops reading that peer but keeps running timers and writes.
 
 | Name | What it does |
 |---|---|
-| `idle` | No load. Validates the measurement itself: the control peer must see keepalives at exactly the negotiated cadence. |
+| `idle` | No load. Validates the measurement itself: the control peer must see keepalives at the negotiated cadence, a third of the hold time, or up to a quarter sooner (RFC 4271 §10 jitter). |
 | `converge` | Every loader sends the full table simultaneously. |
 | `cow` | Loader 0 churns a small prefix set (withdraw + re-announce) twice: alone, then while a client continuously streams `watch_routes` snapshots. Compare the two reports — it tests whether a management client holding a RIB snapshot makes the next mutation clone the whole RIB under the write lock. |
 | `teardown` | Loader 0 vanishes abruptly (TCP close, no NOTIFICATION) while holding a full table. |

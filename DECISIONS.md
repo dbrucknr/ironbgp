@@ -1109,6 +1109,12 @@ jitter issue, #206.
 
 ### Consequences
 
+- *2026-12-23 (#206):* the ConnectRetryTimer and the KeepaliveTimer have §10's jitter: a
+  factor from 0.75 to 1.0, drawn each time one is set, not configurable. It only shortens, so
+  a configured time stays the longest wait. Two floors come first: 1 s between KEEPALIVEs
+  (§4.4's MUST NOT, so a hold time of 3 to 5 s gets no jitter) and the 1 s
+  `MIN_CONNECT_RETRY_TIME`. The IdleHoldTimer still has none, so the first dials of daemons
+  that start together, or lose sessions together, are in step and later ones are not.
 - *2026-12-18 (#611, owner decision):* damping counts failed attempts to recover the peer,
   not connections. RFC 4271 §8.2.2 allows damping after a collision and says nothing of the
   accounting. A duplicate that a collision (§6.8) discards while the session carries on over
