@@ -5958,7 +5958,7 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
   read it from an Adj-RIB-Out, and it kept routes alike in every attribute in one set per
   second of arrival. A route read back equals the one stored in every other field and has
   `received_at` 0. A batch and an UPDATE still carry one time each, in the Adj-RIB-In and
-  the Loc-RIB.
+  the Loc-RIB. (Step 2, the same day: no `Route` has a `received_at` any more.)
 - `insert` hashes the set once and looks it up; `get` copies the set's fields. Both are
   constant time. Measured at 2.9M originated routes and one FRR peer (#506): steady RSS
   1,126 → 834 MiB, the Adj-RIB-Out 356 → 68 MiB in a heap profile, a second peer 380 →
@@ -9081,3 +9081,48 @@ Selection, what is stored and what is sent. In particular:
 - Around 800 lines in three crates read these fields. Most change mechanically in step 1.
 - `ironbgp-rib` is a library: its tables return `RouteRef` where they returned `&Route`, a
   breaking change to its API.
+
+### Step 2 as implemented (2026-12-23)
+
+The memory and speed figures (gates 4 and 5) and the soak (gate 7) are **still to be
+measured**, so the status above stands.
+
+- **The stored types.** `RouteAttrs` is a field of `Route` (`Route { nlri, staleness, attrs }`),
+  so a `Route` to edit and a stored route have one definition of the attributes. A
+  `SharedRoute` (an Adj-RIB-In entry) is prefix, staleness and record; a Loc-RIB candidate is
+  peer index, staleness and record. Both are 16 bytes for IPv4, asserted at compile time.
+- **`AttrRecord`, not a bare `Arc<RouteAttrs>`.** The `Arc` is private, and what it points at is
+  not `Clone`, so `Arc::make_mut` on a stored record does not compile anywhere, and no holder
+  gets a `&mut`. The wrapper also counts the records alive, for the metric.
+- **Received routes.** `process_update` makes one record for each run of routes with one next
+  hop: classic NLRI, `MP_REACH_NLRI` for IPv4, and for IPv6. No hash and no lookup. A route that
+  import policy leaves alone keeps its record for the Loc-RIB; what policy changes goes through
+  a `RecordSet`, which gives equal attributes one record within the UPDATE. A pass that runs
+  policy again (a policy or VRP change, stale marking, a step of deferred selection) uses one
+  set for its whole length, so its routes can share more than they did on arrival. The set is
+  dropped with the pass; it is not the daemon-wide lookup of step 3.
+- **Originated routes: `RecordTable`, counted, not swept.** ADR-104's interner frees by sweep
+  because it is not told which set a route leaves. Here the Loc-RIB hands back the record it
+  replaced or removed (`insert_replacing`, `withdraw_removing`), so the table counts the routes
+  of each record, as an Adj-RIB-Out does for its sets (ADR-084), and forgets the record in the
+  call that ends its last route. That is inside ADR-104's bound, with no sweep under the lock.
+  It costs a hash and a search for each route originated, replaced or withdrawn. It is on a
+  `GrowingTable` (ADR-071), so no call moves more than a segment. The rare attributes still go
+  through `originated_attrs`, since distinct records can carry equal ones.
+- **The key** is every field of `RouteAttrs`, by its derived `Eq` and `Hash`, not by
+  destructuring: a new field is in the key without anyone placing it. The tests destructure, so
+  a new field does not compile there until it has a case.
+- **`received_at` is gone from `Route`**, not only from the Adj-RIB-In: nothing else read it. The
+  clocks that stamped an UPDATE and an `OriginateRoutes` batch went with it. `ironbgp-bmp`'s
+  `RibView` keeps the times and gives them through `received_at_v4` and `received_at_v6`.
+- **Gates.** 1: `daemon/shared_attrs_tests.rs`, written and shown to catch seven planted defects
+  before the storage changed. 2: `ironbgp-rib`'s `record_tests.rs`, one named test a mutant, and
+  `the_daemons_own_sharing_defects_are_caught`. 3: `record_tests.rs`,
+  `records_go_with_the_last_route_that_uses_them`, `ironbgp-rib/tests/live_records.rs` and
+  `ironbgpd/tests/rib_gauges.rs`. 6: three `shared attributes` scenarios and a control in
+  `headtohead --mode reference`.
+- **Metrics.** `ironbgpd_rib_stored_routes{table}` and `ironbgpd_rib_attribute_records`, from
+  counts already kept: no walk at a heartbeat. The records are counted for the whole process as
+  they are made and freed. The soak requires them not to grow between rest phases.
+- **Checks.** With the `invariants` feature, the local-origin candidates must read from the
+  record `RecordTable` holds for their value, and its count must equal theirs.

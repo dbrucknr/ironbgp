@@ -250,7 +250,8 @@ pub(crate) enum NotSent {
     /// no other address of ours to use.
     PeersOwnAddress,
     /// It was originated with a required next hop (see
-    /// [`Route::next_hop_required`]), and the peer would be sent `instead`.
+    /// [`next_hop_required`](ironbgp_rib::RouteAttrs::next_hop_required)), and
+    /// the peer would be sent `instead`.
     NextHopRequired { instead: Option<NextHop> },
     /// An IPv6 route with no next hop to send.
     NoNextHop,

@@ -80,7 +80,7 @@ impl Staleness {
 /// (RFC 4456 §9).
 ///
 /// Build it with [`for_route`](Self::for_route) (or
-/// [`Route::effective_router_id`]), which is the only place the
+/// [`RouteAttrs::effective_router_id`]), which is the only place the
 /// substitution rule lives, so a comparator cannot compare the reflector's
 /// identifier where the originator's is required.
 ///
@@ -225,7 +225,7 @@ pub struct RareAttrs {
     /// (RFC 4456 `CLUSTER_LIST`, type 10). Empty for non-reflected routes.
     ///
     /// Best-path selection reads only its length, through
-    /// [`Route::cluster_list_len`] (RFC 4456 §9).
+    /// [`RouteAttrs::cluster_list_len`] (RFC 4456 §9).
     pub cluster_list: Vec<u32>,
     /// Flag indicating this route is an aggregate with suppressed path info.
     pub atomic_aggregate: bool,
@@ -234,8 +234,8 @@ pub struct RareAttrs {
     /// BGP Identifier of the router that first introduced this route into the
     /// iBGP mesh via a route reflector (RFC 4456 `ORIGINATOR_ID`, type 9).
     ///
-    /// When present it replaces [`Route::peer_bgp_id`] at best-path step
-    /// (f) (RFC 4456 §9) — see [`Route::effective_router_id`].
+    /// When present it replaces [`RouteAttrs::peer_bgp_id`] at best-path step
+    /// (f) (RFC 4456 §9) — see [`RouteAttrs::effective_router_id`].
     pub originator_id: Option<Ipv4Addr>,
     /// `ONLY_TO_CUSTOMER` (RFC 9234 §3) — route-leak prevention marker. Once
     /// set (either by the peer we received it from, or by us on ingress
@@ -254,7 +254,7 @@ pub struct RareAttrs {
     /// never sent this route with a next hop the caller did not ask for. It
     /// constrains only this route: a competing route for the same prefix that
     /// is selected instead is exported as usual. See
-    /// [`Route::next_hop_required`].
+    /// [`RouteAttrs::next_hop_required`].
     pub next_hop_required: bool,
 }
 
@@ -309,7 +309,7 @@ pub struct RouteAttrs {
     /// for a given peering.
     ///
     /// Best-path step (f) (RFC 4271 §9.1.2.2) does not read this field
-    /// directly: it compares [`Route::effective_router_id`], which is this
+    /// directly: it compares [`RouteAttrs::effective_router_id`], which is this
     /// identifier unless the route carries `ORIGINATOR_ID` (RFC 4456 §9).
     /// Set by [`RouteBuilder::peer_bgp_id`]; with neither present the
     /// identifier is unknown and ranks after every known one (see
@@ -762,7 +762,7 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// Sets the `ORIGINATOR_ID` attribute (RFC 4456 §8).
     ///
     /// Replaces the advertising peer's BGP Identifier at best-path step (f)
-    /// (RFC 4456 §9) — see [`Route::effective_router_id`].
+    /// (RFC 4456 §9) — see [`RouteAttrs::effective_router_id`].
     #[must_use]
     pub fn originator_id(mut self, id: Ipv4Addr) -> Self {
         self.rare_mut().originator_id = Some(id);
@@ -792,7 +792,7 @@ impl<A: IpAddress> RouteBuilder<A> {
     }
 
     /// Requires the route's `NEXT_HOP` to be advertised exactly as set, or the
-    /// route not at all ([`Route::next_hop_required`]).
+    /// route not at all ([`RouteAttrs::next_hop_required`]).
     #[must_use]
     pub fn next_hop_required(mut self) -> Self {
         self.rare_mut().next_hop_required = true;
@@ -828,7 +828,7 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// learned from, as advertised in that peer's OPEN message.
     ///
     /// Used in best-path step (f) (RFC 4271 §9.1.2.2) — see
-    /// [`Route::peer_bgp_id`]. Leave unset (`None`) for locally originated
+    /// [`RouteAttrs::peer_bgp_id`]. Leave unset (`None`) for locally originated
     /// routes.
     #[must_use]
     pub fn peer_bgp_id(mut self, id: Ipv4Addr) -> Self {

@@ -2,8 +2,8 @@
 //! [`SharedRoute`] to store one in a second table (ADR-113).
 //!
 //! Neither gives a way to change a stored route's attributes, which other
-//! routes may share ([`records`](crate::AttrRecord)). Code that changes a route takes a copy of its own
-//! ([`RouteRef::to_route`]), edits that, and stores the result.
+//! routes may share ([`AttrRecord`]). Code that changes a route takes a copy of
+//! its own ([`RouteRef::to_route`]), edits that, and stores the result.
 
 use std::fmt;
 use std::net::Ipv4Addr;

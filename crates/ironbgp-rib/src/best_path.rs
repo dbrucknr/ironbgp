@@ -52,13 +52,17 @@ use crate::{
 /// treated as the BGP Identifier of the BGP speaker that has advertised the
 /// route", and "a BGP Speaker SHOULD prefer a route with the shorter
 /// `CLUSTER_LIST` length" before step (g). Both are read from the route
-/// itself ([`Route::effective_router_id`], [`Route::cluster_list_len`]); the
-/// caller only has to store the attributes as received.
+/// itself ([`effective_router_id`], [`cluster_list_len`]); the caller only
+/// has to store the attributes as received.
 ///
 /// An unknown identifier (a route with neither `ORIGINATOR_ID` nor
-/// [`Route::peer_bgp_id`]) ranks after every known one at step (f) rather
-/// than skipping the step, which would not be transitive — see
+/// [`peer_bgp_id`]) ranks after every known one at step (f) rather than
+/// skipping the step, which would not be transitive — see
 /// [`EffectiveRouterId`].
+///
+/// [`effective_router_id`]: crate::RouteAttrs::effective_router_id
+/// [`cluster_list_len`]: crate::RouteAttrs::cluster_list_len
+/// [`peer_bgp_id`]: crate::RouteAttrs::peer_bgp_id
 ///
 /// # Graceful Restart
 ///
