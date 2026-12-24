@@ -73,7 +73,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use ironbgp_rib::{LocRib, PeerId, Route, growing::GrowingMap};
+use ironbgp_rib::{LocRib, PeerId, RouteRef, growing::GrowingMap};
 use ironbgp_types::{IpAddress, Nlri};
 use tokio::sync::Notify;
 
@@ -343,11 +343,11 @@ impl Walk {
     }
 }
 
-fn v4_event(peer: PeerId, nlri: Nlri<Ipv4Addr>, route: &Route<Ipv4Addr>) -> proto::Route {
+fn v4_event(peer: PeerId, nlri: Nlri<Ipv4Addr>, route: RouteRef<'_, Ipv4Addr>) -> proto::Route {
     crate::grpc::route_to_proto(peer, nlri, route)
 }
 
-fn v6_event(peer: PeerId, nlri: Nlri<Ipv6Addr>, route: &Route<Ipv6Addr>) -> proto::Route {
+fn v6_event(peer: PeerId, nlri: Nlri<Ipv6Addr>, route: RouteRef<'_, Ipv6Addr>) -> proto::Route {
     crate::grpc::route_v6_to_proto(peer, nlri, route)
 }
 
@@ -380,7 +380,7 @@ impl<A: IpAddress> Family<A> {
         end: Option<Nlri<A>>,
         limit: usize,
         keep: &impl Fn(PeerId) -> bool,
-        to_proto: fn(PeerId, Nlri<A>, &Route<A>) -> proto::Route,
+        to_proto: fn(PeerId, Nlri<A>, RouteRef<'_, A>) -> proto::Route,
         out: &mut Vec<proto::RouteEvent>,
     ) -> (usize, Option<Nlri<A>>) {
         let Some(end) = end else {
@@ -448,7 +448,7 @@ impl<A: IpAddress> Family<A> {
         &mut self,
         rib: &LocRib<A>,
         limit: usize,
-        to_proto: fn(PeerId, Nlri<A>, &Route<A>) -> proto::Route,
+        to_proto: fn(PeerId, Nlri<A>, RouteRef<'_, A>) -> proto::Route,
         out: &mut Vec<proto::RouteEvent>,
     ) -> usize {
         let batch: Vec<Nlri<A>> = self

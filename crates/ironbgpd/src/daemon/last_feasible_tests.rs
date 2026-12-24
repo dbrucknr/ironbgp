@@ -226,7 +226,7 @@ fn unresolvable_replacement_of_sole_best_withdraws_from_fib_and_peers_v4() {
     assert_eq!(
         state.adj_ribs_in[&IpAddr::V4(PEER_A)]
             .get(&n4())
-            .and_then(|r| r.next_hop),
+            .and_then(ironbgp_rib::RouteRef::next_hop),
         Some(NextHop::V4(UNRESOLVABLE_V4)),
         "RFC 4271 §9.1.2: unresolvable routes SHOULD be kept in the Adj-RIBs-In"
     );
@@ -288,7 +288,11 @@ fn unresolvable_replacement_promotes_feasible_alternative_v4() {
         announce_v4(&[AS_C, 65005], RESOLVABLE_V4_ALT),
     );
     assert_eq!(
-        state.rib.loc_rib.best(&n4()).and_then(|r| r.next_hop),
+        state
+            .rib
+            .loc_rib
+            .best(&n4())
+            .and_then(ironbgp_rib::RouteRef::next_hop),
         Some(NextHop::V4(RESOLVABLE_V4)),
         "A's shorter AS_PATH must win before the replacement"
     );

@@ -393,7 +393,7 @@ fn what_displaces_nothing_is_not_counted() {
     state.fib_manager = None;
     assert_eq!(reported(|| originate(&mut state, false)), nothing());
     assert_eq!(
-        state.rib.loc_rib.best(&n4()).unwrap().peer_type,
+        state.rib.loc_rib.best(&n4()).unwrap().peer_type(),
         PeerType::Local,
         "selected all the same"
     );

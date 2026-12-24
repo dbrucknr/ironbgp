@@ -16,19 +16,19 @@ use super::{
     Candidate, NeighborAs, neighbor_as, next_hop_resolves, peer_type_rank, prefer_candidates,
     select_best_among,
 };
-use crate::{PeerId, Route, RouteBuilder, oracle::NextHopOracle};
+use crate::{PeerId, Route, RouteBuilder, RouteRef, oracle::NextHopOracle};
 
 // ── The selection before #522 ────────────────────────────────────────────────
 
 /// `select_best_among` as it was before #522, unchanged but for the name,
 /// the `neighbor` field `Candidate` gained and the age step #73 removed.
 fn select_best_among_before<'a, A: ipnetx::interfaces::IpAddress>(
-    candidates: impl IntoIterator<Item = (&'a PeerId, &'a Route<A>)>,
+    candidates: impl IntoIterator<Item = (&'a PeerId, RouteRef<'a, A>)>,
     oracle: &dyn NextHopOracle,
-) -> Option<(PeerId, &'a Route<A>)> {
+) -> Option<(PeerId, RouteRef<'a, A>)> {
     let reachable: Vec<_> = candidates
         .into_iter()
-        .filter(|(_, route)| next_hop_resolves(route, oracle))
+        .filter(|(_, route)| next_hop_resolves(*route, oracle))
         .collect();
 
     match reachable.as_slice() {
@@ -42,8 +42,8 @@ fn select_best_among_before<'a, A: ipnetx::interfaces::IpAddress>(
         .map(|(peer, route)| Candidate {
             peer,
             route,
-            igp_metric: route.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh)),
-            neighbor: neighbor_as(&route.as_path),
+            igp_metric: route.next_hop().and_then(|nh| oracle.igp_metric(&nh)),
+            neighbor: neighbor_as(route.as_path()),
         })
         .collect();
 
@@ -52,7 +52,7 @@ fn select_best_among_before<'a, A: ipnetx::interfaces::IpAddress>(
     let mut groups: HashMap<NeighborAs, Vec<Candidate<'_, A>>> = HashMap::new();
     for c in reachable {
         groups
-            .entry(neighbor_as(&c.route.as_path))
+            .entry(neighbor_as(c.route.as_path()))
             .or_default()
             .push(c);
     }
@@ -78,13 +78,15 @@ fn contenders_before<'s, 'a, A: ipnetx::interfaces::IpAddress>(
 ) -> Vec<&'s Candidate<'a, A>> {
     let mut left: Vec<&Candidate<'a, A>> = set.iter().collect();
     for step in [
-        |a: &Route<A>, b: &Route<A>| {
-            a.local_pref
+        |a: RouteRef<'_, A>, b: RouteRef<'_, A>| {
+            a.local_pref()
                 .unwrap_or(LocalPref::DEFAULT)
-                .cmp(&b.local_pref.unwrap_or(LocalPref::DEFAULT))
+                .cmp(&b.local_pref().unwrap_or(LocalPref::DEFAULT))
         },
-        |a: &Route<A>, b: &Route<A>| b.as_path.path_length().cmp(&a.as_path.path_length()),
-        |a: &Route<A>, b: &Route<A>| b.origin.cmp(&a.origin),
+        |a: RouteRef<'_, A>, b: RouteRef<'_, A>| {
+            b.as_path().path_length().cmp(&a.as_path().path_length())
+        },
+        |a: RouteRef<'_, A>, b: RouteRef<'_, A>| b.origin().cmp(&a.origin()),
     ] {
         let Some(best) = left
             .iter()
@@ -95,16 +97,20 @@ fn contenders_before<'s, 'a, A: ipnetx::interfaces::IpAddress>(
         };
         left.retain(|c| step(c.route, best) == Ordering::Equal);
     }
-    let med = |c: &Candidate<'a, A>| c.route.med.map_or(0, Med::as_u32);
+    let med = |c: &Candidate<'a, A>| c.route.med().map_or(0, Med::as_u32);
     let snapshot = left.clone();
     left.retain(|m| {
-        let nm = neighbor_as(&m.route.as_path);
+        let nm = neighbor_as(m.route.as_path());
         !snapshot
             .iter()
-            .any(|n| neighbor_as(&n.route.as_path) == nm && med(n) < med(m))
+            .any(|n| neighbor_as(n.route.as_path()) == nm && med(n) < med(m))
     });
-    if let Some(best) = left.iter().map(|c| peer_type_rank(c.route.peer_type)).max() {
-        left.retain(|c| peer_type_rank(c.route.peer_type) == best);
+    if let Some(best) = left
+        .iter()
+        .map(|c| peer_type_rank(c.route.peer_type()))
+        .max()
+    {
+        left.retain(|c| peer_type_rank(c.route.peer_type()) == best);
     }
     left
 }
@@ -261,7 +267,7 @@ fn agree(shapes: &[Shape], oracle: &Table) -> Result<(), TestCaseError> {
         .enumerate()
         .map(|(i, s)| (peer(i), route(s)))
         .collect();
-    let pairs = || routes.iter().map(|(p, r)| (p, r));
+    let pairs = || routes.iter().map(|(p, r)| (p, r.view()));
     let now = select_best_among(pairs(), oracle).map(|(p, _)| p);
     let before = select_best_among_before(pairs(), oracle).map(|(p, _)| p);
     prop_assert_eq!(now, before);

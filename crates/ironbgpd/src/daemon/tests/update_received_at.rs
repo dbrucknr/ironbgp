@@ -1,18 +1,15 @@
 //! The routes of one received UPDATE carry one `received_at`.
 //!
 //! RFC 4271 does not define `received_at`. It is the time a route was
-//! received, used for best-path tie-breaking. ADR-084 keeps it in an
-//! Adj-RIB-Out's shared attribute sets, so that `get` returns the route as
-//! it was stored. Its premise is that "routes from one UPDATE share their
-//! attributes and arrive in the same second".
+//! received, kept in the Adj-RIB-In and the Loc-RIB.
 //!
 //! An UPDATE is received at one time, so all of its routes are received
 //! together. They must carry that one time, read once, not each the time it
 //! was built. Built one by one, an UPDATE decoded across a second boundary
-//! carried two times, and its routes, alike in every attribute, kept two
-//! sets in every Adj-RIB-Out. That is the same defect as the
-//! `OriginateRoutes` batch's. A clock that crosses the boundary halfway
-//! through the UPDATE makes the check independent of when it runs.
+//! carried two times. That is the same defect as the `OriginateRoutes`
+//! batch's. A clock that crosses the boundary halfway through the UPDATE makes
+//! the check independent of when it runs. An Adj-RIB-Out does not keep the time
+//! (ADR-113), so its routes share one attribute set whatever their times.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -80,7 +77,7 @@ fn receive_one_update() -> (Vec<u32>, usize, usize) {
         .rib
         .loc_rib
         .best_routes()
-        .map(|(_, r)| r.received_at)
+        .map(|(_, r)| r.received_at())
         .collect();
     let out = &state.adj_ribs_out[&IpAddr::V4(RECEIVER)];
     (
@@ -103,7 +100,8 @@ fn an_update_received_across_a_second_gives_its_routes_one_time() {
 }
 
 /// Negative control: stamped route by route, as before, the same UPDATE
-/// across the same boundary carries two times and keeps two sets.
+/// across the same boundary carries two times. They still share one set in the
+/// Adj-RIB-Out, which does not keep the time.
 #[test]
 fn the_check_fails_when_an_updates_routes_are_stamped_one_by_one() {
     let _clock = received_clock::set(crossing(N / 2));
@@ -111,5 +109,5 @@ fn the_check_fails_when_an_updates_routes_are_stamped_one_by_one() {
     let (stamps, routes, sets) = receive_one_update();
     assert_eq!(stamps, [1_000, 1_001]);
     assert_eq!(routes, N as usize);
-    assert_eq!(sets, 2);
+    assert_eq!(sets, 1);
 }

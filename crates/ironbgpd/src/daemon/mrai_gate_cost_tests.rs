@@ -313,17 +313,7 @@ fn run(ops: &[Op]) -> Observed {
         sent.1.sort();
         while rx.get_mut(&IpAddr::V4(IBGP)).unwrap().try_recv().is_ok() {}
         let out = &state.adj_ribs_out[&peer];
-        // `received_at` is when the route was built, to the second: two runs
-        // may straddle a second (TESTING.md lesson 3). Every other
-        // field is compared.
-        let held = (0..4)
-            .map(|i| {
-                out.get(&nlri(i)).map(|mut route| {
-                    route.received_at = 0;
-                    route
-                })
-            })
-            .collect();
+        let held = (0..4).map(|i| out.get(&nlri(i))).collect();
         let pending = (0..4)
             .map(|i| state.mrai.is_pending(peer, &nlri(i)))
             .collect();
