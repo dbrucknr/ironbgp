@@ -135,7 +135,8 @@ version of their own beyond `0.1.0`.
 
 **Container image.** Every push to `main` publishes
 `ghcr.io/dbrucknr/ironbgp:main` and an immutable `ghcr.io/dbrucknr/ironbgp:sha-<commit>`.
-Pin the `sha-` tag in production. The image runs `ironbgpd` as its entrypoint,
+Pin the digest in production, after
+[verifying it](deploy/index.md#verifying-what-you-downloaded). The image runs `ironbgpd` as its entrypoint,
 so its argument is the configuration path:
 
 ```sh
