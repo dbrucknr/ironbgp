@@ -63,6 +63,15 @@ fn room_for(level: Level, limit: usize) -> usize {
     }
 }
 
+/// How much of it a line under back-pressure may fill: half of what its level
+/// may. Such lines wait for room and refill it as soon as there is any, so a
+/// level's whole room would stay full for as long as a batch logs, and a line
+/// that does not wait (a peer going down, "ironbgpd stopped") would be dropped
+/// with the reader in good health.
+fn room_waiting_for(level: Level, limit: usize) -> usize {
+    room_for(level, limit) / 2
+}
+
 /// Lines that were logged and not written.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Lost {
@@ -135,7 +144,8 @@ thread_local! {
 /// For a bulk of lines an operator asked for, written off the async workers
 /// and with no lock held (the per-route lines of a batch, ADR-080): they are
 /// produced faster than the journal takes them, and without this most would be
-/// dropped with the reader in good health.
+/// dropped with the reader in good health. They fill only part of the queue
+/// ([`room_waiting_for`]), so that the lines of others still get in.
 pub(crate) fn with_back_pressure(log: impl FnOnce()) {
     struct Restore(bool);
     impl Drop for Restore {
@@ -199,7 +209,12 @@ impl LogQueue {
     }
 
     fn fits(&self, q: &Queue, level: Level, line: &[u8]) -> bool {
-        q.lines.is_empty() || q.lines.len() + line.len() <= room_for(level, self.limit)
+        let room = if BACK_PRESSURE.get() {
+            room_waiting_for(level, self.limit)
+        } else {
+            room_for(level, self.limit)
+        };
+        q.lines.is_empty() || q.lines.len() + line.len() <= room
     }
 
     fn append(&self, mut q: MutexGuard<'_, Queue>, line: &[u8]) {
