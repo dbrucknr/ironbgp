@@ -132,25 +132,11 @@ still starts and is ready; `/readyz` reports `degraded`.
 | `restart_detection_unavailable` | `restart detection is unavailable: the restart marker …` (WARN) | Put the marker on persistent storage the daemon's user can write: make its directory writable, or set `restart_marker` to a path in a state directory (`/var/lib/ironbgpd/restart-marker`). A symlink or directory at the path is left alone: remove it. Until fixed, every start clears the Restart State bit |
 | `planned_restart_record_not_durable` | `the planned-restart record was removed but its directory could not be flushed, …` | Check the filesystem holding the record |
 
-With `forwarding_state_after_crash = "store"` (or `true`)
-([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)), the
-same holds for the originated-route store: each reason below means **the next
-start, or this one, clears the Forwarding State bit**.
-
-| `/readyz` reason | Log | Fix |
-|---|---|---|
-| `originated_store_corrupt` | `the originated-route store is damaged: this start clears the Forwarding State bit, …` | Nothing to repair: a new store was started, and the damaged file is at `<path>.corrupt` for inspection. Check the disk |
-| `originated_store_unusable` | `the originated-route store cannot be used: …` or `… cannot be written: …` | Make `originated_route_store`'s directory writable by the daemon's user. If the detail says "NOT invalidated", delete the file by hand |
-| `originated_store_failed` | `a write to the originated-route store failed: …` | Free space or repair the disk; the store comes back at the next start (which clears F once) |
-
-The first start with the setting has no store and logs `there is no
-originated-route store`, a warning, not a degraded reason. A store begun by
-such a start, or after one of the reasons above, is believed only once every
-configured peer has had a session with the process that began it (INFO `the
-originated-route store is confirmed`). A start that finds it before then
-logs a warning, `… did not believe the store before it …`, and clears the
-Forwarding State bit; no action is needed. A configured peer that never comes
-up keeps the store unconfirmed (#501).
+A start refused with `forwarding_state_after_crash = "store" (or true) was
+removed`, or for `originated_route_store`, has a configuration for an earlier
+version. The warning `the originated-route store … was left by an earlier
+version` is about that version's file. For both:
+[PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#coming-from-a-version-with-the-originated-route-store).
 
 On the stop side, `cannot record the planned restart: the next start clears
 the Forwarding State bit, …` means the record was never written. The

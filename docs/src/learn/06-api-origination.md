@@ -87,23 +87,14 @@ Read `originate_routes_unbounded` top to bottom. It does, in order:
    `NEXT_HOP_REQUIREMENT_EXACT` that some Established peer would be sent with a
    different next hop refuses the whole batch with `FAILED_PRECONDITION`
    ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)).
-3. **Write the originated-route store, if it is on** (`journal.write`). Only
-   with `forwarding_state_after_crash = "store"`; see "Persistence" below.
-4. **Apply in bounded holds of the state lock** (`batch::apply_in_holds`,
+3. **Apply in bounded holds of the state lock** (`batch::apply_in_holds`,
    [ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
    Each hold calls `DaemonState::originate_routes`, which inserts into the
    Loc-RIB and runs the whole of chapter 5 for those prefixes. A hold ends
    after `HOLD_PREFIXES` (4,096) entries or `HOLD_TIME` (2 ms), both in
    [`crates/ironbgpd/src/daemon/outbound_queue.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/outbound_queue.rs),
    so a single urgent block sent meanwhile waits for one hold, not the batch.
-   With `forwarding_state_after_crash = "store"`, every entry is first written to the
-   originated-route store, and each hold applies only entries that a finished
-   flush already covers (`batch::apply_journalled`). One flush covers every
-   write made before it began, so a batch makes a few flushes, not one per hold
-   (group commit, [#548](https://github.com/dbrucknr/ironbgp/issues/548),
-   ADR-088). The batch holds the store's lock only while it writes, so the
-   block still waits for at most one hold.
-5. **Answer with the count and `persistence: EPHEMERAL`**, a few bytes whatever
+4. **Answer with the count and `persistence: EPHEMERAL`**, a few bytes whatever
    the batch size
    ([ADR-061](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-061--a-request-that-changes-state-is-answered-within-the-limit-it-was-sent-under)).
 
@@ -206,7 +197,6 @@ So, from
    [`crates/ironbgpd/src/daemon/gr_local.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/gr_local.rs)
    returns `NotPreserved` unless `forwarding_state_after_restart` is on and
    the previous stop was planned, or `forwarding_state_after_crash` is
-   `"store"` and the originated-route store was read intact, or it is
    `"replay"` and `CompleteReplay` released the replay hold before any
    session. With the F bit clear, RFC 4724
    §4.2 has the router delete every stale route as soon as the session is
@@ -250,9 +240,10 @@ is holding: only `CompleteReplay` or the timeout start sessions then.
                                          start: sessions HELD, EoR withheld       keeps our old
                                          log: "holding BGP sessions"              routes, stale
                                          (F bit set only with forwarding_state_after_restart
-                                          after a planned stop, or _after_crash with an
-                                          intact store; otherwise the router drops its
-                                          stale copy when the session returns)
+                                          after a planned stop, or _after_crash if
+                                          CompleteReplay comes in time; otherwise the
+                                          router drops its stale copy when the session
+                                          returns)
  ListOriginatedRoutes ─────────────────▶ empty table, new daemon_instance_id
  OriginateRoutes (batch 1..n) ─────────▶ Loc-RIB filled; each answered "OK"
  CompleteReplay(instance id) ──────────▶ gate released; sessions start
@@ -271,14 +262,12 @@ Graceful Restart, the Forwarding State bit and shutdown modes.
 
 ### Persistence, briefly
 
-With `forwarding_state_after_crash = "store"`, every accepted origination is written
-and flushed to the originated-route store *before* it is applied
-([`crates/ironbgpd/src/originated_store.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/originated_store.rs),
-[ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
-That file is **evidence**, not a backup: a start that reads it intact may set
-the Forwarding State bit so the router keeps our old routes. The routes in it
-are never originated again or sent to anyone. The controller still replays,
-and the answer is still `EPHEMERAL`.
+Nothing the controller originates is written to disk. After a restart the
+controller replays, and the answer is still `EPHEMERAL`. With
+`forwarding_state_after_crash = "replay"`
+([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store),
+amendment), a replay completed in time also has the router keep our old routes
+until End-of-RIB.
 
 ## Exercises
 

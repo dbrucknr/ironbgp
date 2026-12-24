@@ -30,7 +30,7 @@ use super::{
     },
     deferral::SelectionDeferral,
     event_loop::{forward_events, run_event_loop_quiescable},
-    gr_local::{ForwardingState, LocalRestartBits, SessionHistory},
+    gr_local::{LocalRestartBits, SessionHistory},
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::policy_defaults,
     rpki_feed::{RovPolicy, install_rpki},
@@ -282,9 +282,6 @@ where
             format!("{}: {e}", record.display()),
         );
     }
-    // Also before any session exists: whether the first OPENs may claim
-    // preserved forwarding state after a crash (ADR-073).
-    set_up_originated_store(&mut cfg, &health).await;
     let policy = ShutdownPolicy {
         deadline: cfg.daemon.shutdown_deadline,
         mode: cfg.daemon.shutdown_mode,
@@ -353,12 +350,6 @@ where
     Exit::Stopped(Stopped { signal, outcome })
 }
 
-/// Reads the originated-route store before any session exists, and decides
-/// whether the first OPEN to each peer may set the Forwarding State bit on
-/// its account (ADR-073). With the setting anything but `"store"` (off, or
-/// `"replay"`, which keeps no store), a store left at the path is
-/// invalidated, so that a later start in `"store"` mode does not believe
-/// routes this process changes without it.
 /// Reads the restart marker, creating it durably if absent, and records what
 /// it says in `cfg.restart_detection` (#531, ADR-027's amendment). Detection
 /// that is unavailable degrades the start and leaves R clear; it does not
@@ -400,162 +391,6 @@ async fn set_up_restart_marker(cfg: &mut config::Config, health: &Health) {
         detection = ?cfg.restart_detection,
         "restart marker read before any session"
     );
-}
-
-async fn set_up_originated_store(cfg: &mut config::Config, health: &Health) {
-    use crate::originated_store::{Invalidation, Opened, OriginatedStore};
-
-    let Some(path) = cfg.originated_store.path.clone() else {
-        return;
-    };
-    if cfg.daemon.forwarding_state_after_crash != config::CrashForwarding::Store {
-        let invalidated = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || crate::originated_store::invalidate(&path))
-                .await
-                .unwrap_or_else(|e| Invalidation::Failed(io_error(&e), io_error(&e)))
-        };
-        match invalidated {
-            Invalidation::Absent => {}
-            Invalidation::Removed | Invalidation::Truncated(_) => tracing::info!(
-                path = %path.display(),
-                %invalidated,
-                mode = %cfg.daemon.forwarding_state_after_crash,
-                "forwarding_state_after_crash is not \"store\": the originated-route store a \
-                 previous process left is no longer kept up to date"
-            ),
-            Invalidation::Failed(..) => {
-                tracing::error!(
-                    reason = Condition::OriginatedStoreUnusable.code(),
-                    path = %path.display(),
-                    %invalidated,
-                    mode = %cfg.daemon.forwarding_state_after_crash,
-                    "forwarding_state_after_crash is not \"store\", and the originated-route \
-                     store a previous process left could not be removed: remove it by hand \
-                     before setting \"store\" again"
-                );
-                health.degrade(
-                    Condition::OriginatedStoreUnusable,
-                    format!("{}: {invalidated}", path.display()),
-                );
-            }
-        }
-        return;
-    }
-    let on_failure = {
-        let health = health.clone();
-        let path = path.clone();
-        std::sync::Arc::new(move |failed: &crate::originated_store::Failed| {
-            tracing::error!(
-                reason = Condition::OriginatedStoreFailed.code(),
-                path = %path.display(),
-                %failed,
-                "a write to the originated-route store failed: the change is applied anyway, \
-                 the store is off until the next start, and that start clears the Forwarding \
-                 State bit"
-            );
-            health.degrade(
-                Condition::OriginatedStoreFailed,
-                format!("{}: {failed}", path.display()),
-            );
-        })
-    };
-    let opened = {
-        let path = path.clone();
-        tokio::task::spawn_blocking(move || OriginatedStore::open(&path, on_failure)).await
-    };
-    let (store, opened) = match opened {
-        Ok(opened) => opened,
-        // The open did not finish, so nothing keeps the file up to date:
-        // the next start must not believe it.
-        Err(e) => {
-            let invalidated = {
-                let path = path.clone();
-                tokio::task::spawn_blocking(move || crate::originated_store::invalidate(&path))
-                    .await
-                    .unwrap_or_else(|j| Invalidation::Failed(io_error(&j), io_error(&j)))
-            };
-            (
-                None,
-                Opened::Unusable {
-                    error: io_error(&e),
-                    invalidated,
-                },
-            )
-        }
-    };
-    match &opened {
-        Opened::Intact(contents) => tracing::info!(
-            path = %path.display(),
-            originations = contents.originations,
-            withdrawals = contents.withdrawals,
-            earlier_starts = contents.marks,
-            torn = contents.torn,
-            "the originated-route store was read intact: the routes the previous process \
-             originated are kept as stale forwarding state until CompleteReplay, and the first \
-             OPEN to each peer sets the Forwarding State bit"
-        ),
-        Opened::Unconfirmed(contents) => tracing::warn!(
-            path = %path.display(),
-            originations = contents.originations,
-            withdrawals = contents.withdrawals,
-            earlier_starts = contents.marks,
-            "the originated-route store was begun by a start that did not believe the store \
-             before it, and was never confirmed (not every configured peer had a session with \
-             that process whose first OPEN cleared the Forwarding State bit): a peer may still \
-             hold routes the store does not, so this start clears the Forwarding State bit, and \
-             peers remove the routes they kept when the sessions return"
-        ),
-        Opened::Missing => tracing::warn!(
-            path = %path.display(),
-            "forwarding_state_after_crash is on but there is no originated-route store (a \
-             first start, or it was lost): this start clears the Forwarding State bit, and \
-             peers remove the routes they kept when the sessions return"
-        ),
-        Opened::Corrupt { damage, aside } => {
-            let aside = match aside {
-                Ok(aside) => format!("moved to {}", aside.display()),
-                Err(e) => format!("could not be moved aside: {e}"),
-            };
-            tracing::error!(
-                reason = Condition::OriginatedStoreCorrupt.code(),
-                path = %path.display(),
-                %damage,
-                %aside,
-                "the originated-route store is damaged: this start clears the Forwarding State \
-                 bit, and peers remove the routes they kept when the sessions return"
-            );
-            health.degrade(
-                Condition::OriginatedStoreCorrupt,
-                format!("{}: {damage}; {aside}", path.display()),
-            );
-        }
-        Opened::Unusable { error, invalidated } => {
-            tracing::error!(
-                reason = Condition::OriginatedStoreUnusable.code(),
-                path = %path.display(),
-                %error,
-                %invalidated,
-                "the originated-route store cannot be used: this start clears the Forwarding \
-                 State bit, and peers remove the routes they kept when the sessions return"
-            );
-            health.degrade(
-                Condition::OriginatedStoreUnusable,
-                format!("{}: {error}; {invalidated}", path.display()),
-            );
-        }
-    }
-    if store.is_none() && !matches!(opened, Opened::Unusable { .. }) {
-        health.degrade(
-            Condition::OriginatedStoreUnusable,
-            format!(
-                "{}: cannot be written; the next start clears the Forwarding State bit",
-                path.display()
-            ),
-        );
-    }
-    cfg.originated_store.preserved = opened.preserved();
-    cfg.originated_store.store = store;
 }
 
 fn io_error(e: &impl std::fmt::Display) -> std::io::Error {
@@ -1494,16 +1329,7 @@ where
     state.originated_limit = super::originated_limit::OriginatedLimit::of(&cfg.daemon);
     state.close_drains = close_drains;
     state.peer_context = crate::validation::PeerContext::of(&cfg.daemon);
-    state
-        .originated_store
-        .clone_from(&cfg.originated_store.store);
-    // A store this start did not believe is confirmed once every peer has
-    // been told F = 0; with F = 1 on another account (ADR-027), a peer keeps
-    // routes the store does not hold, and it is not (#501).
     state.first_open_may_preserve = spawn_config.first_open_forwarding.may_preserve();
-    state.store_awaits_confirmation = state.originated_store.is_some()
-        && !cfg.originated_store.preserved
-        && spawn_config.first_open_forwarding.otherwise == ForwardingState::NotPreserved;
     if let Some(path) = &cfg.sidecar_path {
         state.sidecar = Some(DynamicPeerStore::new(path.clone()));
         state.peer_persistence =

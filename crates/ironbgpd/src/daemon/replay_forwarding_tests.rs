@@ -192,8 +192,6 @@ fn daemon_config(mode: &str, replay_timeout: u16, peers: &[&str]) -> config::Con
         planned_restart_record: None,
         // A crash: no planned-restart record.
         previous_stop: Default::default(),
-        // No store read (and none kept: `"replay"` keeps none).
-        originated_store: Default::default(),
         restart_marker: None,
         restart_detection: Default::default(),
     }
@@ -447,25 +445,22 @@ async fn negative_control_the_timeout_releasing_end_of_rib() {
     .await;
 }
 
-/// Without the setting, or in `"store"` mode with no store read, the same
-/// `CompleteReplay` before the sessions claims nothing, and the sessions are
-/// given nothing but `Start`, as before #569.
+/// Without the setting, the same `CompleteReplay` before the sessions claims
+/// nothing, and the sessions are given nothing but `Start`, as before #569.
 async fn without_the_replay_mode_the_replay_claims_nothing() {
-    for mode in ["false", "\"store\""] {
-        let daemon = Daemon::start(mode, 60, &[A]).await;
-        assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
-        assert_eq!(
-            daemon.first_open(A).as_deref(),
-            NOT_CLAIMED,
-            "{mode}: no claim without the replay mode"
-        );
-        daemon.add_peer(B).await;
-        assert_eq!(daemon.started(B).await, [false, false], "{mode}");
-        let mut sessions = daemon.sessions.lock().unwrap();
-        let told = sessions.get_mut(&ip(A)).unwrap();
-        told.take_sent();
-        assert_eq!(told.capabilities.len(), 1, "{mode}");
-    }
+    let daemon = Daemon::start("false", 60, &[A]).await;
+    assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
+    assert_eq!(
+        daemon.first_open(A).as_deref(),
+        NOT_CLAIMED,
+        "no claim without the replay mode"
+    );
+    daemon.add_peer(B).await;
+    assert_eq!(daemon.started(B).await, [false, false]);
+    let mut sessions = daemon.sessions.lock().unwrap();
+    let told = sessions.get_mut(&ip(A)).unwrap();
+    told.take_sent();
+    assert_eq!(told.capabilities.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -478,7 +473,7 @@ async fn negative_control_a_claim_without_the_setting() {
     let _mutant = activate(Mutant::ClaimWithoutSetting);
     fails_at(
         without_the_replay_mode_the_replay_claims_nothing(),
-        "false: no claim without the replay mode",
+        "no claim without the replay mode",
     )
     .await;
 }

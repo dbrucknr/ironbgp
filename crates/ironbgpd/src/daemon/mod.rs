@@ -301,10 +301,6 @@ mod replay_tests;
 // Issue #569: F = 1 after a crash by configuration, given at the replay.
 #[cfg(test)]
 mod replay_forwarding_tests;
-// Issue #501: a store this start did not believe is confirmed once every
-// peer has been told F = 0.
-#[cfg(test)]
-mod store_confirmation_tests;
 // Issue #282: End-of-RIB waits for CompleteReplay, not the replay timeout.
 #[cfg(test)]
 mod export_status_tests;

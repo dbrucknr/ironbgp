@@ -33,9 +33,7 @@
 //! receive buffer in bytes), `IRONBGP_281_OUT` (a TSV of every change),
 //! `IRONBGP_281_MIXED` (0; 1: every fourth batch route is a block of /30 to /24
 //! around its neighbours, so that most overlap), `IRONBGP_281_RANDOM` (0; 1: the
-//! batches are in no order), `IRONBGP_281_STORE` (0; 1: `forwarding_state_after_crash` on, so every
-//! change also goes to the originated-route store, and the store's metrics
-//! are printed at the end). The daemon's peak memory after each load is
+//! batches are in no order). The daemon's peak memory after each load is
 //! printed too; with a slow peer, most of the load is then pending.
 
 mod common;
@@ -381,27 +379,7 @@ async fn daemon_and_peer() -> (Site, Daemon, Arc<Wire>) {
         Site::new(peer.table("export_default = \"accept\"\noriginated_next_hop_v4 = \"preserve\""));
     site.choose_metrics_port = true;
     site.log_filter = "warn,ironbgpd=info";
-    // `IRONBGP_281_STORE=1`: `forwarding_state_after_crash` on (the pilot's
-    // setting), with the other settings its validation asks for, so every
-    // change also goes to the originated-route store (ADR-073).
-    if env_or("IRONBGP_281_STORE", 0) == 1 {
-        site.graceful_restart_time = 300;
-        site.daemon_lines = "replay_timeout = 60\nfib_install = false\n\
-                             shutdown_mode = \"retain\"\nforwarding_state_after_crash = true\n"
-            .into();
-    }
     let mut daemon = site.start().await;
-    if env_or("IRONBGP_281_STORE", 0) == 1 {
-        // The store requires `replay_timeout`, which holds every session
-        // until the controller has replayed: here, nothing to replay.
-        let (instance, routes) = daemon.originated().await;
-        assert!(
-            routes.is_empty(),
-            "a fresh store holds {} routes",
-            routes.len()
-        );
-        daemon.client.complete_replay(&instance).await.unwrap();
-    }
     let session = peer.accept().await;
     let parts = session.reader.into_parts();
     let pending = parts.read_buf.to_vec();
@@ -641,7 +619,7 @@ async fn urgent_changes_during_a_large_origination_load() {
     let largest = originate.iter().map(Vec::len).max().unwrap();
     assert!(largest <= 4 * 1024 * 1024, "a batch of {largest} bytes");
 
-    let (site, daemon, wire) = daemon_and_peer().await;
+    let (_site, daemon, wire) = daemon_and_peer().await;
     let mut d = Driver {
         grpc_port: daemon.grpc_port,
         wire: Arc::clone(&wire),
@@ -813,18 +791,10 @@ async fn urgent_changes_during_a_large_origination_load() {
         std::fs::write(path, out).unwrap();
     }
     eprintln!("UPDATEs read: {}", wire.updates.load(Ordering::Relaxed));
-    let store = site.originated_store();
-    eprintln!(
-        "store: {} ({:?} bytes)",
-        store.display(),
-        std::fs::metadata(&store).map(|m| m.len()).ok()
-    );
     if let Ok(text) = scrape(daemon.metrics_port).await {
         for l in text.lines().filter(|l| {
             !l.starts_with('#')
-                && (l.contains("originated_store")
-                    || l.contains("single_change_waited")
-                    || l.contains("state_lock_hold_seconds_count")
+                && (l.contains("state_lock_hold_seconds_count")
                     || l.contains("state_lock_hold_seconds_sum"))
         }) {
             eprintln!("metric {l}");

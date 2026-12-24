@@ -39,9 +39,6 @@ tower-service      = "0.3"
 # The limit on open file descriptors (`supervision::descriptors`).
 nix                = { version = "0.31", default-features = false, features = ["resource"] }
 prost              = { workspace = true }
-# Checksums of the originated-route store's records (ADR-073); already in the
-# tree through other dependencies.
-crc32fast          = "1"
 prost-types        = { workspace = true }
 async-stream       = { workspace = true }
 futures            = { workspace = true }

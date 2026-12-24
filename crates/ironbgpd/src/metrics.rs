@@ -95,16 +95,6 @@
 //                                                                      (grpc_originate_batch, grpc_withdraw_batch, and
 //                                                                      grpc_originate_batch_check reads; ADR-064), so the
 //                                                                      count is its holds and each sample one hold's time
-//     ironbgpd_originated_store_journal_wait_seconds{kind}       — with the originated-route store on, how long a single
-//                                                                      change waited for the store's journal before it was
-//                                                                      written (kind: grpc_originate|grpc_withdraw). A batch
-//                                                                      holds the journal for one write of its originations or
-//                                                                      one hold of its withdrawals (#523, ADR-088)
-//     ironbgpd_originated_store_syncs_total                      — with the originated-route store on, flushes
-//                                                                      (fdatasync) of the store finished. One flush covers
-//                                                                      every write made before it began (group commit,
-//                                                                      ADR-088, #548)
-//     ironbgpd_originated_store_writes_per_sync                  — histogram: the writes each of those flushes covered
 //     ironbgpd_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
 //     ironbgp_session_event_send_blocked_seconds{peer}           — how long a session's events waited for room in its full
 //                                                                      event channel. The task is not parked: it holds the events,
@@ -185,10 +175,6 @@
 //                                                                      ended a task, and whether or not each was logged
 //                                                                      (ADR-098). Refreshed each heartbeat, from 0
 //     ironbgpd_sidecar_write_failures_total                      — RemovePeer changes (and AddPeer for a config-file address) that were not saved
-//     ironbgpd_single_change_waited_past_one_hold_total{kind}    — single changes that waited for the originated-route
-//                                                                      store's journal through more than one hold of a batch,
-//                                                                      which the design rules out (#523); each is also logged
-//                                                                      at WARN. No series until one does
 //     ironbgpd_grpc_requests_too_large_total{method}             — management requests refused, before the method ran,
 //                                                                      for being over the 4 MiB request limit
 //                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
@@ -376,10 +362,6 @@ fn recorder() -> Result<PrometheusRecorder, BuildError> {
         .set_buckets_for_metric(Matcher::Suffix("_seconds".to_string()), LATENCY_BUCKETS)?
         .set_buckets_for_metric(
             Matcher::Full("ironbgpd_event_loop_batch_events".to_string()),
-            BATCH_BUCKETS,
-        )?
-        .set_buckets_for_metric(
-            Matcher::Full("ironbgpd_originated_store_writes_per_sync".to_string()),
             BATCH_BUCKETS,
         )?
         // A full match wins over the `_seconds` suffix above.
