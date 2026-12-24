@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 
 use super::fault::Fault;
 use super::judge::{EMPTY, FINAL};
-use super::model::{List, attrs, members, net};
+use super::model::{List, TOGGLE, attrs, members, net};
 use super::monitor::{METRICS, metrics, scrape, series};
 use super::plan::{FAILED_TABLES_KEPT, Plan};
 use super::records::{self as rec, Ask, Checkpoint, Phase, PhaseKind, Request, Set, Writer};
@@ -29,6 +29,10 @@ use crate::judge::model::{SPEAKER_AS, SPEAKER_V4, community};
 use crate::judge::scenarios::Rng;
 
 const RPC: Duration = Duration::from_secs(120);
+/// Seconds the router has to work through a load before the run stops as
+/// failed. FRR 10.7.1 took 7 to 10 s after 2.9M routes, and over 10 s in later
+/// cycles of an hour (2026-12-24).
+const CATCH_UP: f64 = 60.0;
 
 /// The waits before each resend of a refused request: 3.15 s in all, more
 /// than the one second a stalled log reader holds the request places for
@@ -475,6 +479,9 @@ impl Shared {
             let busy = async {
                 self.batches(&mut client, whole).await?;
                 self.drained().await?;
+                // The last request of the load: behind all of it at the
+                // router, so its effect shows the router has caught up.
+                self.request(&mut client, one(Set::Toggle, true)).await?;
                 let t = phase(PhaseKind::Load, start, now())?;
                 self.steady(&mut client, cycle, t).await?;
                 let t = phase(PhaseKind::Steady, t, now())?;
@@ -525,6 +532,11 @@ impl Shared {
 
     /// The steady phase: the toggled probe address, ending unblocked and one
     /// toggle before the bursts, so that its last change is judged at rest.
+    ///
+    /// The router is at rest only once it has worked through the load. FRR
+    /// had taken every octet of 2.9M routes and applied a block sent 5 s
+    /// later only after 2 to 4.5 s more, or never, as the unblock overtook it
+    /// (2026-12-24). So the toggles wait for the block that ended the load.
     async fn steady(
         &self,
         client: &mut IronbgpClient,
@@ -533,13 +545,27 @@ impl Shared {
     ) -> Result<(), Stopped> {
         let p = &self.plan.params;
         self.fault_in_steady(cycle).await?;
+        while !self.router.discards(TOGGLE).await? {
+            if now() - start > CATCH_UP {
+                return Err(format!(
+                    "the router had not applied the block of {TOGGLE} that ended the load after {CATCH_UP} s"
+                ));
+            }
+            self.pause(0.1).await?;
+        }
+        eprintln!(
+            "soak: cycle {cycle}: the router caught up {:.1} s after the load",
+            now() - start
+        );
+        self.pause(p.toggle).await?;
+        self.request(client, one(Set::Toggle, false)).await?;
         while now() - start + 3.0 * p.toggle < p.steady {
             for announce in [true, false] {
                 self.pause(p.toggle).await?;
                 self.request(client, one(Set::Toggle, announce)).await?;
             }
         }
-        self.pause(start + p.steady - now()).await
+        self.pause((start + p.steady - now()).max(p.toggle)).await
     }
 
     /// Withdraws a scattered part of the table and announces it again at

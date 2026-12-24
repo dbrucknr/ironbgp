@@ -77,14 +77,22 @@ After one block that stays for the whole run, cycles repeat until the time is
 up. A cycle has four phases:
 
 - **load**: every route is announced again with new attributes, until ironbgpd
-  has nothing left to send;
-- **steady**: single blocks and unblocks at a fixed rate, and one probe
-  address blocked and unblocked in turn;
+  has nothing left to send, and then one probe address is blocked;
+- **steady**: single blocks and unblocks at a fixed rate, and, once the
+  router has applied that block, the same address unblocked and blocked in
+  turn;
 - **burst**: a scattered part of the table is withdrawn and at once announced
   again, in sizes from 100 to 100,000 routes;
 - **quiet**: no change. After the settling time the router's table is read.
 
-The single changes go on through load, steady and burst. They are sent on
+A router can have received a whole load and still be working through it: FRR
+applied a block sent 5 s after 2.9M routes only seconds later, though it
+arrived within a millisecond. So the block that ends the load is reported and
+not held to the 2 s limit, and the changes that are begin once it has taken
+effect. The run prints how long that took, and fails after 60 s of it.
+
+The single changes go on through load, steady and burst, by the API's
+single-change calls: only those go ahead of a batch's backlog (ADR-082). They are sent on
 time whatever ironbgpd is doing, so that a stall shows in every change it
 delays. `--seed` fixes which addresses and in what order. At the end every
 route is withdrawn, and ironbgpd is stopped.
