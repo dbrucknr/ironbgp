@@ -10,7 +10,9 @@
 #   - every other High or Critical finding is listed in the job summary and never
 #     fails: there is nothing to update to;
 #   - a scan that could not run (no database, unreadable artifact) always fails.
-# To accept a finding, add it to `ignore:` in .grype.yaml with the reason.
+# To accept a finding, add it to `ignore:` in the repository's .grype.yaml with
+# the reason. It is named here because grype looks for it only in the current
+# directory, and release-assets.sh scans from another.
 #
 # GRYPE names the grype binary (default: grype on PATH).
 set -euo pipefail
@@ -20,7 +22,10 @@ summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 
-"${GRYPE:-grype}" "$source" -o "json=$out"
+config=$(cd "$(dirname "$0")/../.." && pwd)/.grype.yaml
+args=()
+if [ -f "$config" ]; then args=(--config "$config"); fi
+"${GRYPE:-grype}" "$source" -o "json=$out" "${args[@]}"
 
 severe='.matches[] | select(.vulnerability.severity == "High" or .vulnerability.severity == "Critical")'
 row='[.vulnerability.severity, .vulnerability.id, .artifact.name, .artifact.version, (.vulnerability.fix.versions | join(", "))]'
