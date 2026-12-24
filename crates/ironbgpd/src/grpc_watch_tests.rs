@@ -637,12 +637,12 @@ async fn best_routes_chunked<T>(
     mut v4: impl FnMut(
         ironbgp_rib::PeerId,
         ironbgp_types::Nlri<Ipv4Addr>,
-        &ironbgp_rib::Route<Ipv4Addr>,
+        ironbgp_rib::RouteRef<'_, Ipv4Addr>,
     ) -> Option<T>,
     mut v6: impl FnMut(
         ironbgp_rib::PeerId,
         ironbgp_types::Nlri<Ipv6Addr>,
-        &ironbgp_rib::Route<Ipv6Addr>,
+        ironbgp_rib::RouteRef<'_, Ipv6Addr>,
     ) -> Option<T>,
 ) -> Vec<T> {
     let mut after_v4 = None;

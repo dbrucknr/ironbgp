@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironbgp_rib::oracle::NextHopOracle;
-use ironbgp_rib::{RareAttrs, Route};
+use ironbgp_rib::{RareAttrs, RouteRef};
 use ironbgp_session::message::{AsnWidth, BgpMessage, Capability, UpdateMessage};
 use ironbgp_types::{AfiSafi, NextHop, Nlri, PeerType};
 use tokio::sync::{RwLock, mpsc};
@@ -327,8 +327,8 @@ async fn originated_updates_are_byte_identical_to_before_interning() {
 
 fn rare_v4(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
     let nlri: Nlri<Ipv4Addr> = prefix.parse().unwrap();
-    let route: &Route<Ipv4Addr> = state.rib.loc_rib.best(&nlri).expect("originated");
-    route.rare.clone()
+    let route = state.rib.loc_rib.best(&nlri).expect("originated");
+    route.rare().cloned()
 }
 
 fn rare_v6(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
@@ -338,8 +338,8 @@ fn rare_v6(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
         .loc_rib_v6
         .best(&nlri)
         .expect("originated")
-        .rare
-        .clone()
+        .rare()
+        .cloned()
 }
 
 /// Routes whose rare attributes are equal share one allocation, whatever
@@ -608,7 +608,8 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .collect::<std::collections::HashSet<_>>()
             .len()
     };
-    let best: Vec<&Route<Ipv4Addr>> = state.rib.loc_rib.best_routes().map(|(_, r)| r).collect();
+    let best: Vec<RouteRef<'_, Ipv4Addr>> =
+        state.rib.loc_rib.best_routes().map(|(_, r)| r).collect();
     SharedLoadCosts {
         loc_rib: best.len(),
         adj_rib_out: PEERS
@@ -617,12 +618,12 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .collect(),
         loc_rare: distinct(
             best.iter()
-                .map(|r| r.rare.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize))
+                .map(|r| r.rare().as_ref().map_or(0, |a| Arc::as_ptr(a) as usize))
                 .collect(),
         ),
         loc_as_path: distinct(
             best.iter()
-                .map(|r| Arc::as_ptr(&r.as_path) as usize)
+                .map(|r| Arc::as_ptr(r.as_path()) as usize)
                 .collect(),
         ),
         out_sets: PEERS
@@ -631,7 +632,7 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .collect(),
         stamps: best
             .iter()
-            .map(|r| r.received_at)
+            .map(|r| r.received_at())
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect(),
@@ -687,12 +688,12 @@ fn clock_crossing_a_second(before: u32) -> crate::grpc::batch_clock::Clock {
 }
 
 /// Regression (#571's flake): a batch whose parsing crosses a second boundary
-/// still holds one attribute set in each Adj-RIB-Out. An `OriginateRoutes`
-/// batch is received at one time, so its routes carry one `received_at`;
-/// stamped as each was parsed, a batch crossing a second carried two, and
-/// its routes, alike in every attribute, kept two sets (the Adj-RIB-Out's
-/// sets include `received_at`, ADR-084). The clock here crosses the boundary
-/// halfway through the batch, so the check does not depend on when it runs.
+/// carries one time and holds one attribute set in each Adj-RIB-Out. An
+/// `OriginateRoutes` batch is received at one time, so its routes carry one
+/// `received_at`; stamped as each was parsed, a batch crossing a second carried
+/// two, and its routes kept two sets while the sets included the time (until
+/// ADR-113). The clock here crosses the boundary halfway through the batch, so
+/// the check does not depend on when it runs.
 #[tokio::test(flavor = "current_thread")]
 async fn a_batch_that_crosses_a_second_holds_one_attribute_set() {
     let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
@@ -704,7 +705,8 @@ async fn a_batch_that_crosses_a_second_holds_one_attribute_set() {
 }
 
 /// Negative control: stamped route by route, as before the fix, the same
-/// batch across the same boundary keeps two sets in each Adj-RIB-Out.
+/// batch across the same boundary carries two times. Its routes still share
+/// one set in each Adj-RIB-Out, which does not keep the time (ADR-113).
 #[tokio::test(flavor = "current_thread")]
 async fn the_crossing_check_fails_when_routes_are_stamped_one_by_one() {
     let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
@@ -712,5 +714,5 @@ async fn the_crossing_check_fails_when_routes_are_stamped_one_by_one() {
     let costs = shared_load_costs().await;
     assert_eq!(costs.adj_rib_out, vec![SHARED_LOAD as usize; PEERS.len()]);
     assert_eq!(costs.stamps, [1_000, 1_001]);
-    assert_eq!(costs.out_sets, vec![2; PEERS.len()]);
+    assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
 }

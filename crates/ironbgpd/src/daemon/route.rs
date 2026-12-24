@@ -566,7 +566,7 @@ impl DaemonState {
         if let Some(rib) = self.adj_ribs_in.values().nth(which) {
             let start = slice_start(round, rib.len());
             for (nlri, route) in rib.routes().skip(start).take(SLICE) {
-                self.check_received_set(nlri, route.rare.as_ref());
+                self.check_received_set(nlri, route.rare());
             }
         } else if let Some(rib) = self
             .adj_ribs_in_v6
@@ -575,7 +575,7 @@ impl DaemonState {
         {
             let start = slice_start(round, rib.len());
             for (nlri, route) in rib.routes().skip(start).take(SLICE) {
-                self.check_received_set(nlri, route.rare.as_ref());
+                self.check_received_set(nlri, route.rare());
             }
         }
     }
@@ -585,12 +585,12 @@ impl DaemonState {
     pub(crate) fn check_received_attrs(&self) {
         for rib in self.adj_ribs_in.values() {
             for (nlri, route) in rib.routes() {
-                self.check_received_set(nlri, route.rare.as_ref());
+                self.check_received_set(nlri, route.rare());
             }
         }
         for rib in self.adj_ribs_in_v6.values() {
             for (nlri, route) in rib.routes() {
-                self.check_received_set(nlri, route.rare.as_ref());
+                self.check_received_set(nlri, route.rare());
             }
         }
     }

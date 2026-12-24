@@ -25,8 +25,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ironbgp_rib::BestPathChange;
 use ironbgp_rib::oracle::NextHopOracle;
+use ironbgp_rib::{BestPathChange, RouteRef};
 use ironbgp_session::message::{Capability, MpReachNlri, PathAttribute, Prefix, UpdateMessage};
 use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::RwLock;
@@ -200,7 +200,7 @@ async fn a_supplied_next_hop_is_stored_and_sent_to_internal_peers() {
         .rib
         .loc_rib_v6
         .best(&nlri(PREFIX))
-        .cloned();
+        .map(RouteRef::to_route);
     assert_eq!(stored.unwrap().next_hop, Some(NextHop::V6(v6(SUPPLIED))));
     for peer in [IBGP, CONFED] {
         let messages = sent(&state, &mut receivers, peer).await;

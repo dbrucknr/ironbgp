@@ -10,7 +10,7 @@
 //! Bytes are counted by dhat's allocator, as the sizes requested: no
 //! allocator slack, so the counts are deterministic. dhat counts the whole
 //! process, so this file holds a single test and runs its cases in turn. The
-//! routes are built before counting starts and handed in as `Arc`s, so what
+//! routes are built before counting starts and handed in as `SharedRoute`s, so what
 //! is counted is the Loc-RIB's own state: the candidate map, each prefix's
 //! candidate list, and the ordered set of prefixes with a winner.
 //!
@@ -25,13 +25,12 @@
 //! exceed the Adj-RIB-Out's budget; and an extra allocation per prefix made
 //! inside the window is counted.
 
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Arc,
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ahash::AHashMap;
-use ironbgp_rib::{AdjRibOut, LocRib, PeerId, Route, RouteBuilder, oracle::AlwaysReachable};
+use ironbgp_rib::{
+    AdjRibOut, LocRib, PeerId, Route, RouteBuilder, SharedRoute, oracle::AlwaysReachable,
+};
 use ironbgp_types::{AsPath, IpAddress, Nlri, Origin, PeerType};
 use routemap::RouteMap;
 
@@ -100,40 +99,45 @@ fn origin() -> PeerId {
     PeerId::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
 }
 
-fn routes<A: IpAddress>(prefix: fn(u32) -> Nlri<A>) -> Vec<Arc<Route<A>>> {
+fn routes<A: IpAddress>(prefix: fn(u32) -> Nlri<A>) -> Vec<SharedRoute<A>> {
     (0..N)
-        .map(|i| Arc::new(RouteBuilder::new(prefix(i), Origin::Igp, AsPath::new()).build()))
+        .map(|i| {
+            SharedRoute::from(RouteBuilder::new(prefix(i), Origin::Igp, AsPath::new()).build())
+        })
         .collect()
 }
 
-fn loc_rib<A: IpAddress>(routes: &[Arc<Route<A>>]) -> LocRib<A> {
+fn loc_rib<A: IpAddress>(routes: &[SharedRoute<A>]) -> LocRib<A> {
     let mut rib = LocRib::new();
     for route in routes {
-        rib.insert(origin(), Arc::clone(route), &AlwaysReachable);
+        rib.insert(origin(), route.clone(), &AlwaysReachable);
     }
     assert_eq!(rib.best_len(), routes.len());
     rib
 }
 
-fn adj_rib_out<A: IpAddress>(routes: &[Arc<Route<A>>]) -> AdjRibOut<A> {
+fn adj_rib_out<A: IpAddress>(routes: &[SharedRoute<A>]) -> AdjRibOut<A> {
     let mut out = AdjRibOut::new(origin(), PeerType::External);
     for route in routes {
-        out.insert(Route::clone(route));
+        out.insert(route.view().to_route());
     }
     assert_eq!(out.len(), routes.len());
     out
 }
 
 /// The old Adj-RIB-Out table: the key held beside the route.
-fn old_adj_rib_out<A: IpAddress>(routes: &[Arc<Route<A>>]) -> AHashMap<Nlri<A>, Route<A>> {
-    routes.iter().map(|r| (r.nlri, Route::clone(r))).collect()
+fn old_adj_rib_out<A: IpAddress>(routes: &[SharedRoute<A>]) -> AHashMap<Nlri<A>, Route<A>> {
+    routes
+        .iter()
+        .map(|r| (r.view().nlri(), r.view().to_route()))
+        .collect()
 }
 
 /// The old winner table alone, as main kept it before ADR-050.
-fn old_tree<A: IpAddress>(routes: &[Arc<Route<A>>]) -> RouteMap<A, PeerId> {
+fn old_tree<A: IpAddress>(routes: &[SharedRoute<A>]) -> RouteMap<A, PeerId> {
     let mut tree = RouteMap::new();
     for route in routes {
-        tree.insert(route.nlri.prefix(), origin());
+        tree.insert(route.view().nlri().prefix(), origin());
     }
     tree
 }
@@ -151,11 +155,11 @@ fn peer_n(n: u8) -> PeerId {
 }
 
 /// A Loc-RIB holding every route from each of `peers` peers.
-fn loc_rib_from<A: IpAddress>(routes: &[Arc<Route<A>>], peers: u8) -> LocRib<A> {
+fn loc_rib_from<A: IpAddress>(routes: &[SharedRoute<A>], peers: u8) -> LocRib<A> {
     let mut rib = LocRib::new();
     for p in 0..peers {
         for route in routes {
-            rib.insert(peer_n(p), Arc::clone(route), &AlwaysReachable);
+            rib.insert(peer_n(p), route.clone(), &AlwaysReachable);
         }
     }
     assert_eq!(rib.best_len(), routes.len());
@@ -165,16 +169,16 @@ fn loc_rib_from<A: IpAddress>(routes: &[Arc<Route<A>>], peers: u8) -> LocRib<A> 
 /// The candidate lists as they were before ADR-105: per prefix, a `Vec` of
 /// `(PeerId, Arc<Route>)`, 32 bytes a candidate, grown one at a time.
 fn old_candidate_lists<A: IpAddress>(
-    routes: &[Arc<Route<A>>],
+    routes: &[SharedRoute<A>],
     peers: u8,
-) -> Vec<Vec<(PeerId, Arc<Route<A>>)>> {
+) -> Vec<Vec<(PeerId, SharedRoute<A>)>> {
     routes
         .iter()
         .map(|route| {
             let mut list = Vec::new();
             for p in 0..peers {
                 list.reserve_exact(1);
-                list.push((peer_n(p), Arc::clone(route)));
+                list.push((peer_n(p), route.clone()));
             }
             list
         })
@@ -304,7 +308,7 @@ fn loc_rib_bytes_per_prefix_stay_within_budget() {
 /// An Adj-RIB-Out of `routes`, which share one attribute set, within
 /// `budget` bytes a prefix; and, as a negative control, the same routes
 /// stored by value beyond it.
-fn one_attribute_set_within<A: IpAddress>(name: &str, routes: &[Arc<Route<A>>], budget: f64) {
+fn one_attribute_set_within<A: IpAddress>(name: &str, routes: &[SharedRoute<A>], budget: f64) {
     let n = routes.len();
     let shared = bytes_per_prefix(n, || adj_rib_out(routes));
     println!("Adj-RIB-Out, one attribute set, {name}: {shared:.1} bytes a prefix");

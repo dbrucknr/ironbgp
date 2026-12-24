@@ -41,15 +41,22 @@ impl OtcLeakCondition {
             peer_asn,
         }
     }
-}
 
-impl<R: BgpRoute> Condition<R> for OtcLeakCondition {
-    fn matches(&self, route: &R) -> bool {
-        match (self.session_role, route.otc()) {
+    /// Whether a route received with `otc` as its OTC is a leak: the
+    /// condition, for a caller that has the attribute and not a [`BgpRoute`].
+    #[must_use]
+    pub fn is_leak(&self, otc: Option<Asn>) -> bool {
+        match (self.session_role, otc) {
             (Role::Provider | Role::RouteServer, Some(_)) => true,
             (Role::Peer, Some(otc)) => otc != self.peer_asn,
             _ => false,
         }
+    }
+}
+
+impl<R: BgpRoute> Condition<R> for OtcLeakCondition {
+    fn matches(&self, route: &R) -> bool {
+        self.is_leak(route.otc())
     }
 }
 

@@ -271,8 +271,8 @@ fn another_peers_route_takes_over_when_the_next_hop_becomes_this_host() {
     from_a(&mut state);
     let best = |s: &DaemonState| {
         [
-            s.rib.loc_rib.best(&n4()).unwrap().next_hop.unwrap(),
-            s.rib.loc_rib_v6.best(&n6()).unwrap().next_hop.unwrap(),
+            s.rib.loc_rib.best(&n4()).unwrap().next_hop().unwrap(),
+            s.rib.loc_rib_v6.best(&n6()).unwrap().next_hop().unwrap(),
         ]
     };
     assert_eq!(best(&state), [NextHop::V4(OTHER_V4), NextHop::V6(OTHER_V6)]);
