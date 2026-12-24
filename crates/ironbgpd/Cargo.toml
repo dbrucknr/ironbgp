@@ -81,6 +81,7 @@ tonic-prost-build = "0.14"
 proptest          = { workspace = true }
 ironbgp-client = { workspace = true, features = ["test-util"] }
 ironbgp-rpki   = { workspace = true, features = ["test-util"] }
+ironbgp-sys    = { workspace = true, features = ["test-util"] }
 tempfile          = "3"
 tokio-util        = { workspace = true }
 tokio             = { workspace = true, features = ["test-util"] }
