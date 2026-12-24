@@ -1302,6 +1302,22 @@ messages ("MAY"), and §5 recommends being "conservative in their application an
 The bound is therefore 64 KiB except behind routes with more than 2,048 octets of
 attributes, which can make each of the 16 larger.
 
+**Measurements.** 3M IPv4 routes to one BIRD 3.4.1 receiver that offers Extended
+Messages, release build, 3 alternating runs each (`capacity --extended-messages`,
+2026-12-24), before and after:
+
+| | Before | After |
+|---|---|---|
+| First send, Established to all held (s) | 2.21, 2.21, 2.61 | 2.41, 2.42, 2.41 |
+| Daemon CPU of it (s) | 2.12, 2.14, 2.12 | 2.14, 2.13, 2.10 |
+| UPDATEs | 1,750–1,886 | 3,686 |
+| Re-sends to a receiver that holds the table, median (s) | 11.0 | 11.3 |
+| A change made during a re-send, visible at the receiver, p50 (ms) | 898, 1,042, 784 | 666, 687, 688 |
+| The same, p99 (ms) | 1,645, 1,732, 1,930 | 1,129, 1,165, 2,018 |
+
+The first send takes 0.2 s (9 %) longer, now the same as to a peer without Extended
+Messages, for no more CPU. Most of what is left of a change's delay there is the receiver's own.
+
 **Alternatives not taken.** Counting the queue in octets would also bound that case, but
 needs a second limit beside the channel's slots, with its own wait for room, on the path
 every UPDATE takes. A shallower queue for such peers would leave each UPDATE, which
