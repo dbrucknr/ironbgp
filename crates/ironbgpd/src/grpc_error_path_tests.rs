@@ -100,6 +100,44 @@ fn add_request(address: &str, remote_as: u32) -> AddPeerRequest {
 
 // ── AddPeer / RemovePeer ─────────────────────────────────────────────────────
 
+/// Issue #760: a peer at an IPv6 link-local address (fe80::/10, RFC 4291 §2.4)
+/// is added, since it can connect to us, and the log says that we cannot dial
+/// it. The addresses just outside the prefix, and IPv4 link-local, are added
+/// without a word.
+#[tokio::test]
+async fn add_peer_warns_that_a_link_local_peer_cannot_be_dialled() {
+    for (address, warned) in [
+        ("fe80::1", true),
+        ("febf::1", true),
+        ("fe7f::1", false),
+        ("fec0::1", false),
+        ("169.254.1.2", false),
+    ] {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let peers = peers_with(state(), cmd_tx, StopSenders::default());
+        let (log, _on) = crate::log_capture::capture("warn".into());
+        // Answers the command, then leaves `add_peer` to finish: a request that
+        // is refused sends none, and must fail the test rather than hang it.
+        let daemon = async {
+            if let Some(DaemonCommand::AddPeer(_, reply)) = cmd_rx.recv().await {
+                reply.send(Ok(())).unwrap();
+            }
+            std::future::pending::<()>().await;
+        };
+        let answer = tokio::select! {
+            answer = peers.add_peer(Request::new(add_request(address, 65009))) => answer,
+            () = daemon => unreachable!(),
+        };
+        assert!(answer.is_ok(), "{address}: {answer:?}");
+        let lines = log.lines();
+        let said = lines.iter().any(|l| {
+            let line = format!("{l:?}");
+            line.contains("AddPeer: ") && line.contains("cannot be dialled")
+        });
+        assert_eq!(said, warned, "{address}: {lines:?}");
+    }
+}
+
 /// A TCP port is 16 bits (RFC 9293 §3.1), so a `port` above 65535 is invalid
 /// input: INVALID_ARGUMENT, and nothing reaches the daemon.
 #[tokio::test]
