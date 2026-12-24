@@ -30,9 +30,14 @@ rendered at [RFC compliance: ironbgp-bmp](../gen/rfc/ironbgp-bmp.md).
 - **Stale views are flagged** (`RibView::out_of_sync`, `Event::ViewOutOfSync`)
   when an UPDATE could not be read in full.
 
-Tested by unit and message tests, a replay of a GoBGP 4.12.0 capture
-(`crates/ironbgp-bmp/tests/interop_gobgp.rs`) and the `bmp_stream` fuzz target
-([Fuzzing and coverage](../commands/fuzz-coverage.md)).
+Tested by unit and message tests, the `bmp_stream` fuzz target
+([Fuzzing and coverage](../commands/fuzz-coverage.md)) and replays of sessions
+recorded from two routers: GoBGP 4.12.0
+(`crates/ironbgp-bmp/tests/interop_gobgp.rs`), and FRR 10.7.1
+(`crates/ironbgp-bmp/tests/interop_frr.rs`), where the views are compared with
+FRR's own tables. What FRR leaves out of its stream, which a station cannot
+know, is listed with
+[the captures](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-bmp/tests/fixtures/README.md).
 
 ## What it does not do (yet)
 
@@ -40,7 +45,7 @@ Tested by unit and message tests, a replay of a GoBGP 4.12.0 capture
 |---|---|
 | Route Monitoring that uses ADD-PATH is refused (`Anomaly::AddPathUnsupported`), not applied; GoBGP's Loc-RIB stream is one such case | [#331](https://github.com/dbrucknr/ironbgp/issues/331) |
 | The station only listens; it cannot connect out to a router that waits for the station | [#332](https://github.com/dbrucknr/ironbgp/issues/332) |
-| Interop is tested against GoBGP only, not FRR | [#334](https://github.com/dbrucknr/ironbgp/issues/334) |
+| Interop with BIRD is not tested. BIRD 3.4.1 can send BMP, pre- and post-policy Adj-RIB-In only; its manual calls it "a preliminary release with a limited feature set" | — |
 | ironbgpd cannot send BMP to a station (the router side) | [#335](https://github.com/dbrucknr/ironbgp/issues/335) |
 
 The views are decoded, not byte-exact: UPDATEs go through the session codec,

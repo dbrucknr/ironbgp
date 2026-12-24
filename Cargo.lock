@@ -1797,6 +1797,7 @@ dependencies = [
  "ironbgp-rib",
  "ironbgp-session",
  "ironbgp-types",
+ "serde_json",
  "tokio",
  "tokio-util",
 ]
