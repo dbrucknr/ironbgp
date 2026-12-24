@@ -95,7 +95,7 @@ jobs:
       # Pinned (not @stable): clippy::pedantic + -D warnings means every new
       # stable release's lints would otherwise fail all open PRs with no code
       # change. Bump deliberately, fixing any new findings in the same PR.
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
@@ -126,7 +126,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120
         with:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
@@ -153,7 +153,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny@0.22.3
@@ -172,7 +172,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -212,7 +212,7 @@ jobs:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@1.120
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -234,7 +234,7 @@ jobs:
       # Pinned (not @stable): clippy::pedantic + -D warnings means every new
       # stable release's lints would otherwise fail all open PRs with no code
       # change. Bump deliberately, fixing any new findings in the same PR.
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -255,7 +255,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -294,7 +294,7 @@ jobs:
       # Pinned (not @stable): clippy::pedantic + -D warnings means every new
       # stable release's lints would otherwise fail all open PRs with no code
       # change. Bump deliberately, fixing any new findings in the same PR.
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -494,7 +494,7 @@ jobs:
           key: fuzz
 
       - name: Install just
-        uses: extractions/setup-just@v2
+        uses: extractions/setup-just@v4
 
       # The client_convert target builds ironbgp-client, whose build
       # script compiles the management proto.
@@ -511,7 +511,7 @@ jobs:
       # cache available; a new cache is saved under this run's own key
       # regardless of whether the job ultimately passes.
       - name: Cache fuzz corpus
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: tools/ironbgp-fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
@@ -524,7 +524,7 @@ jobs:
       # Upload crash inputs if any target panics, so they can be reproduced locally.
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-crashes
           path: tools/ironbgp-fuzz/artifacts/
@@ -545,7 +545,7 @@ jobs:
       - name: Generate coverage report
         run: cargo llvm-cov --workspace --exclude ironbgp-e2e --exclude ironbgp-stress --exclude ironbgp-mrt --lcov --output-path lcov.info
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v6
         with:
           files: lcov.info
           fail_ci_if_error: true
