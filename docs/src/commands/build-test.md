@@ -48,7 +48,7 @@ CI runs the live-kernel FIB tests as root inside a throwaway network
 namespace, never in the host's own. Only the test binary runs under `sudo`:
 
 ```sh
-for test in kernel_fib_netns kernel_fib_flush_netns; do
+for test in kernel_fib_netns kernel_fib_flush_netns tcp_md5_link_local_netns; do
   bin=$(cargo test -p ironbgp-sys --test "$test" --no-run --message-format=json \
     | jq -r "select(.target.name == \"$test\" and .executable != null) | .executable")
   sudo unshare --net -- "$bin" --ignored

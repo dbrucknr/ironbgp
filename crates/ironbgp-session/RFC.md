@@ -525,7 +525,7 @@ the two wire-value tests named there do.
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
-| `TCP_MD5SIG` key installed on outbound socket before `connect()` | `transport/mod.rs` `tcp_connect` | ✅ | `key_is_installed_before_connecting` |
+| `TCP_MD5SIG` key installed on outbound socket before `connect()` | `transport/mod.rs` `tcp_connect` | ✅ | `key_is_installed_before_connecting`, `a_keyed_session_dials_only_a_peer_with_its_key` (live, CI) |
 | Key that cannot be enforced, with `Md5Enforcement::Required` (default): no connection attempt, `ErrorKind::Unsupported` (RFC 5925 §8: required MD5 "must be added to all outgoing segments and validated on all incoming segments"; issue #58) | `transport/tcp_md5.rs` `protect_socket` | ✅ | `required_key_that_cannot_be_enforced_is_an_error`, `required_but_unenforceable_never_connects` |
 | `Md5Enforcement::BestEffort` is an explicit opt-in; connects unauthenticated, logs a warning, returns `Md5Protection::Unenforced(reason)` | `transport/tcp_md5.rs` | ✅ | `best_effort_reports_unenforced_with_reason`, `best_effort_connects_when_unenforceable` |
 | `BestEffort` does not hide real `setsockopt` failures | `transport/tcp_md5.rs` | ✅ | `best_effort_does_not_hide_os_errors` |
@@ -537,7 +537,7 @@ the two wire-value tests named there do.
 | `md5_password` TOML field validated (1–80 bytes) and wired into `SessionConfig::tcp_md5` | `ironbgpd` `config.rs`, `daemon/` | ✅ | `test_md5_password_empty_is_rejected`, `test_md5_password_over_80_bytes_is_rejected`, `build_daemon_md5_password_reaches_session_config` |
 
 **Platform note:** keys are only enforced on Linux kernels built with
-`CONFIG_TCP_MD5SIG`, for IPv4 peers. Elsewhere `ironbgp-sys` reports
+`CONFIG_TCP_MD5SIG`, for IPv4 and IPv6 peers. Elsewhere `ironbgp-sys` reports
 `TcpMd5Error::Unsupported` and the session applies its `Md5Enforcement` policy.
 The kernel-level proof (matching keys connect; unsigned and wrong-key SYNs are
 dropped) is `crates/ironbgp-sys/tests/tcp_md5_loopback.rs` for the raw adapter and

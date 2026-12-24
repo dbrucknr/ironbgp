@@ -161,39 +161,41 @@ fn unsupported_converts_to_io_unsupported_with_reason() {
 fn non_linux_reports_platform_unsupported() {
     let l = loopback_listener();
     let key: TcpMd5Key = "k".parse().unwrap();
-    let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    assert!(matches!(
-        install_tcp_md5_key(l.as_fd(), peer, &key),
-        Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))
-    ));
-    assert!(matches!(
-        remove_tcp_md5_key(l.as_fd(), peer),
-        Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))
-    ));
-    assert!(matches!(
-        KernelTcpMd5.install(l.as_fd(), peer, &key),
-        Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))
-    ));
+    for peer in [
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+    ] {
+        assert!(matches!(
+            install_tcp_md5_key(l.as_fd(), peer, &key),
+            Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))
+        ));
+        assert!(matches!(
+            remove_tcp_md5_key(l.as_fd(), peer),
+            Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))
+        ));
+        assert!(matches!(
+            KernelTcpMd5.install(l.as_fd(), peer, &key),
+            Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))
+        ));
+    }
 }
 
-/// IPv6 peers have no adapter yet. That must surface as `Unsupported`, not as
-/// a silent success.
+/// `tcp_v4_parse_md5_keys` and `tcp_v6_parse_md5_keys` answer `EINVAL` to an
+/// address of the other family. That is a failure, never a silent success, and
+/// not "this host cannot do TCP MD5", which `BestEffort` would tolerate.
 #[cfg(target_os = "linux")]
 #[test]
-fn ipv6_peer_reports_unsupported() {
-    let l = std::net::TcpListener::bind("[::1]:0")
-        .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
+fn a_peer_of_the_other_family_is_an_error() {
     let key: TcpMd5Key = "k".parse().unwrap();
-    let peer = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
-    assert!(matches!(
-        install_tcp_md5_key(l.as_fd(), peer, &key),
-        Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Ipv6Peer))
-    ));
-    assert!(matches!(
-        remove_tcp_md5_key(l.as_fd(), peer),
-        Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Ipv6Peer))
-    ));
+    let v4 = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    let v6 = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None).unwrap();
+    for (socket, peer) in [(&v4, "::1"), (&v4, "::ffff:127.0.0.1"), (&v6, "127.0.0.1")] {
+        match install_tcp_md5_key(socket.as_fd(), peer.parse().unwrap(), &key) {
+            Err(TcpMd5Error::Os(e)) => assert_eq!(e.raw_os_error(), Some(libc::EINVAL), "{peer}"),
+            Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Kernel { .. })) => {}
+            other => panic!("{peer}: {other:?}"),
+        }
+    }
 }
 
 /// On Linux a real `setsockopt` either installs the key or reports why it
@@ -213,5 +215,4 @@ fn linux_install_is_enforced_or_unsupported() {
 fn labels_are_stable() {
     assert_eq!(TcpMd5Unsupported::Kernel { errno: 92 }.label(), "kernel");
     assert_eq!(TcpMd5Unsupported::Platform.label(), "platform");
-    assert_eq!(TcpMd5Unsupported::Ipv6Peer.label(), "ipv6_peer");
 }

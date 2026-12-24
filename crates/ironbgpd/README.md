@@ -148,7 +148,7 @@ remote_as = 65001
 | `shutdown_deadline` | `u16` | `5` | Seconds, 1 to 300, that stopping on SIGINT or SIGTERM may take in all. Sessions get half of it to write their NOTIFICATIONs; peers then get until 250 ms before the end to read them and end their side, while the kernel routes are handled. Raise it for a peer that is slow to read a Cease (a router busy with a large table), and keep the service manager's stop timeout above it. The default is below the ten seconds a container runtime waits. See [Stopping ironbgpd](#stopping-ironbgpd) |
 | `shutdown_mode` | `"withdraw"` \| `"retain"` | `"withdraw"` | What happens to the routes the daemon installed in the kernel when it stops: removed, or left. Also what a Graceful Restart peer is told, and so whether it keeps our routes. See [Stopping ironbgpd](#stopping-ironbgpd) |
 | `shutdown_message` | string | — | The reason sent to every peer without a `shutdown_message` of its own, at most 128 bytes, no control characters (RFC 9003 §2, §6). Omitted: none is sent |
-| `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
+| `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
 ### `[[peers]]` fields
 
@@ -228,7 +228,6 @@ file seems to say.
 | BGP Identifier | `0.0.0.0` (RFC 6286 §2.1) | |
 | Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time`, `idle_hold_time` or `max_idle_hold_time` of `0`, which the session would raise to 1 s; `max_idle_hold_time` below `idle_hold_time`; `idle_hold_time` not under `graceful_restart_time` (RFC 4724 §4.2) | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than the advertised (clamped) Restart Time |
 | Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit |
-| TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
 | Session TTL | `ebgp_multihop` outside 1–255, or on an iBGP peer; `ttl_security_hops` outside 1–254, or on a build other than Linux; the two together (RFC 5082 §3: GTSM sends at 255) | |
 | Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
 | Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; one at `::` takes IPv4 too, unless the host's `net.ipv6.bindv6only` is `1`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
@@ -1947,7 +1946,12 @@ With `"best-effort"`, ironbgpd logs a warning at startup for every peer with
   without `CONFIG_TCP_MD5SIG`, so `setsockopt(TCP_MD5SIG)` returns `ENOPROTOOPT`.
   The session does not connect unless `tcp_md5_enforcement = "best-effort"`.
 - **macOS native:** no TCP MD5 support in ironbgpd; same as above.
-- **IPv6 peers:** not yet implemented; same as above.
+- **IPv6 peers:** enforced as for IPv4. A key for a link-local address (`fe80::/10`)
+  applies to that address on **every** link, because the kernel cannot tie a key to an
+  ordinary interface: a host with the same address on another link needs the key as well.
+  Write an IPv4 peer's address as IPv4. A key for its IPv4-mapped form
+  (`::ffff:192.0.2.1`) protects the connection ironbgpd dials, but the peer's own
+  connections come from `192.0.2.1`, which is then no configured peer, and are closed.
 
 **Dynamic-peer sidecar:** an entry in `dynamic_peers.toml` with an invalid
 `md5_password` (empty or over 80 bytes, which older versions accepted) stops ironbgpd at
@@ -2287,7 +2291,7 @@ including what is still waiting to be sent.
 | `PERMISSION_DENIED` | The client certificate's name is not listed, or only in `read_clients` | Check the daemon's `management request denied` log line |
 | `h2 protocol error`, `operation was canceled` or `transport error` against a TLS daemon | Plaintext client, or a certificate one side does not trust | Use `https://` with `--tls-*`; `RUST_LOG=info,tonic=debug` on the daemon shows the handshake error |
 | MD5 session stuck in Active (Linux) | Key mismatch — kernel drops SYN | Verify both sides use the same `md5_password` / `auth-password` |
-| MD5 peer never connects; log says `TCP MD5 is required but cannot be enforced` | Kernel without `CONFIG_TCP_MD5SIG` (e.g. Docker Desktop), macOS, or IPv6 peer | Run on native Linux, or set `[daemon] tcp_md5_enforcement = "best-effort"` for development |
+| MD5 peer never connects; log says `TCP MD5 is required but cannot be enforced` | Kernel without `CONFIG_TCP_MD5SIG` (e.g. Docker Desktop), or macOS | Run on native Linux, or set `[daemon] tcp_md5_enforcement = "best-effort"` for development |
 | Log says `refusing inbound connections from <peer>` | The peer's key could not be installed on the BGP listener (same causes, or a `setsockopt` error); its inbound connections are closed | Fix the cause in the message; outbound connections are governed separately |
 | `rejecting inbound BGP connection: TCP MD5 key changed` right after `AddPeer` | Connections queued before the key was installed are discarded | None needed; the peer's next attempt is authenticated |
 
