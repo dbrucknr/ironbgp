@@ -103,6 +103,8 @@ pub struct CycleRow {
     pub threads: Option<f64>,
     /// `ironbgpd_rib_shared_attribute_sets` at rest, when the build has it.
     pub shared_sets: Option<f64>,
+    /// `ironbgpd_rib_attribute_records` at rest, when the build has it.
+    pub attribute_records: Option<f64>,
     /// `ironbgpd_rib_peer_slots` at rest, in use plus allocated, when the
     /// build has it.
     pub peer_slots: Option<f64>,
@@ -938,6 +940,7 @@ fn cycles(phases: &[Phase], samples: &[&Sample]) -> Vec<CycleRow> {
             row.fds = median(&values(from, p.end, rec::FDS));
             row.threads = median(&values(from, p.end, rec::THREADS));
             row.shared_sets = median(&values(from, p.end, rec::SHARED_SETS));
+            row.attribute_records = median(&values(from, p.end, rec::ATTRIBUTE_RECORDS));
             row.peer_slots = median(&values(from, p.end, rec::PEER_SLOTS));
         } else {
             let peak = values(p.start, p.end, rec::RSS)
@@ -986,6 +989,16 @@ fn column(
 }
 
 type Pick = fn(&CycleRow) -> Option<f64>;
+
+/// Structure counts the daemon publishes, when its build has them: at rest the
+/// table is the same in every cycle, and so must they be.
+const STRUCTURES: [(&str, &str, Pick); 3] = [
+    ("shared attribute sets", rec::SHARED_SETS, |c| c.shared_sets),
+    ("attribute records", rec::ATTRIBUTE_RECORDS, |c| {
+        c.attribute_records
+    }),
+    ("Loc-RIB peer slots", rec::PEER_SLOTS, |c| c.peer_slots),
+];
 
 fn grow(
     out: &mut Out,
@@ -1059,13 +1072,7 @@ fn grow(
         out.check(RESOURCES, what, format!("{} to {}", g.first, g.last), &bad);
         all.insert(what.to_owned(), g);
     }
-    // Structure counts the daemon publishes, when its build has them: at
-    // rest the table is the same in every cycle, and so must they be.
-    let structures: [(&str, &str, Pick); 2] = [
-        ("shared attribute sets", rec::SHARED_SETS, |c| c.shared_sets),
-        ("Loc-RIB peer slots", rec::PEER_SLOTS, |c| c.peer_slots),
-    ];
-    for (what, metric, pick) in structures {
+    for (what, metric, pick) in STRUCTURES {
         if cycles.iter().all(|c| pick(c).is_none()) {
             out.notes.push(format!(
                 "Not judged: {what} (`{metric}`), which this build does not publish."

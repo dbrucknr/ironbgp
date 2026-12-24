@@ -331,7 +331,7 @@ mod tests {
                 .map(|(c, v)| wire::attr(wire::OPTIONAL_TRANSITIVE, *c, v.clone()))
                 .collect(),
         };
-        seen.apply(&announce(p, &r, NH, None)[19..]);
+        seen.apply(&announce(&[p], &r, NH, None)[19..]);
     }
 
     fn send_markers(seen: &mut Seen, step: usize, want: &Want) {
@@ -581,8 +581,14 @@ mod tests {
             }
         }
         for e in all.iter().flat_map(|s| &s.steps).flat_map(|s| &s.events) {
-            if let Event::Announce { prefix, .. } | Event::Withdraw { prefix, .. } = e {
-                assert!(!is_marker(prefix));
+            match e {
+                Event::Announce { prefix, .. } | Event::Withdraw { prefix, .. } => {
+                    assert!(!is_marker(prefix));
+                }
+                Event::AnnounceTogether { prefixes, .. } => {
+                    assert!(!prefixes.iter().any(is_marker));
+                }
+                Event::Drop(_) | Event::Connect(_) => {}
             }
         }
     }

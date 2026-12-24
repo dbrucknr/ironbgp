@@ -97,7 +97,6 @@ fn build_reflected_tie_candidates(n: usize) -> HashMap<PeerId, Route<Ipv4Addr>> 
             .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
             .peer_bgp_id(Ipv4Addr::new(10, 255, 0, idx))
             .build();
-            route.received_at = 0;
             if idx.is_multiple_of(2) {
                 let rare = route.rare_mut();
                 rare.originator_id = Some(Ipv4Addr::new(10, 254, 0, idx % 4));

@@ -470,42 +470,17 @@ fn replacement_after_session_loss_carries_the_new_originator() {
 
 /// The Adj-RIB-Out holds the route as advertised, so selecting it again sends
 /// nothing and never prepends the CLUSTER_ID twice.
+///
+/// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible BGP
+/// route from its Adj-RIB-Out if it would produce an UPDATE message containing
+/// the same BGP route as was previously advertised." No table keeps when a
+/// route was received (ADR-113), so a repeat is the same whenever it arrives.
 #[test]
 fn repeating_an_announcement_does_not_re_advertise_the_reflected_route() {
     for family in FAMILIES {
         let (mut state, mut rxs) = rr_setup();
         state.on_route_update(IpAddr::V4(CLIENT), announce(family));
         advertised_to(&mut state, &mut rxs, CLIENT_2, family);
-
-        state.on_route_update(IpAddr::V4(CLIENT), announce(family));
-
-        let msgs = sent_to(&mut state, &mut rxs, CLIENT_2);
-        assert!(msgs.is_empty(), "{family:?}: {msgs:?}");
-    }
-}
-
-/// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible BGP
-/// route from its Adj-RIB-Out if it would produce an UPDATE message containing
-/// the same BGP route as was previously advertised." When a route was received
-/// is not part of the UPDATE, so a repeat received in a later second sends
-/// nothing either. The previous test met this only when both announcements
-/// fell in the same second of the clock, which made it fail about once in a
-/// thousand runs.
-#[test]
-fn a_repeat_received_in_a_later_second_is_not_re_advertised() {
-    for family in FAMILIES {
-        let (mut state, mut rxs) = rr_setup();
-        state.on_route_update(IpAddr::V4(CLIENT), announce(family));
-        advertised_to(&mut state, &mut rxs, CLIENT_2, family);
-        // The held route has no time of receipt (ADR-113), so the repeat
-        // differs from it in that, whenever it arrives.
-        let peer = IpAddr::V4(CLIENT_2);
-        let held = if family == Family::V6 {
-            state.adj_ribs_out_v6[&peer].get(&n6()).unwrap().received_at
-        } else {
-            state.adj_ribs_out[&peer].get(&n4()).unwrap().received_at
-        };
-        assert_eq!(held, 0, "precondition");
 
         state.on_route_update(IpAddr::V4(CLIENT), announce(family));
 

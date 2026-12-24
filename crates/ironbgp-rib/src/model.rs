@@ -65,8 +65,8 @@ fn prefix(i: u8) -> Nlri<Ipv4Addr> {
 
 /// A route whose attributes are picked by `v`'s bits, from few values so
 /// that candidates often tie up to a late step: `LOCAL_PREF`, `AS_PATH` length,
-/// MED, next hop, BGP Identifier (sometimes unknown), `ORIGINATOR_ID` (RFC
-/// 4456 §9) and age.
+/// MED, next hop, BGP Identifier (sometimes unknown) and `ORIGINATOR_ID`
+/// (RFC 4456 §9).
 fn route(p: u8, v: u8) -> Route<Ipv4Addr> {
     let asns: Vec<Asn> = (0..=u32::from(v & 1))
         .map(|k| Asn::new(64600 + k))
@@ -86,9 +86,7 @@ fn route(p: u8, v: u8) -> Route<Ipv4Addr> {
         2 => b = b.peer_bgp_id(Ipv4Addr::new(10, 0, 0, 1)),
         _ => b = b.originator_id(Ipv4Addr::new(10, 0, 0, 5)),
     }
-    let mut route = b.build();
-    route.received_at = 1_000 + u32::from(v >> 7);
-    route
+    b.build()
 }
 
 /// Next hops that do not resolve, by bit.

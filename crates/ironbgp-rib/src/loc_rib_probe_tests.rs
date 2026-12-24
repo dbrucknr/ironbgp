@@ -36,10 +36,9 @@ fn prefix(n: u32) -> Nlri<Ipv4Addr> {
     .unwrap()
 }
 
-/// Peer `i`'s route to prefix `n`. Its receipt time is pinned: two runs
-/// compared across a second would otherwise differ in it (`TESTING.md` lesson 3).
+/// Peer `i`'s route to prefix `n`.
 fn route(i: u8, n: u32, local_pref: u32) -> Route<Ipv4Addr> {
-    let mut route = RouteBuilder::new(
+    RouteBuilder::new(
         prefix(n),
         Origin::Igp,
         AsPath::from_sequence(vec![Asn::new(64497 + u32::from(i))]),
@@ -47,9 +46,7 @@ fn route(i: u8, n: u32, local_pref: u32) -> Route<Ipv4Addr> {
     .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1 + i)))
     .local_pref(LocalPref::new(local_pref))
     .peer_type(PeerType::External)
-    .build();
-    route.received_at = 0;
-    route
+    .build()
 }
 
 /// Searches for: each peer inserting every prefix (the first peer making

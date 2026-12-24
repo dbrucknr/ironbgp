@@ -515,10 +515,66 @@ fn the_per_peer_timestamp_becomes_the_routes_receive_time() {
     );
     let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
     assert_eq!(
-        rib.v4.get(&v4("203.0.113.0/24")).unwrap().received_at(),
-        1_700_000_000
+        rib.received_at_v4(&v4("203.0.113.0/24")),
+        Some(1_700_000_000)
     );
-    assert_ne!(rib.v4.get(&v4("10.0.0.0/8")).unwrap().received_at(), 0);
+    // Any spelling of the prefix, as for the route itself.
+    assert_eq!(
+        rib.received_at_v4(&v4("203.0.113.9/24")),
+        Some(1_700_000_000)
+    );
+    assert!(
+        rib.received_at_v4(&v4("10.0.0.0/8"))
+            .is_some_and(|t| t != 0)
+    );
+
+    // Announced again later: the later time. Withdrawn: none is kept.
+    a.ts_secs = 1_700_000_060;
+    let withdrawn = update(&prefix(&[10, 0, 0, 0], 8), &[], &[]);
+    feed(
+        &mut m,
+        &[
+            route_monitoring(&a, &announce_v4(64501, &[([203, 0, 113, 0], 24)])),
+            route_monitoring(&a, &withdrawn),
+        ],
+    );
+    let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
+    assert_eq!(
+        rib.received_at_v4(&v4("203.0.113.0/24")),
+        Some(1_700_000_060)
+    );
+    assert_eq!(rib.v4.len(), 1);
+    assert_eq!(rib.received_at_v4(&v4("10.0.0.0/8")), None);
+}
+
+/// The same for IPv6, whose routes come in `MP_REACH_NLRI`.
+#[test]
+fn the_per_peer_timestamp_becomes_the_ipv6_routes_receive_time() {
+    let mut a = Peer::v4([198, 51, 100, 1], 64501);
+    let mut m = up(&[a]);
+    let nlri = prefix(&"2001:db8:1::".parse::<Ipv6Addr>().unwrap().octets(), 48);
+    let attrs = [
+        mp_reach_v6("2001:db8::9".parse().unwrap(), &nlri),
+        origin_igp(),
+        as_path4(&[64501]),
+    ]
+    .concat();
+    let peer = a;
+    let received = |m: &_, prefix: &str| {
+        view(m, &peer, RibKind::AdjRibInPre)
+            .unwrap()
+            .received_at_v6(&prefix.parse().unwrap())
+    };
+    for time in [1_700_000_000, 1_700_000_060] {
+        a.ts_secs = time;
+        feed(&mut m, &[route_monitoring(&a, &update(&[], &attrs, &[]))]);
+        assert_eq!(received(&m, "2001:db8:1::/48"), Some(time));
+        // Any spelling of the prefix.
+        assert_eq!(received(&m, "2001:db8:1::9/48"), Some(time));
+    }
+    let withdrawn = update(&[], &mp_unreach(2, 1, &nlri), &[]);
+    feed(&mut m, &[route_monitoring(&a, &withdrawn)]);
+    assert_eq!(received(&m, "2001:db8:1::/48"), None);
 }
 
 #[test]

@@ -573,7 +573,6 @@ fn run(ops: &[Op]) {
 
 /// [`run`], with the interning daemon running `defect`.
 fn run_against(ops: &[Op], defect: Option<Mutant>) {
-    let _clock = super::route::received_clock::set(Arc::new(|| 1_000));
     let mut new = World::with_mutant(defect);
     let mut old = World::new(false);
     assert_same(&mut new, &mut old, "setup");

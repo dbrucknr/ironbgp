@@ -52,8 +52,8 @@ pub(crate) enum ImportDecision<A: IpAddress> {
     /// Import policy accepted the route; this is the post-policy form that
     /// becomes the peer's Phase 2 candidate.
     ///
-    /// A `SharedRoute` so that, when policy changed nothing, the Loc-RIB can
-    /// hold the very route the Adj-RIB-In does (see [`import_announcement`]).
+    /// When policy changed nothing, it shares the attribute record of the
+    /// route in the Adj-RIB-In (ADR-113; see [`import_announcement`]).
     Accepted(SharedRoute<A>),
     /// An authorized RFC 7999 blackhole request: program a null route, never
     /// a Loc-RIB candidate, never exported.
@@ -90,20 +90,25 @@ impl<A: ScopeFamily> ImportPipeline<'_, A> {
     /// judged only by the session's [`BlackholeAgreement`] (RFC 7999 §3.3);
     /// every other route runs through the import policy over a copy of `raw`.
     /// `raw` itself is left untouched so the caller can keep it in the
-    /// Adj-RIB-In for soft reconfiguration.
+    /// Adj-RIB-In for soft reconfiguration. What policy changes gets a record
+    /// from `changed`, which routes handled together share.
     ///
     /// Origin validation (RFC 6811) is part of the import policy, so it never
     /// sees a blackhole request: RFC 7999 §3.3's "MUST ensure that origin
     /// validation techniques … do not inadvertently block legitimate
     /// announcements carrying the BLACKHOLE community" holds by construction.
-    pub(crate) fn classify(&self, raw: RouteRef<'_, A>) -> ImportDecision<A> {
-        if carries_blackhole_community(raw) {
-            return match self.blackhole.authorize(raw) {
+    pub(crate) fn classify(
+        &self,
+        raw: &SharedRoute<A>,
+        changed: &mut RecordSet,
+    ) -> ImportDecision<A> {
+        if carries_blackhole_community(raw.view()) {
+            return match self.blackhole.authorize(raw.view()) {
                 Ok(blackhole) => ImportDecision::Blackhole(blackhole),
                 Err(why) => ImportDecision::BlackholeDenied(why),
             };
         }
-        ImportDecision::evaluate_policy(self.policy, raw)
+        ImportDecision::evaluate_policy(self.policy, raw, changed)
     }
 
     /// Like [`classify`](Self::classify), but a route that fails the
@@ -119,12 +124,13 @@ impl<A: ScopeFamily> ImportPipeline<'_, A> {
     pub(crate) fn classify_gated(
         &self,
         gate: &IngressGate,
-        raw: RouteRef<'_, A>,
+        raw: &SharedRoute<A>,
+        changed: &mut RecordSet,
     ) -> ImportDecision<A> {
-        if gate.check_route(raw).is_some() {
+        if gate.check_route(raw.view()).is_some() {
             ImportDecision::Rejected
         } else {
-            self.classify(raw)
+            self.classify(raw, changed)
         }
     }
 }
@@ -134,24 +140,20 @@ impl<A: IpAddress> ImportDecision<A> {
     ///
     /// A top-level [`Decision::Next`] (no term decided and nothing below to
     /// fall through to) is treated as a rejection.
-    pub(crate) fn evaluate_policy(policy: &Policy<Route<A>>, raw: RouteRef<'_, A>) -> Self {
-        let mut route = raw.to_route();
+    ///
+    /// When policy changed nothing (the common case), the accepted route is
+    /// `raw` itself, so the two tables share one attribute record. Otherwise
+    /// it gets a record from `changed`: a stored record is never edited, since
+    /// other routes may share it (ADR-113).
+    pub(crate) fn evaluate_policy(
+        policy: &Policy<Route<A>>,
+        raw: &SharedRoute<A>,
+        changed: &mut RecordSet,
+    ) -> Self {
+        let mut route = raw.view().to_route();
         match policy.evaluate(&mut route) {
-            Decision::Accept => Self::Accepted(SharedRoute::from(route)),
+            Decision::Accept => Self::Accepted(raw.edited(route, changed)),
             Decision::Reject | Decision::Next => Self::Rejected,
-        }
-    }
-
-    /// Policy runs on a copy of `raw`. When it changed nothing (the common
-    /// case), this makes the accepted route `raw` itself, so the Loc-RIB and
-    /// the Adj-RIB-In hold one route instead of two equal ones. Equal means
-    /// equal in every field, so the candidate is exactly what it would have
-    /// been either way.
-    pub(crate) fn share_if_unchanged(&mut self, raw: &SharedRoute<A>) {
-        if let Self::Accepted(route) = self
-            && route == raw
-        {
-            *route = raw.clone();
         }
     }
 
@@ -295,14 +297,15 @@ impl ImportTally {
 ///    replacement withdraws the peer's older candidate and releases its older
 ///    blackhole claim.
 ///
-/// Policy runs on one clone of `raw`. If it changes nothing, the clone is
-/// dropped and the Adj-RIB-In and the Loc-RIB share `raw`; if it changes
-/// something, the Loc-RIB keeps the post-policy route and the Adj-RIB-In the
-/// pre-policy one. A blackhole request costs no clone at all.
+/// Policy runs on a copy of `raw`. If it changes nothing, the Adj-RIB-In and
+/// the Loc-RIB share `raw`'s attribute record; if it changes something, the
+/// Loc-RIB's route has a post-policy record, from `changed`, and the
+/// Adj-RIB-In's the pre-policy one. A blackhole request costs no copy at all.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn import_announcement<A: ScopeFamily>(
     peer: PeerId,
-    raw: Route<A>,
+    raw: SharedRoute<A>,
+    changed: &mut RecordSet,
     adj_rib_in: &mut AdjRibIn<A>,
     loc_rib: &mut LocRib<A>,
     book: &mut BlackholeBook<A>,
@@ -310,10 +313,8 @@ pub(super) fn import_announcement<A: ScopeFamily>(
     oracle: &dyn NextHopOracle,
     tally: &mut ImportTally,
 ) -> ImportEffect<A> {
-    let nlri = raw.nlri;
-    let raw = SharedRoute::from(raw);
-    let mut decision = pipeline.classify(raw.view());
-    decision.share_if_unchanged(&raw);
+    let nlri = raw.view().nlri();
+    let decision = pipeline.classify(&raw, changed);
     adj_rib_in.insert(raw);
     tally.record(&decision);
     decision.apply(peer, &nlri, loc_rib, book, oracle)
@@ -330,13 +331,13 @@ pub(super) fn import_announcement<A: ScopeFamily>(
 /// and the policy counters (the route was never offered to policy).
 pub(super) fn import_ineligible<A: IpAddress>(
     peer: PeerId,
-    raw: Route<A>,
+    raw: SharedRoute<A>,
     adj_rib_in: &mut AdjRibIn<A>,
     loc_rib: &mut LocRib<A>,
     book: &mut BlackholeBook<A>,
     oracle: &dyn NextHopOracle,
 ) -> ImportEffect<A> {
-    let nlri = raw.nlri;
+    let nlri = raw.view().nlri();
     adj_rib_in.insert(raw);
     ImportDecision::Rejected.apply(peer, &nlri, loc_rib, book, oracle)
 }
@@ -447,12 +448,13 @@ pub(crate) fn reapply_import_policy_except<A: ScopeFamily>(
     let mut tally = ImportTally::default();
     let mut effects = RibEffects::default();
     effects.best.reserve(adj_rib_in.len());
+    // Routes policy changes alike share a record, for the whole table.
+    let mut changed = RecordSet::new();
     for (nlri, raw) in adj_rib_in.shared_routes() {
         if held(nlri) {
             continue;
         }
-        let mut decision = pipeline.classify_gated(gate, raw.view());
-        decision.share_if_unchanged(raw);
+        let decision = pipeline.classify_gated(gate, raw, &mut changed);
         tally.record(&decision);
         effects.push(decision.apply(peer, nlri, loc_rib, book, oracle));
     }
@@ -564,11 +566,11 @@ mod tests {
     fn evaluate_maps_policy_decision_to_eligibility() {
         let p = reject_tagged();
         assert_eq!(
-            ImportDecision::evaluate_policy(&p, route(false).view()),
+            ImportDecision::evaluate_policy(&p, &route(false).into(), &mut RecordSet::new()),
             ImportDecision::Accepted(SharedRoute::from(route(false)))
         );
         assert_eq!(
-            ImportDecision::evaluate_policy(&p, route(true).view()),
+            ImportDecision::evaluate_policy(&p, &route(true).into(), &mut RecordSet::new()),
             ImportDecision::Rejected
         );
     }
@@ -579,7 +581,7 @@ mod tests {
     fn evaluate_default_reject_is_rejected() {
         let p: Policy<Route<Ipv4Addr>> = Policy::new(DefaultAction::Reject);
         assert_eq!(
-            ImportDecision::evaluate_policy(&p, route(false).view()),
+            ImportDecision::evaluate_policy(&p, &route(false).into(), &mut RecordSet::new()),
             ImportDecision::Rejected
         );
     }
@@ -631,7 +633,8 @@ mod tests {
 
         let first = import_announcement(
             peer(1),
-            route(false),
+            route(false).into(),
+            &mut RecordSet::new(),
             &mut adj,
             &mut loc_rib,
             &mut book,
@@ -642,7 +645,8 @@ mod tests {
         assert!(matches!(first.best, BestPathChange::Announced(..)));
         let second = import_announcement(
             peer(1),
-            route(true),
+            route(true).into(),
+            &mut RecordSet::new(),
             &mut adj,
             &mut loc_rib,
             &mut book,
@@ -682,13 +686,13 @@ mod tests {
         };
         let raw = bh_route("192.0.2.77/32");
         assert!(matches!(
-            pipeline.classify(raw.view()),
+            pipeline.classify(&raw.clone().into(), &mut RecordSet::new()),
             ImportDecision::Blackhole(b) if b.nlri() == raw.nlri
         ));
         // The same policy rejects an ordinary route: the exemption is for
         // blackhole requests only.
         assert_eq!(
-            pipeline.classify(route(false).view()),
+            pipeline.classify(&route(false).into(), &mut RecordSet::new()),
             ImportDecision::Rejected
         );
     }
@@ -705,7 +709,7 @@ mod tests {
             blackhole: &bh,
         };
         assert_eq!(
-            pipeline.classify(bh_route("192.0.2.77/32").view()),
+            pipeline.classify(&bh_route("192.0.2.77/32").into(), &mut RecordSet::new()),
             ImportDecision::BlackholeDenied(BlackholeDenied::NotAgreed)
         );
     }
@@ -720,7 +724,7 @@ mod tests {
             blackhole: &agreement,
         };
         assert_eq!(
-            pipeline.classify(bh_route("198.51.100.1/32").view()),
+            pipeline.classify(&bh_route("198.51.100.1/32").into(), &mut RecordSet::new()),
             ImportDecision::BlackholeDenied(BlackholeDenied::OutOfScope)
         );
     }
@@ -744,7 +748,7 @@ mod tests {
         .community(Community::BLACKHOLE)
         .build();
         assert_eq!(
-            pipeline.classify_gated(&gate, looped.view()),
+            pipeline.classify_gated(&gate, &looped.into(), &mut RecordSet::new()),
             ImportDecision::Rejected
         );
     }

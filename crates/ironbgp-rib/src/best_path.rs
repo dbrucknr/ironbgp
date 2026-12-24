@@ -52,13 +52,17 @@ use crate::{
 /// treated as the BGP Identifier of the BGP speaker that has advertised the
 /// route", and "a BGP Speaker SHOULD prefer a route with the shorter
 /// `CLUSTER_LIST` length" before step (g). Both are read from the route
-/// itself ([`Route::effective_router_id`], [`Route::cluster_list_len`]); the
-/// caller only has to store the attributes as received.
+/// itself ([`effective_router_id`], [`cluster_list_len`]); the caller only
+/// has to store the attributes as received.
 ///
 /// An unknown identifier (a route with neither `ORIGINATOR_ID` nor
-/// [`Route::peer_bgp_id`]) ranks after every known one at step (f) rather
-/// than skipping the step, which would not be transitive — see
+/// [`peer_bgp_id`]) ranks after every known one at step (f) rather than
+/// skipping the step, which would not be transitive — see
 /// [`EffectiveRouterId`].
+///
+/// [`effective_router_id`]: crate::RouteAttrs::effective_router_id
+/// [`cluster_list_len`]: crate::RouteAttrs::cluster_list_len
+/// [`peer_bgp_id`]: crate::RouteAttrs::peer_bgp_id
 ///
 /// # Graceful Restart
 ///
@@ -957,7 +961,6 @@ mod prop_tests {
         origin: Origin,
         med: Option<u32>,
         peer_type: PeerType,
-        received_at: u32,
         bgp_id: Option<u8>,
         originator_id: Option<u8>,
         cluster_len: usize,
@@ -977,7 +980,6 @@ mod prop_tests {
                 Just(PeerType::External),
                 Just(PeerType::Local),
             ],
-            0u32..=2,
             (
                 prop::option::of(1u8..=3),
                 prop::option::of(1u8..=3),
@@ -993,7 +995,6 @@ mod prop_tests {
                     origin,
                     med,
                     peer_type,
-                    received_at,
                     (bgp_id, originator_id, cluster_len),
                     staleness,
                 )| Candidate {
@@ -1003,7 +1004,6 @@ mod prop_tests {
                     origin,
                     med,
                     peer_type,
-                    received_at,
                     bgp_id,
                     originator_id,
                     cluster_len,
@@ -1024,7 +1024,6 @@ mod prop_tests {
             b = b.med(Med::new(med));
         }
         let mut route = b.build();
-        route.received_at = c.received_at;
         route.peer_bgp_id = c.bgp_id.map(|d| Ipv4Addr::new(10, 255, 0, d));
         if c.originator_id.is_some() || c.cluster_len > 0 {
             let rare = route.rare_mut();
@@ -1621,22 +1620,6 @@ mod tests {
 
     // ── When a route arrived (#73) ───────────────────────────────────────────
 
-    /// RFC 4271 §9.1.2.2 has no step for it: with no BGP Identifier known,
-    /// (g), the lowest peer address, decides. Before #73 the older won.
-    #[test]
-    fn test_select_best_ignores_when_a_route_arrived() {
-        for seconds_older in [0, 60] {
-            let new = RouteBuilder::new(nlri(), Origin::Igp, AsPath::new())
-                .peer_type(PeerType::External)
-                .build();
-            let mut old = new.clone();
-            old.received_at -= seconds_older;
-            let candidates = HashMap::from([(peer(1), new), (peer(2), old)]);
-            let (winner, _) = select_best(&candidates).unwrap();
-            assert_eq!(winner, peer(1), "{seconds_older} s older");
-        }
-    }
-
     // ── Conventional Graceful Restart staleness (RFC 4724 §4.2) ──────────────
     //
     // RFC 4724 §4.2: the Receiving Speaker "MUST retain the routes received
@@ -2023,7 +2006,6 @@ mod reflection_tests {
         .local_pref(LocalPref::new(100))
         .peer_type(PeerType::Internal)
         .build();
-        route.received_at = 0;
         route.peer_bgp_id = peer_bgp_id;
         if originator_id.is_some() || !cluster_list.is_empty() {
             let rare = route.rare_mut();
@@ -2421,16 +2403,14 @@ mod cost_step_tests {
     /// last octet (its cost under [`MixedCostOracle`]), BGP Identifier and
     /// AS path length, received at a fixed time.
     fn costed(nh: u8, bgp_id: u8, path_len: u32) -> Route<Ipv4Addr> {
-        let mut route = RouteBuilder::new(
+        RouteBuilder::new(
             nlri(),
             Origin::Igp,
             AsPath::from_sequence((0..path_len).map(|i| Asn::new(64500 + i)).collect()),
         )
         .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, nh)))
         .peer_bgp_id(Ipv4Addr::new(10, 255, 0, bgp_id))
-        .build();
-        route.received_at = 1_000;
-        route
+        .build()
     }
 
     /// Every ordering of `cands` (all permutations for up to 4) must pick the

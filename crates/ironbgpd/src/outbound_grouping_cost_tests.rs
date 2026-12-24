@@ -161,7 +161,7 @@ fn vary<A: ironbgp_types::IpAddress>(route: &mut Route<A>, variant: u8, shared: 
             .push(Community::from_parts(64496, 666));
     }
     // Not encoded: never separates two routes' groups.
-    route.received_at = u32::from(variant);
+    route.peer_bgp_id = Some(Ipv4Addr::new(192, 0, 2, variant));
 }
 
 proptest! {

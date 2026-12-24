@@ -35,9 +35,11 @@ use std::{
 };
 
 use ironbgp_policy::{Decision, Policy};
+#[cfg(test)]
+use ironbgp_rib::RouteBuilder;
 use ironbgp_rib::{
-    AdjRibIn, AdjRibOut, BestPathChange, LocRib, PeerId, Route, RouteBuilder, RouteRef,
-    SharedRoute, oracle::NextHopOracle,
+    AdjRibIn, AdjRibOut, AttrRecord, BestPathChange, LocRib, PeerId, RecordSet, Route, RouteAttrs,
+    RouteRef, SharedRoute, oracle::NextHopOracle,
 };
 use ironbgp_session::{
     message::{
@@ -188,6 +190,8 @@ mod origination_interning_tests;
 mod peer_slot_tests;
 #[cfg(test)]
 mod received_interning_tests;
+#[cfg(test)]
+mod shared_attrs_tests;
 // Issue #160: session loss must withdraw or replace routes in both families.
 #[cfg(test)]
 mod session_log_tests;

@@ -876,7 +876,7 @@ mod model {
 
     use ironbgp_policy::{DefaultAction, Policy};
     use ironbgp_rib::oracle::AlwaysReachable;
-    use ironbgp_rib::{AdjRibIn, LocRib, PeerId, Route, RouteBuilder};
+    use ironbgp_rib::{AdjRibIn, LocRib, PeerId, RecordSet, Route, RouteBuilder};
     use ironbgp_types::{AsPath, Asn, Community, NextHop, Nlri, Origin};
     use proptest::prelude::*;
 
@@ -1008,7 +1008,8 @@ mod model {
                 Op::Announce { tagged } => {
                     let _ = import_announcement(
                         peer_id(s.peer),
-                        route(nlri, s.peer, tagged, nh),
+                        route(nlri, s.peer, tagged, nh).into(),
+                        &mut RecordSet::new(),
                         &mut adj[s.peer],
                         &mut loc_rib,
                         &mut book,
@@ -1046,9 +1047,9 @@ mod model {
                 policy: &policies[i],
                 blackhole: &agreements[i],
             };
-            for (n, r) in a.routes() {
+            for (n, r) in a.shared_routes() {
                 if matches!(
-                    pipeline.classify_gated(&gate, r),
+                    pipeline.classify_gated(&gate, r, &mut RecordSet::new()),
                     ImportDecision::Blackhole(_)
                 ) {
                     expected.insert((*n, peer_id(i)));

@@ -153,9 +153,16 @@ fn update(withdrawn: &[u8], attrs: &[u8], nlri: &[u8]) -> Vec<u8> {
     message(&b)
 }
 
-/// The UPDATE that announces `prefix` with `route`: IPv4 in the NLRI field,
-/// IPv6 in `MP_REACH_NLRI`, first (RFC 7606 §5.1).
-pub fn announce(prefix: Prefix, route: &Route, nh: NextHops, defect: Option<&Defect>) -> Vec<u8> {
+/// The UPDATE that announces `prefixes`, of one family, with `route`: IPv4 in
+/// the NLRI field, IPv6 in `MP_REACH_NLRI`, first (RFC 7606 §5.1).
+pub fn announce(
+    prefixes: &[Prefix],
+    route: &Route,
+    nh: NextHops,
+    defect: Option<&Defect>,
+) -> Vec<u8> {
+    let v6 = prefixes[0].addr.is_ipv6();
+    assert!(prefixes.iter().all(|p| p.addr.is_ipv6() == v6));
     let path = if route.path.is_empty() {
         Vec::new()
     } else {
@@ -164,8 +171,8 @@ pub fn announce(prefix: Prefix, route: &Route, nh: NextHops, defect: Option<&Def
         p
     };
     let mut attrs = Vec::new();
-    let mut nlri = prefix.encode();
-    if prefix.addr.is_ipv6() {
+    let mut nlri: Vec<u8> = prefixes.iter().flat_map(|p| p.encode()).collect();
+    if v6 {
         let mut v = vec![0, 2, 1, 16];
         v.extend(nh.v6.octets());
         v.push(0);
@@ -174,7 +181,7 @@ pub fn announce(prefix: Prefix, route: &Route, nh: NextHops, defect: Option<&Def
     }
     attrs.push(attr(WELL_KNOWN, ORIGIN, [route.origin]));
     attrs.push(attr(WELL_KNOWN, AS_PATH, path));
-    if prefix.addr.is_ipv4() {
+    if !v6 {
         attrs.push(attr(WELL_KNOWN, NEXT_HOP, nh.v4.octets()));
     }
     if let Some(m) = route.med {
@@ -417,7 +424,7 @@ mod tests {
             extra: vec![],
             ..route()
         };
-        let m = announce(v4(), &r, NH, None);
+        let m = announce(&[v4()], &r, NH, None);
         assert_eq!(m[..16], [0xff; 16]);
         assert_eq!(usize::from(u16::from_be_bytes([m[16], m[17]])), m.len());
         assert_eq!(
@@ -429,10 +436,27 @@ mod tests {
         );
     }
 
+    /// RFC 4271 §4.3: the NLRI field lists prefixes "that share common path
+    /// attributes"; so does `MP_REACH_NLRI` (RFC 4760 §3).
+    #[test]
+    fn prefixes_announced_together_read_back_from_one_update() {
+        let more = [
+            [v4(), Prefix::new(Ipv4Addr::new(203, 0, 113, 128), 25)],
+            [
+                Prefix::new("2001:db8:1::".parse::<Ipv6Addr>().unwrap(), 48),
+                Prefix::new("2001:db8:2::".parse::<Ipv6Addr>().unwrap(), 47),
+            ],
+        ];
+        for prefixes in more {
+            let u = decode(&announce(&prefixes, &route(), NH, None)[19..]).unwrap();
+            assert_eq!(u.announced, prefixes);
+        }
+    }
+
     #[test]
     fn announcements_and_withdrawals_read_back_in_both_families() {
         for p in [v4(), v6()] {
-            let u = decode(&announce(p, &route(), NH, None)[19..]).unwrap();
+            let u = decode(&announce(&[p], &route(), NH, None)[19..]).unwrap();
             assert_eq!(u.announced, [p]);
             assert_eq!(u.withdrawn, []);
             assert_eq!(u.attrs.origin, Some(IGP));
@@ -448,8 +472,8 @@ mod tests {
     /// Each defect changes the octets it names, and nothing else.
     #[test]
     fn defects_are_where_they_are_meant_to_be() {
-        let good = announce(v4(), &route(), NH, None);
-        let body = |d: &Defect, p| announce(p, &route(), NH, Some(d))[19..].to_vec();
+        let good = announce(&[v4()], &route(), NH, None);
+        let body = |d: &Defect, p| announce(&[p], &route(), NH, Some(d))[19..].to_vec();
 
         let e = decode(&body(&Defect::AttributeOverrun, v4())).unwrap_err();
         assert_eq!(e, "attribute value: truncated");
@@ -459,7 +483,7 @@ mod tests {
         assert_eq!(e, "attribute 14 twice");
         let e = decode(&body(&Defect::TotalLengthTooLarge, v4())).unwrap_err();
         assert_eq!(e, "Path Attributes: truncated");
-        let long = announce(v4(), &route(), NH, Some(&Defect::TotalLengthTooLarge));
+        let long = announce(&[v4()], &route(), NH, Some(&Defect::TotalLengthTooLarge));
         assert_eq!((&good[..21], &good[23..]), (&long[..21], &long[23..]));
 
         let u = decode(&body(&Defect::Omit(ORIGIN), v4())).unwrap();

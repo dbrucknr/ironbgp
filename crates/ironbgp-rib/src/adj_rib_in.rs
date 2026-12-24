@@ -4,6 +4,7 @@ use ironbgp_types::Nlri;
 use crate::{
     canonical::CanonicalNlri,
     peer::PeerId,
+    prefix_table::PrefixTable,
     route_ref::{RouteRef, SharedRoute},
 };
 
@@ -48,9 +49,11 @@ use crate::{
 #[derive(Clone)]
 pub struct AdjRibIn<A: IpAddress> {
     peer: PeerId,
-    /// Shared with the Loc-RIB when import policy leaves a route as it was
-    /// (most routes), so one route is stored once; see [`insert`](Self::insert).
-    routes: crate::growing::GrowingMap<CanonicalNlri<A>, SharedRoute<A>>,
+    /// Each entry is the prefix, whether the route is stale, and the record
+    /// of its attributes, which the routes of one UPDATE share, with each
+    /// other and with the Loc-RIB when import policy leaves them as they were
+    /// (most routes): 16 bytes an IPv4 route (ADR-113).
+    routes: PrefixTable<SharedRoute<A>>,
 }
 
 impl<A: IpAddress> AdjRibIn<A> {
@@ -59,7 +62,7 @@ impl<A: IpAddress> AdjRibIn<A> {
     pub fn new(peer: PeerId) -> Self {
         Self {
             peer,
-            routes: crate::growing::GrowingMap::new(),
+            routes: PrefixTable::default(),
         }
     }
 
@@ -92,27 +95,32 @@ impl<A: IpAddress> AdjRibIn<A> {
     ///
     /// Takes a [`Route`](crate::Route) or a [`SharedRoute`]: a caller that
     /// also gives the same route to the [`LocRib`](crate::LocRib) passes a
-    /// clone of one `SharedRoute` to each, and the route is stored once.
-    /// Nothing done to one table's route changes the other's
-    /// ([`mark_all_stale`](Self::mark_all_stale) copies it first).
+    /// clone of one `SharedRoute` to each, and its attributes are stored once.
+    /// Nothing done to one table's route changes the other's.
     pub fn insert(&mut self, route: impl Into<SharedRoute<A>>) -> Option<SharedRoute<A>> {
-        let route = route.into();
-        let key = CanonicalNlri::new(route.view().nlri());
-        self.routes.insert(key, route.respelled(key.nlri()))
+        let (_, route) = route.into().canonical();
+        #[cfg(test)]
+        if crate::mutants::active(crate::mutants::Mutant::RecordEditedInPlace)
+            && let Some(held) = self.routes.get(CanonicalNlri::new(route.nlri))
+            && held.record.defects().edit(route.record.attrs().clone())
+        {
+            return Some(held.clone());
+        }
+        self.routes.insert(route)
     }
 
     /// Removes the route for a prefix and returns it, if present.
     ///
     /// Called when the peer sends a WITHDRAW for this prefix.
     pub fn withdraw(&mut self, nlri: &Nlri<A>) -> Option<SharedRoute<A>> {
-        self.routes.remove(&CanonicalNlri::new(*nlri))
+        self.routes.remove(CanonicalNlri::new(*nlri))
     }
 
     /// Returns the route for a prefix, if present.
     #[must_use]
     pub fn get(&self, nlri: &Nlri<A>) -> Option<RouteRef<'_, A>> {
         self.routes
-            .get(&CanonicalNlri::new(*nlri))
+            .get(CanonicalNlri::new(*nlri))
             .map(SharedRoute::view)
     }
 
@@ -120,22 +128,19 @@ impl<A: IpAddress> AdjRibIn<A> {
     /// passes it on to the [`LocRib`](crate::LocRib) unchanged.
     #[must_use]
     pub fn get_shared(&self, nlri: &Nlri<A>) -> Option<&SharedRoute<A>> {
-        self.routes.get(&CanonicalNlri::new(*nlri))
+        self.routes.get(CanonicalNlri::new(*nlri))
     }
 
     /// Iterates over all `(prefix, route)` pairs in this table.
     pub fn routes(&self) -> impl Iterator<Item = (&Nlri<A>, RouteRef<'_, A>)> {
-        self.routes
-            .iter()
-            .map(|(key, route)| (key.as_nlri(), route.view()))
+        self.shared_routes()
+            .map(|(nlri, route)| (nlri, route.view()))
     }
 
     /// [`routes`](Self::routes) as the shared handles, for a caller that
     /// passes routes on to the [`LocRib`](crate::LocRib) unchanged.
     pub fn shared_routes(&self) -> impl Iterator<Item = (&Nlri<A>, &SharedRoute<A>)> {
-        self.routes
-            .iter()
-            .map(|(key, route)| (key.as_nlri(), route))
+        self.routes.table.iter().map(|route| (&route.nlri, route))
     }
 
     /// The routes of the `n`th part of this table, or `None` past the last: a
@@ -151,20 +156,21 @@ impl<A: IpAddress> AdjRibIn<A> {
         n: usize,
     ) -> Option<impl ExactSizeIterator<Item = (&Nlri<A>, RouteRef<'_, A>)>> {
         self.routes
+            .table
             .segment(n)
-            .map(|part| part.map(|(key, route)| (key.as_nlri(), route.view())))
+            .map(|part| part.map(|route| (&route.nlri, route.view())))
     }
 
     /// Returns the number of prefixes in this table.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.routes.len()
+        self.routes.table.len()
     }
 
     /// Returns `true` if this table contains no routes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.routes.is_empty()
+        self.routes.table.is_empty()
     }
 
     /// Marks all held routes [`Staleness::GrStale`](crate::Staleness::GrStale)
@@ -189,12 +195,12 @@ impl<A: IpAddress> AdjRibIn<A> {
     /// route), by the End-of-RIB sweep, or by Restart Time expiry — all driven
     /// by the caller.
     pub fn mark_all_stale(&mut self) -> usize {
-        for (_, r) in self.routes.iter_mut() {
-            // Copies a route the Loc-RIB shares: its own candidate is
-            // replaced by re-classification, not by this mark.
-            r.mark_stale();
+        // Written in this table's entries: a candidate the Loc-RIB made from
+        // one is replaced by re-classification, not by this mark.
+        for route in self.routes.table.iter_mut() {
+            route.mark_stale();
         }
-        self.routes.len()
+        self.routes.table.len()
     }
 
     /// Removes all routes from this table, and returns them for the caller to

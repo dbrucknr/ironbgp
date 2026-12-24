@@ -1,10 +1,11 @@
 //! Applying the BGP UPDATE of a Route Monitoring message to a RIB view.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use ironbgp_rib::{AdjRibIn, Route, RouteBuilder};
+use ironbgp_rib::{AdjRibIn, RecordSet, Route, RouteBuilder, SharedRoute};
 use ironbgp_session::message::{BgpMessage, PathAttribute, Prefix, UpdateMessage};
 use ironbgp_types::{
     Afi, AfiSafi, AsPath, IpAddress, LocalPref, Med, NextHop, Nlri, Origin, PeerType, Safi,
@@ -178,8 +179,8 @@ pub(crate) fn apply_update(
     header: &PerPeerHeader,
     peer_type: PeerType,
     pre_policy_out: Option<UnknownAttributes>,
-    v4: &mut AdjRibIn<Ipv4Addr>,
-    v6: &mut AdjRibIn<Ipv6Addr>,
+    v4: &mut TimedRoutes<'_, Ipv4Addr>,
+    v6: &mut TimedRoutes<'_, Ipv6Addr>,
 ) -> UpdateResult {
     let mut result = UpdateResult::default();
     let (msg, mut failure) = match msg {
@@ -251,24 +252,68 @@ pub(crate) fn apply_update(
         Some(unknown) if unknown.self_originated(&attrs.as_path, next_hop) => PeerType::Local,
         _ => peer_type,
     };
+    let received_at = received_at(header);
+    let mut records = RecordSet::new();
     for (nlri, next_hop) in nlris.announced_v4 {
-        v4.insert(attrs.route(nlri, next_hop, header, source(next_hop)));
+        let route = attrs.route(nlri, next_hop, header, source(next_hop));
+        v4.insert(route, received_at, &mut records);
         a.announced += 1;
     }
     for (nlri, next_hop) in nlris.announced_v6 {
-        v6.insert(attrs.route(nlri, next_hop, header, source(next_hop)));
+        let route = attrs.route(nlri, next_hop, header, source(next_hop));
+        v6.insert(route, received_at, &mut records);
         a.announced += 1;
     }
     result
 }
 
+/// One family of a view: its routes, and when each was received.
+pub(crate) struct TimedRoutes<'a, A: IpAddress> {
+    pub(crate) routes: &'a mut AdjRibIn<A>,
+    pub(crate) times: &'a mut ReceiveTimes<A>,
+}
+
+/// When each route of a table was received, in Unix seconds, by canonical
+/// prefix: the routes themselves do not carry it.
+pub(crate) type ReceiveTimes<A> = HashMap<Nlri<A>, u32>;
+
+impl<A: IpAddress> TimedRoutes<'_, A> {
+    /// Stores `route`; the routes of one UPDATE share what `records` gives
+    /// them.
+    fn insert(&mut self, route: Route<A>, received_at: u32, records: &mut RecordSet) {
+        self.times.insert(route.nlri.masked(), received_at);
+        self.routes
+            .insert(SharedRoute::new(route.nlri, records.share(route.attrs)));
+    }
+
+    /// Whether there was a route to withdraw.
+    fn withdraw(&mut self, nlri: &Nlri<A>) -> bool {
+        self.times.remove(&nlri.masked());
+        self.routes.withdraw(nlri).is_some()
+    }
+}
+
+/// When the routes of a message were received, in Unix seconds. RFC 7854
+/// §4.2: the timestamp is "the time when the encapsulated routes were
+/// received ... If zero, the time is unavailable", in which case it is the
+/// time the station received them: now.
+fn received_at(header: &PerPeerHeader) -> u32 {
+    if header.timestamp_secs != 0 {
+        return header.timestamp_secs;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u32::try_from(now.as_secs()).unwrap_or(u32::MAX)
+}
+
 fn withdraw_all<A: IpAddress>(
-    rib: &mut AdjRibIn<A>,
+    rib: &mut TimedRoutes<'_, A>,
     nlris: impl IntoIterator<Item = Nlri<A>>,
     applied: &mut AppliedUpdate,
 ) {
     for nlri in nlris {
-        if rib.withdraw(&nlri).is_some() {
+        if rib.withdraw(&nlri) {
             applied.withdrawn += 1;
         } else {
             applied.withdrawn_unknown += 1;
@@ -433,13 +478,6 @@ impl<'a> Attributes<'a> {
                 | PathAttribute::As4Aggregator { .. } => b,
             };
         }
-        let mut route = b.build();
-        // RFC 7854 §4.2: the timestamp is "the time when the encapsulated
-        // routes were received ... If zero, the time is unavailable", in
-        // which case the route keeps the time the station received it.
-        if header.timestamp_secs != 0 {
-            route.received_at = header.timestamp_secs;
-        }
-        route
+        b.build()
     }
 }

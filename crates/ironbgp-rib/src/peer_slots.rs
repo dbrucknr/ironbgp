@@ -132,6 +132,11 @@ impl PeerSlots {
         self.find(peer).map_or(0, |idx| self.slots[idx.get()].held)
     }
 
+    /// Candidates of every peer together. O(slots).
+    pub(crate) fn candidates(&self) -> usize {
+        self.slots.iter().map(|slot| slot.held).sum()
+    }
+
     /// Slots in use: peers holding at least one candidate.
     pub(crate) fn in_use(&self) -> usize {
         self.by_peer.len()

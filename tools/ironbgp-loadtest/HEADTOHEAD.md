@@ -620,9 +620,11 @@ command exits 1 if ironbgpd differs, a control is missed or something could
 not run; another daemon's difference is only reported.
 
 **Scenarios.** RFC 4271 §9.1.2.2's tie-breakers, one each; withdraw with and
-without a fallback; a peer flap; export policy that rewrites communities; and
+without a fallback; a peer flap; routes announced in one UPDATE and then
+changed, replaced and withdrawn one at a time (a daemon may store their
+attributes once, ADR-113); export policy that rewrites communities; and
 RFC 7606's reactions to malformed attributes. The tie-breaker routes arrive in
-both orders. Eight negative controls (a wrong expectation or an altered event
+both orders. Nine negative controls (a wrong expectation or an altered event
 stream) run every time and must be reported as differences.
 
 **Settings that bring a daemon to the RFC's behaviour**, or let it run:
@@ -660,6 +662,12 @@ could not run the two policy scenarios or their control.
 - **GoBGP, a last attribute that overruns the attributes, IPv4** (one): it
   logs "treated as withdraw", but the receiver keeps the earlier route
   (RFC 7606 §4).
+
+The three `shared attributes` scenarios and their control are newer than that
+table. Later the same day, on a busy host, all four daemons matched all three
+(one run each), and ironbgpd with ADR-113's step 2 (`cbc5bda`) matched all 54 it
+can run and had its eight controls caught. The other daemons have not run the
+new control.
 
 **Not covered:** graceful restart, iBGP and interior cost, the AFI/SAFI
 disable reaction (RFC 7606 §7.11), the value of the next hop, and timing.

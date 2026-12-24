@@ -10,7 +10,7 @@
 //! Sharing changes storage only. Two values are merged only when they are
 //! equal in every field ([`RareAttrs`]'s derived `Eq` and `Hash` cover all of
 //! them), and a route that changes its attributes copies them first
-//! ([`Route::rare_mut`](crate::Route::rare_mut) is copy-on-write).
+//! ([`RouteAttrs::rare_mut`](crate::RouteAttrs::rare_mut) is copy-on-write).
 
 use std::{
     collections::HashSet,

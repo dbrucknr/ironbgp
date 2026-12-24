@@ -217,6 +217,8 @@ impl DaemonState {
         }
     }
 
+    /// A learned route put straight in the table.
+    #[cfg(test)]
     pub(crate) fn rib_insert_v4(
         &mut self,
         peer: PeerId,
@@ -226,6 +228,8 @@ impl DaemonState {
         self.rib_mut().loc_rib.insert(peer, route, &*oracle)
     }
 
+    /// The same for a withdrawal.
+    #[cfg(test)]
     pub(crate) fn rib_withdraw_v4(
         &mut self,
         peer: &PeerId,
@@ -256,6 +260,8 @@ impl DaemonState {
             .withdraw_peer_from(peer, likely, &*oracle)
     }
 
+    /// A learned route put straight in the table.
+    #[cfg(test)]
     pub(crate) fn rib_insert_v6(
         &mut self,
         peer: PeerId,
@@ -263,15 +269,6 @@ impl DaemonState {
     ) -> BestPathChange<Ipv6Addr> {
         let oracle = Arc::clone(&self.oracle_v6);
         self.rib_mut().loc_rib_v6.insert(peer, route, &*oracle)
-    }
-
-    pub(crate) fn rib_withdraw_v6(
-        &mut self,
-        peer: &PeerId,
-        nlri: &Nlri<Ipv6Addr>,
-    ) -> BestPathChange<Ipv6Addr> {
-        let oracle = Arc::clone(&self.oracle_v6);
-        self.rib_mut().loc_rib_v6.withdraw(peer, nlri, &*oracle)
     }
 
     pub(crate) fn rib_withdraw_peer_v6(&mut self, peer: &PeerId) -> Vec<BestPathChange<Ipv6Addr>> {

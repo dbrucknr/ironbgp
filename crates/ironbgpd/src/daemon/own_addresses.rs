@@ -233,6 +233,8 @@ impl DaemonState {
         };
         let (mut effects, mut nlris) = (RibEffects::default(), Vec::new());
         let (mut effects_v6, mut nlris_v6) = (RibEffects::default(), Vec::new());
+        // Routes import policy changes alike share a record within the step.
+        let mut records = RecordSet::new();
 
         let finished = loop {
             let Some(&peer) = walk.peers.last() else {
@@ -244,12 +246,12 @@ impl DaemonState {
                 }
                 walk.imported += 1;
                 if let Some(nlri) = walk.found_v4.pop() {
-                    if let Some(effect) = self.import_again_v4(peer, &nlri) {
+                    if let Some(effect) = self.import_again_v4(peer, &nlri, &mut records) {
                         effects.push(effect);
                         nlris.push(nlri);
                     }
                 } else if let Some(nlri) = walk.found_v6.pop()
-                    && let Some(effect) = self.import_again_v6(peer, &nlri)
+                    && let Some(effect) = self.import_again_v6(peer, &nlri, &mut records)
                 {
                     effects_v6.push(effect);
                     nlris_v6.push(nlri);
@@ -299,6 +301,7 @@ impl DaemonState {
         &mut self,
         peer: IpAddr,
         nlri: &Nlri<Ipv4Addr>,
+        records: &mut RecordSet,
     ) -> Option<ImportEffect<Ipv4Addr>> {
         let deferral = &self.selection_deferral;
         if deferral.v4_phase() == Phase::Deferred || deferral.v4_pending(nlri) {
@@ -311,8 +314,7 @@ impl DaemonState {
             policy: self.import_policies.get(&peer)?,
             blackhole: &blackhole.v4,
         };
-        let mut decision = pipeline.classify_gated(&self.ingress_gate(peer), raw.view());
-        decision.share_if_unchanged(raw);
+        let decision = pipeline.classify_gated(&self.ingress_gate(peer), raw, records);
         count(peer, &decision);
         let oracle = Arc::clone(&self.oracle_v4);
         Some(decision.apply(
@@ -329,6 +331,7 @@ impl DaemonState {
         &mut self,
         peer: IpAddr,
         nlri: &Nlri<Ipv6Addr>,
+        records: &mut RecordSet,
     ) -> Option<ImportEffect<Ipv6Addr>> {
         let deferral = &self.selection_deferral;
         if deferral.v6_phase() == Phase::Deferred || deferral.v6_pending(nlri) {
@@ -341,8 +344,7 @@ impl DaemonState {
             policy: self.import_policies_v6.get(&peer)?,
             blackhole: &blackhole.v6,
         };
-        let mut decision = pipeline.classify_gated(&self.ingress_gate(peer), raw.view());
-        decision.share_if_unchanged(raw);
+        let decision = pipeline.classify_gated(&self.ingress_gate(peer), raw, records);
         count(peer, &decision);
         let oracle = Arc::clone(&self.oracle_v6);
         Some(decision.apply(
