@@ -135,32 +135,24 @@ advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`:
   ([ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
   This is RFC 4724 §4.1's "1 after a planned restart, and 0 in all other
   cases".
-- `forwarding_state_after_crash = "store"` and this start read the
-  **originated-route store** whole and intact before any session, however the
-  previous process ended
-  ([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
 - `forwarding_state_after_crash = "replay"` and the controller's
   `CompleteReplay` released the replay hold before any session started,
   however the previous process ended. This is the claim by configuration
-  alone (§4.1, "Unless allowed via configuration"; ADR-073's amendment,
-  #569): End-of-RIB never goes without `CompleteReplay`, so the peer's
+  (§4.1, "Unless allowed via configuration";
+  [ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)'s
+  amendment, option 2): End-of-RIB never goes without `CompleteReplay`, so the peer's
   End-of-RIB sweep removes exactly what the controller did not replay. If
   the replay timeout releases the hold instead, F is 0 for every session of
   the process.
 
-**What "forwarding state preserved" means for ironbgpd.** With
-`fib_install = false` ironbgpd forwards no traffic; the routes it advertises
-point at next hops elsewhere, and the router does the forwarding. ADR-073
-defines the claim precisely: ironbgpd's state for the routes it advertised is
-the **set of routes it had originated**. *Preserved* means that set, every
-route a peer could have been sent, was on stable storage, and the new process
-read all of it back, intact, before any session existed. The new process holds
-that set as stale until the controller's replay (its route selection) is
-declared complete with `CompleteReplay`. The routes read back are never
-advertised and never put back in the table: the router already has them. A
-planned stop under ADR-027 relies on the same argument, with the record in
-place of the store. Anything less (no store, a damaged one, a failed write)
-is not preservation, and F stays 0.
+**What F = 1 means for ironbgpd.** With `fib_install = false` ironbgpd forwards
+no traffic; the routes it advertises point at next hops elsewhere, and the
+router does the forwarding, which a restart of this process does not touch. So
+F = 1 says "keep what you have from me until my End-of-RIB". It is safe because
+of what follows: the whole current set arrives before End-of-RIB, and if
+End-of-RIB never comes, the router's own stale timer (RFC 8538 §4.1) removes
+the rest. The new process never sends the old routes; the router already has
+them.
 
 **End-of-RIB** (RFC 4724 §2) is sent once per family when the initial update
 is complete. With `replay_timeout > 0`, "complete" means the controller has
@@ -387,10 +379,6 @@ ironbgpd as the restarting speaker:
   `after_a_crash_the_first_open_claims_nothing`,
   `a_planned_restart_whose_replay_outlasts_the_timeout_withholds_end_of_rib`).
 - After a crash, with SIGKILL:
-  [`tests/forwarding_state_after_crash.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_crash.rs)
-  (`after_a_crash_with_an_intact_store_the_first_open_claims_preserved_forwarding`,
-  `a_damaged_store_claims_nothing`, `consecutive_crashes_each_claim_preserved_forwarding`).
-- After a crash, F by configuration:
   [`tests/forwarding_state_after_crash_replay.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/tests/forwarding_state_after_crash_replay.rs)
   (`after_a_crash_complete_replay_before_the_sessions_claims_preserved_forwarding`,
   `a_release_by_the_timeout_clears_f_and_end_of_rib_waits_for_complete_replay`,

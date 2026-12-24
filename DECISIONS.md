@@ -1442,8 +1442,8 @@ built one by one from management requests, so nothing shared them.
   policy) copies them as before. The interner's own reference only means that a copy that
   would otherwise have been made in place is now made by `Arc::make_mut`.
 - Persistence and replay are unchanged: originated routes are ephemeral and never stored.
-  (Superseded in part by ADR-073: with `forwarding_state_after_crash` on they are stored, as
-  evidence for the F bit, and still never restored.)
+  (ADR-073 stored them for a time, as evidence for the F bit, never restored; its amendment
+  of 2026-12-24 removed that store.)
 
 ### Open question: received routes
 
@@ -1889,8 +1889,9 @@ that counted every start as a restart while `forwarding_state_after_crash` was o
    flushed is left in place, so that a later start still has a chance to see it.
 8. **Unavailable detection degrades the start; it does not stop it.** That is how the daemon
    treats every other piece of restart state: an unwritable planned-restart record warns and
-   degrades (decision 1 above), and an unusable originated-route store clears F and degrades
-   (ADR-073). Failing the start would turn a disk fault into a BGP outage over a signalling bit,
+   degrades (decision 1 above), and an unusable originated-route store cleared F and degraded
+   (ADR-073, until the store was removed). Failing the start would turn a disk fault into a BGP
+   outage over a signalling bit,
    and its fallback, R = 0, is the behaviour before #531.
 9. **A start refused at its configuration creates no marker; any start that gets past it
    does,** before it binds a listener. A start that then fails (a port it cannot bind) leaves the
@@ -3397,7 +3398,9 @@ not hold: a batch kept the store's journal for all of its holds. A batch now tak
 journal for one hold at a time; see "Amendment: one hold at a time with the store too" at
 the end. *Amended 2026-12-13 (#548, ADR-088):* with the store, a batch of originations writes
 all its entries first and no longer holds the journal while it applies; a single change still
-waits for at most one hold, at the state lock.
+waits for at most one hold, at the state lock. *Amended 2026-12-24 (#569):* the store is
+removed (ADR-073), and with it the journal, those two amendments and their metrics. Decision 1
+holds as first written.
 
 ### Context
 
@@ -3460,7 +3463,8 @@ of 100 ms.
    the replay hold and End-of-RIB (ADR-019, #282) are unchanged. *Later:* with
    `forwarding_state_after_crash` on, ADR-073 writes every accepted change to the
    originated-route store, one hold at a time (amendment below). That store is evidence
-   for the F bit only; nothing is originated from it after a restart.
+   for the F bit only; nothing is originated from it after a restart. *Removed
+   2026-12-24 (#569).*
 7. **Metrics.** Each hold is one sample of `ironbgpd_state_lock_hold_seconds{kind}`
    (`grpc_originate_batch`, `grpc_withdraw_batch`, and the read holds of the check,
    `grpc_originate_batch_check`), so the histogram's count is the number of holds and
@@ -4568,6 +4572,9 @@ seventeen tables can split several.
 **Date:** 2026-12-08
 **Status:** Accepted (issue #282, the owner's decision of 2026-12-08). Partially amends
 ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
+***Amended 2026-12-24 (#569): the store is removed.*** F = 1 after a crash comes from
+`forwarding_state_after_crash = "replay"` alone. Decisions 1 to 5 describe what was removed; what
+holds now is in "Option 2 as built" and "Amendment: the store is removed", at the end.
 *Amended 2026-12-13:* what F = 1 after a crash must establish, and retiring the store (option 2, F = 1 by configuration); see the end.
 *Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
 is believed only once confirmed; see "Amendment: a new store is confirmed before it is
@@ -5033,6 +5040,44 @@ the binary with SIGKILL; `daemon::replay_forwarding_tests`), and the negative co
 End-of-RIB at the timeout (`Mutant::EndOfRibAtTimeout`, and the same change made by hand against
 the binary; both caught). Still to do: the XRd scenario, the router's stale timer, then removing
 the store.
+
+### Amendment: the store is removed (#569, 2026-12-24)
+
+The last step of the amendment of 2026-12-13. The condition it set is met: the XRd scenario ran
+with SIGKILL and no route in the replay was removed or installed again at the router
+(`sigkill-replay`, 2026-12-14; its control `sigkill-replay-timeout` had F = 0 and the routes not
+yet replayed flushed). A finite stale timer at the target router remains a check for each
+deployment (`docs/src/deploy/pilot.md`).
+
+**Removed:** the store and its format, `[daemon] originated_route_store`, the `"store"` mode, the
+`originated_store_*` reasons on `/readyz`, the `ironbgpd_originated_store_*` metrics and
+`ironbgpd_single_change_waited_past_one_hold_total`, which counted waits at the store's journal
+only. ADR-088 goes with it, and so do ADR-064's two amendments for the store. A single change
+again takes one lock, the state lock.
+
+**What stays true,** re-read in RFC 4724 §4.1 and RFC 8538 §4.1 on 2026-12-24: F = 1 on a first
+OPEN after a crash only with the setting ("Unless allowed via configuration") and only if
+`CompleteReplay` released the hold before any session started; End-of-RIB never without
+`CompleteReplay` (ADR-062). ADR-027's planned restart is unchanged.
+
+**A configuration that asks for the store is refused**, at startup and by `ironbgpd check`, with a
+message that names the replacement:
+- `"store"` and `true` are not taken for `"replay"`. The two differ where it matters: the store
+  gave F = 1 however long the replay took, and `"replay"` gives F = 0 once `replay_timeout` has
+  passed. An operator has to see that and check the timeout against the time a replay takes.
+- `originated_route_store` is refused whatever the mode. Ignoring it would leave an operator
+  believing in a file nothing writes.
+
+**A store file left on disk is never read, changed or removed.** Earlier versions removed a
+leftover store at each start with the mode off, because a stale one that a later start believes
+sets F = 1 on false evidence. This version cannot make that error, but a rollback to an earlier
+one can. So a start, and `check`, warn while a file is at the old default path and say to delete
+it. A file that `originated_route_store` put elsewhere is not found; the refusal of that key says
+to delete the file it names.
+
+**Given up:** F = 1 after a crash whose replay outlasts `replay_timeout`. The cost is that the
+router removes the blocks not yet replayed when the session returns, as with the setting off. The
+remedy is a longer `replay_timeout`, within the Restart Time.
 
 ---
 
@@ -6189,7 +6234,8 @@ on a session task's panic, which ADR-032 recovers from.
 ## ADR-088 — The originated-route store flushes by group commit; originations are written ahead and applied in lock order
 
 **Date:** 2026-12-13
-**Status:** Accepted (issue #548). Amends ADR-073 decision 2 ("appended and flushed under a
+**Status:** Superseded 2026-12-24 (#569): the store is removed (ADR-073, "Amendment: the store
+is removed"), and nothing below is in the code. Accepted 2026-12-13 (issue #548). Amended ADR-073 decision 2 ("appended and flushed under a
 lock held from before it is applied until after") and ADR-064's amendment of 2026-12-12
 (#523, "one hold at a time with the store too"). ADR-073's guarantee is unchanged.
 
@@ -6857,8 +6903,8 @@ Two properties of the write path make a plain "count, then apply" wrong:
 
 - a batch is checked whole, then applied in many holds of the state lock, with other
   changes between them (ADR-064);
-- with the originated-route store, a single change waits for a flush between its check
-  and its apply (ADR-088).
+- with the originated-route store, a single change waited for a flush between its check
+  and its apply (ADR-088; the store has since been removed, #569).
 
 ### Decision
 

@@ -174,7 +174,6 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
             replay_timeout: 0,
             forwarding_state_after_restart: false,
             forwarding_state_after_crash: crate::config::CrashForwarding::Off,
-            originated_route_store: None,
             max_originated_routes_v4: None,
             max_originated_routes_v6: None,
             originated_routes_warn_percent: 90,
@@ -190,7 +189,6 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
         restored: Default::default(),
         planned_restart_record: None,
         previous_stop: Default::default(),
-        originated_store: Default::default(),
         restart_marker: None,
         restart_detection: Default::default(),
     }

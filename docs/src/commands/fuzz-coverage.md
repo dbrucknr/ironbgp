@@ -6,7 +6,7 @@
 `cargo install cargo-fuzz --locked`. The fuzz crate is `tools/ironbgp-fuzz/`, a
 separate workspace; its targets are `session_framing`, `session_message`,
 `update_rfc7606`, `open_negotiation`, `rtr_pdu`, `bmp_stream`,
-`client_convert`, `prefix_text`, `originated_store` and `fib_journal` (what
+`client_convert`, `prefix_text` and `fib_journal` (what
 each checks: [TESTING.md, Targets](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#targets)). The `Justfile` puts the nightly
 `cargo` first on `PATH`, which is the only way to make `cargo-fuzz` use it on a
 Homebrew install ([TESTING.md, Fuzz testing](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#fuzz-testing)).

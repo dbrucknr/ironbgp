@@ -7,7 +7,7 @@
 //!
 //! - A request that would leave more distinct prefixes of a family originated
 //!   than its limit is refused whole with `RESOURCE_EXHAUSTED`; the routes
-//!   the daemon lists and the store's file are exactly as before.
+//!   the daemon lists are exactly as before.
 //! - A request that adds no prefix to a family is never refused for it.
 //! - A withdrawal always succeeds.
 //! - While a batch is part way, the prefixes it has still to originate count
@@ -31,10 +31,7 @@ use proptest::test_runner::TestRunner;
 use tokio::sync::{RwLock, mpsc};
 use tonic::{Code, Request, Status};
 
-use super::batch_tests::{
-    Model, as_model, limits, new_store, platter_store, prefix, replayed, route, state,
-    until_waiting,
-};
+use super::batch_tests::{Model, as_model, limits, prefix, route, state};
 use super::*;
 use crate::daemon::mutants::{Mutant, activate};
 use crate::daemon::originated_limit::before_publish;
@@ -60,13 +57,9 @@ struct World {
     instance: String,
     limit: Arc<OriginatedLimit>,
     max: [Option<usize>; 2],
-    store: Option<(std::path::PathBuf, OriginatedStore)>,
-    _dir: tempfile::TempDir,
     model: Model,
     /// What a batch under way has still to originate.
     unapplied: BTreeSet<String>,
-    /// What a batch that was cut off never originated.
-    cut_off: BTreeSet<String>,
     /// Another request originated a prefix of the batch under way: both hold
     /// a place for it, so a request may be refused that would just have
     /// fitted (ADR-093), though never accepted past the limit.
@@ -91,7 +84,7 @@ impl Racing {
         let registered = std::rc::Rc::new(std::cell::RefCell::new(None));
         let hook = {
             let (registered, limit) = (std::rc::Rc::clone(&registered), Arc::clone(limit));
-            let index = originated_store::index(&[StoreKey::v4("10.9.9.0/24".parse().unwrap())]);
+            let index = originated_limit::index(&[PrefixKey::v4("10.9.9.0/24".parse().unwrap())]);
             before_publish::set(move || {
                 let mut registered = registered.borrow_mut();
                 *registered = match registered.take() {
@@ -119,22 +112,18 @@ fn names(entries: &[u8]) -> BTreeSet<String> {
 }
 
 impl World {
-    async fn new(max: [Option<usize>; 2], with_store: bool) -> Self {
+    async fn new(max: [Option<usize>; 2]) -> Self {
         let state = state();
         let limit = OriginatedLimit::new(max[0], max[1], 90);
         state.write().await.originated_limit = Arc::clone(&limit);
         let instance = state.read().await.instance_id.to_string();
-        let dir = tempfile::tempdir().unwrap();
         Self {
             state,
             instance,
             limit,
             max,
-            store: with_store.then(|| new_store(&dir)),
-            _dir: dir,
             model: Model::new(),
             unapplied: BTreeSet::new(),
-            cut_off: BTreeSet::new(),
             overlapped: false,
             med: 0,
             racing: None,
@@ -153,15 +142,8 @@ impl World {
             state: Arc::clone(&self.state),
             instance: self.instance.clone(),
             holds,
-            store: self.store.as_ref().map(|(_, store)| store.clone()),
             limit: Arc::clone(&self.limit),
         }
-    }
-
-    fn file(&self) -> Option<Vec<u8>> {
-        self.store
-            .as_ref()
-            .map(|(path, _)| std::fs::read(path).unwrap())
     }
 
     /// Places held by the batch under way, by the model: for each prefix it
@@ -306,28 +288,27 @@ impl World {
         }
     }
 
-    /// Makes one request, whole, and checks the answer, the routes and the
-    /// store after it.
+    /// Makes one request, whole, and checks the answer and the routes after
+    /// it.
     async fn run(&mut self, op: &Op) {
         let service = self.service(batch::Holds::default());
         let what = format!("{op:?}");
         self.med += 1;
         let med = self.med;
-        let before = self.file();
         match op {
             Op::Originate(i) => {
                 let answer = service
                     .originate_route(Request::new(route(*i, med)))
                     .await
                     .map(|_| 1);
-                self.originated(&what, &[*i], &answer, before.as_deref());
+                self.originated(&what, &[*i], &answer);
             }
             Op::OriginateBatch(entries) => {
                 let answer = service
                     .originate_routes(Request::new(batch_of(entries, med)))
                     .await
                     .map(|r| r.into_inner().count);
-                self.originated(&what, entries, &answer, before.as_deref());
+                self.originated(&what, entries, &answer);
             }
             Op::Withdraw(i) => {
                 let answer = service
@@ -354,21 +335,12 @@ impl World {
     }
 
     /// The answer to an origination made whole with the next MED.
-    fn originated(
-        &mut self,
-        what: &str,
-        entries: &[u8],
-        answer: &Result<u32, Status>,
-        before: Option<&[u8]>,
-    ) {
+    fn originated(&mut self, what: &str, entries: &[u8], answer: &Result<u32, Status>) {
         if self.judge(what, entries, answer) {
             for p in names(entries) {
                 self.overlapped |= self.unapplied.contains(&p);
                 self.model.insert(p, self.med);
             }
-        } else if self.file().as_deref() != before {
-            self.wrong
-                .push(format!("{what}: refused, and the store changed"));
         }
     }
 
@@ -419,27 +391,10 @@ impl World {
         }
     }
 
-    /// With nothing under way: the store replays to the model, no request has
-    /// kept a claim, and the count is that of the routes in the RIB.
+    /// With nothing under way: no request has kept a claim, and the count is that of the routes in the RIB.
     async fn finish(mut self) -> Vec<String> {
         if let Some(racing) = self.racing.take() {
             racing.registered.borrow_mut().take();
-        }
-        if let Some((path, _)) = &self.store {
-            let mut replayed = replayed(path);
-            let mut model = self.model.clone();
-            // A batch is written before it is applied, so the store may have
-            // what a batch that was cut off did not get to (ADR-088).
-            for p in &self.cut_off {
-                if replayed.get(p) == Some(&BATCH_MED) {
-                    replayed.remove(p);
-                    model.remove(p);
-                }
-            }
-            if replayed != model {
-                self.wrong
-                    .push(format!("the store: {replayed:?}, not {model:?}"));
-            }
         }
         if self.limit.claims_held() != 0 {
             self.wrong.push("a claim outlived its request".to_owned());
@@ -488,13 +443,8 @@ fn batch_of(entries: &[u8], med: u32) -> OriginateRoutesRequest {
 // ── One request at a time ───────────────────────────────────────────────────
 
 /// `ops` one after another. What went wrong.
-async fn sequence(
-    max: [Option<usize>; 2],
-    with_store: bool,
-    racing: bool,
-    ops: &[Op],
-) -> Vec<String> {
-    let mut world = World::new(max, with_store).await.racing(racing);
+async fn sequence(max: [Option<usize>; 2], racing: bool, ops: &[Op]) -> Vec<String> {
+    let mut world = World::new(max).await.racing(racing);
     for op in ops {
         world.run(op).await;
     }
@@ -506,7 +456,6 @@ async fn sequence(
 #[derive(Debug, Clone)]
 struct Interleaved {
     max: [Option<usize>; 2],
-    with_store: bool,
     before: Vec<Op>,
     batch: Vec<u8>,
     per_hold: usize,
@@ -521,9 +470,7 @@ struct Interleaved {
 /// Makes `case.before`, then the batch with `case.between` made between its
 /// holds. What went wrong.
 async fn interleaved(case: &Interleaved) -> Vec<String> {
-    let mut world = World::new(case.max, case.with_store)
-        .await
-        .racing(case.racing);
+    let mut world = World::new(case.max).await.racing(case.racing);
     for op in &case.before {
         world.run(op).await;
     }
@@ -535,7 +482,6 @@ async fn interleaved(case: &Interleaved) -> Vec<String> {
     });
     let med = BATCH_MED;
     let refused = !world.passes(&case.batch).is_empty();
-    let before = world.file();
     let request = Request::new(batch_of(&case.batch, med));
     // Owns the service, so that the pause channel closes when the call ends.
     let (call, cancel) = futures::future::abortable(async move {
@@ -568,7 +514,7 @@ async fn interleaved(case: &Interleaved) -> Vec<String> {
     let (answer, applied) = tokio::join!(call, drive);
     let Ok(answer) = answer else {
         // Cut off: what was applied stays, and nothing more comes.
-        world.cut_off = std::mem::take(&mut world.unapplied);
+        world.unapplied.clear();
         world.look("after the batch was cut off").await;
         return world.finish().await;
     };
@@ -577,13 +523,7 @@ async fn interleaved(case: &Interleaved) -> Vec<String> {
         (Ok(_), true) => world
             .wrong
             .push("the batch: accepted past the limit".into()),
-        (Err(s), true) if s.code() == Code::ResourceExhausted => {
-            if world.file() != before {
-                world
-                    .wrong
-                    .push("the batch: refused, and the store changed".into());
-            }
-        }
+        (Err(s), true) if s.code() == Code::ResourceExhausted => {}
         (Err(s), _) => world.wrong.push(format!("the batch: {s:?}")),
     }
     if answer.is_ok() {
@@ -625,7 +565,6 @@ fn max() -> impl Strategy<Value = [Option<usize>; 2]> {
 fn cases() -> impl Strategy<Value = Interleaved> {
     (
         max(),
-        any::<bool>(),
         prop::collection::vec(op(0..24, 0..24), 0..6),
         prop::collection::vec(0_u8..12, 1..10),
         1_usize..4,
@@ -634,11 +573,10 @@ fn cases() -> impl Strategy<Value = Interleaved> {
         prop_oneof![Just(0_u8), Just(12)],
         (prop::option::weighted(0.3, 0_usize..4), any::<bool>()),
     )
-        .prop_flat_map(|(max, with_store, before, batch, per_hold, from, ends)| {
+        .prop_flat_map(|(max, before, batch, per_hold, from, ends)| {
             prop::collection::vec(prop::collection::vec(op(from..24, 0..24), 0..4), 0..8).prop_map(
                 move |between| Interleaved {
                     max,
-                    with_store,
                     before: before.clone(),
                     batch: batch.clone(),
                     per_hold,
@@ -653,19 +591,17 @@ fn cases() -> impl Strategy<Value = Interleaved> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(192))]
 
-    /// Any sequence of requests, with and without the originated-route store:
-    /// each origination is refused exactly when the model says its family's
+    /// Any sequence of requests: each origination is refused exactly when the model says its family's
     /// limit would be passed, naming the limit and the count; a refused one
-    /// leaves the routes and the store's file as they were; every withdrawal
+    /// leaves the routes as they were; every withdrawal
     /// succeeds.
     #[test]
     fn the_count_never_passes_the_limit_and_a_refusal_changes_nothing(
         max in max(),
-        with_store in any::<bool>(),
         racing in any::<bool>(),
         ops in prop::collection::vec(op(0..20, 0..20), 1..24),
     ) {
-        let wrong = runtime().block_on(sequence(max, with_store, racing, &ops));
+        let wrong = runtime().block_on(sequence(max, racing, &ops));
         prop_assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
@@ -709,7 +645,6 @@ fn the_sequence_check_fails_without_each_part_of_the_limit() {
     let strategy = (
         max(),
         any::<bool>(),
-        any::<bool>(),
         prop::collection::vec(op(0..20, 0..20), 1..24),
     );
     for (mutant, expected) in [
@@ -727,9 +662,7 @@ fn the_sequence_check_fails_without_each_part_of_the_limit() {
             mutant,
             expected,
             &strategy,
-            |runtime, (max, with_store, racing, ops)| {
-                runtime.block_on(sequence(max, with_store, racing, &ops))
-            },
+            |runtime, (max, racing, ops)| runtime.block_on(sequence(max, racing, &ops)),
         )
         .unwrap_or_else(|wrong| panic!("{mutant:?} was not caught: {wrong:#?}"));
     }
@@ -789,7 +722,7 @@ async fn a_batch_larger_than_the_room_is_told_the_limit_not_the_count() {
         (vec![0, 1, 2, 4, 5], vec![6, 8]),
         (vec![], vec![0, 1, 2, 4, 5, 6, 8]),
     ] {
-        let mut world = World::new([Some(6), None], false).await;
+        let mut world = World::new([Some(6), None]).await;
         world.run(&Op::OriginateBatch(held.clone())).await;
         let service = world.service(batch::Holds::default());
         let status = service
@@ -819,7 +752,7 @@ async fn a_batch_larger_than_the_room_is_told_the_limit_not_the_count() {
 #[tokio::test]
 async fn the_limits_are_answered_while_the_state_lock_is_held() {
     use futures::FutureExt as _;
-    let world = World::new([Some(6), None], false).await;
+    let world = World::new([Some(6), None]).await;
     let service = world.service(batch::Holds::default());
     let _held = world.state.write().await;
     let limits = service
@@ -838,14 +771,13 @@ async fn the_limits_are_answered_while_the_state_lock_is_held() {
 
 // ── The issue's cases, one by one ───────────────────────────────────────────
 
-/// "A batch that would cross the limit is refused whole, and the store file
-/// is unchanged." The answer names the limit, the count and what the batch
+/// "A batch that would cross the limit is refused whole." The answer names the limit, the count and what the batch
 /// would add, and every route originated before stays.
 #[tokio::test]
 async fn a_batch_past_the_limit_is_refused_whole() {
-    let mut world = World::new([Some(4), None], true).await;
+    let mut world = World::new([Some(4), None]).await;
     world.run(&Op::OriginateBatch(vec![0, 1, 2])).await;
-    let (file, model) = (world.file(), world.model.clone());
+    let model = world.model.clone();
 
     // 4 fits; 5 does not. IPv6 (3, 7) has no limit.
     let status = world
@@ -861,7 +793,6 @@ async fn a_batch_past_the_limit_is_refused_whole() {
          add 2; nothing was originated, and withdrawals are still accepted"
     );
     assert_eq!(as_model(&world.state).await, model);
-    assert_eq!(world.file(), file);
     assert!(world.finish().await.is_empty());
 }
 
@@ -873,7 +804,7 @@ async fn a_batch_of_both_families_is_refused_for_the_ones_it_passes() {
         (vec![0, 1, 2, 3], true, false),
         (vec![0, 1, 3, 7], false, true),
     ] {
-        let world = World::new([Some(2), Some(1)], false).await;
+        let world = World::new([Some(2), Some(1)]).await;
         let status = world
             .service(batch::Holds::default())
             .originate_routes(Request::new(batch_of(&entries, 9)))
@@ -898,7 +829,7 @@ async fn a_batch_of_both_families_is_refused_for_the_ones_it_passes() {
 /// are irrelevant), in a batch and against the table.
 #[tokio::test]
 async fn two_spellings_of_a_prefix_take_one_place() {
-    let world = World::new([Some(1), None], false).await;
+    let world = World::new([Some(1), None]).await;
     let spelled = |prefix: &str| OriginateRouteRequest {
         prefix: prefix.to_owned(),
         ..route(0, 1)
@@ -922,101 +853,35 @@ async fn two_spellings_of_a_prefix_take_one_place() {
     assert_eq!(status.code(), Code::ResourceExhausted);
 }
 
-/// A single change waits for a flush between its check and its apply
-/// (ADR-088). Another made meanwhile is refused the last place: the first
-/// has it. Once the first is applied, the place is its route.
-async fn single_behind_a_flush() -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
-    let (_, platter, store, _) = platter_store(&dir);
-    let world = World::new([Some(1), None], false).await;
-    let first = OriginationServiceImpl {
-        store: Some(store.clone()),
-        ..world.service(batch::Holds::default())
-    };
-    let second = OriginationServiceImpl {
-        store: Some(store.clone()),
-        ..world.service(batch::Holds::default())
-    };
-    platter.hold();
-    let waiting = *store.flush.waiters.borrow();
-    let originate = |service: OriginationServiceImpl, i| {
-        tokio::spawn(async move {
-            service
-                .originate_route(Request::new(route(i, 1)))
-                .await
-                .map(drop)
-        })
-    };
-    let first = originate(first, 0);
-    until_waiting(&store, waiting, 1, &[&first]).await;
-    let mut wrong = Vec::new();
-    if !as_model(&world.state).await.is_empty() {
-        wrong.push("precondition: the first is not applied yet".to_owned());
-    }
-    let second = originate(second, 1);
-    until_waiting(&store, waiting, 2, &[&second]).await;
-    let refused = second.is_finished();
-    platter.let_go();
-    first.await.unwrap().unwrap();
-    match second.await.unwrap() {
-        Err(s) if refused && s.code() == Code::ResourceExhausted => {
-            if !s.message().contains("requests in progress may add 1 more") {
-                wrong.push(s.message().to_owned());
-            }
-        }
-        other => wrong.push(format!("the second was not refused: {other:?}")),
-    }
-    let originated = as_model(&world.state).await.len();
-    if originated > 1 {
-        wrong.push(format!("{originated} routes, over 1"));
-    }
-    wrong
-}
-
-#[tokio::test]
-async fn a_single_change_waiting_for_its_flush_keeps_its_place() {
-    assert_eq!(single_behind_a_flush().await, Vec::<String>::new());
-}
-
-/// Negative control for the above.
-#[tokio::test]
-async fn the_flush_check_fails_when_the_change_waiting_is_forgotten() {
-    let _mutant = activate(Mutant::OriginatedLimitForgetsInFlight);
-    let wrong = single_behind_a_flush().await;
-    assert!(wrong.iter().any(|w| w == "2 routes, over 1"), "{wrong:?}");
-}
-
 /// A batch cut off part way (its caller goes away, or the daemon begins to
 /// stop) gives up the places it had not filled, and only those.
 #[tokio::test]
 async fn a_batch_cut_off_gives_up_the_places_it_had_not_filled() {
-    for with_store in [false, true] {
-        let world = World::new([Some(6), None], with_store).await;
-        let (between, mut paused) = mpsc::channel::<batch::Between>(1);
-        let batched = world.service(batch::Holds {
-            limits: limits(2),
-            between: Some(between),
-            ..batch::Holds::default()
-        });
-        let plain = world.service(batch::Holds::default());
-        let mut call =
-            Box::pin(batched.originate_routes(Request::new(batch_of(&[0, 1, 2, 4, 5, 6], 1))));
-        let pause = tokio::select! {
-            _ = &mut call => panic!("the batch finished"),
-            pause = paused.recv() => pause.unwrap(),
-        };
-        assert_eq!(pause.applied, 2);
-        // All six places are taken while it runs.
-        let other = |i| plain.originate_route(Request::new(route(i, 1)));
-        assert_eq!(other(8).await.unwrap_err().code(), Code::ResourceExhausted);
-        drop(call);
-        assert_eq!(world.limit.claims_held(), 0);
-        for i in [8, 9, 10, 12] {
-            other(i).await.unwrap();
-        }
-        assert_eq!(other(13).await.unwrap_err().code(), Code::ResourceExhausted);
-        assert_eq!(as_model(&world.state).await.len(), 6);
+    let world = World::new([Some(6), None]).await;
+    let (between, mut paused) = mpsc::channel::<batch::Between>(1);
+    let batched = world.service(batch::Holds {
+        limits: limits(2),
+        between: Some(between),
+        ..batch::Holds::default()
+    });
+    let plain = world.service(batch::Holds::default());
+    let mut call =
+        Box::pin(batched.originate_routes(Request::new(batch_of(&[0, 1, 2, 4, 5, 6], 1))));
+    let pause = tokio::select! {
+        _ = &mut call => panic!("the batch finished"),
+        pause = paused.recv() => pause.unwrap(),
+    };
+    assert_eq!(pause.applied, 2);
+    // All six places are taken while it runs.
+    let other = |i| plain.originate_route(Request::new(route(i, 1)));
+    assert_eq!(other(8).await.unwrap_err().code(), Code::ResourceExhausted);
+    drop(call);
+    assert_eq!(world.limit.claims_held(), 0);
+    for i in [8, 9, 10, 12] {
+        other(i).await.unwrap();
     }
+    assert_eq!(other(13).await.unwrap_err().code(), Code::ResourceExhausted);
+    assert_eq!(as_model(&world.state).await.len(), 6);
 }
 
 /// A refusal is counted by family: the new routes of the family whose limit
@@ -1026,7 +891,7 @@ async fn refused_routes_are_counted_by_family() {
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _recording = metrics::set_default_local_recorder(&recorder);
-    let mut world = World::new([Some(2), Some(1)], false).await;
+    let mut world = World::new([Some(2), Some(1)]).await;
     // Accepted; then 2 new IPv4 routes past the limit (0 is there already),
     // with an IPv6 one that fits; then one more IPv4.
     for op in [

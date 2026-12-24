@@ -2,8 +2,7 @@
 //! and both watch streams name the process that serves them.
 //!
 //! The expectations come from the issue and the schema. The routes a refused
-//! request must leave alone are a model the test keeps; the store's file is
-//! compared byte for byte.
+//! request must leave alone are a model the test keeps.
 
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ use tokio::sync::{RwLock, mpsc};
 use tokio_stream::StreamExt as _;
 use tonic::{Code, Request, Status};
 
-use super::batch_tests::{Model, as_model, limits, new_store, prefix, replayed, route, state};
+use super::batch_tests::{Model, as_model, limits, prefix, route, state};
 use super::*;
 use crate::daemon::mutants::{Mutant, activate};
 
@@ -96,21 +95,12 @@ fn before() -> Model {
 struct World {
     state: Arc<RwLock<DaemonState>>,
     service: OriginationServiceImpl,
-    path: Option<std::path::PathBuf>,
-    _dir: tempfile::TempDir,
 }
 
 impl World {
-    /// A daemon that originates `BEFORE`, with a store or without.
-    async fn new(with_store: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    /// A daemon that originates `BEFORE`.
+    async fn new() -> Self {
         let state = state();
-        let (path, store) = if with_store {
-            let (path, store) = new_store(&dir);
-            (Some(path), Some(store))
-        } else {
-            (None, None)
-        };
         let service = OriginationServiceImpl {
             state: Arc::clone(&state),
             instance: state.read().await.instance_id.to_string(),
@@ -118,23 +108,13 @@ impl World {
                 limits: limits(1),
                 ..batch::Holds::default()
             },
-            store,
             limit: OriginatedLimit::unlimited(),
         };
         for i in BEFORE {
             let request = Request::new(route(i, 1));
             service.originate_route(request).await.unwrap();
         }
-        Self {
-            state,
-            service,
-            path,
-            _dir: dir,
-        }
-    }
-
-    fn file(&self) -> Option<Vec<u8>> {
-        self.path.as_ref().map(|path| std::fs::read(path).unwrap())
+        Self { state, service }
     }
 
     /// The ID as a controller gets it.
@@ -162,9 +142,8 @@ fn refused_by(status: &Status) -> Option<String> {
 }
 
 /// What is wrong with how `call` for another process is answered.
-async fn wrong_for_another_process(call: Call, with_store: bool) -> Vec<String> {
-    let world = World::new(with_store).await;
-    let file = world.file();
+async fn wrong_for_another_process(call: Call) -> Vec<String> {
+    let world = World::new().await;
     let mut wrong = Vec::new();
     match call.send(&world.service, Some("another-process")).await {
         Ok(()) => wrong.push("accepted".to_owned()),
@@ -180,19 +159,14 @@ async fn wrong_for_another_process(call: Call, with_store: bool) -> Vec<String> 
     if as_model(&world.state).await != before() {
         wrong.push("the routes changed".to_owned());
     }
-    if world.file() != file {
-        wrong.push("the store's file changed".to_owned());
-    }
     wrong
 }
 
 #[tokio::test]
 async fn a_write_for_another_process_is_refused_whole() {
-    for with_store in [false, true] {
-        for call in CALLS {
-            let wrong = wrong_for_another_process(call, with_store).await;
-            assert!(wrong.is_empty(), "{call:?}, store {with_store}: {wrong:?}");
-        }
+    for call in CALLS {
+        let wrong = wrong_for_another_process(call).await;
+        assert!(wrong.is_empty(), "{call:?}: {wrong:?}");
     }
 }
 
@@ -200,35 +174,27 @@ async fn a_write_for_another_process_is_refused_whole() {
 #[tokio::test]
 async fn without_the_check_a_write_for_another_process_is_applied() {
     let _mutant = activate(Mutant::ExpectedInstanceIgnored);
-    for with_store in [false, true] {
-        for call in CALLS {
-            let wrong = wrong_for_another_process(call, with_store).await;
-            let mut expected = vec!["accepted", "the routes changed"];
-            if with_store {
-                expected.push("the store's file changed");
-            }
-            assert_eq!(wrong, expected, "{call:?}, store {with_store}");
-        }
+    for call in CALLS {
+        let wrong = wrong_for_another_process(call).await;
+        assert_eq!(wrong, ["accepted", "the routes changed"], "{call:?}");
     }
 }
 
 /// With this process's ID, and without one, a write does what it did before.
 #[tokio::test]
 async fn a_write_for_this_process_or_for_any_is_applied() {
-    for with_store in [false, true] {
-        for call in CALLS {
-            for name_it in [true, false] {
-                let world = World::new(with_store).await;
-                let instance = world.listed_instance().await;
-                call.send(&world.service, name_it.then_some(&*instance))
-                    .await
-                    .unwrap();
-                let what = format!("{call:?}, store {with_store}, named {name_it}");
-                assert_eq!(as_model(&world.state).await, call.applied(), "{what}");
-                if let Some(path) = &world.path {
-                    assert_eq!(replayed(path), call.applied(), "{what}");
-                }
-            }
+    for call in CALLS {
+        for name_it in [true, false] {
+            let world = World::new().await;
+            let instance = world.listed_instance().await;
+            call.send(&world.service, name_it.then_some(&*instance))
+                .await
+                .unwrap();
+            assert_eq!(
+                as_model(&world.state).await,
+                call.applied(),
+                "{call:?}, named {name_it}"
+            );
         }
     }
 }
@@ -238,13 +204,11 @@ async fn a_write_for_this_process_or_for_any_is_applied() {
 #[tokio::test]
 async fn an_empty_expectation_is_an_error() {
     for call in CALLS {
-        let world = World::new(true).await;
-        let file = world.file();
+        let world = World::new().await;
         let status = call.send(&world.service, Some("")).await.unwrap_err();
         assert_eq!(status.code(), Code::InvalidArgument, "{call:?}: {status:?}");
         assert_eq!(refused_by(&status), None, "{call:?}");
         assert_eq!(as_model(&world.state).await, before(), "{call:?}");
-        assert_eq!(world.file(), file, "{call:?}");
     }
 }
 
@@ -252,8 +216,7 @@ async fn an_empty_expectation_is_an_error() {
 /// it says, and no entry is applied.
 #[tokio::test]
 async fn an_expectation_on_an_entry_of_a_batch_is_an_error() {
-    let world = World::new(true).await;
-    let file = world.file();
+    let world = World::new().await;
     let instance = world.listed_instance().await;
     for (on_batch, on_entry) in [
         (None, instance.as_str()),
@@ -279,7 +242,6 @@ async fn an_expectation_on_an_entry_of_a_batch_is_an_error() {
         assert!(status.message().contains("entry 1"), "{status:?}");
         assert!(status.message().contains(&prefix(7)), "{status:?}");
         assert_eq!(as_model(&world.state).await, before());
-        assert_eq!(world.file(), file);
     }
 }
 
@@ -287,17 +249,16 @@ async fn an_expectation_on_an_entry_of_a_batch_is_an_error() {
 /// for its process: the answer says how much was applied, as without the field.
 #[tokio::test]
 async fn a_batch_for_this_process_that_a_shutdown_stops_says_how_much_it_applied() {
-    let mut world = World::new(false).await;
+    let mut world = World::new().await;
     let lifecycle = crate::management::Lifecycle::default();
     let (between, mut paused) = mpsc::channel(1);
     world.service.holds = batch::Holds {
         limits: limits(1),
         lifecycle: lifecycle.clone(),
         between: Some(between),
-        written: None,
     };
     let instance = world.listed_instance().await;
-    let World { state, service, .. } = world;
+    let World { state, service } = world;
     let call = async move { Call::OriginateBatch.send(&service, Some(&instance)).await };
     let stop = async {
         while let Some(pause) = paused.recv().await {

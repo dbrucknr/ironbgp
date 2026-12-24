@@ -9,9 +9,7 @@
 //! # Why a request claims its routes
 //!
 //! A batch is checked whole and then applied in many holds of the state lock
-//! (ADR-064), and a single change with a store waits for a flush between its
-//! check and its apply (ADR-088). Other changes are applied in between. So a
-//! request registers a [`Claim`] on its prefixes when it is checked, and holds
+//! (ADR-064). Other changes are applied in between. So a request registers a [`Claim`] on its prefixes when it is checked, and holds
 //! it until it has ended. What is compared with the limit is
 //!
 //! > the routes originated now, plus the *slots* every claim still holds,
@@ -60,14 +58,16 @@
 //! `set_originated` records nothing while any claim is registered, whoever
 //! holds it. So with a limit set, neither of the first two may rely on it.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use ironbgp_types::Nlri;
+
 use super::{DaemonState, rib_snapshot::RibSnapshot};
 use crate::config::{DEFAULT_ORIGINATED_ROUTES_WARN_PERCENT, DaemonConfig};
-use crate::originated_store::Key;
 use crate::proto;
 use crate::route_log::SUMMARY_INTERVAL;
 
@@ -76,6 +76,68 @@ const FAMILIES: [(&str, &str); 2] = [
     ("ipv4", "max_originated_routes_v4"),
     ("ipv6", "max_originated_routes_v6"),
 ];
+
+/// A prefix of either family, host bits cleared, as a claim keys it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Key {
+    family: u8,
+    len: u8,
+    addr: [u8; 16],
+}
+
+impl Key {
+    pub(crate) fn v4(nlri: Nlri<Ipv4Addr>) -> Self {
+        let nlri = nlri.masked();
+        let mut addr = [0; 16];
+        addr[..4].copy_from_slice(&nlri.prefix().ip().octets());
+        Self {
+            family: 4,
+            len: nlri.prefix_len(),
+            addr,
+        }
+    }
+
+    pub(crate) fn v6(nlri: Nlri<Ipv6Addr>) -> Self {
+        let nlri = nlri.masked();
+        Self {
+            family: 6,
+            len: nlri.prefix_len(),
+            addr: nlri.prefix().ip().octets(),
+        }
+    }
+
+    /// Whether the key is an IPv6 prefix.
+    pub(crate) fn is_v6(&self) -> bool {
+        self.family == 6
+    }
+
+    /// The IPv4 prefix the key stands for, if it is one.
+    pub(crate) fn as_v4(&self) -> Option<Nlri<Ipv4Addr>> {
+        let [a, b, c, d, ..] = self.addr;
+        (self.family == 4)
+            .then(|| Nlri::new(Ipv4Addr::new(a, b, c, d), self.len).ok())
+            .flatten()
+    }
+
+    /// The IPv6 prefix the key stands for, if it is one.
+    pub(crate) fn as_v6(&self) -> Option<Nlri<Ipv6Addr>> {
+        self.is_v6()
+            .then(|| Nlri::new(Ipv6Addr::from(self.addr), self.len).ok())
+            .flatten()
+    }
+}
+
+/// `keys` sorted, each with its place in the request, to find a prefix's
+/// entries. Built off the async workers for a batch.
+pub(crate) fn index(keys: &[Key]) -> Arc<[(Key, u32)]> {
+    let mut index: Vec<(Key, u32)> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (*k, u32::try_from(i).unwrap_or(u32::MAX)))
+        .collect();
+    index.sort_unstable();
+    index.into()
+}
 
 fn family(key: &Key) -> usize {
     usize::from(key.is_v6())
@@ -133,7 +195,7 @@ pub(crate) struct Usage {
 struct Claimed {
     id: u64,
     /// Every entry's prefix, sorted, with its place in the request
-    /// ([`crate::originated_store::index`]).
+    /// ([`index`]).
     index: Arc<[(Key, u32)]>,
     /// How much of `index` has been looked up.
     judged: usize,
@@ -321,7 +383,7 @@ impl OriginatedLimit {
     }
 
     /// Registers a request's prefixes, not yet checked: `index` is
-    /// [`crate::originated_store::index`] of them. Check them with
+    /// [`index`] of them. Check them with
     /// [`Claim::judge`], then [`Claim::admit`].
     pub(crate) fn claim(self: &Arc<Self>, index: Arc<[(Key, u32)]>) -> Claim {
         let mut claims = lock(&self.claims);
@@ -742,7 +804,6 @@ mod tests {
     use crate::daemon::mutants::{Mutant, activate};
     use crate::daemon::tests::make_state;
     use crate::log_capture::capture;
-    use crate::originated_store::index;
 
     const REFUSED: &str =
         "originations refused: they would have passed the limit on originated routes";

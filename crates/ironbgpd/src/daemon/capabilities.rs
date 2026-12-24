@@ -2,7 +2,7 @@
 use super::family_gate::Negotiated;
 use super::gr_local::{
     FirstOpenForwarding, ForwardingState, LocalRestartBits, Replay, RestartState, SessionHistory,
-    StoreRead, first_open_forwarding, first_open_restart,
+    first_open_forwarding, first_open_restart,
 };
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -110,22 +110,14 @@ pub(super) fn warn_if_md5_best_effort(enforcement: Md5Enforcement, peers: &[conf
 
 impl SpawnConfig {
     /// The first-open F bit `cfg` asks for: `forwarding_state_after_restart`
-    /// and a planned restart (ADR-027), `forwarding_state_after_crash =
-    /// "store"` and the originated-route store read intact (ADR-073), or
-    /// `forwarding_state_after_crash = "replay"` and `CompleteReplay` before
+    /// and a planned restart (ADR-027), or `forwarding_state_after_crash = "replay"` and `CompleteReplay` before
     /// any session (ADR-073's amendment).
     pub(super) fn first_open_forwarding(cfg: &config::Config) -> FirstOpenForwarding {
-        let store = if cfg.originated_store.preserved {
-            StoreRead::Intact
-        } else {
-            StoreRead::NotIntact
-        };
         let decide = |replay| {
             first_open_forwarding(
                 cfg.daemon.forwarding_state_after_restart,
                 cfg.previous_stop,
                 cfg.daemon.forwarding_state_after_crash,
-                store,
                 replay,
             )
         };

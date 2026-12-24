@@ -50,11 +50,10 @@ use crate::{
 // code without affecting the rest of this module.  Inner attributes cannot
 // appear inside an `include!` expansion in an inline `mod { }` block.
 
-use crate::daemon::originated_limit::{Claim, OriginatedLimit, apply_claimed};
-use crate::originated_next_hop::RequestedNextHopV6;
-use crate::originated_store::{
-    self, Changes, Journal, Key as StoreKey, OriginatedStore, PendingEntries,
+use crate::daemon::originated_limit::{
+    self, Claim, Key as PrefixKey, OriginatedLimit, apply_claimed,
 };
+use crate::originated_next_hop::RequestedNextHopV6;
 use crate::proto;
 
 use proto::{
@@ -1533,9 +1532,6 @@ struct OriginationServiceImpl {
     state: Arc<tokio::sync::RwLock<DaemonState>>,
     /// How a batch is applied (`grpc_batch.rs`, ADR-064).
     holds: batch::Holds,
-    /// Where every change is written, and flushed, before it is applied
-    /// (ADR-073). `None` without `forwarding_state_after_crash`.
-    store: Option<OriginatedStore>,
     /// How many routes may be originated (ADR-093); the state's own, kept
     /// here so that a request without a limit to check takes no lock for it.
     limit: Arc<OriginatedLimit>,
@@ -1544,25 +1540,24 @@ struct OriginationServiceImpl {
 }
 
 impl OriginationServiceImpl {
-    /// Over `state`, with [`batch::Holds::default`], no store and no limit.
+    /// Over `state`, with [`batch::Holds::default`] and no limit.
     #[cfg(test)]
     fn new(state: Arc<tokio::sync::RwLock<DaemonState>>) -> Self {
         Self {
             instance: NO_INSTANCE.to_owned(),
             state,
             holds: batch::Holds::default(),
-            store: None,
             limit: OriginatedLimit::unlimited(),
         }
     }
 
     /// Checks a batch against the limit on originated routes, and claims what
     /// it would add (ADR-093): looked up in holds of the read lock, the whole
-    /// batch before any of it is written or applied. `None` without a limit.
-    /// `index` is [`originated_store::index`] of the batch's prefixes.
+    /// batch before any of it is applied. `None` without a limit.
+    /// `index` is [`originated_limit::index`] of the batch's prefixes.
     async fn claim_in_holds(
         &self,
-        index: &Arc<[(StoreKey, u32)]>,
+        index: &Arc<[(PrefixKey, u32)]>,
     ) -> Result<Option<Claim>, Status> {
         if !self.limit.is_set() || index.is_empty() {
             return Ok(None);
@@ -1589,91 +1584,10 @@ impl OriginationServiceImpl {
     }
 
     /// The same for a single change of `key`, in one step.
-    fn claim_single(&self, state: &DaemonState, key: StoreKey) -> Result<Option<Claim>, Status> {
+    fn claim_single(&self, state: &DaemonState, key: PrefixKey) -> Result<Option<Claim>, Status> {
         self.limit
             .claim_single(&state.rib, key)
             .map_err(|refused| refused.status(&self.instance))
-    }
-
-    /// The right to write to the store, if there is one, for a single
-    /// change (`kind`: `grpc_originate` or `grpc_withdraw`): held from before
-    /// the change is written until after it is applied, so that the store has
-    /// it in the order the RIB does (ADR-073).
-    ///
-    /// A batch holds the journal for one hold of the state lock at a time
-    /// (`batch::apply_journalled`), so the change waits for at most one hold
-    /// of a batch (ADR-064). The wait is recorded in
-    /// `ironbgpd_originated_store_journal_wait_seconds{kind}`; a wait through more
-    /// than one batch hold, which the design rules out, is counted in
-    /// `ironbgpd_single_change_waited_past_one_hold_total{kind}` and logged.
-    async fn journal_for_single(&self, kind: &'static str) -> Option<Journal<'_>> {
-        let store = self.store.as_ref()?;
-        let (journal, waited) = store.journal_for_single().await;
-        metrics::histogram!("ironbgpd_originated_store_journal_wait_seconds", "kind" => kind)
-            .record(waited.time.as_secs_f64());
-        if waited.batch_holds > 1 {
-            metrics::counter!(
-                "ironbgpd_single_change_waited_past_one_hold_total",
-                "kind" => kind
-            )
-            .increment(1);
-            tracing::warn!(
-                kind,
-                batch_holds = waited.batch_holds,
-                waited_ms = waited.time.as_secs_f64() * 1e3,
-                "a single change waited for the originated-route store through more than one \
-                 hold of a batch; it should wait for at most one (ADR-064)"
-            );
-        }
-        Some(journal)
-    }
-
-    /// Writes a single origination of `key` under `journal`, unflushed, and
-    /// registers it as pending (ADR-088). `None` if the store is off.
-    async fn write_single(
-        &self,
-        journal: &mut Journal<'_>,
-        key: StoreKey,
-        changes: Changes,
-    ) -> Option<PendingEntries> {
-        let store = self.store.as_ref()?;
-        let pending = store.pending_entries(Arc::from([key]), originated_store::index(&[key]));
-        let at = journal.write(changes).await?;
-        pending.written(0, 1, at);
-        Some(pending)
-    }
-
-    /// The state lock, to apply a single origination written as `pending`
-    /// (`None`: no store). Taken once a flush covers its record; and if a
-    /// change to its prefix written after it was applied meanwhile (it is
-    /// dirty), only after it is written again and that is flushed, so that
-    /// the store's last record of the prefix is the change applied last
-    /// (ADR-088). `records` encodes it again.
-    async fn lock_for_single(
-        &self,
-        pending: Option<&PendingEntries>,
-        kind: &'static str,
-        records: impl Fn() -> Changes,
-    ) -> crate::lock_timing::TimedWriteGuard<'_, DaemonState> {
-        let (Some(store), Some(pending)) = (self.store.as_ref(), pending) else {
-            return crate::lock_timing::write_timed(&self.state, kind).await;
-        };
-        loop {
-            if let Some(end) = pending.end_of(0)
-                && !batch::store_applies_before_flush()
-            {
-                store.durable(end).await;
-            }
-            let state = crate::lock_timing::write_timed(&self.state, kind).await;
-            if store.durable_now().off || pending.first_dirty(0..1).is_none() {
-                return state;
-            }
-            drop(state);
-            let mut journal = store.journal().await;
-            if let Some(at) = journal.write(records()).await {
-                pending.rewritten(0, at);
-            }
-        }
     }
 }
 
@@ -1682,103 +1596,20 @@ impl OriginationServiceImpl {
 #[cfg(test)]
 const NO_INSTANCE: &str = "not looked at";
 
-/// The store's records for originating `v4` and `v6`, keyed by the prefix
-/// the RIB stores (host bits cleared), each with the route as
-/// `ListOriginatedRoutes` would return it.
-fn originations(
-    v4: &[ironbgp_rib::Route<Ipv4Addr>],
-    v6: &[ironbgp_rib::Route<Ipv6Addr>],
-) -> Changes {
-    use prost::Message as _;
-    let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
-    let mut changes = Changes::default();
-    for route in v4 {
-        let nlri = route.nlri.masked();
-        changes.originate(
-            StoreKey::v4(nlri),
-            &route_to_proto(local, nlri, route.view()).encode_to_vec(),
-        );
-    }
-    for route in v6 {
-        let nlri = route.nlri.masked();
-        changes.originate(
-            StoreKey::v6(nlri),
-            &route_v6_to_proto(local, nlri, route.view()).encode_to_vec(),
-        );
-    }
-    changes
-}
-
-/// The store's records for originating the batch's `v4` and `v6`, in request
-/// `order`, and where each entry's record ends: the records of entries `a..b`
-/// are the bytes from the end of `a - 1` (0 for the first) to the end of
-/// `b - 1`.
-fn originations_in_order(
-    v4: &[ironbgp_rib::Route<Ipv4Addr>],
-    v6: &[ironbgp_rib::Route<Ipv6Addr>],
-    order: &[Family],
-) -> (Changes, Vec<usize>, Vec<StoreKey>) {
-    use prost::Message as _;
-    let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
-    let mut changes = Changes::default();
-    let mut ends = Vec::with_capacity(order.len());
-    let mut keys = Vec::with_capacity(order.len());
-    let (mut v4, mut v6) = (v4.iter(), v6.iter());
-    for family in order {
-        match family {
-            Family::V4 => {
-                let route = v4.next().expect("one v4 route per v4 entry");
-                let nlri = route.nlri.masked();
-                keys.push(StoreKey::v4(nlri));
-                changes.originate(
-                    StoreKey::v4(nlri),
-                    &route_to_proto(local, nlri, route.view()).encode_to_vec(),
-                );
-            }
-            Family::V6 => {
-                let route = v6.next().expect("one v6 route per v6 entry");
-                let nlri = route.nlri.masked();
-                keys.push(StoreKey::v6(nlri));
-                changes.originate(
-                    StoreKey::v6(nlri),
-                    &route_v6_to_proto(local, nlri, route.view()).encode_to_vec(),
-                );
-            }
-        }
-        ends.push(changes.len());
-    }
-    (changes, ends, keys)
-}
-
 /// The batch's prefixes, `v4` and `v6` in request `order`.
 fn keys_in_order(
     v4: &[ironbgp_rib::Route<Ipv4Addr>],
     v6: &[ironbgp_rib::Route<Ipv6Addr>],
     order: &[Family],
-) -> Vec<StoreKey> {
+) -> Vec<PrefixKey> {
     let (mut v4, mut v6) = (v4.iter(), v6.iter());
     order
         .iter()
         .filter_map(|family| match family {
-            Family::V4 => v4.next().map(|r| StoreKey::v4(r.nlri)),
-            Family::V6 => v6.next().map(|r| StoreKey::v6(r.nlri)),
+            Family::V4 => v4.next().map(|r| PrefixKey::v4(r.nlri)),
+            Family::V6 => v6.next().map(|r| PrefixKey::v6(r.nlri)),
         })
         .collect()
-}
-
-/// The store's records for withdrawing `v4` and `v6`.
-fn withdrawals(
-    v4: &[ironbgp_types::Nlri<Ipv4Addr>],
-    v6: &[ironbgp_types::Nlri<Ipv6Addr>],
-) -> Changes {
-    let mut changes = Changes::default();
-    for nlri in v4 {
-        changes.withdraw(StoreKey::v4(*nlri));
-    }
-    for nlri in v6 {
-        changes.withdraw(StoreKey::v6(*nlri));
-    }
-    changes
 }
 
 // ── DaemonService ─────────────────────────────────────────────────────────────
@@ -2238,78 +2069,30 @@ impl OriginationServiceImpl {
     ) -> Result<Response<OriginateRouteResponse>, Status> {
         let req = request.into_inner();
         self.expect_this_process(req.expect_daemon_instance_id.as_deref())?;
-        // With a store, the request is judged once before it is written, so
-        // that a refusal writes nothing, and again under the lock that
-        // applies it (ADR-073).
-        //
-        // The record is written under the journal, which is then released:
-        // the change waits for the flush that covers it, and is applied,
-        // without holding up other writers (ADR-088).
-        let mut journal = self.journal_for_single("grpc_originate").await;
         let log_route = crate::route_log::lines_enabled();
         let (advertised_next_hops, logged) = if is_ipv6_prefix(&req.prefix) {
             let route = parse_originate_request_v6(req)?;
             tracing::debug!(prefix = %route.nlri, "OriginateRoute (IPv6)");
-            let records = || originations(&[], std::slice::from_ref(&route));
-            let mut pending = None;
-            let mut claim = None;
-            if let Some(journal) = journal.as_mut() {
-                let judged = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
-                refuse_unmet(&judged, &[], std::slice::from_ref(&route))?;
-                claim = self.claim_single(&judged, StoreKey::v6(route.nlri.masked()))?;
-                drop(judged);
-                pending = self
-                    .write_single(journal, StoreKey::v6(route.nlri.masked()), records())
-                    .await;
-            }
-            drop(journal);
-            let mut state = self
-                .lock_for_single(pending.as_ref(), "grpc_originate", records)
-                .await;
+            let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate").await;
             refuse_unmet(&state, &[], std::slice::from_ref(&route))?;
             let nlri = route.nlri.masked();
-            if claim.is_none() {
-                claim = self.claim_single(&state, StoreKey::v6(nlri))?;
-            }
+            let claim = self.claim_single(&state, PrefixKey::v6(nlri))?;
             let logged = log_route.then(|| (true, nlri.to_string(), route.next_hop));
             apply_claimed(claim.as_ref(), &mut state, 1, |state| {
                 state.originate_route_v6(route);
             });
-            if let Some(pending) = &pending {
-                pending.applied(0..1);
-            }
             (state.advertised_next_hops_v6(&nlri), logged)
         } else {
             let route = parse_originate_request(req)?;
             tracing::debug!(prefix = %route.nlri, "OriginateRoute");
-            let records = || originations(std::slice::from_ref(&route), &[]);
-            let mut pending = None;
-            let mut claim = None;
-            if let Some(journal) = journal.as_mut() {
-                let judged = crate::lock_timing::read_timed(&self.state, "grpc_read").await;
-                refuse_unmet(&judged, std::slice::from_ref(&route), &[])?;
-                claim = self.claim_single(&judged, StoreKey::v4(route.nlri.masked()))?;
-                drop(judged);
-                pending = self
-                    .write_single(journal, StoreKey::v4(route.nlri.masked()), records())
-                    .await;
-            }
-            drop(journal);
-            let mut state = self
-                .lock_for_single(pending.as_ref(), "grpc_originate", records)
-                .await;
+            let mut state = crate::lock_timing::write_timed(&self.state, "grpc_originate").await;
             refuse_unmet(&state, std::slice::from_ref(&route), &[])?;
             let nlri = route.nlri.masked();
-            if claim.is_none() {
-                claim = self.claim_single(&state, StoreKey::v4(nlri))?;
-            }
+            let claim = self.claim_single(&state, PrefixKey::v4(nlri))?;
             let logged = log_route.then(|| (false, nlri.to_string(), route.next_hop));
             apply_claimed(claim.as_ref(), &mut state, 1, |state| {
                 state.originate_route(route);
             });
-            if let Some(pending) = &pending {
-                pending.applied(0..1);
-            }
             (state.advertised_next_hops_v4(&nlri), logged)
         };
         // After the lock is released: a line is I/O (ADR-080).
@@ -2337,10 +2120,9 @@ impl OriginationServiceImpl {
         // Off the async workers: judging a batch of the largest size is
         // hundreds of milliseconds of CPU in a debug build, during which a
         // worker would run nothing else (ADR-064).
-        let keep = self.store.is_some();
         let limited = self.limit.is_set();
         let log_routes = crate::route_log::lines_enabled();
-        let (v4, v6, order, changes, logged) = batch::off_the_runtime(move || {
+        let (v4, v6, order, index, logged) = batch::off_the_runtime(move || {
             let _place = place;
             let mut v4 = Vec::new();
             let mut v6 = Vec::new();
@@ -2364,23 +2146,11 @@ impl OriginationServiceImpl {
             }
             refuse_conflicting_duplicates(&v4, &order, Family::V4)?;
             refuse_conflicting_duplicates(&v6, &order, Family::V6)?;
-            // In request order, with where each entry's record ends, so that
-            // each hold writes exactly the entries it applies (ADR-073).
-            // With each entry's prefix, and those sorted, to find which
-            // entries a single change overtakes (ADR-088).
-            let changes = if keep {
-                let (changes, ends, keys) = originations_in_order(&v4, &v6, &order);
-                let index = originated_store::index(&keys);
-                (changes, ends, Arc::<[StoreKey]>::from(keys), index)
+            // Each entry's prefix, sorted, for the limit (ADR-093).
+            let index = if limited {
+                originated_limit::index(&keys_in_order(&v4, &v6, &order))
             } else {
-                // Without a store, the sorted prefixes are only for the
-                // limit (ADR-093).
-                let index = if limited {
-                    originated_store::index(&keys_in_order(&v4, &v6, &order))
-                } else {
-                    Arc::from([])
-                };
-                (Changes::default(), Vec::new(), Arc::from([]), index)
+                Arc::from([])
             };
             // Copied only when the per-route lines are on (ADR-080).
             let logged = log_routes.then(|| {
@@ -2388,7 +2158,7 @@ impl OriginationServiceImpl {
                 let v6: Vec<_> = v6.iter().map(|r| (r.nlri.masked(), r.next_hop)).collect();
                 (v4, v6)
             });
-            Ok((v4, v6, order, changes, logged))
+            Ok((v4, v6, order, index, logged))
         })
         .await?;
         tracing::debug!(count, "OriginateRoutes (batch)");
@@ -2396,33 +2166,18 @@ impl OriginationServiceImpl {
         // and every entry is judged before any is applied.
         refuse_unmet_in_holds(&self.state, self.holds.limits, &v4, &v6).await?;
         // In request order, in bounded holds (ADR-064): a single change waits
-        // for one hold of the batch, not for the batch. With a store, every
-        // entry is written first, and each hold applies entries a finished
-        // flush covers (ADR-073, ADR-088).
+        // for one hold of the batch, not for the batch.
         let total = order.len();
         let (mut v4, mut v6) = (v4.into_iter(), v6.into_iter());
         let mut next = 0;
-        let (changes, ends, keys, index) = changes;
         // The last check: nothing can refuse the batch once it has a claim,
         // which is held until the batch ends, however it ends.
         let claim = self.claim_in_holds(&index).await?;
-        batch::apply_journalled(
+        batch::apply_in_holds(
             &self.state,
             "grpc_originate_batch",
             &self.holds,
             total,
-            self.store
-                .as_ref()
-                .map(|store| batch::Stored { store, keys, index }),
-            batch::Write::Before,
-            |run| {
-                let from = if run.start == 0 {
-                    0
-                } else {
-                    ends[run.start - 1]
-                };
-                changes.part(from..ends[run.end - 1])
-            },
             |state, n| {
                 let run = &order[next..next + n];
                 next += n;
@@ -2476,12 +2231,6 @@ impl OriginationServiceImpl {
         } else {
             (Some(parse_nlri(&prefix)?), None)
         };
-        // A withdrawal is written after it is applied, under the journal
-        // held throughout, so the store never lacks a route the RIB still
-        // originates: one cut off before it is written leaves the store
-        // holding the route, which is safe (ADR-073).
-        // It is answered once a flush covers it (ADR-088).
-        let mut journal = self.journal_for_single("grpc_withdraw").await;
         let mut state = crate::lock_timing::write_timed(&self.state, "grpc_withdraw").await;
         if let Some(nlri) = v6 {
             state.withdraw_originated_route_v6(nlri);
@@ -2489,27 +2238,7 @@ impl OriginationServiceImpl {
         if let Some(nlri) = v4 {
             state.withdraw_originated_route(nlri);
         }
-        if let Some(store) = &self.store {
-            // An origination of it written before and pending is overtaken.
-            let key = v4.map_or_else(
-                || v6.map(|n| StoreKey::v6(n.masked())),
-                |n| Some(StoreKey::v4(n.masked())),
-            );
-            store.pending.withdrawn(key.as_slice());
-        }
         drop(state);
-        let mut written = None;
-        if let Some(journal) = journal.as_mut() {
-            written = journal
-                .write(withdrawals(v4.as_slice(), v6.as_slice()))
-                .await;
-        }
-        drop(journal);
-        if let (Some(store), Some(at)) = (&self.store, written)
-            && !batch::store_answers_before_flush()
-        {
-            store.durable(at.end).await;
-        }
         if crate::route_log::lines_enabled() {
             crate::route_log::withdrawn(false, v4.map(ironbgp_types::Nlri::masked));
             crate::route_log::withdrawn(true, v6.map(ironbgp_types::Nlri::masked));
@@ -2549,50 +2278,14 @@ impl OriginationServiceImpl {
             Ok((v4, v6, order))
         })
         .await?;
-        // In request order, in bounded holds, as `originate_routes`. With a
-        // store, each hold's entries are written after that hold applies
-        // them, under the journal held for that hold only: a batch stopped
-        // part way, or a request cut off, leaves the store holding routes the
-        // RIB no longer has, never the reverse (ADR-073).
+        // In request order, in bounded holds, as `originate_routes`.
         let total = order.len();
         let (mut at_v4, mut at_v6, mut next) = (0, 0, 0);
-        let (mut written_v4, mut written_v6) = (0, 0);
-        let stored = self.store.as_ref().map(|store| {
-            let (mut k4, mut k6) = (v4.iter(), v6.iter());
-            let keys: Vec<StoreKey> = order
-                .iter()
-                .filter_map(|family| match family {
-                    Family::V4 => k4.next().map(|n| StoreKey::v4(n.masked())),
-                    Family::V6 => k6.next().map(|n| StoreKey::v6(n.masked())),
-                })
-                .collect();
-            batch::Stored {
-                store,
-                keys: keys.into(),
-                index: Arc::from([]),
-            }
-        });
-        batch::apply_journalled(
+        batch::apply_in_holds(
             &self.state,
             "grpc_withdraw_batch",
             &self.holds,
             total,
-            stored,
-            batch::Write::After,
-            |run| {
-                let in_v4 = order[run.clone()]
-                    .iter()
-                    .filter(|f| **f == Family::V4)
-                    .count();
-                let in_v6 = run.len() - in_v4;
-                let written = withdrawals(
-                    &v4[written_v4..written_v4 + in_v4],
-                    &v6[written_v6..written_v6 + in_v6],
-                );
-                written_v4 += in_v4;
-                written_v6 += in_v6;
-                written
-            },
             |state, n| {
                 let run = &order[next..next + n];
                 next += n;
@@ -3117,10 +2810,9 @@ pub(crate) async fn serve_on(
         state: Arc::clone(&state),
     })
     .max_decoding_message_size(MAX_REQUEST_BYTES);
-    let (store, limit, instance, panics) = {
+    let (limit, instance, panics) = {
         let s = state.read().await;
         (
-            s.originated_store.clone(),
             Arc::clone(&s.originated_limit),
             s.instance_id.to_string(),
             s.handler_panics.clone(),
@@ -3129,7 +2821,6 @@ pub(crate) async fn serve_on(
     let origination_svc = OriginationServiceServer::new(OriginationServiceImpl {
         state: Arc::clone(&state),
         holds: batch::Holds::daemon(listener.lifecycle.clone()),
-        store,
         limit,
         instance,
     })

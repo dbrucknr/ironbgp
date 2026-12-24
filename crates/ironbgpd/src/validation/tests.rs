@@ -370,13 +370,11 @@ fn no_forwarding_state_setting_on_an_originating_speaker_is_a_warning() {
         "[daemon] forwarding_state_after_crash",
         &["as soon as the session returns", "set it to \"replay\""],
     );
-    // Either of the narrower settings is a choice, not an omission.
-    for set in [
-        "forwarding_state_after_restart = true",
-        "forwarding_state_after_crash = \"store\"",
-    ] {
-        assert_silent(&format!("{without}\n{set}"), &[GR_PEER]);
-    }
+    // The narrower setting is a choice, not an omission.
+    assert_silent(
+        &format!("{without}\nforwarding_state_after_restart = true"),
+        &[GR_PEER],
+    );
     // On any other speaker the settings may not be usable at all.
     for (daemon, peer) in NOT_ORIGINATING_ONLY {
         let daemon = with(&without, "fib_install = false", daemon);
@@ -1008,24 +1006,17 @@ fn forwarding_state_after_restart_alone_is_refused_for_every_reason() {
     }
 }
 
-/// ADR-073 and its amendment: `forwarding_state_after_crash` claims the
-/// same thing as `forwarding_state_after_restart` (RFC 4724 §3), after any
-/// restart, so in either mode it needs every condition that one does, each
-/// refused on its own.
+/// ADR-073's amendment: `forwarding_state_after_crash` claims the same thing
+/// as `forwarding_state_after_restart` (RFC 4724 §3), after any restart, so it
+/// needs every condition that one does, each refused on its own.
 #[test]
 fn forwarding_state_after_crash_needs_every_condition_the_planned_setting_does() {
-    for mode in ["true", "\"store\"", "\"replay\""] {
-        crash_setting_needs_every_condition(mode);
-    }
     assert!(errors("forwarding_state_after_crash = false", &[""]).is_empty());
-}
-
-fn crash_setting_needs_every_condition(mode: &str) {
     let honest = HONEST_F_BIT.replace(
         "forwarding_state_after_restart = true",
-        &format!("forwarding_state_after_crash = {mode}"),
+        "forwarding_state_after_crash = \"replay\"",
     );
-    assert!(errors(&honest, &[""]).is_empty(), "{mode}");
+    assert!(errors(&honest, &[""]).is_empty());
     for (from, to, needle) in [
         (
             "graceful_restart_time = 300",
@@ -1057,11 +1048,11 @@ fn crash_setting_needs_every_condition(mode: &str) {
         assert_one_error(&cfg, &[""], needle);
         assert!(
             errors(&cfg, &[""])[0].contains("forwarding_state_after_crash"),
-            "{mode}, {to}: the error names the setting that needs it"
+            "{to}: the error names the setting that needs it"
         );
     }
-    let found = errors(&format!("forwarding_state_after_crash = {mode}"), &[""]);
-    assert_eq!(found.len(), 4, "{mode}: {found:?}");
+    let found = errors("forwarding_state_after_crash = \"replay\"", &[""]);
+    assert_eq!(found.len(), 4, "{found:?}");
 }
 
 /// ADR-073's amendment, option 2: F = 1 after a crash by configuration
@@ -1108,7 +1099,7 @@ fn negative_control_an_unchecked_replay_timeout_lets_replay_mode_through() {
 #[test]
 fn both_forwarding_state_settings_are_checked_apart() {
     let found = errors(
-        "forwarding_state_after_crash = true\nforwarding_state_after_restart = true",
+        "forwarding_state_after_crash = \"replay\"\nforwarding_state_after_restart = true",
         &[""],
     );
     assert_eq!(found.len(), 8, "{found:?}");
