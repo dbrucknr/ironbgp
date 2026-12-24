@@ -17,8 +17,8 @@
 //
 // # The driver
 //
-// One `DaemonState`, no event loop, no sockets, no clock beyond MRAI
-// backdating. Five configured peers, each a mock peer with its own table of
+// One `DaemonState`, no event loop, no sockets, and tokio's paused clock, which
+// only the driver moves. Five configured peers, each a mock peer with its own table of
 // routes it announces and a record of what it holds of ours:
 //
 // | peer | session | our Role (RFC 9234) | Graceful Restart |
@@ -31,19 +31,23 @@
 //
 // A case's setup chooses whether we are AS 64496 or Member-AS 64500 of
 // confederation 64496 (P3 is then a configured member), whether RFC 8893
-// egress validation is on, the session queue's capacity (1, 2 or 64
+// egress validation is on, each peer's `advertisement_interval` (none, 0, 5 or
+// 30 s) and BLACKHOLE agreement (none, or a prefix it may blackhole, RFC 7999
+// §3.3), the session queue's capacity (1, 2 or 64
 // UPDATEs), the pump's hold budget (1, 3 or 4096 prefixes), and the
 // selection step budget (1 to 4). Small values are the queue pressure: the
 // daemon's outbound backlog lives in its own queues and is drained only by
 // later pumps (`Pump`, the heartbeat) and by the work other events do.
 //
-// Events, at random: a peer announces (path, OTC, LOCAL_PREF and AS-loop
-// variants), withdraws, or announces one prefix in both families in one
-// UPDATE; the controller originates and withdraws; import and export defaults
+// Events, at random: a peer announces (path, OTC, LOCAL_PREF, AS-loop and
+// BLACKHOLE variants), withdraws, or announces one prefix in both families in
+// one UPDATE; the controller originates, with BLACKHOLE and NO_EXPORT or
+// without, and withdraws; import and export defaults
 // change per peer and family; a session ends cleanly (NOTIFICATION) or
 // uncleanly (Graceful Restart applies), and comes back, the peer sending its
 // whole table again; a GR peer sends End-of-RIB; its Restart Time runs out;
-// a peer stops reading its session, and reads again; MRAI expires; the
+// a peer stops reading its session, and reads again; time passes, with the event
+// loop waking for each hold that ends, or getting no turn meanwhile; the
 // heartbeat pumps; a selection step runs; the Selection_Deferral_Timer
 // fires; a ROA is published; the daemon restarts
 // (a new `DaemonState`, selection deferred, End-of-RIB held for the
@@ -56,8 +60,8 @@
 // another by the events themselves, which is what invariant 9 is about.
 //
 // At the end of a sequence every peer comes up, every GR peer sends its
-// End-of-RIBs, the replay completes, and the daemon is run to quiescence
-// (no selection owed, no outbound work, no MRAI hold, empty queues).
+// End-of-RIBs, the replay completes, and time passes until every interval has
+// ended (then: no selection owed, no outbound work, no MRAI hold, empty queues).
 //
 // # The model and its sources
 //
@@ -129,6 +133,14 @@
 //   the controller replays its desired set. Runtime policy changes do not
 //   survive a restart either (no policy store here): the new process starts
 //   from the configured defaults.
+// - BLACKHOLE, RFC 7999 §3.3: a request is honored only if "The announced
+//   prefix is covered by an equal or shorter prefix that the neighboring
+//   network is authorized to advertise" and "The receiving party agreed to
+//   honor the BLACKHOLE community on the particular BGP session". It is then a
+//   null route, whatever the import default; if not honored, nothing. Either
+//   way it is no candidate for unicast selection and is sent to no peer, and it
+//   replaces the peer's earlier route (`crates/ironbgpd/RFC.md`, "RFC 7999").
+//   A route of our own keeps its communities toward every peer (#695).
 // - What a peer holds: a mock peer applies UPDATEs as RFC 4271 §3.1 says
 //   (an announcement replaces, a withdrawal removes). A GR mock peer keeps
 //   our routes stale across an unclean loss or a daemon restart, and drops
@@ -141,12 +153,14 @@
 // At quiescence, after every sequence:
 //
 // 1. every peer holds exactly the model's table, per family: no route
-//    missing, none extra, and AS_PATH, OTC and LOCAL_PREF equal; nothing
-//    left stale;
+//    missing, none extra, and AS_PATH, OTC, LOCAL_PREF and COMMUNITIES equal;
+//    nothing left stale;
 // 2. the FIB the daemon programmed equals the model's Loc-RIB, per family,
 //    except that a prefix whose best route is originated has no FIB entry
 //    (an originated route is not installed, and the route the daemon added
-//    for the one it displaced is removed: #305, #323, ADR-109);
+//    for the one it displaced is removed: #305, #323, ADR-109), and one that
+//    a peer may blackhole and does is a null route, whatever else there is.
+//    Checked after every event too, once the family's selection is complete;
 // 3. each session was sent exactly one End-of-RIB per family.
 //
 // During the run, at every UPDATE a peer receives:
@@ -179,13 +193,34 @@
 //    nothing. A change within one event is not seen, so the tick before
 //    selection was complete counts too.
 // 10. toward a peer with an `advertisement_interval`, no announcement of a
-//     prefix whose previous announcement in this session was sent (handed to
-//     the session) after the last MRAI expiry, unless its target went to none
-//     since or the peer read a withdrawal of it (RFC 4271 §9.2.1.1, ADR-091's
-//     recorded deviation for withdrawals), whatever path sends it: a change, a
-//     lost session, Graceful Restart, a walk (#180). The interval runs from
-//     the send, so a decision that waited in a stalled queue is held from
-//     when it went.
+//     prefix less than that after the previous one in this session was sent
+//     (handed to the session), unless its target went to none since or the peer
+//     read a withdrawal of it (RFC 4271 §9.2.1.1, ADR-091's recorded deviation
+//     for withdrawals), whatever path sends it: a change, a lost session,
+//     Graceful Restart, a walk (#180). The interval runs from the send, so a
+//     decision that waited in a stalled queue is held from when it went.
+// 11. an UPDATE or an End-of-RIB that removes a route that blocks (one with
+//     BLACKHOLE) unblocks an address only if the peer's table did: not if a
+//     route that blocks it was in the table when the removed one left, and has
+//     been since. So a blocked range can be split, or its covering route
+//     replaced, with no gap, and only what leaves the set is unblocked (#607).
+//     It follows from ADR-101 by the same order of sending, and has the
+//     exceptions the record gives ("What is not promised"):
+//     - the route that still blocks is itself held back by the interval: the
+//       peer holds its older version, which does not block, and RFC 4271
+//       §9.2.1.1 forbids the newer one until the interval ends, while a
+//       withdrawal does not wait. The address stays covered (invariant 9), and
+//       is blocked when the interval ends (invariant 12), or at the event
+//       loop's next turn if it gets none then:
+//       `a_block_held_back_by_the_interval_starts_when_it_ends`;
+//     - an announcement that replaces a blocking route by one that does not,
+//       since the order of two announcements is not promised. Not judged.
+// 12. whenever time passes and the event loop has done all it can, every peer
+//     that reads holds its table. The one difference allowed is a prefix whose
+//     interval has not ended, where it holds an older version. So a change held
+//     back goes exactly when its interval ends: "the last route selected SHALL
+//     be advertised at the end of MinRouteAdvertisementIntervalTimer"
+//     (RFC 4271 §9.2.1.1).
 //
 // No known open defect is tolerated. One that has to be goes behind a constant,
 // with a strict `#[ignore]` test beside it.
@@ -194,12 +229,22 @@
 //
 // NEXT_HOP and MED values (compared only as part of the "unchanged" check,
 // on the wire); tie-breakers after RFC 4271 §9.1.2.2 (a); route reflection;
-// BLACKHOLE; ADD-PATH; ROUTE-REFRESH; max-prefix; the RFC 8538 stale timer
+// ADD-PATH; ROUTE-REFRESH; max-prefix; the RFC 8538 stale timer
 // and the "N" bit; the originated-route and policy stores (persistence
 // across restart); ROA withdrawal (the test cache only adds); import origin
-// validation; the timing of MRAI (it is expired, not measured); and the
-// event loop's own scheduling, which this driver replaces with explicit
-// pump and step events.
+// validation; NO_EXPORT and the like on a received route; and the event loop's
+// own scheduling, which this driver replaces with explicit pump and step events
+// and with `run_the_loop`.
+//
+// # Repeating a failure
+//
+// A case is the same run every time, in any process
+// (`a_case_is_the_same_run_every_time`): the clock is the driver's, and the
+// daemon's map of outbound queues hashes by the case's `hash_seed`. A failure
+// prints the shrunk case, which can be pasted into a directed test below, and a
+// line `cc <seed>`. proptest writes that line to
+// `proptest-regressions/daemon/system_model_tests.txt` and runs it before
+// any new case; to repeat a failure seen on CI, put its line there.
 //
 // # Negative controls
 //
@@ -218,9 +263,9 @@
 // rates), so `transient_coverage_tests` and `overlap_tests` have a scenario for
 // each, with its mutant.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ironbgp_policy::DefaultAction;
@@ -230,17 +275,21 @@ use ironbgp_session::message::{
     NotificationMessage, PathAttribute, Prefix, UpdateMessage,
 };
 use ironbgp_session::transport::{TerminationReason, UpdateSender};
-use ironbgp_types::{AfiSafi, AsPath, AsPathSegment, Asn, NextHop, Nlri, Origin, PeerType, Role};
+use ironbgp_types::{
+    AfiSafi, AsPath, AsPathSegment, Asn, Community, NextHop, Nlri, Origin, PeerType, Role,
+};
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngAlgorithm, TestError, TestRng, TestRunner};
 use tokio::sync::mpsc;
 
 use super::DaemonState;
+use super::MraiInstant;
 use super::deferral::{Phase, SelectionDeferral};
 use super::mutants::{Mutant, activate};
-use super::outbound_queue::HoldLimits;
+use super::outbound_queue::{HoldLimits, PeerQueue};
 use super::startup_gate::{ReplayOutcome, StartupGate};
-use super::tests::{RecordingFib, with_recording_fib};
+use crate::blackhole::BlackholeScope;
 use crate::config;
 use crate::persistence::PerFamily;
 
@@ -263,6 +312,10 @@ const FAR_AS: u32 = 64507;
 const PEERS: usize = 5;
 const PREFIXES: usize = 6;
 const GR_RESTART_TIME: u16 = 120;
+/// The longest `advertisement_interval` a case sets, in seconds.
+const LONGEST_INTERVAL: u16 = 30;
+/// More turns of the event loop than any amount of work here takes.
+const MAX_TURNS: usize = 1000;
 
 /// The prefixes, over four equal cells of addresses: the first cell of each,
 /// and how many it has (4, 2 or 1). 0 is the whole, 1 and 2 its halves, the
@@ -379,14 +432,46 @@ struct Setup {
     step: usize,
     mix: Mix,
     /// Each peer's `advertisement_interval`, in seconds (ADR-091: none by
-    /// default; 0 is none too). The model's clock never runs an interval out:
-    /// only `MraiExpired` ends one.
+    /// default; 0 is none too).
     intervals: [Option<u16>; PEERS],
+    /// Each peer's BLACKHOLE agreement (RFC 7999 §3.3): none, or the prefix it
+    /// is authorized to blackhole, in both families.
+    scopes: [Option<usize>; PEERS],
+    /// Seeds the daemon's maps of peers, and with them the order in which peers
+    /// are pumped: part of the case, so that a case is the same run every time.
+    hash_seed: u64,
+    /// What the driver does wrong, for the negative controls.
+    fault: Fault,
 }
 
-/// Whether peer `k`'s changes are rate-limited (RFC 4271 §9.2.1.1).
-fn limited(setup: &Setup, k: usize) -> bool {
-    setup.intervals[k].is_some_and(|s| s > 0)
+/// Peer `k`'s MinRouteAdvertisementIntervalTimer, if its changes are
+/// rate-limited (RFC 4271 §9.2.1.1).
+fn interval(setup: &Setup, k: usize) -> Option<Duration> {
+    setup.intervals[k]
+        .filter(|&s| s > 0)
+        .map(|s| Duration::from_secs(u64::from(s)))
+}
+
+/// A step of the driver broken on purpose, where no mutant of the daemon
+/// breaks what an assertion protects: the daemon then does what the model
+/// does not expect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// The event loop wakes a second after a hold's interval has ended.
+    LoopWakesLate,
+    /// The daemon honors every BLACKHOLE request of a peer with no agreement
+    /// (RFC 7999 §3.3, second condition).
+    AgreementAssumed,
+    /// The daemon takes every agreement to cover the whole range (§3.3, first
+    /// condition).
+    ScopeWidened,
+    /// The daemon knows of no agreement.
+    AgreementLost,
+    /// The daemon does not see the BLACKHOLE community of a received route.
+    TagUnseen,
+    /// The same, and the FIB is not compared, which would find it first.
+    TagUnseenFibUnchecked,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -417,6 +502,8 @@ struct Ann {
     lp: bool,
     /// The path contains our public AS.
     looped: bool,
+    /// It carries the BLACKHOLE community: a request to discard (RFC 7999).
+    tag: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -438,9 +525,11 @@ enum Event {
         fam: Fam,
         p: usize,
     },
+    /// `tag`: with the BLACKHOLE and NO_EXPORT communities.
     Originate {
         fam: Fam,
         p: usize,
+        tag: bool,
     },
     WithdrawOriginated {
         fam: Fam,
@@ -479,7 +568,13 @@ enum Event {
         peer: usize,
         stalled: bool,
     },
-    MraiExpired,
+    /// Time passes. The event loop runs whatever is ready, and wakes for each
+    /// release on the way; if `starved`, it does not run meanwhile, and what
+    /// was due is late.
+    Elapse {
+        secs: u16,
+        starved: bool,
+    },
     /// The event loop's heartbeat.
     Pump,
     /// One bounded step of deferred selection.
@@ -521,7 +616,21 @@ struct Attrs {
     otc: Option<u32>,
     /// LOCAL_PREF; `None` toward a member (RFC 5065 §5.2 allows either).
     lp: Option<u32>,
+    /// COMMUNITIES, in order of value.
+    communities: Vec<u32>,
 }
+
+impl Attrs {
+    /// Whether the route asks the peer to discard (RFC 7999 §2).
+    fn blocks(&self) -> bool {
+        self.communities.contains(&BLACKHOLE)
+    }
+}
+
+/// RFC 7999 §5: "0xFFFF029A".
+const BLACKHOLE: u32 = 0xFFFF_029A;
+/// RFC 1997: "NO_EXPORT (0xFFFFFF01)".
+const NO_EXPORT: u32 = 0xFFFF_FF01;
 
 /// A route in the model's Adj-RIB-In.
 #[derive(Debug, Clone)]
@@ -544,6 +653,7 @@ struct Best {
     path: Vec<Seg>,
     otc: Option<u32>,
     degree: u32,
+    communities: Vec<u32>,
 }
 
 fn path_len(path: &[Seg]) -> usize {
@@ -626,8 +736,9 @@ struct Model {
     /// A Restart Time is running for the peer (RFC 4724 §4.2).
     retained: [bool; PEERS],
     /// The controller's originations, and those the daemon holds.
-    desired: [BTreeSet<usize>; 2],
-    originated: [BTreeSet<usize>; 2],
+    /// (`true`: tagged BLACKHOLE).
+    desired: [BTreeMap<usize, bool>; 2],
+    originated: [BTreeMap<usize, bool>; 2],
     import: [[bool; 2]; PEERS],
     export: [[bool; 2]; PEERS],
     roas: BTreeSet<(Fam, usize, u32)>,
@@ -635,6 +746,8 @@ struct Model {
     replay_pending: bool,
     /// A clock of operations on the daemon.
     tick: u64,
+    /// The time at which each tick was, from the start.
+    times: Vec<Duration>,
     established_at: [u64; PEERS],
     replay_completed_at: u64,
     released_at: [u64; 2],
@@ -643,11 +756,9 @@ struct Model {
     /// Every route owed to each peer for a prefix since the peer last
     /// received that prefix: what may be decided and pending (ADR-022).
     owed_before: BTreeMap<(usize, Fam, usize), Vec<Attrs>>,
-    /// Every target each peer has had for a prefix, with the tick since which.
-    history: BTreeMap<(usize, Fam, usize), Vec<(u64, Attrs)>>,
-    /// When each (peer, family, prefix)'s target last went to none: a
-    /// withdrawal, which clears the MRAI stamp (ADR-091's recorded deviation).
-    none_at: BTreeMap<(usize, Fam, usize), u64>,
+    /// Every target each peer has had for a prefix, none included, with the
+    /// tick since which.
+    history: BTreeMap<(usize, Fam, usize), History>,
     /// The ticks at which a peer's table left a cell uncovered.
     uncovered_at: BTreeMap<(usize, Fam, usize), BTreeSet<u64>>,
     /// The last tick after which a family's selection was deferred or incomplete.
@@ -671,23 +782,66 @@ impl Model {
             deferred: [false; 2],
             replay_pending: false,
             tick: 1,
+            times: vec![Duration::ZERO; 2],
             established_at: [1; PEERS],
             replay_completed_at: 0,
             released_at: [0; 2],
             targets: BTreeMap::new(),
             owed_before: BTreeMap::new(),
             history: BTreeMap::new(),
-            none_at: BTreeMap::new(),
             uncovered_at: BTreeMap::new(),
             unselected_at: [0; 2],
         }
     }
 
-    /// Ingress: `None` for an ineligible route (loop, leak, import policy).
+    /// Whether peer `k`'s `ann` for `p` is a BLACKHOLE request to honor: a
+    /// null route. RFC 7999 §3.3 allows it only if "The announced prefix is
+    /// covered by an equal or shorter prefix that the neighboring network is
+    /// authorized to advertise" and "The receiving party agreed to honor the
+    /// BLACKHOLE community on the particular BGP session". The agreement
+    /// stands in for import policy; a loop and a leak are ineligible whatever
+    /// the route asks (RFC 4271 §9.1.2, RFC 9234 §5).
+    fn honored(&self, k: usize, p: usize, ann: Ann) -> bool {
+        ann.tag
+            && self.setup.scopes[k].is_some_and(|scope| contains(scope, p))
+            && self.eligible(k, ann).is_some()
+    }
+
+    /// Whether some peer's request makes `p` a null route.
+    fn null_routed(&self, fam: Fam, p: usize) -> bool {
+        (0..PEERS).any(|k| {
+            self.adj_in[k][fam.i()]
+                .get(&p)
+                .is_some_and(|r| self.honored(k, p, r.ann))
+        })
+    }
+
+    /// Ingress: `None` for an ineligible route (loop, leak, import policy), and
+    /// for one tagged BLACKHOLE, honored or not: a request to discard is not a
+    /// route to use or to pass on (RFC 7999 §3.2, §3.3; `RFC.md`, "Why a
+    /// denied request is not imported as unicast").
     fn ingress(&self, k: usize, fam: Fam, ann: Ann) -> Option<Best> {
-        if !self.import[k][fam.i()] {
+        if !self.import[k][fam.i()] || ann.tag {
             return None;
         }
+        let (path, otc) = self.eligible(k, ann)?;
+        // RFC 4271 §9.1.1, §5.1.5.
+        let degree = match kind(&self.setup, k) {
+            Kind::External => 100,
+            Kind::Internal | Kind::Member => announced_lp(&self.setup, k, ann.lp).unwrap_or(100),
+        };
+        Some(Best {
+            source: Source::Peer(k),
+            path,
+            otc,
+            degree,
+            communities: vec![],
+        })
+    }
+
+    /// The path and the OTC of peer `k`'s `ann` after ingress, unless it is a
+    /// loop or a leak.
+    fn eligible(&self, k: usize, ann: Ann) -> Option<(Vec<Seg>, Option<u32>)> {
         let setup = &self.setup;
         let path = announced_path(setup, k, ann);
         // RFC 4271 §9.1.2; RFC 5065 §4.
@@ -707,17 +861,7 @@ impl Model {
             Some(Role::Customer | Role::Peer) if otc.is_none() => otc = Some(peer_as),
             _ => {}
         }
-        // RFC 4271 §9.1.1, §5.1.5.
-        let degree = match kind(setup, k) {
-            Kind::External => 100,
-            Kind::Internal | Kind::Member => announced_lp(setup, k, ann.lp).unwrap_or(100),
-        };
-        Some(Best {
-            source: Source::Peer(k),
-            path,
-            otc,
-            degree,
-        })
+        Some((path, otc))
     }
 
     /// RFC 4271 §9.1.2: the Loc-RIB route for `p`, if any.
@@ -728,12 +872,17 @@ impl Model {
                 self.ingress(k, fam, r.ann)
             })
             .collect();
-        if self.originated[fam.i()].contains(&p) {
+        if let Some(&tag) = self.originated[fam.i()].get(&p) {
             candidates.push(Best {
                 source: Source::Local,
                 path: vec![],
                 otc: None,
                 degree: 100,
+                communities: if tag {
+                    vec![BLACKHOLE, NO_EXPORT]
+                } else {
+                    vec![]
+                },
             });
         }
         // §9.1.1 degree, then §9.1.2.2 (a); the generator leaves no tie.
@@ -819,7 +968,15 @@ impl Model {
             return None;
         }
         let lp = (jk == Kind::Internal).then_some(best.degree);
-        Some(Attrs { path, otc, lp })
+        // RFC 7999 §3.2 has the *receiver* add NO_EXPORT or NO_ADVERTISE, and
+        // RFC 1997 restricts what is done with a route *received* with one: an
+        // originated route goes to every peer with its communities (#695).
+        Some(Attrs {
+            path,
+            otc,
+            lp,
+            communities: best.communities,
+        })
     }
 
     /// Records the targets that changed since the last call, and which cells
@@ -858,8 +1015,40 @@ impl Model {
         let last = history
             .iter()
             .rev()
-            .find(|(at, a)| *at <= sent_at && a == attrs)?;
+            .find(|(at, a)| *at <= sent_at && a.as_ref() == Some(attrs))?;
         Some(last.0)
+    }
+
+    /// The last tick until `by` at which `j`'s table came to have nothing for
+    /// `p`.
+    fn left(&self, j: usize, fam: Fam, p: usize, by: u64) -> Option<u64> {
+        let history = self.history.get(&(j, fam, p))?;
+        let last = history
+            .iter()
+            .rev()
+            .find(|(at, a)| *at <= by && a.is_none())?;
+        Some(last.0)
+    }
+
+    /// Whether `j`'s table had a route for `p` that blocks, from tick `from`
+    /// until tick `to`.
+    fn blocked_throughout(&self, j: usize, fam: Fam, p: usize, from: u64, to: u64) -> bool {
+        let Some(history) = self.history.get(&(j, fam, p)) else {
+            return false;
+        };
+        let blocks = |a: &Option<Attrs>| a.as_ref().is_some_and(Attrs::blocks);
+        let first = history.iter().rposition(|(at, _)| *at <= from);
+        first.is_some_and(|first| {
+            history[first..]
+                .iter()
+                .take_while(|(at, _)| *at <= to)
+                .all(|(_, a)| blocks(a))
+        })
+    }
+
+    /// The time at `tick`.
+    fn time(&self, tick: u64) -> Duration {
+        self.times[usize::try_from(tick).unwrap()]
     }
 
     fn record_targets(&mut self) {
@@ -871,14 +1060,12 @@ impl Model {
                     let entry = self.targets.entry((j, fam, p)).or_insert((None, 0));
                     if entry.0 != now {
                         *entry = (now.clone(), tick);
+                        self.history
+                            .entry((j, fam, p))
+                            .or_default()
+                            .push((tick, now.clone()));
                         if let Some(a) = now {
-                            self.history
-                                .entry((j, fam, p))
-                                .or_default()
-                                .push((tick, a.clone()));
                             self.owed_before.entry((j, fam, p)).or_default().push(a);
-                        } else {
-                            self.none_at.insert((j, fam, p), tick);
                         }
                     }
                 }
@@ -978,6 +1165,10 @@ fn wire_attributes(setup: &Setup, k: usize, ann: Ann) -> Vec<PathAttribute> {
     if let Some(otc) = announced_otc(setup, k, ann.otc) {
         attributes.push(PathAttribute::OnlyToCustomer(Asn::new(otc)));
     }
+    let unseen = matches!(setup.fault, Fault::TagUnseen | Fault::TagUnseenFibUnchecked);
+    if ann.tag && !unseen {
+        attributes.push(PathAttribute::Communities(vec![Community::new(BLACKHOLE)]));
+    }
     attributes
 }
 
@@ -1048,29 +1239,35 @@ fn end_of_rib(fam: Fam) -> UpdateMessage {
 fn originated(
     fam: Fam,
     p: usize,
+    tag: bool,
 ) -> (
     Option<ironbgp_rib::Route<Ipv4Addr>>,
     Option<ironbgp_rib::Route<Ipv6Addr>>,
 ) {
+    fn build<A: ironbgp_types::IpAddress>(
+        nlri: Nlri<A>,
+        next_hop: NextHop,
+        tag: bool,
+    ) -> ironbgp_rib::Route<A> {
+        let mut route = RouteBuilder::new(nlri, Origin::Igp, AsPath::new())
+            .next_hop(next_hop)
+            .peer_type(PeerType::Local);
+        if tag {
+            route = route
+                .community(Community::new(BLACKHOLE))
+                .community(Community::new(NO_EXPORT));
+        }
+        route.build()
+    }
     match fam {
-        Fam::V4 => (
-            Some(
-                RouteBuilder::new(prefix_v4(p), Origin::Igp, AsPath::new())
-                    .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 100)))
-                    .peer_type(PeerType::Local)
-                    .build(),
-            ),
-            None,
-        ),
-        Fam::V6 => (
-            None,
-            Some(
-                RouteBuilder::new(prefix_v6(p), Origin::Igp, AsPath::new())
-                    .next_hop(NextHop::V6("2001:db8::100".parse().unwrap()))
-                    .peer_type(PeerType::Local)
-                    .build(),
-            ),
-        ),
+        Fam::V4 => {
+            let next_hop = NextHop::V4(Ipv4Addr::new(192, 0, 2, 100));
+            (Some(build(prefix_v4(p), next_hop, tag)), None)
+        }
+        Fam::V6 => {
+            let next_hop = NextHop::V6("2001:db8::100".parse().unwrap());
+            (None, Some(build(prefix_v6(p), next_hop, tag)))
+        }
     }
 }
 
@@ -1094,12 +1291,8 @@ struct MockPeer {
     rx: Option<mpsc::Receiver<UpdateMessage>>,
     held: [BTreeMap<usize, Got>; 2],
     eors: [usize; 2],
-    /// When each prefix was last announced to it on this session: an
-    /// announcement less than an MRAI interval later is held back (RFC 4271
-    /// §9.2.1.1).
-    announced_at: [BTreeMap<usize, u64>; 2],
-    /// For each prefix, the tick its last announcement on this session was
-    /// sent at (invariant 10).
+    /// For each prefix, the tick at which its last announcement on this
+    /// session was sent, if no withdrawal followed (RFC 4271 §9.2.1.1).
     last_sent_at: [BTreeMap<usize, u64>; 2],
     /// It does not read its session for now.
     stalled: bool,
@@ -1113,6 +1306,15 @@ impl MockPeer {
     /// Whether some route it holds contains `cell`.
     fn covers(&self, fam: Fam, cell: usize) -> bool {
         self.held[fam.i()].keys().any(|&p| has_cell(p, cell))
+    }
+
+    /// The prefixes for which it holds a route that blocks.
+    fn blocks(&self, fam: Fam) -> BTreeSet<usize> {
+        self.held[fam.i()]
+            .iter()
+            .filter(|(_, got)| got.attrs.blocks())
+            .map(|(&p, _)| p)
+            .collect()
     }
 
     /// For each covered cell, when the newest route that contains it was made;
@@ -1131,6 +1333,23 @@ impl MockPeer {
     }
 }
 
+/// Where a run is.
+#[derive(Debug, Clone, Copy)]
+enum At {
+    Event(usize),
+    /// Past the last event ([`Driver::quiesce`]).
+    Quiesce,
+}
+
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Event(i) => write!(f, "event {i}"),
+            Self::Quiesce => write!(f, "after the last event"),
+        }
+    }
+}
+
 /// Counts a run reports.
 #[derive(Debug, Default, Clone, Copy)]
 struct Stats {
@@ -1146,18 +1365,29 @@ struct Stats {
 
 // ── The driver ───────────────────────────────────────────────────────────────
 
-struct Driver {
+/// Each target, none included, with the tick since which.
+type History = Vec<(u64, Option<Attrs>)>;
+
+type Transcript = Vec<(usize, u64, UpdateMessage)>;
+
+struct Driver<'t> {
     setup: Setup,
+    /// The clock the daemon reads (tokio's, paused): it moves only in
+    /// [`advance`](Self::advance).
+    clock: &'t tokio::runtime::Runtime,
+    started: MraiInstant,
     state: DaemonState,
-    fib: Arc<RecordingFib>,
+    fib: Arc<Kernel>,
     rtr: ironbgp_rpki::RtrHandle,
     peers: Vec<MockPeer>,
     model: Model,
     stats: Stats,
     /// The event being applied, for messages.
-    at: usize,
-    /// When MRAI last expired for every session (the model's clock).
-    mrai_expired_at: u64,
+    at: At,
+    /// The ticks at which the event loop released what was due.
+    released_at: Vec<u64>,
+    /// Every UPDATE read, with its reader and the tick it was sent at.
+    transcript: Transcript,
 }
 
 fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
@@ -1192,7 +1422,15 @@ fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
         }),
         confederation_member: kind(setup, k) == Kind::Member,
         stale_route_time: Default::default(),
-        blackhole_authorized_prefixes: None,
+        blackhole_authorized_prefixes: match setup.fault {
+            Fault::AgreementLost => None,
+            Fault::AgreementAssumed => setup.scopes[k].or(Some(0)),
+            Fault::ScopeWidened => setup.scopes[k].and(Some(0)),
+            _ => setup.scopes[k],
+        }
+        .map(|p| {
+            BlackholeScope::new([prefix_v4(p).to_string(), prefix_v6(p).to_string()]).unwrap()
+        }),
     }
 }
 
@@ -1241,7 +1479,7 @@ fn peer_type(setup: &Setup, k: usize) -> PeerType {
 
 /// A new daemon process: its configured peers, a recording FIB, and the
 /// case's budgets. Its sessions' queues are closed until they establish.
-fn new_daemon(setup: &Setup, rtr: &ironbgp_rpki::RtrHandle) -> (DaemonState, Arc<RecordingFib>) {
+fn new_daemon(setup: &Setup, rtr: &ironbgp_rpki::RtrHandle) -> (DaemonState, Arc<Kernel>) {
     let configs: Vec<_> = (0..PEERS).map(|k| peer_config(setup, k)).collect();
     let senders = (0..PEERS)
         .map(|k| (peer_ip(k), mpsc::channel(1).0))
@@ -1257,7 +1495,11 @@ fn new_daemon(setup: &Setup, rtr: &ironbgp_rpki::RtrHandle) -> (DaemonState, Arc
         vec![gr_capability(false)],
     );
     Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::100".parse().unwrap());
-    let fib = with_recording_fib(&mut state);
+    let seed = setup.hash_seed;
+    let hasher = || ahash::RandomState::with_seeds(seed, 1, 2, 3);
+    state.outbound = HashMap::with_hasher(hasher());
+    let fib = Arc::new(Kernel::default());
+    state.fib_manager = Some(Arc::clone(&fib) as Arc<dyn crate::fib::ApplyFibChange>);
     state.hold_limits = HoldLimits {
         prefixes: setup.hold_prefixes,
         time: Duration::from_secs(3600),
@@ -1268,27 +1510,43 @@ fn new_daemon(setup: &Setup, rtr: &ironbgp_rpki::RtrHandle) -> (DaemonState, Arc
     (state, fib)
 }
 
-impl Driver {
-    fn new(setup: Setup) -> Result<Self, String> {
+impl<'t> Driver<'t> {
+    fn new(setup: Setup, clock: &'t tokio::runtime::Runtime) -> Self {
         let rtr = ironbgp_rpki::for_testing(std::iter::empty(), std::iter::empty());
         let (state, fib) = new_daemon(&setup, &rtr);
         let mut model = Model::new(setup);
         model.up = [false; PEERS];
-        let mut driver = Self {
+        Self {
             setup,
+            clock,
+            started: MraiInstant::now(),
             state,
             fib,
             rtr,
             peers: (0..PEERS).map(|_| MockPeer::default()).collect(),
             model,
             stats: Stats::default(),
-            at: 0,
-            mrai_expired_at: 0,
-        };
-        for k in 0..PEERS {
-            driver.up(k)?;
+            at: At::Event(0),
+            released_at: vec![],
+            transcript: vec![],
         }
-        Ok(driver)
+    }
+
+    /// Brings the sessions up, applies `events`, lets the daemon settle, and
+    /// checks every invariant.
+    fn run(&mut self, events: &[Event]) -> Result<(), String> {
+        for k in 0..PEERS {
+            self.up(k)?;
+        }
+        for (i, e) in events.iter().enumerate() {
+            self.at = At::Event(i);
+            if std::env::var_os("IRONBGP_SYSTEM_MODEL_TRACE").is_some() {
+                eprintln!("event {i}: {e:?}");
+            }
+            self.apply(e)?;
+        }
+        self.quiesce()?;
+        self.check_final()
     }
 
     /// The families in which selection is not deferred, or has been made up.
@@ -1301,6 +1559,19 @@ impl Driver {
     /// event loop's flush follows (as at the end of each event batch).
     fn tick(&mut self) {
         self.model.tick += 1;
+        self.model.times.push(self.now());
+    }
+
+    /// The time since the start.
+    fn now(&self) -> Duration {
+        MraiInstant::now().duration_since(self.started)
+    }
+
+    /// Moves the clock to `to`.
+    fn advance(&mut self, to: Duration) {
+        let by = to.checked_sub(self.now()).expect("time only passes");
+        self.clock.block_on(tokio::time::advance(by));
+        self.tick();
     }
 
     fn flush(&mut self) -> Result<(), String> {
@@ -1313,7 +1584,7 @@ impl Driver {
         self.tick();
         if let Some(n) = self.state.on_route_update(peer_ip(k), msg) {
             return Err(format!(
-                "event {}: P{k}'s UPDATE reset the session: {n:?}",
+                "{}: P{k}'s UPDATE reset the session: {n:?}",
                 self.at
             ));
         }
@@ -1413,7 +1684,6 @@ impl Driver {
         peer.rx = None;
         peer.behind = peer.stalled;
         peer.sent_at.clear();
-        peer.announced_at = Default::default();
         peer.last_sent_at = Default::default();
         for held in &mut peer.held {
             if unclean && graceful(k) {
@@ -1426,11 +1696,11 @@ impl Driver {
         }
     }
 
-    fn originate(&mut self, fam: Fam, p: usize) -> Result<(), String> {
+    fn originate(&mut self, fam: Fam, p: usize, tag: bool) -> Result<(), String> {
         self.tick();
-        self.model.desired[fam.i()].insert(p);
-        self.model.originated[fam.i()].insert(p);
-        match originated(fam, p) {
+        self.model.desired[fam.i()].insert(p, tag);
+        self.model.originated[fam.i()].insert(p, tag);
+        match originated(fam, p, tag) {
             (Some(r), _) => self.state.originate_route(r),
             (_, Some(r)) => self.state.originate_route_v6(r),
             _ => unreachable!(),
@@ -1453,10 +1723,10 @@ impl Driver {
     /// the daemon does not hold.
     fn replay(&mut self, only: impl Fn(Fam, usize) -> bool) -> Result<(), String> {
         for fam in FAMS {
-            let missing: Vec<usize> = self.model.desired[fam.i()]
+            let missing: Vec<(usize, bool)> = self.model.desired[fam.i()]
                 .iter()
-                .copied()
-                .filter(|p| !self.model.originated[fam.i()].contains(p) && only(fam, *p))
+                .map(|(&p, &tag)| (p, tag))
+                .filter(|(p, _)| !self.model.originated[fam.i()].contains_key(p) && only(fam, *p))
                 .collect();
             if missing.is_empty() {
                 continue;
@@ -1466,13 +1736,13 @@ impl Driver {
                 Fam::V4 => self.state.originate_routes(
                     missing
                         .iter()
-                        .filter_map(|&p| originated(fam, p).0)
+                        .filter_map(|&(p, tag)| originated(fam, p, tag).0)
                         .collect(),
                 ),
                 Fam::V6 => self.state.originate_routes_v6(
                     missing
                         .iter()
-                        .filter_map(|&p| originated(fam, p).1)
+                        .filter_map(|&(p, tag)| originated(fam, p, tag).1)
                         .collect(),
                 ),
             }
@@ -1535,7 +1805,7 @@ impl Driver {
             self.tick();
             if !self.state.startup_gate.expire() {
                 return Err(format!(
-                    "event {}: the replay timeout did not expire the gate",
+                    "{}: the replay timeout did not expire the gate",
                     self.at
                 ));
             }
@@ -1578,22 +1848,193 @@ impl Driver {
         self.flush()
     }
 
-    fn mrai_expired(&mut self) -> Result<(), String> {
+    /// The end of the first hold, if any, as the event loop waits for it.
+    fn next_release(&self) -> Option<Duration> {
+        let release = self
+            .state
+            .next_mrai_release()?
+            .saturating_duration_since(self.started);
+        Some(match self.setup.fault {
+            Fault::LoopWakesLate => release + Duration::from_secs(1),
+            _ => release,
+        })
+    }
+
+    /// As the event loop does when a hold's interval has ended
+    /// (`on_mrai_release`).
+    fn release(&mut self) -> Result<(), String> {
         self.tick();
-        self.mrai_expired_at = self.model.tick;
-        let past = super::MraiInstant::now()
-            .checked_sub(super::MRAI + Duration::from_secs(1))
-            .expect("monotonic clock far enough from its epoch");
-        for k in 0..PEERS {
-            self.state.mrai.backdate_peer(peer_ip(k), past);
-            self.state.mrai_v6.backdate_peer(peer_ip(k), past);
-        }
-        // As the event loop's MRAI release.
+        self.released_at.push(self.model.tick);
         self.state.flush_pending();
-        if self.state.has_mrai_pending() {
-            self.state.flush_mrai_pending();
-        }
+        self.state.flush_mrai_pending();
         self.flush()
+    }
+
+    /// The event loop's heartbeat.
+    fn pump(&mut self) -> Result<(), String> {
+        self.tick();
+        self.state.pump_all();
+        self.model.retarget(self.selected());
+        self.observe()
+    }
+
+    /// Whether a peer that reads is still owed something.
+    fn owes_a_reader(&self) -> bool {
+        (0..PEERS).any(|k| {
+            !self.peers[k].stalled
+                && self
+                    .state
+                    .outbound
+                    .get(&peer_ip(k))
+                    .is_some_and(PeerQueue::has_work)
+        })
+    }
+
+    /// The event loop runs whatever is ready, until nothing is.
+    fn run_the_loop(&mut self) -> Result<(), String> {
+        for turn in 0..MAX_TURNS {
+            self.stats.settle_rounds = self.stats.settle_rounds.max(turn + 1);
+            let updates = self.stats.updates;
+            let selecting = self.state.selection_owed();
+            if selecting {
+                self.apply(&Event::Step)?;
+            }
+            let due = self.next_release().is_some_and(|at| at <= self.now());
+            if due {
+                self.release()?;
+            }
+            self.pump()?;
+            if !selecting && !due && self.stats.updates == updates && !self.owes_a_reader() {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "{}: the daemon did not settle in {MAX_TURNS} turns",
+            self.at
+        ))
+    }
+
+    /// `by` passes. The event loop sleeps until a hold's interval ends, or
+    /// `starved`, gets no turn at all. The model stops the clock at the end of
+    /// every interval it knows of too, whether the daemon would wake or not.
+    fn elapse(&mut self, by: Duration, starved: bool) -> Result<(), String> {
+        let end = self.now() + by;
+        if starved {
+            self.advance(end);
+            return self.observe();
+        }
+        loop {
+            self.run_the_loop()?;
+            self.settled()?;
+            let now = self.now();
+            if now >= end {
+                return Ok(());
+            }
+            let next = (0..PEERS)
+                .flat_map(|j| self.interval_ends(j))
+                .chain(self.next_release())
+                .filter(|&at| at > now)
+                .min()
+                .map_or(end, |at| at.min(end));
+            self.advance(next);
+        }
+    }
+
+    /// When each interval that began with an announcement to `j` ends.
+    fn interval_ends(&self, j: usize) -> Vec<Duration> {
+        let Some(interval) = interval(&self.setup, j) else {
+            return vec![];
+        };
+        self.peers[j]
+            .last_sent_at
+            .iter()
+            .flat_map(BTreeMap::values)
+            .map(|&sent| self.model.time(sent) + interval)
+            .collect()
+    }
+
+    /// Whether the interval that began with the last announcement of `p` to
+    /// `j`, until tick `by`, had not ended at tick `at`.
+    fn within_interval(&self, j: usize, fam: Fam, p: usize, by: u64, at: u64) -> bool {
+        interval(&self.setup, j).is_some_and(|interval| {
+            self.peers[j].last_sent_at[fam.i()]
+                .get(&p)
+                .is_some_and(|&sent| {
+                    sent <= by && self.model.time(at) < self.model.time(sent) + interval
+                })
+        })
+    }
+
+    /// Whether the peer's interval still held a change to `p` back at tick
+    /// `at`: the interval of the last announcement had not ended, or had, and
+    /// nothing has come by since to send the change, neither the event loop nor
+    /// a newer change to `p`.
+    fn held_back(&self, j: usize, fam: Fam, p: usize, at: u64) -> bool {
+        let (Some(interval), Some(&sent)) = (
+            interval(&self.setup, j),
+            self.peers[j].last_sent_at[fam.i()].get(&p),
+        ) else {
+            return false;
+        };
+        let over = |tick: u64| self.model.time(tick) >= self.model.time(sent) + interval;
+        let changes = self.model.history.get(&(j, fam, p));
+        let changes = changes.into_iter().flatten().map(|&(tick, _)| tick);
+        sent <= at
+            && !self
+                .released_at
+                .iter()
+                .copied()
+                .chain(changes)
+                .any(|tick| tick <= at && over(tick))
+    }
+
+    /// Invariant 12.
+    fn settled(&self) -> Result<(), String> {
+        let selected = self.selected();
+        for j in 0..PEERS {
+            if !self.model.up[j] || self.peers[j].stalled {
+                continue;
+            }
+            for fam in FAMS {
+                if self.model.deferred[fam.i()] || !selected[fam.i()] {
+                    continue;
+                }
+                for p in 0..PREFIXES {
+                    let held = self.peers[j].held[fam.i()].get(&p);
+                    let want = self
+                        .model
+                        .targets
+                        .get(&(j, fam, p))
+                        .and_then(|t| t.0.as_ref());
+                    let tick = self.model.tick;
+                    let ok = match (held, want) {
+                        (None, None) => true,
+                        (None, Some(_)) => false,
+                        // Left to End-of-RIB (RFC 4724 §4.2).
+                        (Some(got), None) => got.stale && self.peers[j].eors[fam.i()] == 0,
+                        (Some(got), Some(want)) => {
+                            !got.stale
+                                && (got.attrs == *want
+                                    || self.within_interval(j, fam, p, tick, tick))
+                        }
+                    };
+                    if !ok {
+                        return Err(format!(
+                            "{}: at {:?}, with nothing left to do, P{j} holds {fam:?} {p} \
+                             {held:?}\n  the model says {want:?}, last announced at {:?}, \
+                             interval {:?}",
+                            self.at,
+                            self.now(),
+                            self.peers[j].last_sent_at[fam.i()]
+                                .get(&p)
+                                .map(|&sent| self.model.time(sent)),
+                            interval(&self.setup, j),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply(&mut self, e: &Event) -> Result<(), String> {
@@ -1624,7 +2065,7 @@ impl Driver {
                     self.route_update(peer, withdraw_msg(fam, p))?;
                 }
             }
-            Event::Originate { fam, p } => self.originate(fam, p)?,
+            Event::Originate { fam, p, tag } => self.originate(fam, p, tag)?,
             Event::WithdrawOriginated { fam, p } => self.withdraw_originated(fam, p)?,
             Event::SetImport { peer, fam, accept } => self.set_defaults(peer, fam, accept, true)?,
             Event::SetExport { peer, fam, accept } => {
@@ -1643,7 +2084,7 @@ impl Driver {
                 if self.model.retained[peer] && !self.model.up[peer] {
                     if self.state.gr.deadlines.remove(&peer_ip(peer)).is_none() {
                         return Err(format!(
-                            "event {}: P{peer}'s routes are retained, the daemon has no Restart Time running",
+                            "{}: P{peer}'s routes are retained, the daemon has no Restart Time running",
                             self.at
                         ));
                     }
@@ -1661,13 +2102,10 @@ impl Driver {
                 self.peers[peer].behind |= stalled;
                 self.observe()?;
             }
-            Event::MraiExpired => self.mrai_expired()?,
-            Event::Pump => {
-                self.tick();
-                self.state.pump_all();
-                self.model.retarget(self.selected());
-                self.observe()?;
+            Event::Elapse { secs, starved } => {
+                self.elapse(Duration::from_secs(u64::from(secs)), starved)?;
             }
+            Event::Pump => self.pump()?,
             Event::Step => {
                 if self.state.selection_owed() {
                     self.tick();
@@ -1717,9 +2155,9 @@ impl Driver {
     /// Every peer reads what its queue holds. Checks invariants 4 to 7.
     fn observe(&mut self) -> Result<(), String> {
         for fam in FAMS {
-            if self.model.deferred[fam.i()] && fib_len(&self.fib, fam) != 0 {
+            if self.model.deferred[fam.i()] && self.fib.calls(fam) != 0 {
                 return Err(format!(
-                    "event {}: {fam:?} FIB programmed while selection is deferred",
+                    "{}: {fam:?} FIB programmed while selection is deferred",
                     self.at
                 ));
             }
@@ -1729,12 +2167,13 @@ impl Driver {
                 && let Some(p) = (0..PREFIXES).find(|&p| self.learned_best(fam, p))
             {
                 return Err(format!(
-                    "event {}: a learned {fam:?} route for {p} was selected while selection is \
+                    "{}: a learned {fam:?} route for {p} was selected while selection is \
                      deferred (RFC 4724 §4.1)",
                     self.at
                 ));
             }
         }
+        self.check_fib()?;
         for j in 0..PEERS {
             let peer = &mut self.peers[j];
             let unread = peer.rx.as_ref().map_or(0, mpsc::Receiver::len);
@@ -1748,16 +2187,21 @@ impl Driver {
                     break;
                 };
                 self.stats.updates += 1;
-                let before = FAMS.map(|fam| {
-                    let restarted_at = self
-                        .model
-                        .replay_completed_at
-                        .max(self.model.unselected_at[fam.i()]);
-                    self.peers[j].covered_since(fam, restarted_at)
+                let before =
+                    FAMS.map(|fam| self.peers[j].covered_since(fam, self.restarted_at(fam)));
+                let blocked = FAMS.map(|fam| self.peers[j].blocks(fam));
+                let made = FAMS.map(|fam| {
+                    self.peers[j].held[fam.i()]
+                        .iter()
+                        .map(|(&p, got)| (p, got.made))
+                        .collect()
                 });
+                let eors = self.peers[j].eors;
                 let sent_at = self.peers[j].sent_at.pop_front().expect("counted above");
+                self.transcript.push((j, sent_at, msg.clone()));
                 self.receive(j, &msg, sent_at)?;
                 self.still_covered(j, &before, &msg, sent_at)?;
+                self.still_blocked(j, &blocked, &made, eors, &msg, sent_at)?;
             }
         }
         Ok(())
@@ -1783,7 +2227,7 @@ impl Driver {
                     .is_some_and(|at| at.range(since..).next().is_some_and(|&at| at <= sent_at));
                 if !uncovered {
                     return Err(format!(
-                        "event {}: P{j} {fam:?} cell {cell} was left uncovered, though its table \
+                        "{}: P{j} {fam:?} cell {cell} was left uncovered, though its table \
                          covered it from tick {since} to {sent_at}, by {msg:?}",
                         self.at
                     ));
@@ -1791,6 +2235,76 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    /// Invariant 11, after `msg`, sent at `sent_at`: `before` is the routes of
+    /// `j`'s that blocked, `made` when each it held was made, and `eors` the
+    /// End-of-RIBs it had been sent.
+    fn still_blocked(
+        &self,
+        j: usize,
+        before: &[BTreeSet<usize>; 2],
+        made: &[BTreeMap<usize, Option<u64>>; 2],
+        eors: [usize; 2],
+        msg: &UpdateMessage,
+        sent_at: u64,
+    ) -> Result<(), String> {
+        let m = &self.model;
+        for fam in FAMS {
+            let peer = &self.peers[j];
+            let now = peer.blocks(fam);
+            let swept = peer.eors[fam.i()] != eors[fam.i()];
+            for cell in 0..CELLS {
+                if now.iter().any(|&p| has_cell(p, cell)) {
+                    continue;
+                }
+                // The routes that blocked it and are gone; not one whose own
+                // announcement replaced it.
+                for &q in before[fam.i()]
+                    .iter()
+                    .filter(|&&q| has_cell(q, cell) && !peer.held[fam.i()].contains_key(&q))
+                {
+                    // Since when what replaces it had to be there first.
+                    let left = if swept {
+                        m.eor_due(j, fam)
+                    } else if let Some(left) = m.left(j, fam, q, sent_at) {
+                        left
+                    } else {
+                        continue;
+                    };
+                    let from = made[fam.i()][&q].unwrap_or_else(|| self.restarted_at(fam));
+                    if left < from {
+                        continue;
+                    }
+                    let replacement = (0..PREFIXES).find(|&p| {
+                        has_cell(p, cell)
+                            && m.blocked_throughout(j, fam, p, left, sent_at)
+                            // The one exception: the peer holds a version that
+                            // does not block, and its interval holds back the
+                            // one that does.
+                            && !(peer.held[fam.i()].contains_key(&p)
+                                && self.held_back(j, fam, p, left))
+                    });
+                    if let Some(p) = replacement {
+                        return Err(format!(
+                            "{}: P{j} {fam:?} cell {cell} was unblocked by the loss of {q} \
+                             at tick {sent_at}, though {p} has blocked it in the table since tick \
+                             {left} or before: {msg:?}",
+                            self.at
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// When the table a route from before the daemon's restart is judged by
+    /// began.
+    fn restarted_at(&self, fam: Fam) -> u64 {
+        self.model
+            .replay_completed_at
+            .max(self.model.unselected_at[fam.i()])
     }
 
     /// Whether the Loc-RIB's best route for `p` was learned from a peer.
@@ -1814,7 +2328,7 @@ impl Driver {
     fn receive(&mut self, j: usize, msg: &UpdateMessage, sent_at: u64) -> Result<(), String> {
         let at = self.at;
         if std::env::var_os("IRONBGP_SYSTEM_MODEL_TRACE").is_some() {
-            eprintln!("event {at} tick {}: P{j} <- {msg:?}", self.model.tick);
+            eprintln!("{at} tick {}: P{j} <- {msg:?}", self.model.tick);
         }
         let is_eor_v6 = msg.withdrawn.is_empty()
             && msg.announced.is_empty()
@@ -1830,6 +2344,7 @@ impl Driver {
         let mut path = None;
         let mut otc = None;
         let mut lp = None;
+        let mut communities = vec![];
         let mut withdrawn: Vec<(Fam, usize)> = msg
             .withdrawn
             .iter()
@@ -1865,6 +2380,10 @@ impl Driver {
                         PathAttribute::AsPath(p) => path = Some(from_as_path(p)),
                         PathAttribute::OnlyToCustomer(a) => otc = Some(a.as_u32()),
                         PathAttribute::LocalPref(v) => lp = Some(*v),
+                        PathAttribute::Communities(c) => {
+                            communities = c.iter().map(|c| c.as_u32()).collect();
+                            communities.sort_unstable();
+                        }
                         _ => {}
                     }
                     wire.push(other.clone());
@@ -1874,7 +2393,7 @@ impl Driver {
         for (fam, p) in withdrawn {
             if p == usize::MAX {
                 return Err(format!(
-                    "event {at}: P{j} sent a withdrawal of a prefix nobody announced"
+                    "{at}: P{j} sent a withdrawal of a prefix nobody announced"
                 ));
             }
             self.stats.withdrawals += 1;
@@ -1901,25 +2420,28 @@ impl Driver {
             return Ok(());
         }
         let Some(path) = path else {
-            return Err(format!(
-                "event {at}: P{j} sent routes without AS_PATH: {msg:?}"
-            ));
+            return Err(format!("{at}: P{j} sent routes without AS_PATH: {msg:?}"));
         };
         let lp = match kind(&self.setup, j) {
             Kind::Member => None,
             _ => lp,
         };
-        let attrs = Attrs { path, otc, lp };
+        let attrs = Attrs {
+            path,
+            otc,
+            lp,
+            communities,
+        };
         for (fam, p) in announced {
             if p == usize::MAX {
                 return Err(format!(
-                    "event {at}: P{j} was sent a prefix nobody announced: {msg:?}"
+                    "{at}: P{j} was sent a prefix nobody announced: {msg:?}"
                 ));
             }
             self.stats.announcements += 1;
             if let Some(why) = self.forbidden(j, fam, p, &attrs) {
                 return Err(format!(
-                    "event {at}: P{j} was sent {fam:?} {p} {attrs:?}, which {why}"
+                    "{at}: P{j} was sent {fam:?} {p} {attrs:?}, which {why}"
                 ));
             }
             let held = &mut self.peers[j].held[fam.i()];
@@ -1928,7 +2450,7 @@ impl Driver {
                 && g.wire == wire
             {
                 return Err(format!(
-                    "event {at}: P{j} was sent {fam:?} {p} again, unchanged: {attrs:?}"
+                    "{at}: P{j} was sent {fam:?} {p} again, unchanged: {attrs:?}"
                 ));
             }
             // What was owed up to this route is no longer pending. (Behind a
@@ -1955,26 +2477,26 @@ impl Driver {
             // withdrawal itself was never sent. It may have gone to none while
             // the first still waited to be sent: so since the first was made.
             let first_made = self.peers[j].held[fam.i()].get(&p).and_then(|g| g.made);
-            if limited(&self.setup, j)
-                && let Some(after) = self.peers[j].last_sent_at[fam.i()].get(&p).copied()
-                && after > self.mrai_expired_at
+            if self.within_interval(j, fam, p, sent_at, sent_at)
+                && let after = self.peers[j].last_sent_at[fam.i()][&p]
                 && self
                     .model
-                    .none_at
-                    .get(&(j, fam, p))
-                    .is_none_or(|&n| n < first_made.unwrap_or(after))
+                    .left(j, fam, p, sent_at)
+                    .is_none_or(|n| n < first_made.unwrap_or(after))
             {
                 return Err(format!(
-                    "event {at}: P{j} was sent {fam:?} {p} {attrs:?} inside its MRAI interval: \
-                     the last announcement was sent at tick {after}, and the interval has \
-                     not ended since (RFC 4271 §9.2.1.1)"
+                    "{at}: P{j} was sent {fam:?} {p} {attrs:?} inside its MRAI interval, at \
+                     {:?}: the last announcement was sent at {:?}, and the interval is {:?} \
+                     (RFC 4271 §9.2.1.1)",
+                    self.model.time(sent_at),
+                    self.model.time(after),
+                    interval(&self.setup, j),
                 ));
             }
-            self.peers[j].announced_at[fam.i()].insert(p, self.model.tick);
             self.peers[j].last_sent_at[fam.i()].insert(p, sent_at);
             let Some(made) = self.model.made(j, fam, p, &attrs, sent_at) else {
                 return Err(format!(
-                    "event {at}: P{j} was sent {fam:?} {p} {attrs:?}, which was never to be sent to it"
+                    "{at}: P{j} was sent {fam:?} {p} {attrs:?}, which was never to be sent to it"
                 ));
             };
             let held = &mut self.peers[j].held[fam.i()];
@@ -2061,46 +2583,34 @@ impl Driver {
         self.stats.eors += 1;
         if self.model.deferred[fam.i()] {
             return Err(format!(
-                "event {at}: P{j} was sent the {fam:?} End-of-RIB while selection is deferred"
+                "{at}: P{j} was sent the {fam:?} End-of-RIB while selection is deferred"
             ));
         }
         if self.model.replay_pending {
             return Err(format!(
-                "event {at}: P{j} was sent the {fam:?} End-of-RIB before CompleteReplay"
+                "{at}: P{j} was sent the {fam:?} End-of-RIB before CompleteReplay"
             ));
         }
         let peer = &mut self.peers[j];
         peer.eors[fam.i()] += 1;
         if peer.eors[fam.i()] > 1 {
             return Err(format!(
-                "event {at}: P{j} was sent a second {fam:?} End-of-RIB in one session"
+                "{at}: P{j} was sent a second {fam:?} End-of-RIB in one session"
             ));
         }
         // The GR peer drops what is still stale (RFC 4724 §4.2).
-        let stale: BTreeSet<usize> = peer.held[fam.i()]
-            .iter()
-            .filter(|(_, g)| g.stale)
-            .map(|(&p, _)| p)
-            .collect();
         peer.held[fam.i()].retain(|_, g| !g.stale);
         let due = self.model.eor_due(j, fam);
         for p in 0..PREFIXES {
-            // ADR-062 §3: "A route held back by MRAI (RFC 4271 §9.2.1.1)
-            // needs no barrier": the same destination was announced on this
-            // session less than an interval earlier, so the peer does not
-            // hold it stale, and the sweep cannot remove it. Exempt only
-            // then, and only if the peer held nothing stale for it.
-            let mrai_held = self.peers[j].announced_at[fam.i()]
-                .get(&p)
-                .is_some_and(|&t| t > self.mrai_expired_at);
-            let exempt = mrai_held && !stale.contains(&p);
+            // A route held back by `advertisement_interval` "needs no barrier"
+            // (ADR-062 §3): the peer holds an older version of it, announced
+            // on this session, which the sweep leaves.
             if let Some((Some(want), changed)) = self.model.targets.get(&(j, fam, p))
                 && *changed < due
                 && !self.peers[j].held[fam.i()].contains_key(&p)
-                && !exempt
             {
                 return Err(format!(
-                    "event {at}: P{j} was sent the {fam:?} End-of-RIB without {p} ({want:?}), owed since \
+                    "{at}: P{j} was sent the {fam:?} End-of-RIB without {p} ({want:?}), owed since \
                      tick {changed}, before the End-of-RIB was due at tick {due}"
                 ));
             }
@@ -2111,7 +2621,7 @@ impl Driver {
     /// Brings everything up, lets the replay and every End-of-RIB come, and
     /// runs the daemon until it has nothing left to do.
     fn quiesce(&mut self) -> Result<(), String> {
-        self.at = usize::MAX;
+        self.at = At::Quiesce;
         for peer in &mut self.peers {
             peer.stalled = false;
         }
@@ -2127,25 +2637,15 @@ impl Driver {
             }
         }
         self.apply(&Event::DeferralTimer)?;
-        for round in 0..2000 {
-            self.stats.settle_rounds = round + 1;
-            let before = self.stats.updates;
-            let owed = self.state.selection_owed();
-            if owed {
-                self.apply(&Event::Step)?;
-            }
-            self.mrai_expired()?;
-            self.apply(&Event::Pump)?;
-            if !owed
-                && self.stats.updates == before
-                && !self.state.selection_owed()
-                && !self.state.has_outbound_work()
-                && !self.state.has_mrai_pending()
-            {
-                return Ok(());
-            }
+        // Every interval ends in the first of these; what that releases goes at
+        // once, and nothing changes any more.
+        for _ in 0..2 {
+            self.elapse(Duration::from_secs(u64::from(LONGEST_INTERVAL)), false)?;
         }
-        Err("the daemon did not settle in 2000 rounds".into())
+        if self.state.has_outbound_work() || self.state.has_mrai_pending() {
+            return Err("the daemon still owes something once every interval has ended".into());
+        }
+        Ok(())
     }
 
     /// Invariants 1 to 3.
@@ -2174,22 +2674,35 @@ impl Driver {
                 }
             }
         }
+        self.check_fib()
+    }
+
+    /// Invariant 2, at any moment: programming follows selection in the same
+    /// hold.
+    fn check_fib(&self) -> Result<(), String> {
+        if self.setup.fault == Fault::TagUnseenFibUnchecked {
+            return Ok(());
+        }
+        let selected = self.selected();
         for fam in FAMS {
-            let got = fib_table(&self.fib, fam);
+            if self.model.deferred[fam.i()] || !selected[fam.i()] {
+                continue;
+            }
+            let table = self.fib.table(fam);
             for p in 0..PREFIXES {
-                let held = got.get(&p);
-                let ok = match self.model.best(fam, p) {
-                    None => held.is_none(),
-                    // An originated route says what to advertise; it is not
-                    // installed, and the route it displaced is removed (#305,
-                    // #323, RFC 4271 §9.1.2).
-                    Some(b) if b.source == Source::Local => held.is_none(),
-                    Some(b) => held == Some(&b.path),
+                let want = if self.model.null_routed(fam, p) {
+                    Some(Slot::Null)
+                } else {
+                    self.model
+                        .best(fam, p)
+                        .filter(|b| b.source != Source::Local)
+                        .map(|b| Slot::Route(b.path))
                 };
-                if !ok {
+                if table.get(&p) != want.as_ref() {
                     return Err(format!(
-                        "end: the {fam:?} FIB holds {held:?} for {p}\n  the model selects {:?}",
-                        self.model.best(fam, p)
+                        "{}: the {fam:?} FIB holds {:?} for {p}\n  the model says {want:?}",
+                        self.at,
+                        table.get(&p),
                     ));
                 }
             }
@@ -2198,64 +2711,107 @@ impl Driver {
     }
 }
 
-fn fib_len(fib: &RecordingFib, fam: Fam) -> usize {
-    match fam {
-        Fam::V4 => fib.v4.lock().unwrap().len(),
-        Fam::V6 => fib.v6.lock().unwrap().len(),
+/// What the kernel has for a prefix of ours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Slot {
+    /// Forwarding by the route with this path.
+    Route(Vec<Seg>),
+    /// A null route (RFC 7999).
+    Null,
+}
+
+/// The kernel as the daemon's calls leave it: one route for each prefix, in
+/// the order of the calls.
+#[derive(Default)]
+struct Kernel(Mutex<[(usize, BTreeMap<usize, Slot>); 2]>);
+
+impl Kernel {
+    /// How many calls there were for `fam`.
+    fn calls(&self, fam: Fam) -> usize {
+        self.0.lock().unwrap()[fam.i()].0
+    }
+
+    fn table(&self, fam: Fam) -> BTreeMap<usize, Slot> {
+        self.0.lock().unwrap()[fam.i()].1.clone()
+    }
+
+    fn call(&self, fam: Fam, change: impl FnOnce(&mut BTreeMap<usize, Slot>)) {
+        let (calls, table) = &mut self.0.lock().unwrap()[fam.i()];
+        *calls += 1;
+        change(table);
+    }
+
+    fn unicast<A: ironbgp_types::IpAddress>(
+        &self,
+        fam: Fam,
+        change: &BestPathChange<A>,
+        index: impl Fn(&Nlri<A>) -> usize,
+    ) {
+        self.call(fam, |table| match change {
+            BestPathChange::Announced(n, r) => {
+                table.insert(index(n), Slot::Route(from_as_path(&r.as_path)));
+            }
+            BestPathChange::Withdrawn(n) => {
+                if table.get(&index(n)) != Some(&Slot::Null) {
+                    table.remove(&index(n));
+                }
+            }
+            BestPathChange::Unchanged => {}
+        });
+    }
+
+    fn null(&self, fam: Fam, p: usize, install: bool) {
+        self.call(fam, |table| {
+            if install {
+                table.insert(p, Slot::Null);
+            } else if table.get(&p) == Some(&Slot::Null) {
+                table.remove(&p);
+            }
+        });
     }
 }
 
-/// What the recorded FIB calls leave installed: prefix → path.
-fn fib_table(fib: &RecordingFib, fam: Fam) -> BTreeMap<usize, Vec<Seg>> {
-    let mut table = BTreeMap::new();
-    match fam {
-        Fam::V4 => {
-            for change in fib.v4.lock().unwrap().iter() {
-                match change {
-                    BestPathChange::Announced(n, r) => {
-                        table.insert(index_v4(n), from_as_path(&r.as_path));
-                    }
-                    BestPathChange::Withdrawn(n) => {
-                        table.remove(&index_v4(n));
-                    }
-                    BestPathChange::Unchanged => {}
-                }
-            }
-        }
-        Fam::V6 => {
-            for change in fib.v6.lock().unwrap().iter() {
-                match change {
-                    BestPathChange::Announced(n, r) => {
-                        table.insert(index_v6(n), from_as_path(&r.as_path));
-                    }
-                    BestPathChange::Withdrawn(n) => {
-                        table.remove(&index_v6(n));
-                    }
-                    BestPathChange::Unchanged => {}
-                }
-            }
-        }
+impl crate::fib::ApplyFibChange for Kernel {
+    fn apply_v4(&self, change: BestPathChange<Ipv4Addr>) {
+        self.unicast(Fam::V4, &change, index_v4);
     }
-    table
+    fn apply_v6(&self, change: BestPathChange<Ipv6Addr>) {
+        self.unicast(Fam::V6, &change, index_v6);
+    }
+    fn apply_blackhole_v4(&self, nlri: Nlri<Ipv4Addr>) {
+        self.null(Fam::V4, index_v4(&nlri), true);
+    }
+    fn withdraw_blackhole_v4(&self, nlri: Nlri<Ipv4Addr>) {
+        self.null(Fam::V4, index_v4(&nlri), false);
+    }
+    fn apply_blackhole_v6(&self, nlri: Nlri<Ipv6Addr>) {
+        self.null(Fam::V6, index_v6(&nlri), true);
+    }
+    fn withdraw_blackhole_v6(&self, nlri: Nlri<Ipv6Addr>) {
+        self.null(Fam::V6, index_v6(&nlri), false);
+    }
+}
+
+fn paused_clock() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
 }
 
 /// Runs `events` from a fresh daemon and checks every invariant.
 fn run_case(setup: Setup, events: &[Event]) -> Result<Stats, String> {
-    let mut driver = Driver::new(setup)?;
-    driver
-        .state
-        .selection_deferral
-        .set_step_prefixes(setup.step);
-    for (i, e) in events.iter().enumerate() {
-        driver.at = i;
-        if std::env::var_os("IRONBGP_SYSTEM_MODEL_TRACE").is_some() {
-            eprintln!("event {i}: {e:?}");
-        }
-        driver.apply(e)?;
-    }
-    driver.quiesce()?;
-    driver.check_final()?;
-    Ok(driver.stats)
+    transcribe(setup, events).1
+}
+
+/// [`run_case`], with everything the peers were sent until it ended.
+fn transcribe(setup: Setup, events: &[Event]) -> (Transcript, Result<Stats, String>) {
+    let clock = paused_clock();
+    let _clock = clock.enter();
+    let mut driver = Driver::new(setup, &clock);
+    let result = driver.run(events);
+    (driver.transcript, result.map(|()| driver.stats))
 }
 
 // ── Generation ───────────────────────────────────────────────────────────────
@@ -2275,8 +2831,44 @@ fn ann() -> impl Strategy<Value = Ann> {
         ],
         any::<bool>(),
         prop::bool::weighted(0.1),
+        prop::bool::weighted(0.2),
     )
-        .prop_map(|(v, otc, lp, looped)| Ann { v, otc, lp, looped })
+        .prop_map(|(v, otc, lp, looped, tag)| Ann {
+            v,
+            otc,
+            lp,
+            looped,
+            tag,
+        })
+}
+
+/// Seconds that end an interval, stop just short of its end, or run past it.
+fn elapse() -> impl Strategy<Value = Event> {
+    (
+        prop::sample::select(vec![1u16, 4, 5, 6, 24, 25, 29, 30, 31]),
+        prop::bool::weighted(0.2),
+    )
+        .prop_map(|(secs, starved)| Event::Elapse { secs, starved })
+}
+
+/// Each peer's `advertisement_interval`.
+fn intervals() -> impl Strategy<Value = [Option<u16>; PEERS]> {
+    prop::array::uniform5(prop_oneof![
+        2 => Just(None),
+        1 => Just(Some(0u16)),
+        1 => Just(Some(5)),
+        2 => Just(Some(LONGEST_INTERVAL)),
+    ])
+}
+
+/// Each peer's BLACKHOLE agreement.
+fn scopes() -> impl Strategy<Value = [Option<usize>; PEERS]> {
+    prop::array::uniform5(prop_oneof![
+        2 => Just(None),
+        1 => Just(Some(0)),
+        1 => Just(Some(1)),
+        1 => Just(Some(2)),
+    ])
 }
 
 fn event() -> impl Strategy<Value = Event> {
@@ -2287,7 +2879,8 @@ fn event() -> impl Strategy<Value = Event> {
             .prop_map(|(peer, fam, p, ann)| Event::Announce { peer, fam, p, ann }),
         1 => (peer.clone(), p.clone(), ann()).prop_map(|(peer, p, ann)| Event::AnnounceBoth { peer, p, ann }),
         3 => (peer.clone(), fam(), p.clone()).prop_map(|(peer, fam, p)| Event::Withdraw { peer, fam, p }),
-        3 => (fam(), p.clone()).prop_map(|(fam, p)| Event::Originate { fam, p }),
+        3 => (fam(), p.clone(), any::<bool>())
+            .prop_map(|(fam, p, tag)| Event::Originate { fam, p, tag }),
         2 => (fam(), p.clone()).prop_map(|(fam, p)| Event::WithdrawOriginated { fam, p }),
         1 => (peer.clone(), fam(), any::<bool>())
             .prop_map(|(peer, fam, accept)| Event::SetImport { peer, fam, accept }),
@@ -2298,7 +2891,7 @@ fn event() -> impl Strategy<Value = Event> {
         2 => (peer.clone(), fam()).prop_map(|(peer, fam)| Event::PeerEndOfRib { peer, fam }),
         1 => peer.clone().prop_map(|peer| Event::RestartTimeExpired { peer }),
         3 => (peer, any::<bool>()).prop_map(|(peer, stalled)| Event::Stall { peer, stalled }),
-        1 => Just(Event::MraiExpired),
+        3 => elapse(),
         3 => Just(Event::Pump),
         2 => Just(Event::Step),
         1 => Just(Event::DeferralTimer),
@@ -2327,7 +2920,7 @@ impl Mix {
                 }
             }
             Event::Withdraw { peer, p, .. } => Event::Withdraw { peer, fam: only, p },
-            Event::Originate { p, .. } => Event::Originate { fam: only, p },
+            Event::Originate { p, tag, .. } => Event::Originate { fam: only, p, tag },
             Event::WithdrawOriginated { p, .. } => Event::WithdrawOriginated { fam: only, p },
             Event::RoaAdded { p, asn, .. } => Event::RoaAdded { fam: only, p, asn },
             other => other,
@@ -2343,22 +2936,24 @@ fn setup() -> impl Strategy<Value = Setup> {
         prop_oneof![Just(1usize), Just(3), Just(4096)],
         1..5usize,
         prop_oneof![Just(Mix::Both), Just(Mix::OnlyV4), Just(Mix::OnlyV6)],
-        prop::array::uniform5(prop_oneof![
-            2 => Just(None),
-            1 => Just(Some(0u16)),
-            1 => Just(Some(5)),
-            2 => Just(Some(30)),
-        ]),
+        intervals(),
+        scopes(),
+        any::<u64>(),
     )
         .prop_map(
-            |(confed, rov, capacity, hold_prefixes, step, mix, intervals)| Setup {
-                confed,
-                rov,
-                capacity,
-                hold_prefixes,
-                step,
-                mix,
-                intervals,
+            |(confed, rov, capacity, hold_prefixes, step, mix, intervals, scopes, hash_seed)| {
+                Setup {
+                    confed,
+                    rov,
+                    capacity,
+                    hold_prefixes,
+                    step,
+                    mix,
+                    intervals,
+                    scopes,
+                    hash_seed,
+                    fault: Fault::None,
+                }
             },
         )
 }
@@ -2378,7 +2973,8 @@ fn replacing() -> impl Strategy<Value = (Setup, Vec<Event>)> {
     let peer = 0..PEERS;
     let p = 0..PREFIXES;
     let event = prop_oneof![
-        12 => p.clone().prop_map(|p| Event::Originate { fam: Fam::V4, p }),
+        12 => (p.clone(), any::<bool>())
+            .prop_map(|(p, tag)| Event::Originate { fam: Fam::V4, p, tag }),
         10 => p.clone().prop_map(|p| Event::WithdrawOriginated { fam: Fam::V4, p }),
         2 => (peer.clone(), p.clone()).prop_map(|(peer, p)| Event::Announce {
             peer,
@@ -2390,6 +2986,7 @@ fn replacing() -> impl Strategy<Value = (Setup, Vec<Event>)> {
             .prop_map(|(peer, p)| Event::Withdraw { peer, fam: Fam::V4, p }),
         4 => (peer.clone(), any::<bool>()).prop_map(|(peer, stalled)| Event::Stall { peer, stalled }),
         5 => Just(Event::Pump),
+        4 => elapse(),
         1 => (peer.clone(), any::<bool>())
             .prop_map(|(peer, accept)| Event::SetExport { peer, fam: Fam::V4, accept }),
         1 => (p, 0..ROA_ASNS.len())
@@ -2407,16 +3004,23 @@ fn replacing() -> impl Strategy<Value = (Setup, Vec<Event>)> {
         prop_oneof![3 => Just(1usize), 1 => Just(2)],
         prop_oneof![Just(1usize), Just(2), Just(4096)],
         prop_oneof![Just(Mix::OnlyV4), Just(Mix::OnlyV6)],
+        intervals(),
+        any::<u64>(),
     )
-        .prop_map(|(rov, capacity, hold_prefixes, mix)| Setup {
-            confed: false,
-            rov,
-            capacity,
-            hold_prefixes,
-            step: 1,
-            mix,
-            intervals: [None; PEERS],
-        });
+        .prop_map(
+            |(rov, capacity, hold_prefixes, mix, intervals, hash_seed)| Setup {
+                confed: false,
+                rov,
+                capacity,
+                hold_prefixes,
+                step: 1,
+                mix,
+                intervals,
+                scopes: [None; PEERS],
+                hash_seed,
+                fault: Fault::None,
+            },
+        );
     (setup, proptest::collection::vec(event, 10..60)).prop_map(|(setup, events)| {
         let events = events.into_iter().map(|e| setup.mix.apply(e)).collect();
         (setup, events)
@@ -2431,7 +3035,7 @@ fn replacing() -> impl Strategy<Value = (Setup, Vec<Event>)> {
 /// UPDATE. Every case of `case` that exposed `HeldBackLost` had a hold of three
 /// and a restart; it gives them in about 1 case in 200, and then only for a
 /// session that the pump reaches with the hold's budget whole, which depends on
-/// the order of a hash map (`pump_all`). Here about 1 case in 11 exposes it.
+/// the order of a hash map (`pump_all`; the case's `hash_seed`). Here about 1 case in 11 exposes it.
 fn holding_back() -> impl Strategy<Value = (Setup, Vec<Event>)> {
     let restart = (any::<bool>(), any::<u16>())
         .prop_map(|(timeout, replayed)| Event::DaemonRestart { timeout, replayed });
@@ -2456,8 +3060,18 @@ fn cases() -> u32 {
         .unwrap_or(96)
 }
 
+/// By default proptest shrinks for four times as many runs as there are cases,
+/// so the same seed would end at another case under another
+/// `IRONBGP_SYSTEM_MODEL_CASES`.
+fn config(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        max_shrink_iters: 2000,
+        ..ProptestConfig::with_cases(cases)
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(config(cases()))]
 
     /// The whole lifecycle against the model.
     #[test]
@@ -2470,7 +3084,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(4 * cases()))]
+    #![proptest_config(config(4 * cases()))]
 
     /// The same model and invariants, with overlapping routes that replace
     /// each other behind a backlog (#607, ADR-101).
@@ -2514,6 +3128,36 @@ fn find(
     }
 }
 
+/// `strategy`'s cases, with `fault` in the driver.
+fn with_fault(
+    strategy: impl Strategy<Value = (Setup, Vec<Event>)>,
+    fault: Fault,
+) -> impl Strategy<Value = (Setup, Vec<Event>)> {
+    strategy.prop_map(move |(setup, events)| (Setup { fault, ..setup }, events))
+}
+
+/// Expects one of `strategy`'s first `cases` cases to fail by the check whose
+/// message contains `check`, with the defect the caller has made. Not shrunk:
+/// shrinking may end at another check that the same defect fails.
+fn expect_check_fails(
+    strategy: &impl Strategy<Value = (Setup, Vec<Event>)>,
+    cases: u32,
+    check: &str,
+) {
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let found = (1..=cases).find(|_| {
+        let (setup, events) = strategy.new_tree(&mut runner).unwrap().current();
+        run_case(setup, &events).is_err_and(|e| e.contains(check))
+    });
+    let Some(found) = found else {
+        panic!("no case of {cases} fails by \"{check}\"");
+    };
+    eprintln!("case {found} fails by \"{check}\"");
+}
+
 fn expect_found(mutant: Mutant, cases: u32, contains: &[&str]) {
     expect_found_in(&case(), mutant, cases, contains);
 }
@@ -2535,6 +3179,39 @@ fn expect_found_in(
     );
 }
 
+/// How many of `strategy`'s first `cases` cases send the peers something else
+/// when run again as `again` changes them.
+fn differ(
+    strategy: &impl Strategy<Value = (Setup, Vec<Event>)>,
+    cases: u32,
+    again: impl Fn(Setup) -> Setup,
+) -> usize {
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    (0..cases)
+        .filter(|_| {
+            let (setup, events) = strategy.new_tree(&mut runner).unwrap().current();
+            transcribe(setup, &events).0 != transcribe(again(setup), &events).0
+        })
+        .count()
+}
+
+/// What a failure prints repeats it exactly: nothing outside the case, such as
+/// the order of a hash map, changes what is sent, when, or in what order.
+#[test]
+fn a_case_is_the_same_run_every_time() {
+    assert_eq!(differ(&case(), 60, |setup| setup), 0);
+    assert_eq!(differ(&replacing(), 200, |setup| setup), 0);
+    // The control: the order of the peers does change runs, and this sees it.
+    let reseeded = |setup: Setup| Setup {
+        hash_seed: !setup.hash_seed,
+        ..setup
+    };
+    assert_ne!(differ(&replacing(), 50, reseeded), 0);
+}
+
 // ── Negative controls ───────────────────────────────────────────────────────
 //
 // Each switches on one deliberate defect and shows the randomized model finds
@@ -2552,6 +3229,7 @@ fn a_walk_does_not_send_a_change_mrai_holds_back() {
         otc,
         lp: false,
         looped: false,
+        tag: false,
     };
     let setup = Setup {
         rov: true,
@@ -2610,6 +3288,7 @@ fn a_route_that_overtakes_an_unsent_withdrawal_does_not_wait() {
                 otc: Otc::None,
                 lp: false,
                 looped: false,
+                tag: false,
             },
         },
         Event::RoaAdded {
@@ -2619,7 +3298,11 @@ fn a_route_that_overtakes_an_unsent_withdrawal_does_not_wait() {
         },
         withdraw.clone(),
         withdraw,
-        Event::Originate { fam: Fam::V6, p: 2 },
+        Event::Originate {
+            fam: Fam::V6,
+            p: 2,
+            tag: false,
+        },
         Event::Pump,
     ];
     expect_pass(setup, &events);
@@ -2649,12 +3332,19 @@ fn a_decision_sent_after_an_expiry_starts_the_interval() {
             p: 2,
             ann: plain(0),
         },
-        Event::MraiExpired,
+        Event::Elapse {
+            secs: 6,
+            starved: true,
+        },
         Event::Down {
             peer: 2,
             unclean: false,
         },
-        Event::Originate { fam: Fam::V4, p: 2 },
+        Event::Originate {
+            fam: Fam::V4,
+            p: 2,
+            tag: false,
+        },
     ];
     expect_pass(setup, &events);
     let _on = activate(Mutant::MraiStampsAtDecision);
@@ -2676,6 +3366,7 @@ fn an_old_announcement_read_late_starts_no_interval() {
         otc: Otc::None,
         lp: false,
         looped: false,
+        tag: false,
     };
     expect_pass(
         Setup {
@@ -2736,6 +3427,74 @@ fn negative_control_mrai_on_changes_only() {
     );
 }
 
+/// What a defect of invariant 12 is reported as.
+const NOT_SETTLED: &str = "with nothing left to do";
+
+#[test]
+fn negative_control_loop_wakes_late() {
+    // RFC 4271 §9.2.1.1: "SHALL be advertised at the end of" the interval; here
+    // a second later (invariant 12).
+    expect_check_fails(&with_fault(case(), Fault::LoopWakesLate), 400, NOT_SETTLED);
+}
+
+#[test]
+fn negative_control_mrai_holds_withdrawals() {
+    // ADR-091: a withdrawal does not wait for the interval (invariant 12).
+    let _on = activate(Mutant::MraiHoldsWithdrawals);
+    expect_check_fails(&case(), 400, NOT_SETTLED);
+}
+
+#[test]
+fn negative_control_communities_not_sent() {
+    // A block that reaches the peer without BLACKHOLE blocks nothing.
+    let _on = activate(Mutant::CommunitiesNotSent);
+    expect_check_fails(&case(), 200, "communities: []");
+}
+
+#[test]
+fn negative_control_originated_well_known_suppressed() {
+    // #695: a block sent to no external peer, for its NO_EXPORT.
+    let _on = activate(Mutant::OriginatedWellKnownSuppressed);
+    expect_check_fails(&case(), 200, NOT_SETTLED);
+}
+
+#[test]
+fn negative_control_unblocked_by_a_removal() {
+    // A withdrawal goes ahead of the block that replaces it (invariant 11).
+    let _on = activate(Mutant::RemovalsDoNotWait);
+    expect_check_fails(&replacing(), 2000, "was unblocked by the loss of");
+}
+
+#[test]
+fn negative_control_blackhole_agreement_assumed() {
+    // RFC 7999 §3.3: honored with no agreement on the session.
+    let cases = with_fault(case(), Fault::AgreementAssumed);
+    expect_check_fails(&cases, 200, "FIB holds Some(Null)");
+}
+
+#[test]
+fn negative_control_blackhole_scope_widened() {
+    // RFC 7999 §3.3: honored for a prefix the peer is not authorized for.
+    let cases = with_fault(case(), Fault::ScopeWidened);
+    expect_check_fails(&cases, 200, "FIB holds Some(Null)");
+}
+
+#[test]
+fn negative_control_blackhole_agreement_lost() {
+    // An agreed request not honored.
+    let cases = with_fault(case(), Fault::AgreementLost);
+    expect_check_fails(&cases, 200, "the model says Some(Null)");
+}
+
+#[test]
+fn negative_control_blackhole_tag_unseen() {
+    // A request taken for a unicast route: forwarded, and sent to peers.
+    let cases = with_fault(case(), Fault::TagUnseen);
+    expect_check_fails(&cases, 200, "FIB holds Some(Route(");
+    let cases = with_fault(case(), Fault::TagUnseenFibUnchecked);
+    expect_check_fails(&cases, 200, "never to be sent to it");
+}
+
 #[test]
 fn negative_control_selection_not_deferred() {
     // #546: deferral held back advertisement while selection went on.
@@ -2789,8 +3548,8 @@ fn negative_control_unchanged_resent() {
 #[test]
 fn negative_control_owed_ignores_peer() {
     // A change back to the route the peer holds, before the change was
-    // sent, sends it again (RFC 4271 §9.2).
-    expect_found(Mutant::OwedIgnoresPeer, 400, &["again, unchanged"]);
+    // sent, sends it again (RFC 4271 §9.2). 40 of 4000 cases expose it.
+    expect_found(Mutant::OwedIgnoresPeer, 2000, &["again, unchanged"]);
 }
 
 #[test]
@@ -2876,6 +3635,9 @@ const PLAIN: Setup = Setup {
     step: 1,
     mix: Mix::Both,
     intervals: [None; PEERS],
+    scopes: [None; PEERS],
+    hash_seed: 0,
+    fault: Fault::None,
 };
 
 fn plain(v: usize) -> Ann {
@@ -2884,6 +3646,7 @@ fn plain(v: usize) -> Ann {
         otc: Otc::None,
         lp: false,
         looped: false,
+        tag: false,
     }
 }
 
@@ -2891,6 +3654,41 @@ fn expect_pass(setup: Setup, events: &[Event]) {
     if let Err(e) = run_case(setup, events) {
         panic!("{e}");
     }
+}
+
+/// The one exception to invariant 11, and its limits. P0's changes wait 5 s and
+/// P1's do not. The /26 is sent without BLACKHOLE at 0 s, and its first /28
+/// with it. At 2 s the /26 becomes a block and the /28, no longer needed, goes.
+/// RFC 4271 §9.2.1.1 forbids sending P0 the new /26 before 5 s, and a
+/// withdrawal does not wait (ADR-091), so P0 unblocks the /28 until 5 s, and
+/// not a moment longer. It holds a route for it throughout. P1 never
+/// unblocks it.
+#[test]
+fn a_block_held_back_by_the_interval_starts_when_it_ends() {
+    let clock = paused_clock();
+    let _clock = clock.enter();
+    let setup = Setup {
+        intervals: [Some(5), None, None, None, None],
+        ..PLAIN
+    };
+    let mut d = Driver::new(setup, &clock);
+    let blocks = |d: &Driver, k: usize| d.peers[k].blocks(Fam::V4).into_iter().collect::<Vec<_>>();
+    d.up(0).unwrap();
+    d.up(1).unwrap();
+    d.originate(Fam::V4, 0, false).unwrap();
+    d.originate(Fam::V4, 3, true).unwrap();
+    d.elapse(Duration::from_secs(2), false).unwrap();
+    assert_eq!((blocks(&d, 0), blocks(&d, 1)), (vec![3], vec![3]));
+
+    d.originate(Fam::V4, 0, true).unwrap();
+    d.apply(&Event::WithdrawOriginated { fam: Fam::V4, p: 3 })
+        .unwrap();
+    d.elapse(Duration::from_millis(2999), false).unwrap();
+    assert_eq!((blocks(&d, 0), blocks(&d, 1)), (vec![], vec![0]));
+    assert!(d.peers[0].held[0].contains_key(&0), "still covered");
+
+    d.elapse(Duration::from_millis(1), false).unwrap();
+    assert_eq!((blocks(&d, 0), blocks(&d, 1)), (vec![0], vec![0]));
 }
 
 /// An originated route reaches every peer. Toward a Peer it carries the OTC
@@ -2901,7 +3699,14 @@ fn expect_pass(setup: Setup, events: &[Event]) {
 #[test]
 fn an_originated_route_reaches_every_peer() {
     for fam in FAMS {
-        expect_pass(PLAIN, &[Event::Originate { fam, p: 0 }]);
+        expect_pass(
+            PLAIN,
+            &[Event::Originate {
+                fam,
+                p: 0,
+                tag: false,
+            }],
+        );
     }
 }
 
@@ -2914,7 +3719,14 @@ fn an_originated_route_reaches_every_peer() {
 #[test]
 fn issue_369_local_pref_is_sent_to_internal_peers() {
     for fam in FAMS {
-        expect_pass(PLAIN, &[Event::Originate { fam, p: 0 }]);
+        expect_pass(
+            PLAIN,
+            &[Event::Originate {
+                fam,
+                p: 0,
+                tag: false,
+            }],
+        );
     }
 }
 
@@ -2928,7 +3740,11 @@ fn an_announcement_pending_at_an_export_change_goes_out_and_is_withdrawn() {
     expect_pass(
         PLAIN,
         &[
-            Event::Originate { fam: Fam::V4, p: 0 },
+            Event::Originate {
+                fam: Fam::V4,
+                p: 0,
+                tag: false,
+            },
             Event::SetExport {
                 peer: 1,
                 fam: Fam::V4,
@@ -2992,7 +3808,10 @@ fn an_announcement_pending_at_an_export_change_goes_out_and_is_withdrawn() {
 #[test]
 fn end_of_rib_may_pass_a_route_mrai_holds_back() {
     expect_pass(
-        PLAIN,
+        Setup {
+            intervals: [Some(LONGEST_INTERVAL); PEERS],
+            ..PLAIN
+        },
         &[
             Event::DaemonRestart {
                 timeout: true,
@@ -3035,6 +3854,7 @@ const COALESCED: &[Event] = &[
             otc: Otc::None,
             lp: false,
             looped: false,
+            tag: false,
         },
     },
     Event::WithdrawOriginated { fam: Fam::V4, p: 0 },
@@ -3047,9 +3867,13 @@ const COALESCED: &[Event] = &[
             otc: Otc::None,
             lp: false,
             looped: false,
+            tag: false,
         },
     },
-    Event::MraiExpired,
+    Event::Elapse {
+        secs: 30,
+        starved: false,
+    },
     Event::Down {
         peer: 4,
         unclean: false,
@@ -3075,6 +3899,7 @@ const WITHDRAWN_UNSENT: &[Event] = &[
             otc: Otc::None,
             lp: false,
             looped: false,
+            tag: false,
         },
     },
     Event::Withdraw {
@@ -3109,7 +3934,11 @@ fn issue_323_an_originated_ipv4_route_displaces_the_installed_one() {
                 p: 0,
                 ann: plain(0),
             },
-            Event::Originate { fam: Fam::V4, p: 0 },
+            Event::Originate {
+                fam: Fam::V4,
+                p: 0,
+                tag: false,
+            },
         ],
     );
 }
@@ -3125,7 +3954,7 @@ fn refused_after_it_was_sent_ahead_of_the_walk() -> Result<Stats, String> {
         hold_prefixes: 1,
         step: 1,
         mix: Mix::OnlyV4,
-        intervals: [None; PEERS],
+        ..PLAIN
     };
     let fam = Fam::V4;
     let events = [
@@ -3133,15 +3962,27 @@ fn refused_after_it_was_sent_ahead_of_the_walk() -> Result<Stats, String> {
             timeout: true,
             replayed: 0,
         },
-        Event::Originate { fam, p: 0 },
-        Event::Originate { fam, p: 5 },
+        Event::Originate {
+            fam,
+            p: 0,
+            tag: false,
+        },
+        Event::Originate {
+            fam,
+            p: 5,
+            tag: false,
+        },
         Event::DeferralTimer,
         // Selects the two pending prefixes (ADR-089), so that the session's
         // initial walk starts at once.
         Event::Step,
         Event::Step,
         Event::Up { peer: 0 },
-        Event::Originate { fam, p: 2 },
+        Event::Originate {
+            fam,
+            p: 2,
+            tag: false,
+        },
         Event::WithdrawOriginated { fam, p: 2 },
         Event::WithdrawOriginated { fam, p: 0 },
         Event::SetExport {
@@ -3149,7 +3990,11 @@ fn refused_after_it_was_sent_ahead_of_the_walk() -> Result<Stats, String> {
             fam,
             accept: false,
         },
-        Event::Originate { fam, p: 0 },
+        Event::Originate {
+            fam,
+            p: 0,
+            tag: false,
+        },
     ];
     run_case(setup, &events)
 }
@@ -3163,14 +4008,10 @@ fn a_route_sent_ahead_of_the_walk_is_withdrawn_once_refused() {
 fn negative_control_early_visit_forgotten() {
     let _on = activate(Mutant::EarlyVisitForgotten);
     let found = refused_after_it_was_sent_ahead_of_the_walk().unwrap_err();
-    assert!(found.contains("P0 V4 holds {5:"), "{found}");
+    assert!(found.contains("P0 holds V4 5"), "{found}");
 }
 
-// The sequences are the same in every run, but not the order in which a hash map
-// gives the peers, so neither is the case that finds a mutant. Over twelve seeds
-// it took 24 cases on average for the first of these, and some 600 to 700 for
-// the other two; the limits are more than ten times that, and cost nothing
-// unless the mutant is missed.
+// The limits are several times the cases that it takes to find each.
 
 #[test]
 fn negative_control_removals_do_not_wait() {

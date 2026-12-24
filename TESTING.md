@@ -35,13 +35,18 @@ Rust checks, but not the end-to-end suite, kernel tests, fuzzing or the book.
 ## The system model
 
 `daemon::system_model_tests` drives the real `DaemonState` through random interleavings of routes,
-policy changes, session loss, Graceful Restart, MRAI, queue pressure and restarts, with five mock
-peers and a recording FIB. A separate model, written from the RFCs and ADRs, says what each peer and
-the FIB must hold. The file's header states the model, its sources and what it leaves out.
+policy changes, session loss, Graceful Restart, MRAI, BLACKHOLE requests, queue pressure and
+restarts, with five mock peers, a recording FIB and a clock that only the test moves. A separate
+model, written from the RFCs and ADRs, says what each peer and the FIB must hold, and what a peer may
+hold on the way there. The file's header states the model, its sources and what it leaves out.
 
 - `IRONBGP_SYSTEM_MODEL_CASES` sets the number of cases (96 by default);
   `IRONBGP_SYSTEM_MODEL_TRACE=1` prints each event and UPDATE.
-- `negative_control_*` tests each switch on a mutant the model must find.
+- A failure prints the shrunk case and a `cc <seed>` line, and is the same run every time. Locally
+  proptest saves the line and tries it first next time. For a failure on CI, put its line in
+  `crates/ironbgpd/proptest-regressions/daemon/system_model_tests.txt`.
+- `negative_control_*` tests each switch on a mutant, or a fault in the driver, that the model must
+  find.
 - A known open defect is tolerated behind a named constant, with a strict `#[ignore]` test that fails
   until it is fixed: run the module with `--ignored`.
 
