@@ -2721,7 +2721,9 @@ enum Slot {
 }
 
 /// The kernel as the daemon's calls leave it: one route for each prefix, in
-/// the order of the calls.
+/// the order of the calls. As with the real writer (`FibWriter::withdraw_v4`),
+/// a withdrawal removes the prefix's route, unicast or null, whichever kind it
+/// was meant for: not making a wrong one is the daemon's part.
 #[derive(Default)]
 struct Kernel(Mutex<[(usize, BTreeMap<usize, Slot>); 2]>);
 
@@ -2752,9 +2754,7 @@ impl Kernel {
                 table.insert(index(n), Slot::Route(from_as_path(&r.as_path)));
             }
             BestPathChange::Withdrawn(n) => {
-                if table.get(&index(n)) != Some(&Slot::Null) {
-                    table.remove(&index(n));
-                }
+                table.remove(&index(n));
             }
             BestPathChange::Unchanged => {}
         });
@@ -2764,7 +2764,7 @@ impl Kernel {
         self.call(fam, |table| {
             if install {
                 table.insert(p, Slot::Null);
-            } else if table.get(&p) == Some(&Slot::Null) {
+            } else {
                 table.remove(&p);
             }
         });
@@ -3689,6 +3689,50 @@ fn a_block_held_back_by_the_interval_starts_when_it_ends() {
 
     d.elapse(Duration::from_millis(1), false).unwrap();
     assert_eq!((blocks(&d, 0), blocks(&d, 1)), (vec![0], vec![0]));
+}
+
+/// RFC 7999 §3.3: P1 may have `p` discarded, and asks for it. Whatever then
+/// becomes of P0's ordinary route for `p`, `p` stays a null route: P0 withdraws
+/// it, or announces and withdraws it afterwards. The random cases seldom have
+/// two peers do this to one prefix. Fails if the daemon passes on the unicast
+/// withdrawal, which removes the prefix's route whatever its kind.
+#[test]
+fn a_null_route_outlives_another_peers_route() {
+    let clock = paused_clock();
+    let _clock = clock.enter();
+    for fam in FAMS {
+        let setup = Setup {
+            scopes: [None, Some(0), None, None, None],
+            ..PLAIN
+        };
+        let mut d = Driver::new(setup, &clock);
+        let route = |peer, ann| Event::Announce {
+            peer,
+            fam,
+            p: 0,
+            ann,
+        };
+        let request = Ann {
+            tag: true,
+            ..plain(0)
+        };
+        let withdrawn = |peer| Event::Withdraw { peer, fam, p: 0 };
+        d.up(0).unwrap();
+        d.up(1).unwrap();
+        d.apply(&route(0, plain(0))).unwrap();
+        assert!(matches!(d.fib.table(fam).get(&0), Some(Slot::Route(_))));
+        for event in [
+            route(1, request),
+            withdrawn(0),
+            route(0, plain(0)),
+            withdrawn(0),
+        ] {
+            d.apply(&event).unwrap();
+            assert_eq!(d.fib.table(fam).get(&0), Some(&Slot::Null), "{event:?}");
+        }
+        d.apply(&withdrawn(1)).unwrap();
+        assert_eq!(d.fib.table(fam).get(&0), None);
+    }
 }
 
 /// An originated route reaches every peer. Toward a Peer it carries the OTC
