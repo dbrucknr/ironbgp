@@ -411,39 +411,30 @@ fn back_pressure_loses_nothing_while_the_reader_reads() {
 
 /// Lines that wait for room leave some for lines that do not: a batch that
 /// logs as fast as the reader takes it must not cost the daemon's other lines
-/// (ADR-094, "Per-route lines wait for a slow reader").
+/// (ADR-094, "Lines that wait fill at most half of their level's share").
 #[test]
 fn lines_that_wait_leave_room_for_one_that_does_not() {
     let pipe = Pipe::closed();
     let queue = queue(400, &pipe);
     log(&queue, Level::INFO, "writing");
     pipe.wait_until_blocked();
-    std::thread::scope(|threads| {
-        threads.spawn(|| {
-            with_back_pressure(|| {
-                for n in 0..100 {
-                    log(&queue, Level::DEBUG, &format!("route {n:04}"));
-                }
-            });
-        });
-        // The batch has queued all it may once it stops adding.
-        let mut before = 0;
-        loop {
-            std::thread::sleep(STALLED / 20);
-            let waiting = queue.usage().waiting;
-            if waiting == before && waiting > 8 {
-                break;
-            }
-            before = waiting;
+    // All that the batch may queue before its next line has to wait.
+    let mut routes = 0;
+    with_back_pressure(|| {
+        while queue.fits(&queue.lock().1, Level::DEBUG, b"route\n") {
+            log(&queue, Level::DEBUG, "route");
+            routes += 1;
         }
-        log(&queue, Level::INFO, "ironbgpd stopped");
-        pipe.set(|p| p.closed = false);
     });
-    assert!(queue.flush(SOON));
+    assert!(routes > 1, "the batch queued nothing beside the first line");
+    log(&queue, Level::INFO, "ironbgpd stopped");
     assert_eq!(queue.usage().lost, Lost::default());
+
+    pipe.set(|p| p.closed = false);
+    assert!(queue.flush(SOON));
     let lines = pipe.lines();
-    assert_eq!(lines.len(), 102);
-    assert!(lines.contains(&"ironbgpd stopped".to_owned()));
+    assert_eq!(lines.len(), routes + 2);
+    assert_eq!(lines.last().unwrap(), "ironbgpd stopped");
 }
 
 /// With a reader that has stopped, back-pressure waits once, for `STALLED`,
