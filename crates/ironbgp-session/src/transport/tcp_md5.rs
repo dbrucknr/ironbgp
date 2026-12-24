@@ -215,9 +215,6 @@ pub(crate) mod tests {
     fn platform_unsupported() -> Result<(), TcpMd5Error> {
         Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))
     }
-    fn ipv6_unsupported() -> Result<(), TcpMd5Error> {
-        Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Ipv6Peer))
-    }
     fn no_buffer_space() -> Result<(), TcpMd5Error> {
         Err(TcpMd5Error::Os(io::Error::from(io::ErrorKind::OutOfMemory)))
     }
@@ -264,7 +261,6 @@ pub(crate) mod tests {
                 TcpMd5Unsupported::Kernel { errno: 92 },
             ),
             (platform_unsupported, TcpMd5Unsupported::Platform),
-            (ipv6_unsupported, TcpMd5Unsupported::Ipv6Peer),
         ] {
             let s = socket();
             let err = protect_socket(

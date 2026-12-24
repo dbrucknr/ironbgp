@@ -46,7 +46,7 @@ where a test starts, not a recommendation.
 | `recognition` | By community, next hop, or both? If by next hop, is the discard address on the shared subnet ([RFC 4271] §5.1.3)? | An agreed community is preferred ([ADR-018]). The next hop the controller gives reaches an eBGP router only with `"preserve"`, and the subnet isn't checked ([#351]) |
 | `well_known_communities` | `NO_EXPORT`, `NO_ADVERTISE`, `BLACKHOLE`? | A route the controller originates is **sent with them**, to eBGP and iBGP routers alike, and the router applies them ([RFC 1997] restricts routes *received* with one; *test* `an_originated_route_is_sent_with_its_well_known_community`). At the router, `NO_EXPORT` keeps the block inside its AS (or confederation), and `NO_ADVERTISE` also stops it passing the block to its own iBGP neighbours, so only that router uses it. A route ironbgpd *learned* with one stays contained, whatever its export policy removes. A receiver honours `65535:666` only if it agreed to on that session ([RFC 7999] §3.3) |
 | `session_type`, `hop_count` | iBGP or eBGP? How many hops? GTSM? | eBGP sends at TTL 1 unless `ebgp_multihop` is set |
-| `tcp_md5` | Authentication? | IPv4 sessions on Linux only ([#188]) |
+| `tcp_md5` | Authentication? | Linux only, IPv4 and IPv6 sessions |
 | `timers` | Hold, keepalive and reconnect times the router uses? A required keepalive? What detection time for silent loss is acceptable? | Keepalive is a third of the negotiated hold time and can't be set apart |
 | `graceful_restart` | Is the router a helper for each family? Does it accept our Restart Time, or cap it? Its stale timer, and when does each start? The "N" bit? Does it flush at reconnection when the Forwarding State bit is clear? | [The router side](graceful-restart.md#the-router-side) |
 | `replay_hold` | How long does a full replay take at peak? Can the controller call `CompleteReplay`? | [The time budget](graceful-restart.md#the-time-budget) |
@@ -113,7 +113,7 @@ Read each gate's current state at the link, not here.
 |---|---|
 | [PR-1], full-table outbound | A large table works but isn't qualified |
 | [PR-2], management plane | Certificates and client lists are read only at startup, so rotating one is a restart |
-| [PR-3], shutdown | How long the router takes to read a Cease at full table isn't measured. A lost required task sends no NOTIFICATION ([#343]); kernel routes at a stop are proved only in-process ([#342]) |
+| [PR-3], shutdown | How long the router takes to read a Cease at full table isn't measured. A lost required task sends no NOTIFICATION ([#343]) |
 | [PR-5], supervision | A dead session task is replaced, but some background tasks aren't watched yet, and failure injection on a deployed daemon is outstanding |
 | [PR-6] and [#286], soak | The 24-hour run is outstanding |
 | [PR-7], restart | Originated routes are lost, and no hardware router has been observed |
@@ -198,9 +198,10 @@ nothing else shows a stopped peer ([#667]).
 
 **`connect_retry_time` of 5 to 10 s.** It paces only dials that fail. At the default, 120 s, one
 dial into a rebooting router can leave blocks missing for two more minutes. It is also how long one
-TCP handshake may take: 5 s leaves room for the SYN and two retransmissions (at about 1 s and 3 s,
-[RFC 6298]), 10 s for a third. Timers have no jitter ([#206]), so two daemons restarted together
-dial in step.
+TCP handshake may take. Jitter takes up to a quarter off each wait, at random ([RFC 4271] §10), so
+that daemons restarted together do not keep dialling in step: 5 s is 3.75 to 5 s, which leaves room
+for the SYN and two retransmissions (at about 1 s and 3 s, [RFC 6298]), and 10 s is 7.5 to 10 s,
+room for a third (at about 7 s).
 
 ## Roll out
 
@@ -368,16 +369,13 @@ private.
 [RFC 7999]: https://www.rfc-editor.org/rfc/rfc7999.html#section-3.3
 [RFC 8538]: https://www.rfc-editor.org/rfc/rfc8538.html
 [RFC 8654]: https://www.rfc-editor.org/rfc/rfc8654.html
-[#188]: https://github.com/dbrucknr/ironbgp/issues/188
 [#205]: https://github.com/dbrucknr/ironbgp/issues/205
-[#206]: https://github.com/dbrucknr/ironbgp/issues/206
 [#277]: https://github.com/dbrucknr/ironbgp/issues/277
 [#284]: https://github.com/dbrucknr/ironbgp/issues/284
 [#285]: https://github.com/dbrucknr/ironbgp/issues/285
 [#286]: https://github.com/dbrucknr/ironbgp/issues/286
 [#287]: https://github.com/dbrucknr/ironbgp/issues/287
 [#288]: https://github.com/dbrucknr/ironbgp/issues/288
-[#342]: https://github.com/dbrucknr/ironbgp/issues/342
 [#343]: https://github.com/dbrucknr/ironbgp/issues/343
 [#351]: https://github.com/dbrucknr/ironbgp/issues/351
 [#569]: https://github.com/dbrucknr/ironbgp/issues/569

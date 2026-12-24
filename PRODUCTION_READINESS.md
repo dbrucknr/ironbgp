@@ -99,9 +99,11 @@ A change to the default exposure must update the warning above and the one in
   `TimeoutStopSec` above it. Until then a `withdraw` stop may exit 3 and leave
   routes stale for the restart time.
 - A lost required task still ends the process without NOTIFICATIONs
-  ([#343](https://github.com/dbrucknr/ironbgp/issues/343)). Removal of kernel
-  routes is not proved on a real kernel
-  ([#342](https://github.com/dbrucknr/ironbgp/issues/342)).
+  ([#343](https://github.com/dbrucknr/ironbgp/issues/343)).
+- What a stop, a SIGKILL and the next start do to the kernel routes is tested with
+  the real binary on a real kernel (`tools/ironbgp-e2e/tests/shutdown_fib.rs`). A
+  removal the kernel refuses, or a journal that cannot be written, during a stop is
+  tested only in-process.
 
 ### PR-4: Add one authoritative startup configuration validation boundary
 
@@ -252,8 +254,7 @@ acceptable restoration time is _not yet set_. Conditions and failure modes: the
 
 ## Not implemented
 
-Treat one of these as a blocking gate if your deployment needs it: TCP MD5 for
-IPv6 peers, ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), dynamic
+Treat one of these as a blocking gate if your deployment needs it: ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), dynamic
 neighbors and peer groups, AS-path regular expressions, sending BMP
 ([#335](https://github.com/dbrucknr/ironbgp/issues/335)), full confederation
 membership, route flap damping. Two-byte-only peers (RFC 6793) are implemented

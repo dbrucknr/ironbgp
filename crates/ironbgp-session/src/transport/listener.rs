@@ -16,7 +16,9 @@
 //!
 //! # What Linux does with a key on a listening socket
 //!
-//! From `net/ipv4/tcp_ipv4.c` and `net/ipv4/tcp.c`:
+//! From `net/ipv4/tcp_ipv4.c` and `net/ipv4/tcp.c`. `net/ipv6/tcp_ipv6.c` does
+//! the same for IPv6 in the functions named `tcp_v6_` (`tcp_v6_rcv`,
+//! `tcp_v6_parse_md5_keys`, `tcp_v6_syn_recv_sock`), with a `prefixlen` of 128:
 //!
 //! - `tcp_v4_rcv` runs `tcp_inbound_hash` on every segment for the listening
 //!   socket before the handshake code sees it. An unsigned segment from an
@@ -118,6 +120,11 @@
 //! peer only ever reaches the IPv4 listener, which is the one that holds its
 //! key. A connection whose address family differs from the listener's is
 //! rejected.
+//!
+//! Peers are told apart by address, without a scope, and so are the kernel's
+//! keys: a link-local peer's key applies to that address on every link. A
+//! connection from an IPv4-mapped peer (`::ffff:a.b.c.d`) arrives over IPv4,
+//! at the IPv4 listener, as `a.b.c.d`; it is not that peer's.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

@@ -700,8 +700,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub rpki: Option<RpkiConfig>,
     /// What to do when a peer has `md5_password` but this host cannot
-    /// enforce TCP MD5 (kernel built without `CONFIG_TCP_MD5SIG`, a non-Linux
-    /// build, or an IPv6 peer).
+    /// enforce TCP MD5 (kernel built without `CONFIG_TCP_MD5SIG`, or a
+    /// non-Linux build).
     ///
     /// - `"required"` (default): the session does not connect, and the
     ///   connect error is logged. RFC 5925 §8: an endpoint configured to
@@ -1239,8 +1239,8 @@ pub struct PeerConfig {
     /// disable MD5 (default).
     ///
     /// If the host cannot enforce the key (a kernel without
-    /// `CONFIG_TCP_MD5SIG`, a non-Linux build, or an IPv6 peer), the session
-    /// does not connect unless `[daemon] tcp_md5_enforcement = "best-effort"`.
+    /// `CONFIG_TCP_MD5SIG`, or a non-Linux build), the session does not connect
+    /// unless `[daemon] tcp_md5_enforcement = "best-effort"`.
     ///
     /// Applied to outbound connections and, for the peer's address, to the
     /// BGP listening socket, so a connection the peer opens is protected too.
@@ -1403,8 +1403,9 @@ pub struct PeerConfig {
     /// RFC 4271 §8.1 ConnectRetry timer in seconds.
     ///
     /// How long to wait before retrying a failed TCP connection to this peer.
-    /// Defaults to 120 s per the RFC recommendation. A session that ended
-    /// starts again after `idle_hold_time`, not this.
+    /// Defaults to 120 s per the RFC recommendation. Each wait is this less up
+    /// to a quarter, at random (RFC 4271 §10 jitter), but at least 1 s. A
+    /// session that ended starts again after `idle_hold_time`, not this.
     ///
     /// ```toml
     /// [[peers]]
@@ -1657,8 +1658,8 @@ impl PeerConfig {
         }
     }
 
-    /// How long after a failed dial the session dials again: `connect_retry_time`,
-    /// or its default.
+    /// How long after a failed dial the session dials again, at most:
+    /// `connect_retry_time`, or its default, before jitter.
     pub fn connect_retry(&self) -> Duration {
         self.connect_retry_time
             .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {

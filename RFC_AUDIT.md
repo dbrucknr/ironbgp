@@ -413,7 +413,7 @@ running total below):
 | Clause | Confidence | Notes | What would close this out |
 |---|---|---|---|
 | §9.2.1.2: MinASOriginationIntervalTimer "determines the minimum amount of time that must elapse between successive advertisements of UPDATE messages that report changes within the advertising BGP speaker's own autonomous systems" (suggested default 15 s, §10) | **Recorded deviation** | Not implemented: an originated change is limited only by MRAI. A 15 s delay on every originated change would defeat the origination profile's latency targets | Decided 2026-12-14 (#512, ADR-091): not implemented, listed in `crates/ironbgpd/RFC.md` §9.2.1.1 |
-| §10: "jitter SHOULD be applied to the timers associated with MinASOriginationIntervalTimer, KeepaliveTimer, MinRouteAdvertisementIntervalTimer, and ConnectRetryTimer" | **Recorded deviation** | No jitter is applied; the timers are armed with their exact values (`crates/ironbgp-session/RFC.md` lists it ❌) | #206 |
+| §10: "jitter SHOULD be applied to the timers associated with MinASOriginationIntervalTimer, KeepaliveTimer, MinRouteAdvertisementIntervalTimer, and ConnectRetryTimer" | **Partly met** | KeepaliveTimer and ConnectRetryTimer: a new factor from 0.75 to 1.0 each time one is set (2026-12-23, `crates/ironbgp-session/RFC.md`). MinRouteAdvertisementIntervalTimer: none yet, a recorded deviation (`crates/ironbgpd/RFC.md` §9.2.1.1). MinASOriginationIntervalTimer: not implemented (row above) | #206, for MRAI |
 
 ### RFC 4271 running total (§4, §5, §6.2–§7, §8, §9, §10)
 
@@ -1279,7 +1279,7 @@ whether they are ever delivered while the session is busy.
 | RFC 9687 (`SendHoldTimer`) not implemented at all | Confirmed gap | Implemented; see `crates/ironbgp-session/RFC.md` |
 | RFC 9687 §4.3 "Each time the local system sends a BGP message, it restarts the SendHoldTimer": the first implementation restarted it only when the whole write buffer had drained, so a peer taking one message per 100 s from a batch was closed at 480 s. The test then named for the clause used a mock that wrote its whole queue at once. The same rule left a sent KEEPALIVE or ROUTE-REFRESH suppressing the next | Confirmed gap (found in review of PR #161, reproduced) | Fixed before merge: the writer reports each message as its last byte is written |
 | RFC 9687 §4.1/§3: the connection is dropped "because no BGP messages can be transmitted to its peer", and a zero window stops a KEEPALIVE crossing "the network socket". The fix above counted a message as sent when the local socket took it, so on an idle session each KEEPALIVE behind a closed window restarted the timer until 64 KiB of them filled the socket (28.7 h at a 90 s `HoldTime`) | Confirmed gap (issue #204, reproduced with a real zero window) | Fixed 2026-12-07 on Linux (ADR-067): sent means acknowledged by the peer's TCP (`SIOCOUTQ`). `send_hold_zero_window::idle_session_behind_a_closed_window_is_closed_after_send_hold_time` never closed in 30 s before; macOS unchanged, #204 |
-| §10 jitter SHOULD on KeepaliveTimer / ConnectRetryTimer | Confirmed gap (read from code) | Open, #206 |
+| §10 jitter SHOULD on KeepaliveTimer / ConnectRetryTimer | Confirmed gap (read from code) | Fixed 2026-12-23 (#206) |
 | Hold Timer expiry is reported as `Unclean`, so the daemon retains a GR peer's routes without the N bit, although this side sent a NOTIFICATION and RFC 8538 §4 describes retention after Hold Timer expiry for N-bit speakers | Needs investigation (read from code, not tested) | Confirmed and fixed 2026-11-27 (issue #203), below |
 
 ---

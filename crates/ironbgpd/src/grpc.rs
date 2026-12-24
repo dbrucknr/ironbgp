@@ -4035,30 +4035,19 @@ mod tests {
             }))
         };
 
-        // RFC 5925 §8, tcp_md5_enforcement = "required" (the default): TCP MD5
-        // cannot be applied to an IPv6 peer, so the session could not connect.
-        let err = add("2001:db8::1", 65002, "key").await.unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(
-            err.message().starts_with("md5_password: "),
-            "{}",
-            err.message()
-        );
-        assert!(
-            cmd_rx.try_recv().is_err(),
-            "a refused add reached the daemon"
-        );
-
-        // Under "best-effort" the same request is a warning, and goes through.
-        state.write().await.peer_context.md5_enforcement =
-            crate::config::TcpMd5EnforcementConfig::BestEffort;
+        // A TCP MD5 key is as good for an IPv6 peer as for an IPv4 one.
         add("2001:db8::1", 65002, "key").await.unwrap();
         assert!(cmd_rx.try_recv().is_ok());
 
         // A host that cannot be a peer.
         for address in ["0.0.0.0", "224.0.0.5"] {
             let err = add(address, 65002, "").await.unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
             assert!(err.message().starts_with("address: "), "{}", err.message());
+            assert!(
+                cmd_rx.try_recv().is_err(),
+                "a refused add reached the daemon"
+            );
         }
         // RFC 7300 §5: a Last ASN is no protocol error, so it is accepted.
         add("192.0.2.7", 65535, "").await.unwrap();

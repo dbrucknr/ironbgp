@@ -732,8 +732,10 @@ of the deadline are operational choices, configurable, and not RFC requirements.
   closing connection has written its NOTIFICATION or given up.
 - Retain without N cannot preserve the peer's routes (RFC 4724 §4: a NOTIFICATION means the
   normal procedures); a close without NOTIFICATION for that case is #340, decided in ADR-026.
-- Real-kernel evidence (IPv4, IPv6, blackholes, retain and restart cleanup, failed writes,
-  journal contents) remains a deployment gate in `PRODUCTION_READINESS.md`.
+- Real-kernel evidence for IPv4, IPv6, blackholes, `retain`, a SIGKILL and the next start's
+  cleanup is in `tools/ironbgp-e2e/tests/shutdown_fib.rs` (added 2026-12-23, issue #342).
+  Removals the kernel refuses during a stop are tested only in-process
+  (`PRODUCTION_READINESS.md`, PR-3).
 
 ---
 
@@ -1109,6 +1111,12 @@ jitter issue, #206.
 
 ### Consequences
 
+- *2026-12-23 (#206):* the ConnectRetryTimer and the KeepaliveTimer have §10's jitter: a
+  factor from 0.75 to 1.0, drawn each time one is set, not configurable. It only shortens, so
+  a configured time stays the longest wait. Two floors come first: 1 s between KEEPALIVEs
+  (§4.4's MUST NOT, so a hold time of 3 to 5 s gets no jitter) and the 1 s
+  `MIN_CONNECT_RETRY_TIME`. The IdleHoldTimer still has none, so the first dials of daemons
+  that start together, or lose sessions together, are in step and later ones are not.
 - *2026-12-18 (#611, owner decision):* damping counts failed attempts to recover the peer,
   not connections. RFC 4271 §8.2.2 allows damping after a collision and says nothing of the
   accounting. A duplicate that a collision (§6.8) discards while the session carries on over
@@ -7724,7 +7732,10 @@ first makes its own gap, and gets it without delay.
   up to the interval, 600 s at most. A withdrawal of a more-specific route does not wait for it:
   the peer still holds the older version of the covering route, so the address is covered.
   Plainly: **if that older version does not block, the address is not blocked for up to the
-  interval**, although the controller made the covering route block first.
+  interval**, although the controller made the covering route block first. "Up to the interval"
+  includes the daemon's own delay in acting on its end: a held change goes out at the event
+  loop's next turn, and a withdrawal handled before that turn still goes first (added
+  2026-12-23, found by the system model, #607).
 
   This rests on withdrawals not being held by the interval at all (ADR-091), which is a
   **documented deviation from RFC 4271**, not compliance with it. RFC 4271 §9.2.1.1 applies the

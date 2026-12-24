@@ -74,7 +74,7 @@ Restarts are damped (§8.1.1 `DampPeerOscillations`): each one after a session t
 
 RFC 4486 §4 also bounds retries after the peer refuses the session: "An implementation SHOULD impose an upper bound on the number of consecutive automatic retries." After `IdleHoldPolicy::cease_retry_limit` (10 by default) consecutive restarts that the peer ends with a Cease of subcode Administrative Shutdown, Peer De-configured, Connection Rejected or Out of Resources (judged by the wrapped NOTIFICATION for a Hard Reset), the session stays in Idle until `Start`. An Established session clears the count, and `Start` clears it and the damping.
 
-The first restart after a stable session comes 1 s after the loss, well inside a Graceful Restart peer's Restart Time (RFC 4724 §4.2). A dial that then fails waits `connect_retry_time` in Active, still accepting the peer's connection, before the next one.
+The first restart after a stable session comes 1 s after the loss, well inside a Graceful Restart peer's Restart Time (RFC 4724 §4.2). A dial that then fails waits `connect_retry_time`, less up to a quarter of jitter (RFC 4271 §10), in Active, still accepting the peer's connection, before the next one.
 
 ---
 
@@ -251,7 +251,7 @@ The hold timer is BGP's session liveness mechanism. During OPEN, each peer propo
 
 Once established, the session must receive a KEEPALIVE or UPDATE from the peer within every hold-time window. If none arrives, a NOTIFICATION (Hold Timer Expired, error code 4) is sent and the session drops.
 
-To keep the timer from expiring when there are no routes to advertise, each peer sends a KEEPALIVE every `hold_time / 3` seconds. With the common 90-second hold time this means a keepalive every 30 seconds and a 3-missed-keepalive tolerance before the session drops. Sending an UPDATE restarts that interval too ([RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2)).
+To keep the timer from expiring when there are no routes to advertise, each peer sends a KEEPALIVE every `hold_time / 3` seconds at most. With the common 90-second hold time this means a keepalive at least every 30 seconds and a 3-missed-keepalive tolerance before the session drops. Jitter takes up to a quarter off each interval, at random, so that sessions do not send in step ([RFC 4271 §10](https://www.rfc-editor.org/rfc/rfc4271#section-10)): 22.5 to 30 seconds here, and never under 1 second (§4.4). Sending an UPDATE restarts that interval too ([RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2)).
 
 ### Send hold timer
 

@@ -686,7 +686,6 @@ impl DaemonState {
             peer_context: crate::validation::PeerContext {
                 local_as,
                 confederation_id,
-                md5_enforcement: crate::config::TcpMd5EnforcementConfig::default(),
                 graceful_restart_time: 0,
             },
         }

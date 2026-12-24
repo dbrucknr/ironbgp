@@ -425,9 +425,9 @@ fn no_graceful_restart_on_an_originating_speaker_is_a_warning() {
 }
 
 /// RFC 4724 §4.2: the peer deletes our routes one Restart Time after the loss.
-/// The second dial is at `idle_hold_time` (1 s by default) plus
-/// `connect_retry_time` (120 s by default, RFC 4271 §10), with no jitter, so
-/// by hand: 1 + 118 = 119 is inside 120, and 1 + 119 = 120 is not.
+/// The second dial is at the latest at `idle_hold_time` (1 s by default) plus
+/// `connect_retry_time` (120 s by default, RFC 4271 §10, whose jitter only
+/// shortens it), so by hand: 1 + 118 = 119 is inside 120, and 1 + 119 = 120 is not.
 #[test]
 fn a_connect_retry_time_that_outlasts_the_restart_time_is_a_warning() {
     const SUBJECT: &str = "[[peers]] 192.0.2.1 connect_retry_time";
@@ -495,7 +495,7 @@ fn a_replay_timeout_that_leaves_no_time_to_reconnect_is_a_warning() {
         &hold(115),
         &[GR_PEER],
         SUBJECT,
-        &["leaves 5 s of the 120 s", "192.0.2.1 alone costs 5 s"],
+        &["leaves 5 s of the 120 s", "192.0.2.1 alone costs up to 5 s"],
     );
     assert_one_warning(&hold(119), &[GR_PEER], SUBJECT, &["leaves 1 s"]);
     // The slowest peer decides.
@@ -504,7 +504,7 @@ fn a_replay_timeout_that_leaves_no_time_to_reconnect_is_a_warning() {
         &hold(60),
         &[GR_PEER, slow],
         SUBJECT,
-        &["leaves 60 s", "192.0.2.9 alone costs 60 s"],
+        &["leaves 60 s", "192.0.2.9 alone costs up to 60 s"],
     );
     assert_silent(&hold(59), &[GR_PEER, slow]);
 
@@ -527,23 +527,22 @@ fn a_replay_timeout_that_leaves_no_time_to_reconnect_is_a_warning() {
 
 // ── TCP MD5 ──────────────────────────────────────────────────────────────────
 
-/// RFC 5925 §8: an endpoint configured to require TCP MD5 must sign and
-/// validate every segment. The host cannot toward an IPv6 peer, so under
-/// `required` the session can never connect.
+/// A key is accepted for a peer of either family, under either enforcement
+/// policy. Whether this host's kernel can enforce it is not something the
+/// configuration says: the session and the listener find out when they install
+/// it (RFC 5925 §8).
 #[test]
-fn md5_toward_an_ipv6_peer_cannot_be_enforced() {
-    let v6 = "address = \"2001:db8::1\"\nmd5_password = \"s3cret\"";
-    assert_one_error("", &[v6], "tcp_md5_enforcement is \"required\"");
-    let found = warnings("tcp_md5_enforcement = \"best-effort\"", &[v6]);
-    assert!(mentions(&found, "WITHOUT authentication"), "{found:?}");
-    assert!(errors("tcp_md5_enforcement = \"best-effort\"", &[v6]).is_empty());
-    // An IPv4 peer, and an IPv6 peer without a key, are untouched.
-    assert!(config("", &["md5_password = \"k\""]).validate().is_valid());
-    assert!(
-        config("", &["address = \"2001:db8::1\""])
-            .validate()
-            .is_valid()
-    );
+fn a_key_is_accepted_for_a_peer_of_either_family() {
+    for policy in ["required", "best-effort"] {
+        let daemon = format!("tcp_md5_enforcement = \"{policy}\"");
+        for address in ["192.0.2.1", "2001:db8::1", "fe80::1"] {
+            let peer = format!("address = \"{address}\"\nmd5_password = \"s3cret\"");
+            let found = errors(&daemon, &[&peer]);
+            assert!(found.is_empty(), "{policy}, {address}: {found:?}");
+            let found = warnings(&daemon, &[&peer]);
+            assert!(!mentions(&found, "MD5"), "{policy}, {address}: {found:?}");
+        }
+    }
 }
 
 // ── TTL: eBGP multihop and GTSM (ADR-065) ───────────────────────────────────
@@ -889,7 +888,7 @@ fn a_peer_is_judged_the_same_alone_as_in_a_file() {
         "",
         &[
             "remote_as = 23456",
-            "address = \"2001:db8::1\"\nmd5_password = \"k\"",
+            "address = \"2001:db8::1\"\nconnect_retry_time = 0",
         ],
     );
     let context = PeerContext::of(&cfg.daemon);
