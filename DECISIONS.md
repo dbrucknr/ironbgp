@@ -355,6 +355,7 @@ None yet. The present behaviour:
 | Same prefix and table, lower metric than the resolving route | excluded unless attached | Without the exclusion the route is installed beside the resolving one, is preferred, and a lookup of `NEXT_HOP` matches it: it would resolve through itself |
 | A BGP route, this daemon's or another speaker's | never resolves a next hop, so mutual recursion between BGP routes cannot arise | Narrower than §9.1.2.1, which lets a resolvable route resolve another: **local policy** |
 | `fib_install = false` | nothing is excluded as self-recursive | **Interpretation:** no route is installed, so none can change resolution |
+| `fib_install = true`, route writer not opened (`fib_required = false`) | excluded as if it had been opened (#313) | **Interpretation:** §9.1.2 asks what would happen "if the route was installed", not whether it can be. It differs from the row above |
 | Not Linux | nothing is excluded | No kernel table is read; every next hop counts as resolvable |
 
 ### The same prefix, table and metric

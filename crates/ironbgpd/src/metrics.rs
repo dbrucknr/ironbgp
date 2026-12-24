@@ -937,13 +937,19 @@ impl FibOp {
 /// have left behind (#240).
 pub fn init_fib_routes_installed() {
     set_fib_routes_installed(0, 0);
-    set_fib_routes_uninstalled("ipv4", 0);
-    set_fib_routes_uninstalled("ipv6", 0);
-    set_fib_routes_blocked("ipv4", 0);
-    set_fib_routes_blocked("ipv6", 0);
     set_fib_journal_failing(false);
     for afi in ["ipv4", "ipv6"] {
         metrics::counter!(FIB_DISPLACEMENTS, "afi" => afi).absolute(0);
+    }
+}
+
+/// Creates the gauges of selected routes the kernel does not hold at zero.
+/// Not where the route writer could not be opened: it is what counts them, so
+/// they would stay at zero with nothing installed.
+pub fn init_fib_routes_not_installed() {
+    for afi in ["ipv4", "ipv6"] {
+        set_fib_routes_uninstalled(afi, 0);
+        set_fib_routes_blocked(afi, 0);
     }
 }
 

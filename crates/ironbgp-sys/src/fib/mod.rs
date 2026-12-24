@@ -900,6 +900,59 @@ impl KernelFib {
         self.shared.snapshot.clone()
     }
 
+    /// Loads a table of attached subnets as the first complete read of the
+    /// kernel's would, for a test that has no kernel table to rely on.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prefix length is out of range.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn load_attached(&self, v4: &[(Ipv4Addr, u8)], v6: &[(Ipv6Addr, u8)]) {
+        const RTPROT_KERNEL: u8 = 2;
+        const RT_SCOPE_LINK: u8 = 253;
+        let path = NextHopPath {
+            gateway: None,
+            oif: NonZeroU32::new(1),
+            onlink: false,
+        };
+        let table = TableId::new(self.table).unwrap_or(TableId::MAIN);
+        let mut fresh = FibSnapshot::new();
+        for &(addr, len) in v4 {
+            let route = KernelRouteV4 {
+                slot: RouteSlotV4 {
+                    table,
+                    dst: Ipv4Prefix::new(addr, len).expect("prefix length"),
+                    tos: 0,
+                    priority: 0,
+                },
+                kind: RTN_UNICAST,
+                protocol: RTPROT_KERNEL,
+                scope: RT_SCOPE_LINK,
+                prefsrc: None,
+                next_hop: NextHopV4::Path(path),
+            };
+            fresh.v4.insert(route, Position::Back);
+        }
+        for &(addr, len) in v6 {
+            let route = KernelRouteV6 {
+                slot: RouteSlotV6 {
+                    table,
+                    dst: Ipv6Prefix::new(addr, len).expect("prefix length"),
+                    src: Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0).expect("::/0"),
+                    priority: 256,
+                },
+                kind: RTN_UNICAST,
+                protocol: RTPROT_KERNEL,
+                protocol_inferred: false,
+                preference: RoutePreference::default(),
+                next_hop: NextHopV6::Path(path),
+            };
+            fresh.v6.insert(route, Position::Back);
+        }
+        self.shared.install(fresh);
+        self.shared.ready();
+    }
+
     /// Runs the supervised netlink event loop. Drop or abort the future to
     /// stop it.
     ///
