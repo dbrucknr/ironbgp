@@ -40,7 +40,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ironbgp_client::{
@@ -1971,7 +1971,6 @@ pub fn docker_start_with_net_admin_and_metrics(
 /// Panics if `docker inspect` fails or `timeout` expires before the container
 /// reports `healthy`.
 pub fn wait_container_healthy(container_id: &str, timeout: Duration) {
-    use std::time::Instant;
     let deadline = Instant::now() + timeout;
     loop {
         let output = Command::new("docker")
@@ -8122,6 +8121,9 @@ pub struct SelectionDeferralHarness {
     _observer_config: NamedTempFile,
     _daemon_config: NamedTempFile,
     pub client: IronbgpClient,
+    /// When ironbgpd was about to be started: its Selection_Deferral_Timer,
+    /// which starts with it, began later than this.
+    pub daemon_not_started_at: Instant,
     /// Container ID of the GR-capable mock source peer.
     pub source_id: String,
     /// IP of the source peer as seen by ironbgpd.
@@ -8196,6 +8198,7 @@ impl SelectionDeferralHarness {
         );
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
+        let daemon_not_started_at = Instant::now();
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/ironbgpd.toml"])
@@ -8228,6 +8231,7 @@ impl SelectionDeferralHarness {
             _observer_config: observer_config,
             _daemon_config: daemon_config,
             client,
+            daemon_not_started_at,
             source_id,
             source_addr,
             observer_id,
@@ -8362,6 +8366,9 @@ pub struct TwoSourceSelectionDeferralHarness {
     _observer_config: NamedTempFile,
     _daemon_config: NamedTempFile,
     pub client: IronbgpClient,
+    /// When ironbgpd was about to be started: its Selection_Deferral_Timer,
+    /// which starts with it, began later than this.
+    pub daemon_not_started_at: Instant,
     /// IP of the first source peer as seen by ironbgpd.
     pub source_first_addr: Ipv4Addr,
     /// IP of the second source peer as seen by ironbgpd.
@@ -8449,6 +8456,7 @@ impl TwoSourceSelectionDeferralHarness {
         );
         let daemon_config_path = daemon_config.path().to_str().unwrap().to_owned();
 
+        let daemon_not_started_at = Instant::now();
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
             .with_cmd(["/etc/ironbgpd.toml"])
@@ -8482,6 +8490,7 @@ impl TwoSourceSelectionDeferralHarness {
             _observer_config: observer_config,
             _daemon_config: daemon_config,
             client,
+            daemon_not_started_at,
             source_first_addr,
             source_second_addr,
             observer_addr,
