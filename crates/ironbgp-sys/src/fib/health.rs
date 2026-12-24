@@ -18,7 +18,7 @@
 //! by [`KernelFib`](super::KernelFib) on a `watch` channel and can be read
 //! from any [`KernelOracle`](super::KernelOracle).
 
-use std::{error::Error, fmt, io, time::Duration, time::Instant};
+use std::{error::Error, fmt, io, net::IpAddr, time::Duration, time::Instant};
 
 // ── Health ────────────────────────────────────────────────────────────────────
 
@@ -107,6 +107,35 @@ pub enum DegradedCause {
     DumpInconsistent,
     /// A route dump did not finish within its [`DumpTimeout`].
     DumpStalled,
+    /// A periodic check found that the kernel's table differs from the
+    /// snapshot, although nothing had said that a change was missed.
+    Diverged(Divergence),
+}
+
+/// What a periodic check found the snapshot to have wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Divergence {
+    /// How many routing table entries (a prefix at one metric in one table)
+    /// differ.
+    pub entries: usize,
+    /// The prefix of one of them.
+    pub example: (IpAddr, u8),
+}
+
+impl Divergence {
+    /// `entries` that differ, one of them for `example`.
+    #[must_use]
+    pub const fn new(entries: usize, example: (IpAddr, u8)) -> Self {
+        Self { entries, example }
+    }
+}
+
+impl fmt::Display for Divergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (addr, len) = self.example;
+        write!(f, "{} entries, one for {addr}/{len}", self.entries)
+    }
 }
 
 impl DegradedCause {
@@ -130,6 +159,11 @@ impl fmt::Display for DegradedCause {
             Self::DumpFailed(e) => write!(f, "route dump failed: {e}"),
             Self::DumpInconsistent => f.write_str("route table changed during the dump"),
             Self::DumpStalled => f.write_str("route dump did not finish in time"),
+            Self::Diverged(d) => write!(
+                f,
+                "a check found the snapshot different from the kernel's table, with no \
+                 loss reported ({d})"
+            ),
         }
     }
 }
@@ -183,6 +217,22 @@ pub struct FibStatus {
     pub(crate) health: SnapshotHealth,
     pub(crate) losses: u64,
     pub(crate) resyncs: u64,
+    pub(crate) checks: SnapshotChecks,
+}
+
+/// How the periodic checks of the snapshot against the kernel's table ended.
+/// Each check reads one family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct SnapshotChecks {
+    /// The snapshot agreed with the kernel.
+    pub matched: u64,
+    /// It did not, twice in a row: see [`DegradedCause::Diverged`].
+    pub diverged: u64,
+    /// It did not, but the table was changing, which can explain it.
+    pub inconclusive: u64,
+    /// The kernel's table could not be read to the end.
+    pub failed: u64,
 }
 
 impl FibStatus {
@@ -190,6 +240,12 @@ impl FibStatus {
         health: SnapshotHealth::Starting,
         losses: 0,
         resyncs: 0,
+        checks: SnapshotChecks {
+            matched: 0,
+            diverged: 0,
+            inconclusive: 0,
+            failed: 0,
+        },
     };
 
     /// Whether the snapshot mirrors the kernel.
@@ -210,6 +266,12 @@ impl FibStatus {
     #[must_use]
     pub fn resyncs(&self) -> u64 {
         self.resyncs
+    }
+
+    /// How the periodic checks ended (see [`CheckInterval`]).
+    #[must_use]
+    pub fn checks(&self) -> SnapshotChecks {
+        self.checks
     }
 }
 
@@ -321,6 +383,47 @@ impl Default for DumpTimeout {
     }
 }
 
+/// How often the snapshot is checked against a dump of the kernel's table while
+/// nothing says it is stale.
+///
+/// Each check dumps one family, IPv4 and IPv6 in turn. The wait is at least
+/// this long, and at least [`COST_RATIO`](Self::COST_RATIO) times what the
+/// last check took, so a large table is checked less often rather than at a
+/// larger share of the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckInterval(Duration);
+
+impl CheckInterval {
+    /// 5 minutes, so each family is checked every 10.
+    pub const DEFAULT: Self = Self(Duration::from_secs(300));
+
+    /// The wait after a check is at least this many times its duration.
+    pub const COST_RATIO: u32 = 100;
+
+    /// A check every `interval`, or `None` if it is zero.
+    #[must_use]
+    pub fn new(interval: Duration) -> Option<Self> {
+        (!interval.is_zero()).then_some(Self(interval))
+    }
+
+    /// The configured interval.
+    #[must_use]
+    pub fn get(&self) -> Duration {
+        self.0
+    }
+
+    /// The wait after a check that took `took`.
+    pub(crate) fn after(self, took: Duration) -> Duration {
+        self.0.max(took.saturating_mul(Self::COST_RATIO))
+    }
+}
+
+impl Default for CheckInterval {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Why [`ResyncBackoff::new`] rejected its arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResyncBackoffError {
@@ -397,6 +500,34 @@ mod tests {
         assert!(!DegradedCause::RoutesFlushed.is_loss());
         assert!(!DegradedCause::DumpInconsistent.is_loss());
         assert!(!DegradedCause::DumpStalled.is_loss());
+        assert!(!DegradedCause::Diverged(DIVERGENCE).is_loss());
+    }
+
+    const DIVERGENCE: Divergence = Divergence {
+        entries: 3,
+        example: (IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 0)), 24),
+    };
+
+    #[test]
+    fn a_divergence_names_a_prefix() {
+        let text = DegradedCause::Diverged(DIVERGENCE).to_string();
+        assert!(text.contains("3 entries, one for 192.0.2.0/24"), "{text}");
+    }
+
+    #[test]
+    fn a_check_that_takes_long_puts_off_the_next() {
+        assert_eq!(CheckInterval::new(Duration::ZERO), None);
+        let interval = CheckInterval::new(Duration::from_secs(60)).unwrap();
+        assert_eq!(interval.get(), Duration::from_secs(60));
+        assert_eq!(
+            interval.after(Duration::from_millis(600)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            interval.after(Duration::from_secs(2)),
+            Duration::from_secs(200)
+        );
+        assert_eq!(interval.after(Duration::MAX), Duration::MAX);
     }
 
     #[test]

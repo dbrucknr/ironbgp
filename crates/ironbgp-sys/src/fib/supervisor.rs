@@ -111,6 +111,45 @@
 //! further overruns fold into the pending resynchronization instead of
 //! triggering one dump each.
 //!
+//! # Checking a snapshot nobody has called stale
+//!
+//! Some divergences give no sign at all (ADR-114 has the evidence):
+//!
+//! - **Notifications out of order.** Since Linux 6.16 IPv6 routes are added
+//!   and deleted without the RTNL mutex, and `ip6_route_multipath_add` and
+//!   `__ip6_del_rt_siblings` notify a multipath route only after they release
+//!   the table's lock. When one process adds the route just after another
+//!   deletes it, `RTM_NEWROUTE` can arrive before `RTM_DELROUTE`, and the
+//!   snapshot loses a route the kernel has.
+//! - **Messages `netlink-proto` drops**: one it cannot decode, which it only
+//!   logs, or one whose sequence number, chosen by the process that made the
+//!   change, is that of a request of ours still open.
+//! - **Changes the kernel does not notify**, such as those to the nexthop
+//!   object behind a route with `net.ipv4.nexthop_compat_mode` off.
+//!
+//! So while the snapshot is ready, [`follow`] dumps one family at a time,
+//! every [`CheckInterval`], and compares the routes lookups use
+//! (`RouteMirror::differing`). Agreement needs nothing more. A difference can
+//! also come from a change made around the dump, so it counts only if
+//!
+//! - no notification of that family arrived during the dump, since a dump
+//!   can then skip routes (see above); and
+//! - a second dump, [`CONFIRM_DELAY`] later, also differs, with no change to
+//!   the snapshot in between. A dump can show a change whose notification has
+//!   yet to be sent. By then it has been: the kernel sends it right after the
+//!   change, and an IPv4 dump first waits for the RTNL mutex, which the
+//!   change holds until it is notified.
+//!
+//! Then the cause is [`DegradedCause::Diverged`] and the snapshot is
+//! resynchronized like after a loss. A table that changes during every dump,
+//! or between the two each time, is only ever found to agree; the count of
+//! inconclusive checks shows it.
+//!
+//! The dump shares the socket, so that it is ordered with the notifications.
+//! An overrun or a stall during a check therefore costs what it does during a
+//! resynchronization. A dump the kernel refuses costs nothing: it has ended,
+//! and no notification was missed.
+//!
 //! # Re-reading IPv6 sibling sets
 //!
 //! An IPv6 ECMP sibling's protocol is reported only when a message describes
@@ -153,7 +192,10 @@ use tokio::{
 
 use super::{
     FibSnapshot, KernelRouteV6, NextHopV6, RouteSlotV6, TableId,
-    health::{DegradedCause, DumpTimeout, FibStatus, IoFailure, ResyncBackoff, SnapshotHealth},
+    health::{
+        CheckInterval, DegradedCause, Divergence, DumpTimeout, FibStatus, IoFailure, ResyncBackoff,
+        SnapshotChecks, SnapshotHealth,
+    },
 };
 
 // ── Port ──────────────────────────────────────────────────────────────────────
@@ -203,10 +245,21 @@ pub(crate) enum Received<U> {
     Closed,
 }
 
+/// Which routes a dump keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// Every route, to become the snapshot.
+    All,
+    /// Those a lookup or the list of own addresses can depend on, to compare
+    /// with the snapshot. The rest can be a full BGP table.
+    Used,
+}
+
 /// A complete dump of one family.
 #[derive(Debug, Default)]
 pub(crate) struct DumpReport {
-    /// The family's routes, in kernel order (the other family is empty).
+    /// The family's routes asked for, in kernel order (the other family is
+    /// empty).
     pub(crate) routes: FibSnapshot,
     /// The kernel set `NLM_F_DUMP_INTR` on one of the dump's messages.
     pub(crate) interrupted: bool,
@@ -243,7 +296,7 @@ pub(crate) trait RouteFeed: Send {
     /// A notification that has already been received, without waiting.
     fn try_next(&mut self) -> Received<Self::Update>;
 
-    /// Requests a dump of every route of `family`. The returned future does
+    /// Requests a dump of the routes of `family`. The returned future does
     /// not borrow the feed, so notifications can be read while it runs, and
     /// succeeds only if the kernel ends the dump with `NLMSG_DONE`. Dropping
     /// it before then leaves the dump running in the kernel; the feed must
@@ -254,6 +307,7 @@ pub(crate) trait RouteFeed: Send {
     fn dump(
         &mut self,
         family: Family,
+        keep: Keep,
     ) -> impl Future<Output = Result<DumpReport, DumpError>> + Send + 'static;
 
     /// Reads back the IPv6 sibling sets in `slots` from the routes `filter`
@@ -377,6 +431,15 @@ impl Shared {
         });
     }
 
+    /// A flush was reported while a dump runs. The dump is read to its end
+    /// before anything else is done about it, so a snapshot that was ready
+    /// says at once that it is not.
+    fn flushed(&self) {
+        if self.status_tx.borrow().health.is_ready() {
+            self.degrade(DegradedCause::RoutesFlushed);
+        }
+    }
+
     fn begin_attempt(&self) {
         self.status_tx.send_if_modified(|s| match &mut s.health {
             SnapshotHealth::Degraded { attempts, .. } => {
@@ -385,6 +448,38 @@ impl Shared {
             }
             _ => false,
         });
+    }
+
+    /// Records how a check ended.
+    fn checked(&self, outcome: impl FnOnce(&mut SnapshotChecks) -> &mut u64) {
+        self.status_tx.send_modify(|s| *outcome(&mut s.checks) += 1);
+    }
+
+    /// How the live snapshot differs from `dumped`, a dump of `family`, for
+    /// lookups and own addresses.
+    fn divergence(&self, family: Family, dumped: &FibSnapshot) -> Option<Divergence> {
+        let live = self.snapshot.read().expect("FibSnapshot poisoned");
+        let (table, local) = match family {
+            Family::V4 => (
+                live.v4.differing(&dumped.v4),
+                live.local_v4.differing(&dumped.local_v4),
+            ),
+            Family::V6 => (
+                live.v6.differing(&dumped.v6),
+                live.local_v6.differing(&dumped.local_v6),
+            ),
+        };
+        Some(Divergence {
+            entries: table.0 + local.0,
+            example: table.1.or(local.1)?,
+        })
+    }
+
+    fn generation(&self) -> u64 {
+        self.snapshot
+            .read()
+            .expect("FibSnapshot poisoned")
+            .generation
     }
 
     pub(super) fn ready(&self) {
@@ -491,6 +586,7 @@ impl Retry {
 pub(crate) struct Pacing {
     pub(crate) backoff: ResyncBackoff,
     pub(crate) dump_timeout: DumpTimeout,
+    pub(crate) check_interval: CheckInterval,
 }
 
 /// Runs until dropped, keeping `shared` in step with the kernel.
@@ -513,7 +609,7 @@ pub(crate) async fn supervise<S: RouteSource>(
     };
     let mut retry = Retry::new(pacing.backoff);
     loop {
-        run_connection(feed, &shared, &mut retry, pacing.dump_timeout).await;
+        run_connection(feed, &shared, &mut retry, pacing).await;
         feed = reconnect(&mut source, &shared, &mut retry).await;
     }
 }
@@ -536,11 +632,11 @@ async fn run_connection<F: RouteFeed>(
     mut feed: F,
     shared: &Shared,
     retry: &mut Retry,
-    dump_timeout: DumpTimeout,
+    pacing: Pacing,
 ) {
     loop {
         shared.begin_attempt();
-        match resync(&mut feed, shared, dump_timeout).await {
+        match resync(&mut feed, shared, pacing.dump_timeout).await {
             Attempt::Ready => {
                 shared.ready();
                 retry.ready();
@@ -560,16 +656,9 @@ async fn run_connection<F: RouteFeed>(
         }
 
         // The snapshot mirrors the kernel; keep it that way.
-        match follow(&mut feed, shared, dump_timeout).await {
-            Followed::Overrun => {
-                shared.degrade(DegradedCause::NotificationsLost);
-                if settle(&mut feed, shared, retry.next_delay()).await.is_err() {
-                    shared.degrade(DegradedCause::ConnectionLost);
-                    return;
-                }
-            }
-            Followed::Flushed => {
-                shared.degrade(DegradedCause::RoutesFlushed);
+        match follow(&mut feed, shared, pacing).await {
+            Followed::Resync(cause) => {
+                shared.degrade(cause);
                 // The wait also folds the many links of one failure into one
                 // dump, and bounds what a flapping link costs.
                 if settle(&mut feed, shared, retry.next_delay()).await.is_err() {
@@ -577,8 +666,8 @@ async fn run_connection<F: RouteFeed>(
                     return;
                 }
             }
-            Followed::Closed => {
-                shared.degrade(DegradedCause::ConnectionLost);
+            Followed::Reconnect(cause) => {
+                shared.degrade(cause);
                 return;
             }
         }
@@ -586,10 +675,19 @@ async fn run_connection<F: RouteFeed>(
 }
 
 /// Why [`follow`] stopped.
+#[derive(Debug)]
 enum Followed {
-    Overrun,
-    Flushed,
-    Closed,
+    /// The snapshot may be wrong; the connection is still good.
+    Resync(DegradedCause),
+    /// The connection ended, or must be replaced because a dump was abandoned
+    /// on it.
+    Reconnect(DegradedCause),
+}
+
+impl Followed {
+    const OVERRUN: Self = Self::Resync(DegradedCause::NotificationsLost);
+    const FLUSHED: Self = Self::Resync(DegradedCause::RoutesFlushed);
+    const CLOSED: Self = Self::Reconnect(DegradedCause::ConnectionLost);
 }
 
 /// The most notifications applied ahead of a pending re-read (see the module
@@ -598,19 +696,31 @@ enum Followed {
 pub(super) const REREAD_BATCH: usize = 1024;
 
 /// Applies notifications to the live snapshot as they arrive, re-reading
-/// sibling sets as the module docs describe, until an overrun or the end of
-/// the feed.
-async fn follow<F: RouteFeed>(
-    feed: &mut F,
-    shared: &Shared,
-    dump_timeout: DumpTimeout,
-) -> Followed {
+/// sibling sets and checking the snapshot as the module docs describe, until
+/// it may be wrong or the feed ends.
+async fn follow<F: RouteFeed>(feed: &mut F, shared: &Shared, pacing: Pacing) -> Followed {
+    let dump_timeout = pacing.dump_timeout;
+    let mut checker = Checker::new(pacing);
+    let next_check = time::sleep(pacing.check_interval.get());
+    tokio::pin!(next_check);
     loop {
-        let update = match feed.next().await {
+        let notification = tokio::select! {
+            // A queue that never empties must not hold back the check.
+            biased;
+            () = &mut next_check => match checker.check(feed, shared).await {
+                Ok(wait) => {
+                    next_check.as_mut().reset(Instant::now() + wait);
+                    continue;
+                }
+                Err(followed) => return followed,
+            },
+            notification = feed.next() => notification,
+        };
+        let update = match notification {
             Some(Notification::Route(update)) => update,
-            Some(Notification::Overrun) => return Followed::Overrun,
-            Some(Notification::Flushed) => return Followed::Flushed,
-            None => return Followed::Closed,
+            Some(Notification::Overrun) => return Followed::OVERRUN,
+            Some(Notification::Flushed) => return Followed::FLUSHED,
+            None => return Followed::CLOSED,
         };
         let mut reread: HashSet<RouteSlotV6> = shared.apply(&update).into_iter().collect();
         if !reread.is_empty() {
@@ -619,16 +729,131 @@ async fn follow<F: RouteFeed>(
                     Received::Notification(Notification::Route(update)) => {
                         reread.extend(shared.apply(&update));
                     }
-                    Received::Notification(Notification::Overrun) => return Followed::Overrun,
+                    Received::Notification(Notification::Overrun) => return Followed::OVERRUN,
                     // The dump that follows describes every set afresh.
-                    Received::Notification(Notification::Flushed) => return Followed::Flushed,
+                    Received::Notification(Notification::Flushed) => return Followed::FLUSHED,
                     Received::Empty => break,
-                    Received::Closed => return Followed::Closed,
+                    Received::Closed => return Followed::CLOSED,
                 }
             }
             reread_sets(feed, shared, reread, dump_timeout).await;
         }
         coop::consume_budget().await;
+    }
+}
+
+/// How long after a dump that differs from the snapshot a second one is made
+/// (see the module docs).
+pub(super) const CONFIRM_DELAY: Duration = Duration::from_secs(1);
+
+/// The periodic checks of one ready snapshot (see the module docs).
+struct Checker {
+    interval: CheckInterval,
+    dump_timeout: DumpTimeout,
+    /// The family to check next.
+    family: Family,
+    /// The snapshot's generation when a dump last differed from it, until a
+    /// second dump settles why.
+    suspected_at: Option<u64>,
+}
+
+impl Checker {
+    fn new(pacing: Pacing) -> Self {
+        Self {
+            interval: pacing.check_interval,
+            dump_timeout: pacing.dump_timeout,
+            family: Family::V4,
+            suspected_at: None,
+        }
+    }
+
+    /// Dumps one family and compares it. Returns how long to wait for the
+    /// next call, or why the snapshot cannot be followed any longer.
+    async fn check<F: RouteFeed>(
+        &mut self,
+        feed: &mut F,
+        shared: &Shared,
+    ) -> Result<Duration, Followed> {
+        let family = self.family;
+        let start = Instant::now();
+        let mut seen = Seen::default();
+        // What was received before the dump is no sign of a change during it.
+        // Past the cap the rest counts as one: conservative, never wrong.
+        drain(feed, shared, &mut seen, |_| {}).map_err(|e| Self::cut_short(shared, e))?;
+        if seen.flushed {
+            return Err(Self::cut_short(shared, Followed::FLUSHED));
+        }
+        let mut changed = false;
+        let mut on_route = |update: F::Update| changed |= update.family() == family;
+        let dumped = dump_family(
+            feed,
+            shared,
+            family,
+            Keep::Used,
+            self.dump_timeout,
+            &mut seen,
+            &mut on_route,
+        )
+        .await
+        .map_err(|cause| Self::cut_short(shared, Followed::Reconnect(cause)))?;
+        let emptied =
+            drain(feed, shared, &mut seen, on_route).map_err(|e| Self::cut_short(shared, e))?;
+        if seen.flushed {
+            return Err(Self::cut_short(shared, Followed::FLUSHED));
+        }
+        // Deletes applied above can leave sets to re-read, as in `follow`.
+        if !seen.reread.is_empty() {
+            let sets = mem::take(&mut seen.reread);
+            reread_sets(feed, shared, sets, self.dump_timeout).await;
+        }
+
+        let suspected_at = self.suspected_at.take();
+        let report = match dumped {
+            Ok(report) => report,
+            // The connection task has ended; the feed says so next.
+            Err(DumpError::ConnectionLost) => {
+                return Err(Self::cut_short(shared, Followed::CLOSED));
+            }
+            // The dump has ended too, so the socket is free.
+            Err(DumpError::Failed(_)) => {
+                shared.checked(|c| &mut c.failed);
+                return Ok(self.next_family(start));
+            }
+        };
+        let changed = changed || !emptied || report.interrupted;
+        match shared.divergence(family, &report.routes) {
+            None => shared.checked(|c| &mut c.matched),
+            Some(_) if changed => shared.checked(|c| &mut c.inconclusive),
+            Some(divergence) => {
+                let generation = shared.generation();
+                match suspected_at {
+                    None => {
+                        self.suspected_at = Some(generation);
+                        return Ok(CONFIRM_DELAY);
+                    }
+                    Some(at) if at == generation => {
+                        shared.checked(|c| &mut c.diverged);
+                        return Err(Followed::Resync(DegradedCause::Diverged(divergence)));
+                    }
+                    Some(_) => shared.checked(|c| &mut c.inconclusive),
+                }
+            }
+        }
+        Ok(self.next_family(start))
+    }
+
+    /// Counts a check that ends with the snapshot's readiness.
+    fn cut_short(shared: &Shared, followed: Followed) -> Followed {
+        shared.checked(|c| &mut c.failed);
+        followed
+    }
+
+    fn next_family(&mut self, start: Instant) -> Duration {
+        self.family = match self.family {
+            Family::V4 => Family::V6,
+            Family::V6 => Family::V4,
+        };
+        self.interval.after(start.elapsed())
     }
 }
 
@@ -724,73 +949,133 @@ impl From<DumpError> for Attempt {
 /// unbounded drain might never end.
 const DRAIN_LIMIT: usize = 65_536;
 
-/// Dumps both families into a fresh snapshot and installs it.
-async fn resync<F: RouteFeed>(feed: &mut F, shared: &Shared, dump_timeout: DumpTimeout) -> Attempt {
-    // Step 1: everything received so far predates the dump requests. Past
-    // the cap the rest is read during the IPv4 dump, where an IPv4 change
-    // counts against consistency: conservative, never wrong.
+/// What was read from the feed besides route changes.
+#[derive(Default)]
+struct Seen {
+    flushed: bool,
+    /// Sets to re-read, as [`apply_update`] gives them.
+    reread: HashSet<RouteSlotV6>,
+}
+
+/// Applies the notifications already received to the live snapshot, and
+/// passes each on. Returns whether it read them all: at most [`DRAIN_LIMIT`].
+fn drain<F: RouteFeed>(
+    feed: &mut F,
+    shared: &Shared,
+    seen: &mut Seen,
+    mut on_route: impl FnMut(F::Update),
+) -> Result<bool, Followed> {
     for _ in 0..DRAIN_LIMIT {
         match feed.try_next() {
             Received::Notification(Notification::Route(update)) => {
-                shared.apply(&update);
+                seen.reread.extend(shared.apply(&update));
+                on_route(update);
             }
-            Received::Notification(Notification::Overrun) => {
-                return Attempt::Retry(DegradedCause::NotificationsLost);
-            }
-            // The IPv4 dump, not yet requested, shows its result.
-            Received::Notification(Notification::Flushed) => {}
-            Received::Empty => break,
-            Received::Closed => return Attempt::Reconnect(DegradedCause::ConnectionLost),
+            Received::Notification(Notification::Overrun) => return Err(Followed::OVERRUN),
+            Received::Notification(Notification::Flushed) => seen.flushed = true,
+            Received::Empty => return Ok(true),
+            Received::Closed => return Err(Followed::CLOSED),
         }
+    }
+    Ok(false)
+}
+
+/// Dumps `family`, meanwhile applying notifications to the live snapshot and
+/// passing each on. The outer error is why the dump was abandoned: it may
+/// still be running, so the connection must be replaced.
+async fn dump_family<F: RouteFeed>(
+    feed: &mut F,
+    shared: &Shared,
+    family: Family,
+    keep: Keep,
+    dump_timeout: DumpTimeout,
+    seen: &mut Seen,
+    mut on_route: impl FnMut(F::Update),
+) -> Result<Result<DumpReport, DumpError>, DegradedCause> {
+    let dump = feed.dump(family, keep);
+    let deadline_at = Instant::now() + dump_timeout.get();
+    let deadline = time::sleep_until(deadline_at);
+    tokio::pin!(dump, deadline);
+    loop {
+        // Checked against the clock too: a timer is only marked as fired
+        // when the runtime services its time driver, which a busy loop
+        // can postpone.
+        if Instant::now() >= deadline_at {
+            return Err(DegradedCause::DumpStalled);
+        }
+        tokio::select! {
+            // The dump and the deadline are polled before every
+            // notification, so a queue that never empties cannot hold
+            // them back (tokio's select "Fairness" docs). An overrun
+            // queued before NLMSG_DONE is still seen before the dump is
+            // used: the drain that follows reads it.
+            biased;
+            result = &mut dump => return Ok(result),
+            () = &mut deadline => return Err(DegradedCause::DumpStalled),
+            notification = feed.next() => match notification {
+                Some(Notification::Route(update)) => {
+                    seen.reread.extend(shared.apply(&update));
+                    on_route(update);
+                }
+                Some(Notification::Flushed) => {
+                    seen.flushed = true;
+                    shared.flushed();
+                }
+                // The dump may also have stopped for good.
+                Some(Notification::Overrun) => return Err(DegradedCause::NotificationsLost),
+                None => return Err(DegradedCause::ConnectionLost),
+            },
+        }
+        // The feed's channel does not take part in tokio's cooperative
+        // budget; without this a busy channel never yields the thread,
+        // and on a current-thread runtime the deadline's timer never
+        // fires.
+        coop::consume_budget().await;
+    }
+}
+
+impl From<Followed> for Attempt {
+    fn from(f: Followed) -> Self {
+        match f {
+            Followed::Resync(cause) => Self::Retry(cause),
+            Followed::Reconnect(cause) => Self::Reconnect(cause),
+        }
+    }
+}
+
+/// Dumps both families into a fresh snapshot and installs it.
+async fn resync<F: RouteFeed>(feed: &mut F, shared: &Shared, dump_timeout: DumpTimeout) -> Attempt {
+    // Step 1: everything received so far predates the dump requests, and a
+    // flush among it shows in the IPv4 dump, not yet requested. Past
+    // the cap the rest is read during the IPv4 dump, where an IPv4 change
+    // counts against consistency: conservative, never wrong. The dumps
+    // describe every sibling set afresh, so none is re-read.
+    if let Err(e) = drain(feed, shared, &mut Seen::default(), |_| {}) {
+        return e.into();
     }
 
     let mut fresh = FibSnapshot::new();
     let mut consistent = true;
     // Step 2: IPv4, then IPv6.
     for family in [Family::V4, Family::V6] {
+        let mut seen = Seen::default();
         // Notifications that arrive while the dump runs, in order.
         let mut during = Vec::new();
-        let dump = feed.dump(family);
-        let deadline_at = Instant::now() + dump_timeout.get();
-        let deadline = time::sleep_until(deadline_at);
-        tokio::pin!(dump, deadline);
-        let report = loop {
-            // Checked against the clock too: a timer is only marked as fired
-            // when the runtime services its time driver, which a busy loop
-            // can postpone.
-            if Instant::now() >= deadline_at {
-                return Attempt::Reconnect(DegradedCause::DumpStalled);
-            }
-            tokio::select! {
-                // The dump and the deadline are polled before every
-                // notification, so a queue that never empties cannot hold
-                // them back (tokio's select "Fairness" docs). An overrun
-                // queued before NLMSG_DONE is still seen before anything is
-                // installed: the drain below reads it.
-                biased;
-                result = &mut dump => match result {
-                    Ok(report) => break report,
-                    Err(e) => return e.into(),
-                },
-                () = &mut deadline => return Attempt::Reconnect(DegradedCause::DumpStalled),
-                notification = feed.next() => match notification {
-                    Some(Notification::Route(update)) => {
-                        shared.apply(&update);
-                        during.push(update);
-                    }
-                    Some(Notification::Flushed) => consistent = false,
-                    // Step 3: the dump may also have stopped for good.
-                    Some(Notification::Overrun) => {
-                        return Attempt::Reconnect(DegradedCause::NotificationsLost);
-                    }
-                    None => return Attempt::Reconnect(DegradedCause::ConnectionLost),
-                },
-            }
-            // The feed's channel does not take part in tokio's cooperative
-            // budget; without this a busy channel never yields the thread,
-            // and on a current-thread runtime the deadline's timer never
-            // fires.
-            coop::consume_budget().await;
+        let dumped = dump_family(
+            feed,
+            shared,
+            family,
+            Keep::All,
+            dump_timeout,
+            &mut seen,
+            |update| during.push(update),
+        )
+        .await;
+        let report = match dumped {
+            Ok(Ok(report)) => report,
+            Ok(Err(e)) => return e.into(),
+            // Step 3: abandoned while it may still be running.
+            Err(cause) => return Attempt::Reconnect(cause),
         };
         consistent &= !report.interrupted;
         match family {
@@ -808,39 +1093,21 @@ async fn resync<F: RouteFeed>(feed: &mut F, shared: &Shared, dump_timeout: DumpT
         // the IPv4 dump, while an IPv6 one is newer than the IPv6 dump only
         // once that dump is done.
         let dumped = |f: Family| f == Family::V4 || family == Family::V6;
-        let mut replay = |update: &F::Update, consistent: &mut bool| {
+        let mut replay = |update: F::Update| {
             let f = update.family();
-            *consistent &= f != family;
+            consistent &= f != family;
             if dumped(f) {
                 update.apply(&mut fresh);
             }
         };
-        for update in &during {
-            replay(update, &mut consistent);
-        }
-        // A capped drain cannot tell what is left from what arrived during
-        // the dump, so stopping at the cap counts as inconsistent; the rest
-        // is applied after the install, in order.
-        let mut drained = 0;
-        loop {
-            if drained == DRAIN_LIMIT {
-                consistent = false;
-                break;
-            }
-            drained += 1;
-            match feed.try_next() {
-                Received::Empty => break,
-                Received::Closed => return Attempt::Reconnect(DegradedCause::ConnectionLost),
-                // Step 3, with the dump already finished.
-                Received::Notification(Notification::Overrun) => {
-                    return Attempt::Retry(DegradedCause::NotificationsLost);
-                }
-                Received::Notification(Notification::Flushed) => consistent = false,
-                Received::Notification(Notification::Route(update)) => {
-                    replay(&update, &mut consistent);
-                    shared.apply(&update);
-                }
-            }
+        during.into_iter().for_each(&mut replay);
+        // Step 3, with the dump already finished, if this fails. A capped
+        // drain cannot tell what is left from what arrived during the dump,
+        // so stopping at the cap counts as inconsistent; the rest is applied
+        // after the install, in order.
+        match drain(feed, shared, &mut seen, replay) {
+            Ok(emptied) => consistent &= emptied && !seen.flushed,
+            Err(e) => return e.into(),
         }
     }
 

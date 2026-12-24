@@ -45,7 +45,8 @@ connecting sockets. `ironbgp-sys` provides `install_tcp_md5_key` and
 
 This crate is **Linux-only in production**. On non-Linux platforms:
 
-- All FIB operations compile to no-ops
+- `FibWriter::new` returns `ErrorKind::Unsupported`, so nothing can be reported as
+  installed; `KernelFib::spawn` reads nothing and returns
 - `install_tcp_md5_key` / `remove_tcp_md5_key` return
   `Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))`: no key is installed,
   and the crate says so instead of returning success
@@ -349,7 +350,7 @@ even with the writer's own prefix, table and metric. An install over one fails w
 what it added (prefix, table, metric, type, gateway, interface) and deletes only a route
 matching all of it. A `RouteLedger` keeps that record beyond the process;
 `remove_left_behind` removes a recorded route. `bgp_routes` lists every `RTPROT_BGP` route,
-for reporting only.
+for reporting only: all of them or an error, also when the reply is cut short.
 
 **No write is made that the ledger has not recorded.** `RouteLedger::record` must be durable
 when it returns; if it fails, the write fails with an error `is_unrecorded` recognises and the
@@ -401,6 +402,7 @@ socket hears of the flushes the kernel does not notify (below):
 | Dump may have missed routes | `NLM_F_DUMP_INTR`, or a notification for the same family arriving during that family's dump | `DumpInconsistent` |
 | Dump stopped | an overrun while the dump runs, or no `NLMSG_DONE` within `DumpTimeout` (60 s by default) | `NotificationsLost` / `DumpStalled` |
 | New socket refused | `socket` / `bind` / `setsockopt` failed | `ConnectFailed(errno)` |
+| Nothing was reported, yet the table differs | the periodic check (below) | `Diverged` |
 
 The last detection rule matters because the kernel's route dumpers never set
 `NLM_F_DUMP_INTR` (only dumpers that call `nl_dump_check_consistent` do), yet
@@ -427,6 +429,16 @@ it has finished; so each IPv4 dump first asks for one link, which the kernel ans
 with that mutex (`src/fib/flush.rs`). `ResyncBackoff` spaces the dumps, however fast links
 or addresses come and go.
 
+**Periodic check** (#187, ADR-114). The kernel can also mislead a listener without any
+error: from Linux 6.16, an IPv6 multipath route deleted by one process and added again by
+another can be notified in the wrong order, and the snapshot then lacks a route the kernel
+has. So while the snapshot is ready the supervisor dumps one family every `CheckInterval`
+(5 minutes by default, the families in turn, and at least 100 times as long as the last
+check took) and compares the routes lookups use. A difference counts only if no notification
+of that family arrived during the dump and a second dump 1 s later also differs, with no
+change in between. Then the cause is `Diverged`, which names one prefix, and the snapshot is
+resynchronized. `FibStatus::checks()` counts the results.
+
 After a detection the snapshot becomes `Degraded`, the supervisor waits (`ResyncBackoff`:
 100 ms doubling to 10 s by default, applying the notifications it still receives), dumps
 IPv4 then IPv6 into a fresh snapshot, and swaps it in with one move under the write lock.
@@ -437,11 +449,12 @@ same delays; an overrun keeps the socket.
 
 `KernelFib::status()` / `KernelOracle::status()` publish a `FibStatus`: the
 `SnapshotHealth` (`Starting`, `Ready { since }`, `Degraded { since, cause, attempts }`)
-plus counters of losses and completed resyncs. **Lookups never refuse:** while degraded
+plus counters of losses, completed resyncs and checks. **Lookups never refuse:** while degraded
 they answer from the last snapshot (stale but flagged), because declaring every next hop
 unreachable would make BGP withdraw everything on a transient overrun. `spawn` returns
 only if the very first socket cannot be opened. `KernelFib::builder` sets the backoff,
-the per-dump deadline (`dump_timeout`) and the socket's `SO_RCVBUF` (`receive_buffer`).
+the per-dump deadline (`dump_timeout`), the check's interval (`check_interval`) and the
+socket's `SO_RCVBUF` (`receive_buffer`).
 `ironbgpd` logs the status it finds when its logger starts, every change of cause,
 recovery, and a reminder when a single-cause outage reaches 4, 8, 16, … retries.
 
@@ -456,11 +469,14 @@ Known limits:
 - A multipath IPv4 route with one leg on a link that is down stays in the kernel, and
   resolves to its first leg even if that is the dead one.
 - A message `netlink-proto` 0.12 cannot decode is logged and skipped (`NetlinkCodec`), so a
-  route notification with one is missed without a resynchronization.
-- There is no periodic verification dump, so a divergence that is never signalled lasts
-  until the next detected loss.
-- `FibWriter::bgp_routes` still uses `rtnetlink`'s dump, which cannot tell a
-  complete dump from one cut short by a closed connection.
+  route notification with one is missed until the periodic check, whose dump misses it too
+  if the route itself cannot be decoded.
+- A divergence nothing reports lasts until the check of its family finds it: up to 10
+  minutes by default, or longer where a dump takes over 3 s. In a table that changes during
+  every dump, or whose non-BGP routes change every second, none is ever confirmed, and only
+  the `inconclusive` count shows it.
+- The check compares what lookups use. It does not see a BGP route that is missing, nor the
+  protocol an IPv6 multipath route's later paths were added with, which a dump does not say.
 
 ---
 

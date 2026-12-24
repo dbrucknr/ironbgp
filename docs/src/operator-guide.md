@@ -353,6 +353,10 @@ table gains a route to it. So:
   kernel does not say which IPv4 routes went with it. If that keeps happening
   (a flapping link, containers coming and going) the wait before each
   resynchronisation grows from 100 ms to at most 10 s.
+- Every 5 minutes one family of the snapshot, IPv4 and IPv6 in turn, is compared
+  with the kernel. If they differ without a reported loss, the log has a warning
+  with one of the prefixes, `ironbgpd_fib_snapshot_checks_total{result="diverged"}`
+  rises, and the table is read again.
 
 Details: [Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables).
 When would you want `true`? When the host itself forwards on the routes: a

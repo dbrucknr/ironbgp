@@ -539,7 +539,7 @@ const RTPROT_RA: u8 = 9;
 // ── Route types ───────────────────────────────────────────────────────────────
 
 /// `RTN_*` values from `<linux/rtnetlink.h>` (`RTN_UNICAST` is above).
-const RTN_LOCAL: u8 = 2;
+pub(super) const RTN_LOCAL: u8 = 2;
 const RTN_BLACKHOLE: u8 = 6;
 const RTN_UNREACHABLE: u8 = 7;
 const RTN_PROHIBIT: u8 = 8;
@@ -677,7 +677,7 @@ impl<'a, R> FibLookup<'a, R> {
 /// decision process. Negative routes must be used: a lookup selects the route
 /// before it looks at its type, so a negative route beneath a covering
 /// unicast route makes the covered destinations unreachable (issue #57).
-const fn tracked_kind(kind: u8, protocol: u8) -> Option<RouteKind> {
+pub(super) const fn tracked_kind(kind: u8, protocol: u8) -> Option<RouteKind> {
     if protocol == RTPROT_BGP {
         None
     } else {
@@ -897,6 +897,15 @@ pub(crate) trait MirroredRoute: Clone + PartialEq {
     /// match routes in `slot`.
     fn slot_matches(slot: &Self::Slot, addr: Self::Addr) -> bool;
 
+    /// Whether the order of a slot's routes is compared by
+    /// [`RouteMirror::differing`]. Not for IPv6: a dump lists an ECMP set as
+    /// one message, whatever other routes of its metric stand between the
+    /// siblings.
+    const ORDERED: bool;
+
+    /// The destination of a slot.
+    fn destination(slot: &Self::Slot) -> (IpAddr, u8);
+
     /// Lookup preference of a slot; smaller wins. Longest prefix first, then
     /// lowest priority, then lowest table ID so that ties are deterministic.
     fn slot_rank(slot: &Self::Slot) -> (Reverse<u8>, u32, u32);
@@ -912,6 +921,11 @@ fn hash_of(value: &impl Hash) -> u64 {
 impl MirroredRoute for KernelRouteV4 {
     type Slot = RouteSlotV4;
     type Addr = Ipv4Addr;
+    const ORDERED: bool = true;
+
+    fn destination(slot: &RouteSlotV4) -> (IpAddr, u8) {
+        (slot.dst.addr().into(), slot.dst.prefix_len())
+    }
 
     fn slot(&self) -> &RouteSlotV4 {
         &self.slot
@@ -967,6 +981,11 @@ impl MirroredRoute for KernelRouteV4 {
 impl MirroredRoute for KernelRouteV6 {
     type Slot = RouteSlotV6;
     type Addr = Ipv6Addr;
+    const ORDERED: bool = false;
+
+    fn destination(slot: &RouteSlotV6) -> (IpAddr, u8) {
+        (slot.dst.addr().into(), slot.dst.prefix_len())
+    }
 
     fn slot(&self) -> &RouteSlotV6 {
         &self.slot
@@ -1058,6 +1077,20 @@ impl<R: MirroredRoute> Entry<R> {
             Self::Tracked { route: r, .. } | Self::Unconfirmed(r) => r.same_identity(route),
             Self::Untracked { identity, .. } => *identity == route.identity(),
         }
+    }
+
+    fn identity(&self) -> u64 {
+        match self {
+            Self::Tracked { route: r, .. } | Self::Unconfirmed(r) => r.identity(),
+            Self::Untracked { identity, .. } => *identity,
+        }
+    }
+
+    /// What a lookup sees of the route beyond its identity; `None` if it does
+    /// not use it.
+    fn role(&self) -> Option<(RouteKind, RoutePreference)> {
+        self.tracked()
+            .map(|(route, kind)| (kind, route.preference()))
     }
 
     fn is_tracked(&self) -> bool {
@@ -1167,13 +1200,7 @@ impl<R: MirroredRoute> RouteMirror<R> {
     #[cfg(test)]
     pub fn slot_order(&self, slot: &R::Slot) -> Vec<(u64, bool)> {
         self.slots.get(slot).map_or_else(Vec::new, |g| {
-            g.iter()
-                .map(|e| match e {
-                    Entry::Tracked { route, .. } => (route.identity(), true),
-                    Entry::Unconfirmed(r) => (r.identity(), false),
-                    Entry::Untracked { identity, .. } => (*identity, false),
-                })
-                .collect()
+            g.iter().map(|e| (e.identity(), e.is_tracked())).collect()
         })
     }
 
@@ -1187,6 +1214,49 @@ impl<R: MirroredRoute> RouteMirror<R> {
                 .tracked
                 .iter()
                 .all(|slot| self.tracked_in(slot) == other.tracked_in(slot))
+    }
+
+    /// The slots in which this mirror gives a lookup, or the list of own
+    /// addresses, something other than `dumped` does: how many, and the
+    /// destination of one.
+    ///
+    /// `dumped` is a dump of the kernel that may leave out routes that no
+    /// lookup uses. Those are not compared, and neither is what a dump does
+    /// not say: the protocol of an IPv6 ECMP sibling
+    /// ([`KernelRouteV6::protocol_inferred`]), so whether it is tracked.
+    pub fn differing(&self, dumped: &Self) -> (usize, Option<(IpAddr, u8)>) {
+        let slots: HashSet<&R::Slot> = [self, dumped]
+            .into_iter()
+            .flat_map(|m| m.tracked.iter().chain(&m.local))
+            .collect();
+        let mut differing = slots.into_iter().filter(|slot| {
+            self.local.contains(*slot) != dumped.local.contains(*slot)
+                || !self.slot_agrees(dumped, slot)
+        });
+        let example = differing.next().map(R::destination);
+        (usize::from(example.is_some()) + differing.count(), example)
+    }
+
+    fn slot_agrees(&self, dumped: &Self, slot: &R::Slot) -> bool {
+        let entries = |m: &'_ Self| m.slots.get(slot).cloned().unwrap_or_default();
+        let (mut ours, mut theirs) = (entries(self), entries(dumped));
+        // The dump says that these exist, not what they are.
+        let unsaid: Vec<u64> = theirs
+            .iter()
+            .filter(|e| e.inferred().is_some())
+            .map(Entry::identity)
+            .collect();
+        ours.retain(|e| e.is_tracked() || unsaid.contains(&e.identity()));
+        theirs.retain(|e| e.is_tracked() || e.inferred().is_some());
+        if !R::ORDERED {
+            ours.sort_by_key(Entry::identity);
+            theirs.sort_by_key(Entry::identity);
+        }
+        ours.len() == theirs.len()
+            && ours.iter().zip(&theirs).all(|(our, their)| {
+                our.identity() == their.identity()
+                    && (their.inferred().is_some() || our.role() == their.role())
+            })
     }
 
     /// Tracked routes; within a slot in kernel order.

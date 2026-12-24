@@ -1951,6 +1951,18 @@ pub(crate) async fn log_fib_status(status: watch::Receiver<FibStatus>) {
     watch_fib_status(status, |s| (s.health(), s.resyncs()), log_fib_event).await;
 }
 
+/// Publishes the kernel FIB snapshot's counts until the status channel closes.
+/// They are totals, so an update the channel coalesced is not lost.
+pub(crate) async fn publish_fib_status(mut status: watch::Receiver<FibStatus>) {
+    loop {
+        let now = *status.borrow_and_update();
+        crate::metrics::set_fib_snapshot_counts(now.losses(), now.resyncs(), now.checks());
+        if status.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 fn log_fib_event(event: FibStatusEvent, status: &FibStatus) {
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
     match event {
@@ -4044,11 +4056,12 @@ mod tests {
     /// snapshot that stays stale, for whatever reason, is not.
     #[test]
     fn a_routine_reread_of_the_kernel_table_is_not_a_warning() {
-        use ironbgp_sys::fib::{DegradedCause, FibStatus};
+        use ironbgp_sys::fib::{DegradedCause, Divergence, FibStatus};
         use tracing::Level;
 
         use super::{FibStatusEvent, log_fib_event};
 
+        let divergence = Divergence::new(1, ("192.0.2.0".parse().unwrap(), 24));
         let (log, _on) = crate::log_capture::capture_all();
         for (cause, attempts, level) in [
             (DegradedCause::RoutesFlushed, 0, Level::INFO),
@@ -4056,6 +4069,7 @@ mod tests {
             (DegradedCause::DumpInconsistent, 4, Level::WARN),
             (DegradedCause::NotificationsLost, 0, Level::WARN),
             (DegradedCause::ConnectionLost, 0, Level::WARN),
+            (DegradedCause::Diverged(divergence), 0, Level::WARN),
         ] {
             log_fib_event(
                 FibStatusEvent::Degraded { cause, attempts },
@@ -4063,6 +4077,10 @@ mod tests {
             );
             let line = log.lines().pop().unwrap();
             assert_eq!(line.level, level, "{cause:?} after {attempts}");
+            if matches!(cause, DegradedCause::Diverged(_)) {
+                let line = format!("{line:?}");
+                assert!(line.contains("192.0.2.0/24"), "says where to look: {line}");
+            }
         }
     }
 
