@@ -640,6 +640,8 @@ async fn a_burst_of_route_refreshes_is_answered_once_and_other_peers_are_served(
     daemon.originate_large(&expected).await;
     let caps = || vec![Capability::FourByteAsn(PEER_AS), Capability::RouteRefresh];
     let mut other = daemon.accept_with(1, 90, caps()).await;
+    // Both keep their session however long the tables take on a busy machine.
+    let _other_alive = other.keep_alive();
     other.read_initial_update().await;
 
     // From here until it reads, this peer's dump cannot finish: the rest is
@@ -653,6 +655,7 @@ async fn a_burst_of_route_refreshes_is_answered_once_and_other_peers_are_served(
             )))
             .await;
     }
+    let _asking_alive = asking.keep_alive();
     // Every request has been handled, and the dump is still under way: the
     // initial pass and one for each request were asked for.
     let deadline = Instant::now() + TIMEOUT;
