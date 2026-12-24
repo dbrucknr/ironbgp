@@ -13,7 +13,7 @@
 //!    `Route::effective_router_id` and so on), so a shared mistake would
 //!    have to be made twice.
 //!
-//! Every receipt time is a pinned constant, never the clock.
+//! A route does not carry when it was received, so selection cannot read it.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use ironbgp_rib::{
     LocRib, PeerId, Route, RouteBuilder,
     best_path::{select_best, select_best_among, select_best_with_oracle},
-    oracle::NextHopOracle,
+    oracle::{AlwaysReachable, NextHopOracle},
 };
 use ironbgp_types::{AsPath, AsPathSegment, Asn, LocalPref, Med, NextHop, Origin, PeerType};
 use proptest::prelude::*;
@@ -33,17 +33,14 @@ fn peer(n: u8) -> PeerId {
 }
 
 /// A reachable route to 198.51.100.0/24 with ORIGIN IGP, the default
-/// `LOCAL_PREF`, the given MED and BGP Identifier `10.0.0.<id>`, received at
-/// `age`.
-fn route(path: AsPath, kind: PeerType, med: u32, id: u8, age: u32) -> Route<Ipv4Addr> {
-    let mut r = RouteBuilder::new("198.51.100.0/24".parse().unwrap(), Origin::Igp, path)
+/// `LOCAL_PREF`, the given MED and BGP Identifier `10.0.0.<id>`.
+fn route(path: AsPath, kind: PeerType, med: u32, id: u8) -> Route<Ipv4Addr> {
+    RouteBuilder::new("198.51.100.0/24".parse().unwrap(), Origin::Igp, path)
         .peer_type(kind)
         .med(Med::new(med))
         .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 254)))
         .peer_bgp_id(Ipv4Addr::new(10, 0, 0, id))
-        .build();
-    r.received_at = age;
-    r
+        .build()
 }
 
 fn winner(candidates: &[(PeerId, Route<Ipv4Addr>)]) -> PeerId {
@@ -98,8 +95,8 @@ impl NextHopOracle for AlwaysCostless {
 /// the lower MED wins although its BGP Identifier and address are higher.
 #[test]
 fn empty_ibgp_paths_compare_med_before_identifier() {
-    let a = route(AsPath::new(), PeerType::Internal, 200, 1, 100);
-    let b = route(AsPath::new(), PeerType::Internal, 10, 2, 100);
+    let a = route(AsPath::new(), PeerType::Internal, 200, 1);
+    let b = route(AsPath::new(), PeerType::Internal, 10, 2);
     assert_eq!(winner(&[(peer(1), a), (peer(2), b)]), peer(2));
 }
 
@@ -108,20 +105,8 @@ fn empty_ibgp_paths_compare_med_before_identifier() {
 /// neighbor AS to be the local AS." Different member ASes, same neighbor AS.
 #[test]
 fn confed_only_paths_compare_med_before_identifier() {
-    let a = route(
-        path(vec![cseq(&[64510])]),
-        PeerType::ConfedMember,
-        200,
-        1,
-        100,
-    );
-    let b = route(
-        path(vec![cseq(&[64511])]),
-        PeerType::ConfedMember,
-        10,
-        2,
-        100,
-    );
+    let a = route(path(vec![cseq(&[64510])]), PeerType::ConfedMember, 200, 1);
+    let b = route(path(vec![cseq(&[64511])]), PeerType::ConfedMember, 10, 2);
     assert_eq!(winner(&[(peer(1), a), (peer(2), b)]), peer(2));
 }
 
@@ -131,27 +116,20 @@ fn confed_only_paths_compare_med_before_identifier() {
 /// segments do not count towards (a) (§5.3 (3)), so (c) decides.
 #[test]
 fn empty_and_confed_only_paths_share_the_local_as() {
-    let a = route(AsPath::new(), PeerType::Internal, 200, 1, 100);
+    let a = route(AsPath::new(), PeerType::Internal, 200, 1);
     let b = route(
         path(vec![cseq(&[64510, 64511])]),
         PeerType::ConfedMember,
         10,
         2,
-        100,
     );
     assert_eq!(
         winner(&[(peer(1), a.clone()), (peer(2), b.clone())]),
         peer(2)
     );
     // And the other way round: the MED decides, not the shape.
-    let a = route(AsPath::new(), PeerType::Internal, 10, 2, 100);
-    let b = route(
-        path(vec![cseq(&[64510])]),
-        PeerType::ConfedMember,
-        200,
-        1,
-        100,
-    );
+    let a = route(AsPath::new(), PeerType::Internal, 10, 2);
+    let b = route(path(vec![cseq(&[64510])]), PeerType::ConfedMember, 200, 1);
     assert_eq!(winner(&[(peer(1), b), (peer(2), a)]), peer(2));
 }
 
@@ -168,9 +146,8 @@ fn confed_then_sequence_paths_use_the_leftmost_sequence_as() {
         PeerType::ConfedMember,
         200,
         1,
-        100,
     );
-    let b = route(path(vec![seq(&[64496])]), PeerType::Internal, 10, 2, 100);
+    let b = route(path(vec![seq(&[64496])]), PeerType::Internal, 10, 2);
     assert_eq!(winner(&[(peer(1), a), (peer(2), b)]), peer(2));
     // 64496 against 64497: MED not comparable, the identifier decides.
     let a = route(
@@ -178,14 +155,12 @@ fn confed_then_sequence_paths_use_the_leftmost_sequence_as() {
         PeerType::ConfedMember,
         200,
         1,
-        100,
     );
     let b = route(
         path(vec![cseq(&[64511]), seq(&[64497])]),
         PeerType::ConfedMember,
         10,
         2,
-        100,
     );
     assert_eq!(winner(&[(peer(1), a), (peer(2), b)]), peer(1));
 }
@@ -200,19 +175,12 @@ fn set(asns: &[u32]) -> AsPathSegment {
 /// MED.
 #[test]
 fn aggregates_beginning_with_as_set_share_the_local_as() {
-    let a = route(
-        path(vec![set(&[64496, 64497])]),
-        PeerType::Internal,
-        200,
-        1,
-        100,
-    );
+    let a = route(path(vec![set(&[64496, 64497])]), PeerType::Internal, 200, 1);
     let b = route(
         path(vec![cseq(&[64510]), set(&[64498])]),
         PeerType::ConfedMember,
         10,
         2,
-        100,
     );
     assert_eq!(winner(&[(peer(1), a), (peer(2), b)]), peer(2));
 }
@@ -227,15 +195,8 @@ fn set_then_sequence_is_from_the_local_as() {
         PeerType::Internal,
         10,
         2,
-        100,
     );
-    let b = route(
-        path(vec![seq(&[64497, 64498])]),
-        PeerType::Internal,
-        200,
-        1,
-        100,
-    );
+    let b = route(path(vec![seq(&[64497, 64498])]), PeerType::Internal, 200, 1);
     assert_eq!(winner(&[(peer(1), b), (peer(2), a)]), peer(1));
 }
 
@@ -255,8 +216,8 @@ fn local_as_routes_do_not_compare_med_with_another_neighbor_as() {
         path(vec![seq(&[64496])]),
         path(vec![cseq(&[64510]), seq(&[64496])]),
     ] {
-        let a = route(remote, PeerType::Internal, 200, 1, 100);
-        let b = route(path(vec![set(&[64496])]), PeerType::Internal, 10, 2, 100);
+        let a = route(remote, PeerType::Internal, 200, 1);
+        let b = route(path(vec![set(&[64496])]), PeerType::Internal, 10, 2);
         assert_eq!(winner(&[(peer(1), a), (peer(2), b)]), peer(1));
     }
 }
@@ -266,8 +227,8 @@ fn local_as_routes_do_not_compare_med_with_another_neighbor_as() {
 /// local-origin preference, which this crate ranks with (d).
 #[test]
 fn locally_originated_empty_path_compares_med_with_ibgp_empty_path() {
-    let local = route(AsPath::new(), PeerType::Local, 200, 1, 100);
-    let ibgp = route(AsPath::new(), PeerType::Internal, 10, 2, 100);
+    let local = route(AsPath::new(), PeerType::Local, 200, 1);
+    let ibgp = route(AsPath::new(), PeerType::Internal, 10, 2);
     assert_eq!(winner(&[(peer(1), local), (peer(2), ibgp)]), peer(2));
 }
 
@@ -296,16 +257,10 @@ fn med_elimination_of_a_costless_route_keeps_the_cost_step() {
         r.next_hop = Some(NextHop::V4(Ipv4Addr::new(203, 0, 113, nh)));
         r
     };
-    let a = with_nh(route(AsPath::new(), PeerType::Internal, 0, 1, 100), 1);
-    let b = with_nh(route(AsPath::new(), PeerType::Internal, 5, 2, 100), 2);
+    let a = with_nh(route(AsPath::new(), PeerType::Internal, 0, 1), 1);
+    let b = with_nh(route(AsPath::new(), PeerType::Internal, 5, 2), 2);
     let c = with_nh(
-        route(
-            path(vec![cseq(&[64510])]),
-            PeerType::ConfedMember,
-            0,
-            3,
-            100,
-        ),
+        route(path(vec![cseq(&[64510])]), PeerType::ConfedMember, 0, 3),
         3,
     );
     let map = HashMap::from([(peer(1), a), (peer(2), b), (peer(3), c)]);
@@ -317,30 +272,35 @@ fn med_elimination_of_a_costless_route_keeps_the_cost_step() {
 /// stability rule: "the algorithm SHOULD NOT be applied when both paths are
 /// from peers with an identical BGP identifier (i.e., there exist parallel
 /// BGP sessions between two BGP speakers)". Parallel sessions with one
-/// speaker: the lower peer address wins, not the older route.
+/// speaker: the lower peer address wins.
 #[test]
-fn parallel_ebgp_sessions_compare_address_despite_age() {
+fn parallel_ebgp_sessions_compare_address() {
     let p = || path(vec![seq(&[64500])]);
-    let a = route(p(), PeerType::External, 0, 1, 200);
-    let b = route(p(), PeerType::External, 0, 1, 100);
+    let a = route(p(), PeerType::External, 0, 1);
+    let b = route(p(), PeerType::External, 0, 1);
     assert_eq!(winner(&[(peer(1), a), (peer(2), b)]), peer(1));
 }
 
 /// RFC 4271 §9.1.2.2: "The criteria MUST be applied in the order specified",
 /// and (f), "the route that was advertised by the BGP speaker with the lowest
-/// BGP Identifier value", follows (e) directly: when a route arrived decides
-/// nothing (#73). The lower identifier has the higher address, so (g) does
-/// not decide either.
+/// BGP Identifier value", follows (e) directly: which route arrived first
+/// decides nothing (#73). The lower identifier has the higher address, so (g)
+/// does not decide either.
 #[test]
 fn the_lower_identifier_wins_whichever_route_came_first() {
-    for (first, second) in [(100, 200), (200, 100), (100, 100)] {
-        let p = || path(vec![seq(&[64500])]);
-        let a = route(p(), PeerType::External, 0, 2, first);
-        let b = route(p(), PeerType::External, 0, 1, second);
+    let p = || path(vec![seq(&[64500])]);
+    let a = (peer(1), route(p(), PeerType::External, 0, 2));
+    let b = (peer(2), route(p(), PeerType::External, 0, 1));
+    for order in [[a.clone(), b.clone()], [b, a]] {
+        let mut rib = LocRib::new();
+        for (from, route) in order {
+            let nlri = route.nlri;
+            rib.insert(from, route, &AlwaysReachable);
+            assert!(rib.best(&nlri).is_some());
+        }
         assert_eq!(
-            winner(&[(peer(1), a), (peer(2), b)]),
-            peer(2),
-            "received at {first} and {second}"
+            rib.best_peer(&"198.51.100.0/24".parse().unwrap()),
+            Some(peer(2))
         );
     }
 }
@@ -354,29 +314,15 @@ fn the_best_route_announced_again_as_an_equal_stays_best() {
     let (a, b) = (peer(1), peer(2));
     let long = || path(vec![seq(&[64500, 64501, 64502])]);
     let mut rib: LocRib<Ipv4Addr> = LocRib::new();
-    rib.insert(
-        a,
-        route(long(), PeerType::External, 0, 2, 100),
-        &AlwaysCostless,
-    );
+    rib.insert(a, route(long(), PeerType::External, 0, 2), &AlwaysCostless);
     rib.insert(
         b,
-        route(
-            path(vec![seq(&[64500, 64501])]),
-            PeerType::External,
-            0,
-            1,
-            200,
-        ),
+        route(path(vec![seq(&[64500, 64501])]), PeerType::External, 0, 1),
         &AlwaysCostless,
     );
     let nlri = "198.51.100.0/24".parse().unwrap();
     assert_eq!(rib.best_peer(&nlri), Some(b), "the shorter path");
-    rib.insert(
-        b,
-        route(long(), PeerType::External, 0, 1, 300),
-        &AlwaysCostless,
-    );
+    rib.insert(b, route(long(), PeerType::External, 0, 1), &AlwaysCostless);
     assert_eq!(rib.best_peer(&nlri), Some(b), "the lower identifier");
 }
 
@@ -403,7 +349,6 @@ struct Spec {
     med: Option<u32>,
     /// Index into the oracle's next-hop table; `None` carries no `NEXT_HOP`.
     next_hop: Option<usize>,
-    received_at: u32,
     /// Last octet of the peer's BGP Identifier, 10.255.0.`id`.
     bgp_id: Option<u8>,
     /// Last octet of `ORIGINATOR_ID`, 10.255.0.`id`, if carried.
@@ -557,9 +502,7 @@ fn build(spec: &Spec) -> (PeerId, Route<Ipv4Addr>) {
     if spec.cluster_len > 0 {
         b = b.cluster_list((1..=u32::try_from(spec.cluster_len).unwrap()).collect());
     }
-    let mut route = b.build();
-    route.received_at = spec.received_at;
-    (peer(spec.addr), route)
+    (peer(spec.addr), b.build())
 }
 
 fn next_hop(i: usize) -> NextHop {
@@ -685,7 +628,6 @@ fn arb_spec(kind: Option<PeerType>) -> impl Strategy<Value = Spec> {
             arb_origin(),
             prop::option::of(0u32..=2),
             prop::option::weighted(0.9, 0..NEXT_HOPS),
-            0u32..=2,
             (
                 prop::option::weighted(0.9, 1u8..=3),
                 prop::option::weighted(0.15, 1u8..=3),
@@ -699,7 +641,6 @@ fn arb_spec(kind: Option<PeerType>) -> impl Strategy<Value = Spec> {
                     origin,
                     med,
                     next_hop,
-                    received_at,
                     (bgp_id, originator_id, cluster_len),
                 )| Spec {
                     addr: 0,
@@ -709,7 +650,6 @@ fn arb_spec(kind: Option<PeerType>) -> impl Strategy<Value = Spec> {
                     origin,
                     med,
                     next_hop,
-                    received_at,
                     bgp_id,
                     originator_id,
                     cluster_len,

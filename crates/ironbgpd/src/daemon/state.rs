@@ -27,7 +27,7 @@ pub(crate) type PeerSet = std::collections::HashSet<IpAddr, ahash::RandomState>;
 
 use ironbgp_policy::Policy;
 use ironbgp_rib::{
-    AdjRibIn, AdjRibOut, LocRib, PeerId, RareAttrsInterner, Route,
+    AdjRibIn, AdjRibOut, LocRib, PeerId, RareAttrsInterner, RecordTable, Route,
     oracle::{AlwaysReachable, NextHopOracle},
 };
 use ironbgp_session::message::{Capability, UpdateMessage};
@@ -76,7 +76,11 @@ pub(crate) struct DaemonState {
     /// readers clone: the interner frees a set once it holds the only
     /// reference, and a clone would hold another.
     pub(crate) originated_attrs: RareAttrsInterner,
-    /// The same for received routes: one shared `RareAttrs` per distinct
+    /// One stored record per distinct set of attributes among them, counted
+    /// by route, so that it is freed with the last (ADR-113). What the
+    /// local-origin candidates of both Loc-RIBs read.
+    pub(crate) originated_records: RecordTable,
+    /// `originated_attrs` for received routes: one shared `RareAttrs` per distinct
     /// value among every peer's routes, both families (ADR-104). Told of
     /// every route an UPDATE names, and of the routes a session's end, a
     /// family flush or a Graceful Restart sweep deletes; swept after each
@@ -595,6 +599,7 @@ impl DaemonState {
         Self {
             rib,
             originated_attrs: RareAttrsInterner::new(),
+            originated_records: RecordTable::new(),
             received_attrs: RareAttrsInterner::new(),
             route_activity: crate::route_log::RouteActivity::default(),
             originated_limit: super::originated_limit::OriginatedLimit::unlimited(),

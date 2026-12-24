@@ -269,10 +269,15 @@ impl RareAttrs {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Route<A: IpAddress> {
-    /// The advertised prefix.
-    pub nlri: Nlri<A>,
+/// A route's attributes: everything in it but its prefix and whether it is
+/// stale. What the tables hold once for all the routes that agree on it
+/// ([`AttrRecord`](crate::AttrRecord)).
+///
+/// `Eq` and `Hash` are derived, so they cover every field: two routes share a
+/// record only when they are equal in all of them. A field that can differ
+/// between routes that should share, as staleness does, belongs in [`Route`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RouteAttrs {
     /// How this route was introduced into BGP.
     pub origin: Origin,
     /// The sequence of ASes this route has traversed.
@@ -293,14 +298,6 @@ pub struct Route<A: IpAddress> {
     /// split horizon enforcement. Defaults to [`PeerType::External`] when
     /// built with [`RouteBuilder`] without an explicit call to `.peer_type()`.
     pub peer_type: PeerType,
-    /// Unix timestamp (seconds) when this route was first received or created.
-    ///
-    /// Stored as `u32` (saves 12 bytes vs `Instant`). Best-path selection
-    /// does not read it (#73). Set automatically by [`RouteBuilder::build`]. Wraps in year 2106.
-    ///
-    /// Not kept by an [`AdjRibOut`](crate::AdjRibOut): a route read back from
-    /// one has 0.
-    pub received_at: u32,
     /// The BGP Identifier (router-id) of the peer this route was learned
     /// from, as advertised in that peer's OPEN message — `None` for locally
     /// originated routes or if the identifier isn't known for some other
@@ -327,6 +324,19 @@ pub struct Route<A: IpAddress> {
     /// Adj-RIB-In and Loc-RIB copies of a route, point at one allocation.
     /// [`rare_mut`](Self::rare_mut) copies it first if it is shared.
     pub rare: Option<Arc<RareAttrs>>,
+}
+
+/// A route to build or edit: its prefix, whether it is stale, and its own copy
+/// of its attributes.
+///
+/// The attributes are read and written as if they were fields of the route
+/// (`route.origin`), through [`Deref`](std::ops::Deref) to [`RouteAttrs`].
+///
+/// Not how a table stores one: see [`SharedRoute`](crate::SharedRoute).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route<A: IpAddress> {
+    /// The advertised prefix.
+    pub nlri: Nlri<A>,
     /// Whether this route is current or retained across a peer restart.
     ///
     /// [`Staleness::GrStale`] is set by
@@ -336,18 +346,30 @@ pub struct Route<A: IpAddress> {
     /// the route's preference in best-path selection — see [`Staleness`] for
     /// the RFC basis. Never encoded on the wire.
     pub staleness: Staleness,
+    /// The path attributes, and what is known of the peer that sent them.
+    pub attrs: RouteAttrs,
 }
 
-impl<A: IpAddress> Route<A> {
-    /// This route as the tables hand theirs out, for code that reads either.
-    #[must_use]
-    #[inline]
-    pub fn view(&self) -> crate::RouteRef<'_, A> {
-        self.into()
-    }
+impl<A: IpAddress> std::ops::Deref for Route<A> {
+    type Target = RouteAttrs;
 
+    #[inline]
+    fn deref(&self) -> &RouteAttrs {
+        &self.attrs
+    }
+}
+
+impl<A: IpAddress> std::ops::DerefMut for Route<A> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut RouteAttrs {
+        &mut self.attrs
+    }
+}
+
+impl RouteAttrs {
     /// Returns the rare attributes, or a static default if absent.
     #[inline]
+    #[must_use]
     pub fn rare_or_default(&self) -> &RareAttrs {
         self.rare.as_deref().unwrap_or(&RARE_DEFAULT)
     }
@@ -359,49 +381,24 @@ impl<A: IpAddress> Route<A> {
         Arc::make_mut(self.rare.get_or_insert_with(Arc::default))
     }
 
-    /// Whether `self` and `other` are the same route as advertised: equal in
-    /// everything an UPDATE carries for them. Local bookkeeping that is never
-    /// encoded is ignored: when the route was received (`received_at`), the
-    /// BGP Identifier of the peer it came from (`peer_bgp_id`; a reflected
-    /// route carries it as `ORIGINATOR_ID`, which is compared), and whether
-    /// it is retained across a Graceful Restart (`staleness`). `peer_type` is
-    /// compared, though not encoded: a route that changes kind of source
-    /// while keeping its attributes is rare, and sending it again is harmless.
-    ///
-    /// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible
-    /// BGP route from its Adj-RIB-Out if it would produce an UPDATE message
-    /// containing the same BGP route as was previously advertised." `==`
-    /// compares the bookkeeping too, so a peer that repeats a route in a
-    /// later second would have it re-advertised.
-    #[must_use]
-    pub fn advertises_same(&self, other: &Self) -> bool {
-        self.nlri == other.nlri
-            && self.peer_type == other.peer_type
-            && self.same_path_attributes(other)
-    }
-
     /// Whether `self` and `other` carry the same path attributes: equal in
-    /// every field an UPDATE's path attributes are made from, whatever their
-    /// NLRI. Two such routes encode to the same attributes for any one
-    /// session, so they can share an UPDATE (RFC 4271 §9.2). `peer_type` and
-    /// the bookkeeping that [`advertises_same`](Self::advertises_same)
-    /// ignores are ignored too. A shared `AS_PATH` or rare-attribute
+    /// every field an UPDATE's path attributes are made from. Two such routes
+    /// encode to the same attributes for any one session, so they can share an
+    /// UPDATE (RFC 4271 §9.2). `peer_type` and the bookkeeping that
+    /// [`Route::advertises_same`] ignores are ignored too. A shared `AS_PATH` or rare-attribute
     /// allocation is compared by pointer before by value.
     #[must_use]
     pub fn same_path_attributes(&self, other: &Self) -> bool {
         // Destructured so that a new field must be classified here.
         let Self {
-            nlri: _,
             origin,
             as_path,
             next_hop,
             local_pref,
             med,
             peer_type: _,
-            received_at: _,
             peer_bgp_id: _,
             rare,
-            staleness: _,
         } = self;
         *origin == other.origin
             && (Arc::ptr_eq(as_path, &other.as_path) || *as_path == other.as_path)
@@ -465,6 +462,36 @@ impl<A: IpAddress> Route<A> {
     #[inline]
     pub fn effective_router_id(&self) -> EffectiveRouterId {
         EffectiveRouterId::for_route(self.peer_bgp_id, self.originator_id())
+    }
+}
+
+impl<A: IpAddress> Route<A> {
+    /// This route as the tables hand theirs out, for code that reads either.
+    #[must_use]
+    #[inline]
+    pub fn view(&self) -> crate::RouteRef<'_, A> {
+        self.into()
+    }
+
+    /// Whether `self` and `other` are the same route as advertised: equal in
+    /// everything an UPDATE carries for them. Local bookkeeping that is never
+    /// encoded is ignored: the BGP Identifier of the peer it came from
+    /// (`peer_bgp_id`; a reflected route carries it as `ORIGINATOR_ID`, which
+    /// is compared), and whether it is retained across a Graceful Restart
+    /// (`staleness`). `peer_type` is compared, though not encoded: a route that
+    /// changes kind of source while keeping its attributes is rare, and sending
+    /// it again is harmless.
+    ///
+    /// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible
+    /// BGP route from its Adj-RIB-Out if it would produce an UPDATE message
+    /// containing the same BGP route as was previously advertised." `==`
+    /// compares the bookkeeping too, so a route kept across a Graceful Restart
+    /// and repeated would be re-advertised.
+    #[must_use]
+    pub fn advertises_same(&self, other: &Self) -> bool {
+        self.nlri == other.nlri
+            && self.peer_type == other.peer_type
+            && self.same_path_attributes(other)
     }
 }
 
@@ -579,14 +606,6 @@ fn shared_empty_as_path() -> Arc<AsPath> {
     Arc::clone(EMPTY.get_or_init(|| Arc::new(AsPath::new())))
 }
 
-fn now_unix_secs() -> u32 {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    u32::try_from(secs).unwrap_or(u32::MAX)
-}
-
 /// Builder for constructing a [`Route<A>`].
 ///
 /// Only `nlri`, `origin`, and `as_path` are mandatory — all other attributes
@@ -615,15 +634,7 @@ fn now_unix_secs() -> u32 {
 /// ```
 pub struct RouteBuilder<A: IpAddress> {
     nlri: Nlri<A>,
-    origin: Origin,
-    as_path: Arc<AsPath>,
-    next_hop: Option<NextHop>,
-    local_pref: Option<LocalPref>,
-    med: Option<Med>,
-    peer_type: PeerType,
-    received_at: u32,
-    peer_bgp_id: Option<Ipv4Addr>,
-    rare: Option<Arc<RareAttrs>>,
+    attrs: RouteAttrs,
     /// Added by [`large_community`](Self::large_community), and merged into
     /// `rare` by [`build`](Self::build): repeats are then removed once, not
     /// searched for on every addition.
@@ -643,19 +654,7 @@ impl<A: IpAddress> RouteBuilder<A> {
         } else {
             Arc::new(as_path)
         };
-        Self {
-            nlri,
-            origin,
-            as_path,
-            next_hop: None,
-            local_pref: None,
-            med: None,
-            peer_type: PeerType::External,
-            received_at: now_unix_secs(),
-            peer_bgp_id: None,
-            rare: None,
-            large_communities: Vec::new(),
-        }
+        Self::with_shared_as_path(nlri, origin, as_path)
     }
 
     /// Creates a builder sharing an already-allocated `AsPath`.
@@ -664,30 +663,18 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// routes in the same UPDATE message instead of allocating per-NLRI.
     #[must_use]
     pub fn with_shared_as_path(nlri: Nlri<A>, origin: Origin, as_path: Arc<AsPath>) -> Self {
-        Self::received_with_shared_as_path(nlri, origin, as_path, now_unix_secs())
-    }
-
-    /// [`with_shared_as_path`](Self::with_shared_as_path) for a route
-    /// received at `received_at` (Unix seconds): every route of one UPDATE is
-    /// received at one time, read once for all of them.
-    #[must_use]
-    pub fn received_with_shared_as_path(
-        nlri: Nlri<A>,
-        origin: Origin,
-        as_path: Arc<AsPath>,
-        received_at: u32,
-    ) -> Self {
         Self {
             nlri,
-            origin,
-            as_path,
-            next_hop: None,
-            local_pref: None,
-            med: None,
-            peer_type: PeerType::External,
-            received_at,
-            peer_bgp_id: None,
-            rare: None,
+            attrs: RouteAttrs {
+                origin,
+                as_path,
+                next_hop: None,
+                local_pref: None,
+                med: None,
+                peer_type: PeerType::External,
+                peer_bgp_id: None,
+                rare: None,
+            },
             large_communities: Vec::new(),
         }
     }
@@ -695,21 +682,21 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// Sets the `NEXT_HOP` attribute.
     #[must_use]
     pub fn next_hop(mut self, nh: NextHop) -> Self {
-        self.next_hop = Some(nh);
+        self.attrs.next_hop = Some(nh);
         self
     }
 
     /// Sets the `LOCAL_PREF` attribute.
     #[must_use]
     pub fn local_pref(mut self, lp: LocalPref) -> Self {
-        self.local_pref = Some(lp);
+        self.attrs.local_pref = Some(lp);
         self
     }
 
     /// Sets the `MED` attribute.
     #[must_use]
     pub fn med(mut self, med: Med) -> Self {
-        self.med = Some(med);
+        self.attrs.med = Some(med);
         self
     }
 
@@ -788,7 +775,7 @@ impl<A: IpAddress> RouteBuilder<A> {
     #[must_use]
     pub fn cluster_list(mut self, list: Vec<u32>) -> Self {
         if list.is_empty() {
-            if let Some(rare) = &mut self.rare {
+            if let Some(rare) = &mut self.attrs.rare {
                 Arc::make_mut(rare).cluster_list.clear();
             }
         } else {
@@ -821,19 +808,19 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// (see [`RareAttrs::into_shared`]). Replaces any set before.
     #[must_use]
     pub fn shared_rare(mut self, rare: Option<Arc<RareAttrs>>) -> Self {
-        self.rare = rare;
+        self.attrs.rare = rare;
         self.large_communities.clear();
         self
     }
 
     /// The rare attributes being built, allocated (or unshared) on demand.
     fn rare_mut(&mut self) -> &mut RareAttrs {
-        Arc::make_mut(self.rare.get_or_insert_with(Arc::default))
+        Arc::make_mut(self.attrs.rare.get_or_insert_with(Arc::default))
     }
 
     #[must_use]
     pub fn peer_type(mut self, pt: PeerType) -> Self {
-        self.peer_type = pt;
+        self.attrs.peer_type = pt;
         self
     }
 
@@ -845,7 +832,7 @@ impl<A: IpAddress> RouteBuilder<A> {
     /// routes.
     #[must_use]
     pub fn peer_bgp_id(mut self, id: Ipv4Addr) -> Self {
-        self.peer_bgp_id = Some(id);
+        self.attrs.peer_bgp_id = Some(id);
         self
     }
 
@@ -863,16 +850,8 @@ impl<A: IpAddress> RouteBuilder<A> {
         }
         Route {
             nlri: self.nlri,
-            origin: self.origin,
-            as_path: self.as_path,
-            next_hop: self.next_hop,
-            local_pref: self.local_pref,
-            med: self.med,
-            peer_type: self.peer_type,
-            received_at: self.received_at,
-            peer_bgp_id: self.peer_bgp_id,
-            rare: self.rare,
             staleness: Staleness::Fresh,
+            attrs: self.attrs,
         }
     }
 }
@@ -946,7 +925,6 @@ mod tests {
         .build();
 
         let mut later = route.clone();
-        later.received_at = route.received_at + 1;
         later.peer_bgp_id = Some(Ipv4Addr::new(3, 3, 3, 3));
         later.staleness = Staleness::GrStale;
         assert_ne!(later, route, "`==` sees the bookkeeping");
@@ -981,47 +959,6 @@ mod tests {
         }
     }
 
-    /// A route built for a given time of receipt carries that time, whatever
-    /// the clock reads.
-    #[test]
-    fn a_route_received_at_a_time_carries_it() {
-        let shared = Arc::new(AsPath::new());
-        let route = RouteBuilder::received_with_shared_as_path(
-            nlri("192.0.2.0/24"),
-            Origin::Igp,
-            Arc::clone(&shared),
-            1_000,
-        )
-        .build();
-        assert_eq!(route.received_at, 1_000);
-        assert!(Arc::ptr_eq(&route.as_path, &shared));
-    }
-
-    /// A route built without a time of receipt is stamped with the wall
-    /// clock, in Unix seconds (`received_at`'s contract).
-    #[test]
-    fn a_route_built_now_carries_the_current_unix_time() {
-        let unix_now = || {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        };
-        let before = unix_now();
-        let built = RouteBuilder::new(nlri("192.0.2.0/24"), Origin::Igp, AsPath::new()).build();
-        let shared = RouteBuilder::with_shared_as_path(
-            nlri("198.51.100.0/24"),
-            Origin::Igp,
-            Arc::new(AsPath::new()),
-        )
-        .build();
-        let after = unix_now();
-        for route in [&built, &shared] {
-            let at = u64::from(route.received_at);
-            assert!(before <= at && at <= after, "{before} <= {at} <= {after}");
-        }
-    }
-
     /// Routes that share an UPDATE (RFC 4271 §9.2) differ in NLRI only:
     /// every attribute counts, the NLRI, `peer_type` (not encoded) and the
     /// bookkeeping do not. A copy of a shared allocation compares by value.
@@ -1045,7 +982,6 @@ mod tests {
         let mut other = route.clone();
         other.nlri = nlri("198.51.100.0/24");
         other.peer_type = PeerType::Internal;
-        other.received_at = route.received_at + 1;
         other.peer_bgp_id = Some(Ipv4Addr::new(192, 0, 2, 9));
         other.staleness = Staleness::GrStale;
         assert!(other.same_path_attributes(&route));

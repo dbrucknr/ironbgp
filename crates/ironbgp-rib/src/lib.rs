@@ -20,6 +20,8 @@ pub mod outbound;
 
 mod peer;
 mod peer_slots;
+mod prefix_table;
+mod records;
 mod resolution_watch;
 mod route;
 mod route_ref;
@@ -27,6 +29,8 @@ pub mod unsent;
 
 #[cfg(test)]
 mod prop_tests;
+#[cfg(test)]
+mod record_tests;
 #[cfg(test)]
 mod reresolve_tests;
 #[cfg(test)]
@@ -39,6 +43,7 @@ pub use adj_rib_out::{
 pub use intern::{RareAttrsInterner, SETTLE_RETRY_MAX, SETTLE_TICKS};
 pub use loc_rib::{BestPathChange, LocRib, RibView};
 pub use peer::PeerId;
-pub use route::{EffectiveRouterId, RareAttrs, Route, RouteBuilder, Staleness};
+pub use records::{AttrRecord, RecordSet, RecordTable, live_records};
+pub use route::{EffectiveRouterId, RareAttrs, Route, RouteAttrs, RouteBuilder, Staleness};
 pub use route_ref::{RouteRef, SharedRoute};
 pub use unsent::UnsentIndex;

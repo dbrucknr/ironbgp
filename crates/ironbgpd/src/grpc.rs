@@ -2003,57 +2003,6 @@ enum Family {
     V6,
 }
 
-/// The clock an `OriginateRoutes` batch is stamped with: Unix seconds, as
-/// `Route::received_at` holds them. A test can set its own on its thread
-/// (`batch_clock::set`, test builds only) to make a batch cross a second boundary on cue.
-pub(crate) mod batch_clock {
-    use std::sync::Arc;
-
-    /// A clock, callable from the blocking pool.
-    pub(crate) type Clock = Arc<dyn Fn() -> u32 + Send + Sync>;
-
-    fn system() -> u32 {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        u32::try_from(secs).unwrap_or(u32::MAX)
-    }
-
-    #[cfg(test)]
-    thread_local! {
-        static TEST_CLOCK: std::cell::RefCell<Option<Clock>> = const { std::cell::RefCell::new(None) };
-    }
-
-    /// The clock for a batch handled on this thread.
-    pub(crate) fn current() -> Clock {
-        #[cfg(test)]
-        if let Some(clock) = TEST_CLOCK.with(|c| c.borrow().clone()) {
-            return clock;
-        }
-        Arc::new(system)
-    }
-
-    /// Uses `clock` for batches handled on this thread until the guard is
-    /// dropped.
-    #[cfg(test)]
-    pub(crate) fn set(clock: Clock) -> Guard {
-        TEST_CLOCK.with(|c| *c.borrow_mut() = Some(clock));
-        Guard
-    }
-
-    /// See [`set`].
-    #[cfg(test)]
-    pub(crate) struct Guard;
-
-    #[cfg(test)]
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            TEST_CLOCK.with(|c| *c.borrow_mut() = None);
-        }
-    }
-}
-
 /// Refuses a batch in which two entries name the same prefix — host bits
 /// ignored, as the RIB keys on the masked prefix — with different routes.
 ///
@@ -2069,12 +2018,10 @@ fn refuse_conflicting_duplicates<A: ironbgp_types::IpAddress>(
     order: &[Family],
     family: Family,
 ) -> Result<(), Status> {
-    // The route as stored: masked prefix; `received_at` is a build timestamp,
-    // not part of the request.
+    // The route as stored: masked prefix.
     let canonical = |route: &ironbgp_rib::Route<A>| {
         let mut route = route.clone();
         route.nlri = route.nlri.masked();
-        route.received_at = 0;
         route
     };
     let positions = order
@@ -2393,29 +2340,11 @@ impl OriginationServiceImpl {
         let keep = self.store.is_some();
         let limited = self.limit.is_set();
         let log_routes = crate::route_log::lines_enabled();
-        // One time for the batch: its routes were all received with it. Read
-        // on this thread, where a test's clock and mutants are set.
-        let clock = batch_clock::current();
-        let received_at = clock();
-        #[cfg(test)]
-        let per_route = crate::daemon::mutants::active(
-            crate::daemon::mutants::Mutant::OriginationStampedPerRoute,
-        );
         let (v4, v6, order, changes, logged) = batch::off_the_runtime(move || {
             let _place = place;
             let mut v4 = Vec::new();
             let mut v6 = Vec::new();
             let mut order = Vec::with_capacity(routes_req.len());
-            // Every route of the batch is stamped with the batch's time, not
-            // the time it was parsed: a batch parsed across a second boundary
-            // would otherwise carry two times.
-            let stamp = |_: usize| {
-                #[cfg(test)]
-                if per_route {
-                    return clock();
-                }
-                received_at
-            };
             for (i, req) in routes_req.into_iter().enumerate() {
                 // Ignoring it would apply what the caller asked to have
                 // refused, and entries could differ.
@@ -2426,15 +2355,11 @@ impl OriginationServiceImpl {
                     )));
                 }
                 if is_ipv6_prefix(&req.prefix) {
-                    let mut route = parse_originate_request_v6(req)?;
-                    route.received_at = stamp(i);
+                    v6.push(parse_originate_request_v6(req)?);
                     order.push(Family::V6);
-                    v6.push(route);
                 } else {
-                    let mut route = parse_originate_request(req)?;
-                    route.received_at = stamp(i);
+                    v4.push(parse_originate_request(req)?);
                     order.push(Family::V4);
-                    v4.push(route);
                 }
             }
             refuse_conflicting_duplicates(&v4, &order, Family::V4)?;

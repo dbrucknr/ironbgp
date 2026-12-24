@@ -515,10 +515,36 @@ fn the_per_peer_timestamp_becomes_the_routes_receive_time() {
     );
     let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
     assert_eq!(
-        rib.v4.get(&v4("203.0.113.0/24")).unwrap().received_at(),
-        1_700_000_000
+        rib.received_at_v4(&v4("203.0.113.0/24")),
+        Some(1_700_000_000)
     );
-    assert_ne!(rib.v4.get(&v4("10.0.0.0/8")).unwrap().received_at(), 0);
+    // Any spelling of the prefix, as for the route itself.
+    assert_eq!(
+        rib.received_at_v4(&v4("203.0.113.9/24")),
+        Some(1_700_000_000)
+    );
+    assert!(
+        rib.received_at_v4(&v4("10.0.0.0/8"))
+            .is_some_and(|t| t != 0)
+    );
+
+    // Announced again later: the later time. Withdrawn: none is kept.
+    a.ts_secs = 1_700_000_060;
+    let withdrawn = update(&prefix(&[10, 0, 0, 0], 8), &[], &[]);
+    feed(
+        &mut m,
+        &[
+            route_monitoring(&a, &announce_v4(64501, &[([203, 0, 113, 0], 24)])),
+            route_monitoring(&a, &withdrawn),
+        ],
+    );
+    let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
+    assert_eq!(
+        rib.received_at_v4(&v4("203.0.113.0/24")),
+        Some(1_700_000_060)
+    );
+    assert_eq!(rib.v4.len(), 1);
+    assert_eq!(rib.received_at_v4(&v4("10.0.0.0/8")), None);
 }
 
 #[test]

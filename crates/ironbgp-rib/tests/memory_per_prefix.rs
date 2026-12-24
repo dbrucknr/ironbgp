@@ -29,7 +29,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ahash::AHashMap;
 use ironbgp_rib::{
-    AdjRibOut, LocRib, PeerId, Route, RouteBuilder, SharedRoute, oracle::AlwaysReachable,
+    AdjRibIn, AdjRibOut, AttrRecord, LocRib, PeerId, Route, RouteBuilder, SharedRoute,
+    oracle::AlwaysReachable,
 };
 use ironbgp_types::{AsPath, IpAddress, Nlri, Origin, PeerType};
 use routemap::RouteMap;
@@ -291,6 +292,12 @@ fn loc_rib_bytes_per_prefix_stay_within_budget() {
     one_attribute_set_within("IPv6 mix", &mix, 76.0);
     one_attribute_set_within("IPv6 random", &random, 76.0);
 
+    // ADR-113: a received route costs the same entry in an Adj-RIB-In when it
+    // shares its attribute record, as the routes of one UPDATE do.
+    one_record_within("IPv4", &v4, 40.0);
+    one_record_within("IPv6 mix", &mix, 76.0);
+    one_record_within("IPv6 random", &random, 76.0);
+
     // Negative control: one more allocation per prefix, made while the
     // Loc-RIB is built, is counted.
     let plain = bytes_per_prefix(n, || loc_rib(&random));
@@ -321,4 +328,26 @@ fn one_attribute_set_within<A: IpAddress>(name: &str, routes: &[SharedRoute<A>],
         by_value > budget,
         "{name}: routes by value measured {by_value:.1}; the count is not seeing them"
     );
+}
+
+/// An Adj-RIB-In of `routes` in UPDATEs of 100, one record each, within
+/// `budget` bytes a prefix; and, as a negative control, the same routes with a
+/// record each beyond it.
+fn one_record_within<A: IpAddress>(name: &str, routes: &[SharedRoute<A>], budget: f64) {
+    let table = |per_update: usize| {
+        let mut rib = AdjRibIn::new(origin());
+        for update in routes.chunks(per_update) {
+            let record = AttrRecord::new(update[0].view().to_route().attrs);
+            for route in update {
+                rib.insert(SharedRoute::new(route.view().nlri(), record.clone()));
+            }
+        }
+        assert_eq!(rib.len(), routes.len());
+        rib
+    };
+    let shared = bytes_per_prefix(routes.len(), || table(100));
+    let own = bytes_per_prefix(routes.len(), || table(1));
+    println!("Adj-RIB-In, {name}: {shared:.1} bytes a prefix, {own:.1} with a record each");
+    assert!(shared <= budget, "{name}: {shared:.1} > {budget}");
+    assert!(own > budget, "{name}: {own:.1}; the count misses records");
 }

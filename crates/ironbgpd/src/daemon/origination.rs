@@ -37,8 +37,9 @@ impl DaemonState {
     /// Originated routes bypass import policy; they go directly into Loc-RIB.
     /// Export policy still applies on the outbound side.
     ///
-    /// Routes with equal rare attributes share one allocation through
-    /// `originated_attrs` (ADR-025); every origination, of either family and
+    /// Routes with equal attributes share one stored record through
+    /// `originated_records` (ADR-113), and records with equal rare attributes
+    /// one allocation of those through `originated_attrs` (ADR-025); every origination, of either family and
     /// from any caller, passes through here or `originate_routes_v6`.
     pub(crate) fn originate_routes(&mut self, routes: Vec<Route<Ipv4Addr>>) {
         self.route_activity.originated(false, routes.len());
@@ -49,13 +50,10 @@ impl DaemonState {
             // track, report and advertise the one canonical spelling, which
             // is also what the RIB stores.
             route.nlri = route.nlri.masked();
-            if !not_interned() {
-                route.rare = self.originated_attrs.intern(route.rare.take());
-            }
             let nlri = route.nlri;
             self.note_asked_v4(nlri);
             self.rib_mut().originated_routes.insert(nlri);
-            let fib_change = self.rib_insert_v4(PeerId::from(LOCAL_ORIGIN_PEER), route);
+            let fib_change = self.store_originated_v4(route);
             if self.fib_manager.is_some() && !origination_skips_fib() {
                 fib_changes.push(fib_change);
             }
@@ -74,6 +72,91 @@ impl DaemonState {
         self.publish_originated_routes();
     }
 
+    /// The record for one more originated route with `attrs`.
+    fn originated_record(&mut self, attrs: RouteAttrs) -> AttrRecord {
+        if not_interned() {
+            return AttrRecord::new(attrs);
+        }
+        let Self {
+            originated_records,
+            originated_attrs,
+            ..
+        } = self;
+        let (record, held) = originated_records.intern(attrs, |mut attrs| {
+            attrs.rare = originated_attrs.intern(attrs.rare.take());
+            attrs
+        });
+        if held {
+            // Not seen by the interner, but it may replace a route with
+            // another set.
+            originated_attrs.released(1);
+        }
+        record
+    }
+
+    /// One originated route no longer uses `record`.
+    fn release_originated(&mut self, record: Option<&AttrRecord>) {
+        if let Some(record) = record
+            && !not_interned()
+        {
+            self.originated_records.release(record);
+        }
+    }
+
+    /// Makes `route` the local-origin candidate for its prefix, with the
+    /// record of the originated routes equal to it. The route it replaces
+    /// gives up its record after, so an equal one is kept.
+    fn store_originated_v4(&mut self, route: Route<Ipv4Addr>) -> BestPathChange<Ipv4Addr> {
+        let route = SharedRoute::new(route.nlri, self.originated_record(route.attrs));
+        let oracle = Arc::clone(&self.oracle_v4);
+        let (change, replaced) = self.rib_mut().loc_rib.insert_replacing(
+            PeerId::from(LOCAL_ORIGIN_PEER),
+            route,
+            &*oracle,
+        );
+        self.release_originated(replaced.as_ref());
+        change
+    }
+
+    /// Removes the local-origin candidate for `nlri`, if there is one.
+    fn remove_originated_v4(&mut self, nlri: &Nlri<Ipv4Addr>) -> BestPathChange<Ipv4Addr> {
+        let oracle = Arc::clone(&self.oracle_v4);
+        let (change, removed) = self.rib_mut().loc_rib.withdraw_removing(
+            &PeerId::from(LOCAL_ORIGIN_PEER),
+            nlri,
+            &*oracle,
+        );
+        self.release_originated(removed.as_ref());
+        change
+    }
+
+    /// Makes `route` the local-origin candidate for its prefix, with the
+    /// record of the originated routes equal to it. The route it replaces
+    /// gives up its record after, so an equal one is kept.
+    fn store_originated_v6(&mut self, route: Route<Ipv6Addr>) -> BestPathChange<Ipv6Addr> {
+        let route = SharedRoute::new(route.nlri, self.originated_record(route.attrs));
+        let oracle = Arc::clone(&self.oracle_v6);
+        let (change, replaced) = self.rib_mut().loc_rib_v6.insert_replacing(
+            PeerId::from(LOCAL_ORIGIN_PEER),
+            route,
+            &*oracle,
+        );
+        self.release_originated(replaced.as_ref());
+        change
+    }
+
+    /// Removes the local-origin candidate for `nlri`, if there is one.
+    fn remove_originated_v6(&mut self, nlri: &Nlri<Ipv6Addr>) -> BestPathChange<Ipv6Addr> {
+        let oracle = Arc::clone(&self.oracle_v6);
+        let (change, removed) = self.rib_mut().loc_rib_v6.withdraw_removing(
+            &PeerId::from(LOCAL_ORIGIN_PEER),
+            nlri,
+            &*oracle,
+        );
+        self.release_originated(removed.as_ref());
+        change
+    }
+
     /// Injects a single IPv6 route into `loc_rib_v6` and propagates it.
     /// Ahead of the later changes already pending, as `originate_route`.
     pub(crate) fn originate_route_v6(&mut self, route: Route<Ipv6Addr>) {
@@ -89,11 +172,10 @@ impl DaemonState {
         let mut nlris = Vec::with_capacity(routes.len());
         for mut route in routes {
             route.nlri = route.nlri.masked();
-            route.rare = self.originated_attrs.intern(route.rare.take());
             let nlri = route.nlri;
             self.note_asked_v6(nlri);
             self.rib_mut().originated_routes_v6.insert(nlri);
-            let fib_change = self.rib_insert_v6(PeerId::from(LOCAL_ORIGIN_PEER), route);
+            let fib_change = self.store_originated_v6(route);
             self.program_fib_v6(RibEffects::from_best(vec![fib_change]));
             nlris.push(nlri);
         }
@@ -131,7 +213,7 @@ impl DaemonState {
                 withdrawn.push(*nlri);
             }
             self.displacements.v4.clear(nlri);
-            let fib_change = self.rib_withdraw_v4(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
+            let fib_change = self.remove_originated_v4(nlri);
             self.program_fib_v4(RibEffects::from_best(vec![fib_change]));
         }
         self.route_activity.withdrawn(false, withdrawn.len());
@@ -169,7 +251,7 @@ impl DaemonState {
                 withdrawn.push(*nlri);
             }
             self.displacements.v6.clear(nlri);
-            let fib_change = self.rib_withdraw_v6(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
+            let fib_change = self.remove_originated_v6(nlri);
             self.program_fib_v6(RibEffects::from_best(vec![fib_change]));
         }
         // As in `originate_routes_v6`: the prefix as the table now has it,
@@ -188,8 +270,8 @@ impl DaemonState {
     }
 }
 
-/// `Mutant::OriginationNotInterned` (test builds only): IPv4 originations
-/// keep their own attribute sets.
+/// `Mutant::OriginationNotInterned` (test builds only): each origination
+/// keeps a record and a rare-attribute set of its own.
 fn not_interned() -> bool {
     #[cfg(test)]
     return super::mutants::active(super::mutants::Mutant::OriginationNotInterned);

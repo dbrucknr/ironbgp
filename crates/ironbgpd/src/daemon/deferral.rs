@@ -714,6 +714,8 @@ impl DaemonState {
                         && run.is_multiple_of(64)
                         && started.elapsed() >= SELECTION_STEP_TIME))
         };
+        // Routes import policy changes alike share a record within the step.
+        let mut changed = RecordSet::new();
         let mut selected_v4 = Vec::new();
         while room(run) {
             if charge_empty {
@@ -725,7 +727,7 @@ impl DaemonState {
             if !charge_empty {
                 run += 1;
             }
-            self.select_pending_v4(nlri);
+            self.select_pending_v4(nlri, &mut changed);
             selected_v4.push(nlri);
         }
         let mut selected_v6 = Vec::new();
@@ -739,7 +741,7 @@ impl DaemonState {
             if !charge_empty {
                 run += 1;
             }
-            self.select_pending_v6(nlri);
+            self.select_pending_v6(nlri, &mut changed);
             selected_v6.push(nlri);
         }
         if !selected_v4.is_empty() {
@@ -757,14 +759,15 @@ impl DaemonState {
     /// so that what follows (an UPDATE that names them) applies to them as to
     /// any selected prefix. No-op unless a family is selecting.
     pub(super) fn select_pending_among(&mut self, v4: &[Nlri<Ipv4Addr>], v6: &[Nlri<Ipv6Addr>]) {
+        let mut changed = RecordSet::new();
         for nlri in v4 {
             if self.selection_deferral.take_v4(nlri) {
-                self.select_pending_v4(*nlri);
+                self.select_pending_v4(*nlri, &mut changed);
             }
         }
         for nlri in v6 {
             if self.selection_deferral.take_v6(nlri) {
-                self.select_pending_v6(*nlri);
+                self.select_pending_v6(*nlri, &mut changed);
             }
         }
     }
@@ -777,8 +780,9 @@ impl DaemonState {
     /// While the prefix was pending no peer route for it reached the
     /// Loc-RIB, the null-route book or the FIB, so the import starts from no
     /// peer candidate, and the FIB is given the prefix's selected state
-    /// rather than a change to it.
-    fn select_pending_v4(&mut self, nlri: Nlri<Ipv4Addr>) {
+    /// rather than a change to it. Routes import policy changed take their
+    /// records from `changed`.
+    fn select_pending_v4(&mut self, nlri: Nlri<Ipv4Addr>, changed: &mut RecordSet) {
         let holders: Vec<IpAddr> = self
             .adj_ribs_in
             .iter()
@@ -805,8 +809,7 @@ impl DaemonState {
                 policy,
                 blackhole: &blackhole.v4,
             };
-            let mut decision = pipeline.classify_gated(&gate, raw.view());
-            decision.share_if_unchanged(raw);
+            let decision = pipeline.classify_gated(&gate, raw, changed);
             let _ = decision.apply(
                 PeerId::from(peer_ip),
                 &nlri,
@@ -828,7 +831,7 @@ impl DaemonState {
     }
 
     /// IPv6 counterpart of [`select_pending_v4`](Self::select_pending_v4).
-    fn select_pending_v6(&mut self, nlri: Nlri<Ipv6Addr>) {
+    fn select_pending_v6(&mut self, nlri: Nlri<Ipv6Addr>, changed: &mut RecordSet) {
         let holders: Vec<IpAddr> = self
             .adj_ribs_in_v6
             .iter()
@@ -855,8 +858,7 @@ impl DaemonState {
                 policy,
                 blackhole: &blackhole.v6,
             };
-            let mut decision = pipeline.classify_gated(&gate, raw.view());
-            decision.share_if_unchanged(raw);
+            let decision = pipeline.classify_gated(&gate, raw, changed);
             let _ = decision.apply(
                 PeerId::from(peer_ip),
                 &nlri,

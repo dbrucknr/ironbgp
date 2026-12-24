@@ -156,7 +156,6 @@ struct Shape {
     peer_type: u8,
     bgp_id: Option<u8>,
     next_hop: u8,
-    received_at: u32,
 }
 
 fn shape() -> impl Strategy<Value = Shape> {
@@ -167,14 +166,10 @@ fn shape() -> impl Strategy<Value = Shape> {
             any::<bool>(),
         ),
         (0..=2u8, prop::option::of(0..=2u32), 0..=3u8),
-        (prop::option::of(1..=3u8), 1..=6u8, 0..=2u32),
+        (prop::option::of(1..=3u8), 1..=6u8),
     )
         .prop_map(
-            |(
-                (local_pref, path, confed_first),
-                (origin, med, peer_type),
-                (bgp_id, next_hop, received_at),
-            )| {
+            |((local_pref, path, confed_first), (origin, med, peer_type), (bgp_id, next_hop))| {
                 Shape {
                     local_pref,
                     path,
@@ -184,7 +179,6 @@ fn shape() -> impl Strategy<Value = Shape> {
                     peer_type,
                     bgp_id,
                     next_hop,
-                    received_at,
                 }
             },
         )
@@ -222,9 +216,7 @@ fn route(s: &Shape) -> Route<Ipv4Addr> {
     if let Some(id) = s.bgp_id {
         b = b.peer_bgp_id(Ipv4Addr::new(198, 51, 100, id));
     }
-    let mut route = b.build();
-    route.received_at = s.received_at;
-    route
+    b.build()
 }
 
 fn peer(i: usize) -> PeerId {
@@ -246,9 +238,8 @@ fn tied_shape() -> impl Strategy<Value = Shape> {
         prop::option::of(0..=2u32),
         prop::option::of(1..=2u8),
         1..=3u8,
-        0..=1u32,
     )
-        .prop_map(|(first, med, bgp_id, next_hop, received_at)| Shape {
+        .prop_map(|(first, med, bgp_id, next_hop)| Shape {
             local_pref: 100,
             path: vec![first],
             confed_first: false,
@@ -257,7 +248,6 @@ fn tied_shape() -> impl Strategy<Value = Shape> {
             peer_type: 0,
             bgp_id,
             next_hop,
-            received_at,
         })
 }
 

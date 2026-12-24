@@ -649,8 +649,10 @@ impl DaemonState {
     /// compared each tick, O(1); each set entry's candidate is looked up
     /// for the whole set when
     /// [`invariants::full_due`](ironbgp_rib::invariants::full_due), and for
-    /// a bounded slice of it otherwise. Logs a violation at ERROR, then
-    /// panics.
+    /// a bounded slice of it otherwise. The same candidates must read their
+    /// attributes from the record `originated_records` holds, which counts as
+    /// many routes as there are (ADR-113); on a full check, its records are
+    /// checked too. Logs a violation at ERROR, then panics.
     pub(crate) fn check_originated_routes(&self, tick: u64) {
         use ironbgp_rib::invariants::{SLICE, full_due, slice_start};
         let local = PeerId::from(super::LOCAL_ORIGIN_PEER);
@@ -668,14 +670,24 @@ impl DaemonState {
             .iter()
             .skip(skip)
             .take(take)
-            .find(|n| self.rib.loc_rib.candidate_of(n, local).is_none())
+            .find(|n| {
+                self.rib
+                    .loc_rib
+                    .candidate_of(n, local)
+                    .is_none_or(|route| !self.originated_records.holds(route))
+            })
             .map(ToString::to_string);
         let (skip, take) = walk(v6.len());
         let missing_v6 = v6
             .iter()
             .skip(skip)
             .take(take)
-            .find(|n| self.rib.loc_rib_v6.candidate_of(n, local).is_none())
+            .find(|n| {
+                self.rib
+                    .loc_rib_v6
+                    .candidate_of(n, local)
+                    .is_none_or(|route| !self.originated_records.holds(route))
+            })
             .map(ToString::to_string);
         let counts = (
             v4.len(),
@@ -683,20 +695,30 @@ impl DaemonState {
             v6.len(),
             self.rib.loc_rib_v6.candidate_count(&local),
         );
+        let records = if full_due(tick, self.originated_records.len()) {
+            self.originated_records.consistency()
+        } else {
+            Ok(())
+        };
+        let routes = self.originated_records.routes();
         let holds = missing_v4.is_none()
             && missing_v6.is_none()
             && counts.0 == counts.1
-            && counts.2 == counts.3;
+            && counts.2 == counts.3
+            && routes == counts.0 + counts.2
+            && records.is_ok();
         if !holds {
             tracing::error!(
                 ?missing_v4,
                 ?missing_v6,
                 ?counts,
-                "invariant violated: the originated-route sets differ from the local-origin candidates"
+                routes,
+                ?records,
+                "invariant violated: the originated-route sets or records differ from the local-origin candidates"
             );
             ironbgp_rib::invariants::check(false, || {
                 format!(
-                    "originated sets vs local candidates: missing {missing_v4:?} {missing_v6:?}, counts (set, Loc-RIB) {counts:?}"
+                    "originated sets vs local candidates: missing or not of the record held {missing_v4:?} {missing_v6:?}, counts (set, Loc-RIB) {counts:?}, routes by record {routes}, records {records:?}"
                 )
             });
         }
@@ -1195,8 +1217,6 @@ pub(super) fn process_update(
     wire: family_gate::WireShape,
     received_attrs: &mut RareAttrsInterner,
 ) -> UpdateResult {
-    // One time for the UPDATE: all its routes are received with it (ADR-084).
-    let received = received_clock::Received::now();
     let mut fx: RibEffects<Ipv4Addr> = RibEffects::default();
     let mut fx_v6: RibEffects<Ipv6Addr> = RibEffects::default();
     let pipeline_v4 = ImportPipeline {
@@ -1719,11 +1739,7 @@ pub(super) fn process_update(
     let mut import_v4 = ImportTally::default();
     let mut ignored_v4: Option<IgnoredNlri> = None;
 
-    // Wrap once; every route in this UPDATE shares the same Arc<AsPath>.
-    let shared_as_path = Arc::new(as_path);
-    // Likewise the rare attributes, for IPv4 and IPv6 routes alike: one
-    // allocation per UPDATE instead of one per prefix, kept shared as the
-    // route is copied into the Loc-RIB. ORIGINATOR_ID and CLUSTER_LIST are
+    // The rare attributes, for IPv4 and IPv6 routes alike. ORIGINATOR_ID and CLUSTER_LIST are
     // stored exactly as received: RFC 4456 §9 best-path step (f), the
     // CLUSTER_LIST step and RR loop prevention on re-advertisement read them
     // from the stored route.
@@ -1754,6 +1770,20 @@ pub(super) fn process_update(
     };
     #[cfg(not(test))]
     let shared_rare = received_attrs.intern(shared_rare);
+
+    // Every route of this UPDATE with one next hop shares one stored record
+    // (ADR-113), and so do the routes import policy changes alike.
+    let mut stored = UpdateRecords::new(RouteAttrs {
+        origin,
+        as_path: Arc::new(as_path),
+        next_hop: None,
+        local_pref,
+        med,
+        peer_type,
+        peer_bgp_id,
+        rare: shared_rare,
+    });
+    let mut changed = RecordSet::new();
 
     let all_announced = msg
         .announced
@@ -1796,28 +1826,7 @@ pub(super) fn process_update(
             }
         }
 
-        let mut builder = RouteBuilder::received_with_shared_as_path(
-            nlri,
-            origin,
-            Arc::clone(&shared_as_path),
-            received.stamp(),
-        )
-        .peer_type(peer_type);
-        if let Some(id) = peer_bgp_id {
-            builder = builder.peer_bgp_id(id);
-        }
-        if let Some(nh) = nh {
-            builder = builder.next_hop(nh);
-        }
-        if let Some(lp) = local_pref {
-            builder = builder.local_pref(lp);
-        }
-        if let Some(m) = med {
-            builder = builder.med(m);
-        }
-        builder = builder.shared_rare(shared_rare.clone());
-
-        let raw = builder.build();
+        let raw = SharedRoute::new(nlri, stored.with_next_hop(nh));
 
         // An ineligible announcement (AS loop, own NEXT_HOP, a multicast or
         // reserved prefix) replaces the peer's older route in the Adj-RIB-In
@@ -1842,6 +1851,7 @@ pub(super) fn process_update(
         fx.push(import_announcement(
             peer,
             raw,
+            &mut changed,
             adj_rib_in,
             loc_rib,
             &mut books.v4,
@@ -1901,26 +1911,7 @@ pub(super) fn process_update(
                 continue;
             }
         }
-        let mut builder = RouteBuilder::received_with_shared_as_path(
-            nlri,
-            origin,
-            Arc::clone(&shared_as_path),
-            received.stamp(),
-        )
-        .peer_type(peer_type);
-        if let Some(id) = peer_bgp_id {
-            builder = builder.peer_bgp_id(id);
-        }
-        builder = builder.next_hop(nh);
-        if let Some(lp) = local_pref {
-            builder = builder.local_pref(lp);
-        }
-        if let Some(m) = med {
-            builder = builder.med(m);
-        }
-        builder = builder.shared_rare(shared_rare.clone());
-
-        let raw = builder.build();
+        let raw = SharedRoute::new(nlri, stored.with_next_hop(Some(nh)));
 
         // Same as IPv4: an ineligible announcement replaces the older route
         // and leaves the peer with no candidate and no blackhole claim.
@@ -1940,6 +1931,7 @@ pub(super) fn process_update(
         fx_v6.push(import_announcement(
             peer,
             raw,
+            &mut changed,
             adj_rib_in_v6,
             loc_rib_v6,
             &mut books.v6,
@@ -1994,6 +1986,41 @@ pub(super) fn process_update(
         notification,
         ignored_nlri: ignored_v4.into_iter().chain(ignored_v6).collect(),
         refused,
+    }
+}
+
+/// The stored attribute records of one UPDATE's routes (ADR-113): they differ
+/// in next hop at most, since classic NLRI and each `MP_REACH_NLRI` have their
+/// own (RFC 4271 §4.3, RFC 4760 §3).
+struct UpdateRecords {
+    /// What the routes have in common.
+    attrs: RouteAttrs,
+    /// The last record made. The routes of one next hop follow each other, so
+    /// there is no earlier one to find.
+    last: Option<AttrRecord>,
+}
+
+impl UpdateRecords {
+    fn new(attrs: RouteAttrs) -> Self {
+        Self { attrs, last: None }
+    }
+
+    /// The record of the UPDATE's routes with `next_hop`, made for the first.
+    fn with_next_hop(&mut self, next_hop: Option<NextHop>) -> AttrRecord {
+        #[cfg(test)]
+        let whatever = super::mutants::active(super::mutants::Mutant::OneRecordPerUpdate);
+        #[cfg(not(test))]
+        let whatever = false;
+        if let Some(last) = &self.last
+            && (last.attrs().next_hop == next_hop || whatever)
+        {
+            return last.clone();
+        }
+        let record = AttrRecord::new(RouteAttrs {
+            next_hop,
+            ..self.attrs.clone()
+        });
+        self.last.insert(record).clone()
     }
 }
 
@@ -2065,71 +2092,4 @@ pub(super) fn handle_update(
         wire,
         &mut RareAttrsInterner::new(),
     )
-}
-
-/// The time an UPDATE's routes are received: Unix seconds, as
-/// `Route::received_at` holds them, read once per UPDATE. A test can set its
-/// own clock on its thread (`received_clock::set`, test builds only).
-pub(crate) mod received_clock {
-    /// A test's clock.
-    #[cfg(test)]
-    pub(crate) type Clock = std::sync::Arc<dyn Fn() -> u32 + Send + Sync>;
-
-    fn system() -> u32 {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        u32::try_from(secs).unwrap_or(u32::MAX)
-    }
-
-    #[cfg(test)]
-    thread_local! {
-        static TEST_CLOCK: std::cell::RefCell<Option<Clock>> = const { std::cell::RefCell::new(None) };
-    }
-
-    fn read() -> u32 {
-        #[cfg(test)]
-        if let Some(clock) = TEST_CLOCK.with(|c| c.borrow().clone()) {
-            return clock();
-        }
-        system()
-    }
-
-    /// One UPDATE's time of receipt.
-    pub(crate) struct Received(u32);
-
-    impl Received {
-        /// The clock, read now.
-        pub(crate) fn now() -> Self {
-            Self(read())
-        }
-
-        /// The time for one of the UPDATE's routes: the UPDATE's.
-        pub(crate) fn stamp(&self) -> u32 {
-            #[cfg(test)]
-            if super::super::mutants::active(super::super::mutants::Mutant::UpdateStampedPerRoute) {
-                return read();
-            }
-            self.0
-        }
-    }
-
-    /// Uses `clock` on this thread until the guard is dropped.
-    #[cfg(test)]
-    pub(crate) fn set(clock: Clock) -> Guard {
-        TEST_CLOCK.with(|c| *c.borrow_mut() = Some(clock));
-        Guard
-    }
-
-    /// See [`set`].
-    #[cfg(test)]
-    pub(crate) struct Guard;
-
-    #[cfg(test)]
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            TEST_CLOCK.with(|c| *c.borrow_mut() = None);
-        }
-    }
 }

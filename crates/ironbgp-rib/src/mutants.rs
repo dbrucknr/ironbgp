@@ -72,10 +72,26 @@ pub(crate) enum Mutant {
     /// `LocRib::insert` does not watch a locally originated route's next
     /// hop, as #506 step 3 proposed (ADR-106).
     LocalRoutesNotWatched,
+    /// Attribute records are matched ignoring one field, so routes that
+    /// differ only in it share one record (ADR-113).
+    RecordKeyIgnores(AttrField),
+    /// An Adj-RIB-In given another route for a prefix writes the attributes
+    /// into the record it has, which other routes share (ADR-113).
+    RecordEditedInPlace,
+    /// Marking a route stale marks its record (ADR-113).
+    StalenessInRecord,
+    /// A Loc-RIB candidate made from a stale route is not stale (ADR-113).
+    CandidateNotStale,
+    /// A record table forgets a record when any route lets go of it, not the
+    /// last (ADR-113).
+    RecordFreedWhileUsed,
+    /// A record table keeps a record once its last route is gone (ADR-113).
+    RecordNeverFreed,
 }
 
-/// A field of an Adj-RIB-Out's attribute set, for
-/// [`Mutant::InternKeyIgnores`].
+/// A field of an Adj-RIB-Out's attribute set or, but for the last, of an
+/// attribute record: for [`Mutant::InternKeyIgnores`] and
+/// [`Mutant::RecordKeyIgnores`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum AttrField {
@@ -95,6 +111,15 @@ pub(crate) enum AttrField {
 pub(crate) fn intern_key_ignores() -> Option<AttrField> {
     ACTIVE.with(|a| match a.get() {
         Some(Mutant::InternKeyIgnores(field)) => Some(field),
+        _ => None,
+    })
+}
+
+/// The field [`Mutant::RecordKeyIgnores`] leaves out, if it is on.
+#[cfg(test)]
+pub(crate) fn record_key_ignores() -> Option<AttrField> {
+    ACTIVE.with(|a| match a.get() {
+        Some(Mutant::RecordKeyIgnores(field)) => Some(field),
         _ => None,
     })
 }

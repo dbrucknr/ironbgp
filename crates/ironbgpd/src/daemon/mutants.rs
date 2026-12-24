@@ -190,8 +190,8 @@ pub(crate) enum Mutant {
     /// The best-path change an IPv4 origination makes does not reach the FIB,
     /// as before #323: the learned route it displaced stays installed.
     Ipv4OriginationSkipsFib,
-    /// Originated routes are not interned (ADR-025): each keeps its own
-    /// attribute set (counted-cost).
+    /// Originated routes are not interned (ADR-025, ADR-113): each keeps an
+    /// attribute record and a rare-attribute set of its own (counted-cost).
     OriginationNotInterned,
 
     // daemon/outbound_queue.rs
@@ -404,6 +404,9 @@ pub(crate) enum Mutant {
     /// waits for whatever wakes the loop next (up to the 1 s heartbeat), and
     /// a change made in between overtakes it.
     MraiLoopNotWoken,
+    /// Every route of a received UPDATE is stored with the record of its first,
+    /// whatever its own next hop (ADR-113).
+    OneRecordPerUpdate,
     /// The received-attribute interner treats two sets as equal when their
     /// standard communities are, whatever their other fields: a broken `Eq`.
     ReceivedInternIgnoresLarge,
@@ -414,10 +417,6 @@ pub(crate) enum Mutant {
     /// a deferred family's routes are selected into the Loc-RIB as they
     /// arrive.
     SelectionNotDeferred,
-    /// Each route of a received UPDATE is stamped with the time it was built,
-    /// as before: an UPDATE decoded across a second boundary carries two
-    /// times.
-    UpdateStampedPerRoute,
 
     // daemon/route_watch.rs
     /// A `WatchRoutes` subscriber keeps a prefix that was announced and
@@ -486,10 +485,6 @@ pub(crate) enum Mutant {
     /// A whole-table gRPC listing holds a clone of the RIB snapshot from its
     /// start to its end, as before #107: a write meanwhile copies the RIB.
     ListingHoldsSnapshot,
-    /// Each route of an `OriginateRoutes` batch is stamped with the time it
-    /// was parsed, as before the fix for #571's flake: a batch that crosses a
-    /// second boundary carries two times.
-    OriginationStampedPerRoute,
     /// A page of a paginated listing is read in one hold of the read lock,
     /// however large the requested `page_size`, as before #424's review.
     PageInOneHold,

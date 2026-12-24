@@ -18,14 +18,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ironbgp_rib::{AdjRibIn, PeerId};
 use ironbgp_session::message::{AsnWidth, BgpMessage, Capability, MAX_LEN_EXTENDED, OpenMessage};
-use ironbgp_types::{Afi, AfiSafi, PeerType as BgpPeerType, Safi};
+use ironbgp_types::{Afi, AfiSafi, Nlri, PeerType as BgpPeerType, Safi};
 
 use crate::message::{
     BmpMessage, CommonHeader, DecodeError, Initiation, MessageType, MirrorTlv, PeerDownReason,
     PeerType, PeerUp, PerPeerHeader, Stat, Termination,
 };
 use crate::unknown_attrs::{UnknownAttributes, take_empty};
-use crate::update::{AppliedUpdate, UpdateError, UpdateResult, apply_update};
+use crate::update::{
+    AppliedUpdate, ReceiveTimes, TimedRoutes, UpdateError, UpdateResult, apply_update,
+};
 
 // ── Keys ─────────────────────────────────────────────────────────────────────
 
@@ -139,6 +141,8 @@ pub struct RibView {
     pub v4: AdjRibIn<Ipv4Addr>,
     /// IPv6 unicast routes.
     pub v6: AdjRibIn<Ipv6Addr>,
+    times_v4: ReceiveTimes<Ipv4Addr>,
+    times_v6: ReceiveTimes<Ipv6Addr>,
     end_of_rib: HashSet<AfiSafi>,
     out_of_sync: Option<String>,
 }
@@ -148,6 +152,8 @@ impl RibView {
         Self {
             v4: AdjRibIn::new(peer),
             v6: AdjRibIn::new(peer),
+            times_v4: ReceiveTimes::new(),
+            times_v6: ReceiveTimes::new(),
             end_of_rib: HashSet::new(),
             out_of_sync: None,
         }
@@ -163,6 +169,21 @@ impl RibView {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// When the route [`v4`](Self::v4) holds for `nlri` was received, in Unix
+    /// seconds: the Per-Peer Header's timestamp (RFC 7854 §4.2, "the time when
+    /// the encapsulated routes were received"), or the time this station
+    /// received it when the router gave none. `None` without a route.
+    #[must_use]
+    pub fn received_at_v4(&self, nlri: &Nlri<Ipv4Addr>) -> Option<u32> {
+        self.times_v4.get(&nlri.masked()).copied()
+    }
+
+    /// [`received_at_v4`](Self::received_at_v4) for [`v6`](Self::v6).
+    #[must_use]
+    pub fn received_at_v6(&self, nlri: &Nlri<Ipv6Addr>) -> Option<u32> {
+        self.times_v6.get(&nlri.masked()).copied()
     }
 
     /// Whether the router has sent End-of-RIB for `afi_safi` in this view,
@@ -197,7 +218,7 @@ impl std::fmt::Debug for RibView {
             .field("v6", &self.v6.len())
             .field("end_of_rib", &self.end_of_rib)
             .field("out_of_sync", &self.out_of_sync)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -825,8 +846,14 @@ impl RouterMonitor {
                 header,
                 bgp_peer_type,
                 pre_policy_out.then_some(unknown),
-                &mut view.v4,
-                &mut view.v6,
+                &mut TimedRoutes {
+                    routes: &mut view.v4,
+                    times: &mut view.times_v4,
+                },
+                &mut TimedRoutes {
+                    routes: &mut view.v6,
+                    times: &mut view.times_v6,
+                },
             ),
             Err(e) => UpdateResult {
                 error: Some(UpdateError::Undecodable(e.to_string())),

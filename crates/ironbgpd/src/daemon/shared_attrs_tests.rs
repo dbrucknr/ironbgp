@@ -15,7 +15,7 @@
 // not touch: the decision process and the export transforms, both through the
 // public `Route` type. Import policy is written out again here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -1464,8 +1464,141 @@ fn run(ops: &[Op], planted: Option<Planted>) {
     for (i, op) in ops.iter().enumerate() {
         daemon.apply(op);
         model.apply(op);
-        assert_same(&mut daemon, &mut model, &format!("step {i} {op:?}"));
+        let step = format!("step {i} {op:?}");
+        assert_same(&mut daemon, &mut model, &step);
+        assert_one_record_per_value(&daemon.state, &step);
     }
+}
+
+/// Where each record the stored routes read is, received and candidate.
+fn records(state: &DaemonState) -> HashSet<usize> {
+    fn place<A: IpAddress>(route: RouteRef<'_, A>) -> usize {
+        // The field of the record that points at the path, not the path.
+        std::ptr::from_ref(route.as_path()) as usize
+    }
+    fn candidates<A: IpAddress>(rib: &LocRib<A>) -> impl Iterator<Item = usize> + '_ {
+        rib.best_routes()
+            .filter_map(|(nlri, _)| rib.candidates(&nlri))
+            .flatten()
+            .map(|(_, route)| place(route))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+    let v4 = state.adj_ribs_in.values().flat_map(AdjRibIn::routes);
+    let v6 = state.adj_ribs_in_v6.values().flat_map(AdjRibIn::routes);
+    v4.map(|(_, r)| place(r))
+        .chain(v6.map(|(_, r)| place(r)))
+        .chain(candidates(&state.rib.loc_rib))
+        .chain(candidates(&state.rib.loc_rib_v6))
+        .collect()
+}
+
+/// The originated routes of both families hold one record per distinct set of
+/// attributes, found by looking at the attributes themselves, and the record
+/// table knows of those and no other (gate 3).
+fn assert_one_record_per_value(state: &DaemonState, step: &str) {
+    fn values<A: IpAddress>(
+        rib: &LocRib<A>,
+        prefixes: impl Iterator<Item = Nlri<A>>,
+    ) -> impl Iterator<Item = ironbgp_rib::RouteAttrs> {
+        let local = PeerId::from(super::LOCAL_ORIGIN_PEER);
+        prefixes.filter_map(move |n| Some(rib.candidate_of(&n, local)?.to_route().attrs))
+    }
+    let v4 = values(&state.rib.loc_rib, (0..V4_PREFIXES).map(v4_prefix));
+    let v6 = values(&state.rib.loc_rib_v6, (0..V6_PREFIXES).map(v6_prefix));
+    let mut distinct: Vec<ironbgp_rib::RouteAttrs> = Vec::new();
+    for attrs in v4.chain(v6) {
+        if !distinct.contains(&attrs) {
+            distinct.push(attrs);
+        }
+    }
+    assert_eq!(
+        state.originated_records.len(),
+        distinct.len(),
+        "{step}: originated records"
+    );
+    state.check_originated_routes(0);
+}
+
+/// Gate 3: how many records the tables use as routes that share them are
+/// announced, changed by policy, replaced, withdrawn and lost with their
+/// session, counted by hand from the UPDATEs. That what no table uses is freed
+/// is checked in `tests/rib_gauges.rs`, by the process's own count, and in
+/// ironbgp-rib's `record_tests.rs`.
+#[test]
+fn records_go_with_the_last_route_that_uses_them() {
+    let mut daemon = Daemon::new();
+    let expect = |daemon: &mut Daemon, op: Op, records_used: usize, why: &str| {
+        daemon.apply(&op);
+        daemon.sent();
+        assert_eq!(records(&daemon.state).len(), records_used, "{why}");
+    };
+    let withdraw = |classic: Vec<u8>, v6: Vec<u8>| Op::Update {
+        peer: 0,
+        update: Update {
+            withdrawn: classic,
+            withdrawn_v6: v6,
+            ..Update::default()
+        },
+        attrs: PLAIN,
+    };
+    let [both_v4, v4_and_v6] = mixed(0);
+    expect(&mut daemon, both_v4, 2, "one a next hop, for both tables");
+    // 0 and 1 again, in another UPDATE, and IPv6 ones: the first UPDATE's
+    // record for 0 and 1 goes, that for 2 and 3 stays.
+    expect(&mut daemon, v4_and_v6, 3, "one replaced, one added");
+    let rules = |rules| Op::Policy { peer: 0, rules };
+    expect(
+        &mut daemon,
+        rules(Rules::Tag),
+        6,
+        "one more for each, tagged",
+    );
+    expect(&mut daemon, rules(Rules::AcceptAll), 3, "as received again");
+    let mut changed = PLAIN;
+    changed.med = Some(1);
+    expect(
+        &mut daemon,
+        one(0, 0, changed),
+        4,
+        "one route of two replaced",
+    );
+    expect(&mut daemon, withdraw(vec![0], vec![]), 3, "the replacement");
+    expect(&mut daemon, withdraw(vec![2], vec![]), 3, "3 still uses it");
+    expect(&mut daemon, withdraw(vec![3], vec![]), 2, "its last route");
+    expect(
+        &mut daemon,
+        Op::LoseUnclean { peer: 0 },
+        2,
+        "stale routes keep their records: staleness is not in them",
+    );
+    expect(
+        &mut daemon,
+        Op::RestartTimeEnds { peer: 0 },
+        0,
+        "deleted with the restart",
+    );
+}
+
+/// ADR-113 gate 2: one record for a whole UPDATE, whatever its next hops, is
+/// caught by the comparison, and so is a stored record that originated routes
+/// do not share by the count.
+#[test]
+fn the_daemons_own_sharing_defects_are_caught() {
+    use super::mutants::{Mutant, activate};
+    let caught = |mutant, ops: &[Op]| {
+        run(ops, None);
+        let _on = activate(mutant);
+        std::panic::catch_unwind(|| run(ops, None)).is_err()
+    };
+    assert!(caught(Mutant::OneRecordPerUpdate, &mixed(0)));
+    let originate = Op::Originate {
+        v6: false,
+        prefixes: vec![0, 1],
+        next_hop: 0,
+        attrs: PLAIN,
+    };
+    assert!(caught(Mutant::OriginationNotInterned, &[originate]));
 }
 
 proptest! {

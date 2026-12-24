@@ -570,14 +570,14 @@ struct SharedLoadCosts {
     /// Routes in the Loc-RIB, and in each peer's Adj-RIB-Out (precondition).
     loc_rib: usize,
     adj_rib_out: Vec<usize>,
-    /// Distinct `RareAttrs` allocations behind the Loc-RIB's best routes.
+    /// Distinct attribute records the Loc-RIB's best routes read (ADR-113).
+    loc_records: usize,
+    /// Distinct `RareAttrs` allocations behind them.
     loc_rare: usize,
     /// Distinct `AS_PATH` allocations behind them.
     loc_as_path: usize,
     /// Each peer's Adj-RIB-Out attribute sets.
     out_sets: Vec<usize>,
-    /// The distinct `received_at` of the Loc-RIB's routes, in order.
-    stamps: Vec<u32>,
 }
 
 /// Originates [`SHARED_LOAD`] /32s with one attribute set (one community, one
@@ -616,6 +616,12 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .iter()
             .map(|(p, ..)| state.adj_ribs_out[p].len())
             .collect(),
+        loc_records: distinct(
+            best.iter()
+                // Where the record keeps the path, not the path itself.
+                .map(|r| std::ptr::from_ref(r.as_path()) as usize)
+                .collect(),
+        ),
         loc_rare: distinct(
             best.iter()
                 .map(|r| r.rare().as_ref().map_or(0, |a| Arc::as_ptr(a) as usize))
@@ -630,17 +636,12 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .iter()
             .map(|(p, ..)| state.adj_ribs_out[p].attribute_sets())
             .collect(),
-        stamps: best
-            .iter()
-            .map(|r| r.received_at())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect(),
     }
 }
 
 /// Counted cost (ADR-025): [`SHARED_LOAD`] originated routes with one
-/// attribute set hold one `RareAttrs` and one `AS_PATH` in the Loc-RIB, and
+/// attribute set hold one record in the Loc-RIB (ADR-113), with one
+/// `RareAttrs` and one `AS_PATH`, and
 /// one attribute set in each peer's Adj-RIB-Out, not one per route. The
 /// bound is the design's: ADR-025 interns originated sets by value, the
 /// empty `AS_PATH` of an originated route is shared (`RouteBuilder::new`),
@@ -650,13 +651,12 @@ async fn shared_load_costs() -> SharedLoadCosts {
 async fn a_load_with_one_attribute_set_holds_one_allocation_of_it() {
     let costs = shared_load_costs().await;
     eprintln!("{costs:?}");
-    assert_eq!(costs.stamps.len(), 1, "one batch, one time");
     assert_eq!(
         costs,
         SharedLoadCosts {
-            stamps: costs.stamps.clone(),
             loc_rib: SHARED_LOAD as usize,
             adj_rib_out: vec![SHARED_LOAD as usize; PEERS.len()],
+            loc_records: 1,
             loc_rare: 1,
             loc_as_path: 1,
             out_sets: vec![1; PEERS.len()],
@@ -665,54 +665,15 @@ async fn a_load_with_one_attribute_set_holds_one_allocation_of_it() {
 }
 
 /// Negative control: with originations not interned, every route keeps its
-/// own `RareAttrs`, and the Loc-RIB count fails; the Adj-RIB-Out, which
+/// own record and `RareAttrs`, and the Loc-RIB counts fail; the Adj-RIB-Out, which
 /// shares by value on its own, still holds one set a peer.
 #[tokio::test(flavor = "current_thread")]
 async fn the_sharing_count_fails_when_originations_are_not_interned() {
     let _mutant = super::mutants::activate(super::mutants::Mutant::OriginationNotInterned);
     let costs = shared_load_costs().await;
     assert_eq!(costs.loc_rib, SHARED_LOAD as usize, "precondition");
+    assert_eq!(costs.loc_records, SHARED_LOAD as usize, "a record a route");
     assert_eq!(costs.loc_rare, SHARED_LOAD as usize, "a set a route");
     assert_eq!(costs.loc_as_path, 1);
-    assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
-}
-
-/// A clock at a second boundary: `1_000` for its first `before` readings,
-/// `1_001` after. The batch's routes are stamped on cue across it.
-fn clock_crossing_a_second(before: u32) -> crate::grpc::batch_clock::Clock {
-    let readings = std::sync::atomic::AtomicU32::new(0);
-    Arc::new(move || {
-        let n = readings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < before { 1_000 } else { 1_001 }
-    })
-}
-
-/// Regression (#571's flake): a batch whose parsing crosses a second boundary
-/// carries one time and holds one attribute set in each Adj-RIB-Out. An
-/// `OriginateRoutes` batch is received at one time, so its routes carry one
-/// `received_at`; stamped as each was parsed, a batch crossing a second carried
-/// two, and its routes kept two sets while the sets included the time (until
-/// ADR-113). The clock here crosses the boundary halfway through the batch, so
-/// the check does not depend on when it runs.
-#[tokio::test(flavor = "current_thread")]
-async fn a_batch_that_crosses_a_second_holds_one_attribute_set() {
-    let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
-    let costs = shared_load_costs().await;
-    assert_eq!(costs.adj_rib_out, vec![SHARED_LOAD as usize; PEERS.len()]);
-    // Stamped with the batch's time, the clock's first reading.
-    assert_eq!(costs.stamps, [1_000]);
-    assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
-}
-
-/// Negative control: stamped route by route, as before the fix, the same
-/// batch across the same boundary carries two times. Its routes still share
-/// one set in each Adj-RIB-Out, which does not keep the time (ADR-113).
-#[tokio::test(flavor = "current_thread")]
-async fn the_crossing_check_fails_when_routes_are_stamped_one_by_one() {
-    let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
-    let _mutant = super::mutants::activate(super::mutants::Mutant::OriginationStampedPerRoute);
-    let costs = shared_load_costs().await;
-    assert_eq!(costs.adj_rib_out, vec![SHARED_LOAD as usize; PEERS.len()]);
-    assert_eq!(costs.stamps, [1_000, 1_001]);
     assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
 }

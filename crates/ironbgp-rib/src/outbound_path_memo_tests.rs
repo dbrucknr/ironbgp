@@ -112,6 +112,7 @@ fn another_public_as_makes_another_path() {
             NEXT_HOP,
             false,
         )
+        .attrs
         .as_path
     };
     let (a, b, a_again) = (to(64496), to(64511), to(64496));
