@@ -109,6 +109,11 @@ cargo run -p ironbgp-bmp --example bmp_station -- 0.0.0.0:11019
   Route Monitoring message marks the whole router (`RouterMonitor::out_of_sync`).
   BMP cannot ask for a RIB again: a new Peer Up for the peer, or reconnecting
   the session, gives a fresh view.
+- **A router can leave a route in without a sign of it.** FRR 10.7.1 sends no
+  withdrawal for a route its import policy had rejected, nor for the Loc-RIB
+  routes of a neighbor whose session ended, so those stay in the view; nor does
+  it send the `LOCAL_PREF` of a post-policy or Loc-RIB route. The
+  [capture notes](tests/fixtures/README.md) list each case with its clause.
 - **State lasts as long as the session.** When a router disconnects, its views
   are dropped; on reconnect it re-sends a Peer Up and a full dump for every peer.
 - **Only IPv4 and IPv6 unicast** are stored; other families are counted.
