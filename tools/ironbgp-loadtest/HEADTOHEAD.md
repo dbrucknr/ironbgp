@@ -620,9 +620,11 @@ command exits 1 if ironbgpd differs, a control is missed or something could
 not run; another daemon's difference is only reported.
 
 **Scenarios.** RFC 4271 §9.1.2.2's tie-breakers, one each; withdraw with and
-without a fallback; a peer flap; export policy that rewrites communities; and
+without a fallback; a peer flap; routes announced in one UPDATE and then
+changed, replaced and withdrawn one at a time (a daemon may store their
+attributes once, ADR-113); export policy that rewrites communities; and
 RFC 7606's reactions to malformed attributes. The tie-breaker routes arrive in
-both orders. Eight negative controls (a wrong expectation or an altered event
+both orders. Nine negative controls (a wrong expectation or an altered event
 stream) run every time and must be reported as differences.
 
 **Settings that bring a daemon to the RFC's behaviour**, or let it run:

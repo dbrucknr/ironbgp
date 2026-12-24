@@ -322,7 +322,15 @@ impl Table<'_> {
                 route,
                 defect,
             } => {
-                let m = wire::announce(*prefix, route, self.next_hops(*from), defect.as_ref());
+                let m = wire::announce(&[*prefix], route, self.next_hops(*from), defect.as_ref());
+                self.send(*from, m).await;
+            }
+            Event::AnnounceTogether {
+                from,
+                prefixes,
+                route,
+            } => {
+                let m = wire::announce(prefixes, route, self.next_hops(*from), None);
                 self.send(*from, m).await;
             }
             Event::Withdraw { from, prefix } => self.send(*from, wire::withdraw(*prefix)).await,
@@ -364,7 +372,7 @@ impl Table<'_> {
                 extra: vec![],
             };
             for p in verdict::markers(n, from) {
-                let m = wire::announce(p, &marker, self.next_hops(from), None);
+                let m = wire::announce(&[p], &marker, self.next_hops(from), None);
                 self.send(from, m).await;
             }
         }

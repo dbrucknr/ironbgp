@@ -72,6 +72,13 @@ pub enum Event {
         route: Route,
         defect: Option<Defect>,
     },
+    /// One UPDATE with several prefixes of one family, so with one set of
+    /// attributes for all of them.
+    AnnounceTogether {
+        from: Sender,
+        prefixes: Vec<Prefix>,
+        route: Route,
+    },
     Withdraw {
         from: Sender,
         prefix: Prefix,
@@ -198,6 +205,7 @@ pub fn all() -> Vec<Scenario> {
     v.push(older_route_does_not_win());
     v.extend(withdrawals());
     v.push(peer_flap());
+    v.extend(shared_attributes());
     v.extend(policies());
     v.extend(malformed());
     v.extend(controls());
@@ -493,6 +501,163 @@ fn peer_flap() -> Scenario {
             },
         ],
     )
+}
+
+/// Which prefixes the shared-attribute scenarios announce together.
+const TOGETHER: [u8; 3] = [1, 2, 3];
+
+/// Two UPDATEs, one a family, each with every prefix of [`TOGETHER`].
+fn together(from: Sender, r: &Route) -> Vec<Event> {
+    [0, 1]
+        .map(|family| Event::AnnounceTogether {
+            from,
+            prefixes: TOGETHER.map(|n| prefixes(n)[family]).to_vec(),
+            route: r.clone(),
+        })
+        .to_vec()
+}
+
+/// What `TOGETHER`'s prefixes must be held with, in both families; `None`
+/// for one the receiver must not hold.
+fn each_holds(routes: [Option<&Route>; 3]) -> Want {
+    holds(TOGETHER.into_iter().zip(routes).flat_map(|(n, r)| {
+        let sent = r.map(sent_on);
+        prefixes(n)
+            .into_iter()
+            .filter_map(move |p| Some((p, sent.clone()?)))
+    }))
+}
+
+/// Routes announced in one UPDATE, whose attributes a daemon may store once
+/// for all of them, then changed, replaced and withdrawn one at a time: each
+/// is still a route of its own.
+#[allow(clippy::too_many_lines)] // a table
+fn shared_attributes() -> Vec<Scenario> {
+    let (best, fallback) = preferred_and_fallback();
+    let step = |what, events, want| Step { what, events, want };
+    let again = |from, n, r: &Route| prefixes(n).map(|p| announce(from, p, r)).to_vec();
+    let gone = |from, n| {
+        prefixes(n)
+            .map(|prefix| Event::Withdraw { from, prefix })
+            .to_vec()
+    };
+    let community = Route {
+        communities: vec![tag(A), SECOND],
+        ..best.clone()
+    };
+    let origin = Route {
+        origin: INCOMPLETE,
+        ..best.clone()
+    };
+    let path = Route {
+        path: vec![speakers()[A].asn, 65201, 65202, 65203],
+        ..best.clone()
+    };
+    let changed = scenario(
+        "shared attributes: changing one route of an UPDATE leaves the others",
+        "RFC 4271 §3.1",
+        "The replacement route carries new (changed) attributes and has the same address prefix \
+         as the original route.",
+        vec![
+            step(
+                "three routes in one UPDATE",
+                together(A, &best),
+                each_holds([Some(&best); 3]),
+            ),
+            step(
+                "the first with another community",
+                again(A, 1, &community),
+                each_holds([Some(&community), Some(&best), Some(&best)]),
+            ),
+            step(
+                "the second with another ORIGIN",
+                again(A, 2, &origin),
+                each_holds([Some(&community), Some(&origin), Some(&best)]),
+            ),
+            step(
+                "the third with another AS_PATH",
+                again(A, 3, &path),
+                each_holds([Some(&community), Some(&origin), Some(&path)]),
+            ),
+            step(
+                "the first as it was",
+                again(A, 1, &best),
+                each_holds([Some(&best), Some(&origin), Some(&path)]),
+            ),
+            step(
+                "all three alike again, in one UPDATE",
+                together(A, &best),
+                each_holds([Some(&best); 3]),
+            ),
+        ],
+    );
+    let withdrawn = scenario(
+        "shared attributes: withdrawing one route of an UPDATE leaves the others",
+        "RFC 4271 §3.1",
+        "the IP prefix that expresses the destination for a previously advertised route can be \
+         advertised in the WITHDRAWN ROUTES field in the UPDATE message, thus marking the \
+         associated route as being no longer available for use",
+        vec![
+            step(
+                "three routes in one UPDATE",
+                together(A, &best),
+                each_holds([Some(&best); 3]),
+            ),
+            step(
+                "the second withdrawn",
+                gone(A, 2),
+                each_holds([Some(&best), None, Some(&best)]),
+            ),
+            step(
+                "the first withdrawn",
+                gone(A, 1),
+                each_holds([None, None, Some(&best)]),
+            ),
+            step("the last withdrawn", gone(A, 3), holds([])),
+            step(
+                "the second announced again",
+                again(A, 2, &best),
+                each_holds([None, Some(&best), None]),
+            ),
+        ],
+    );
+    let mut both = together(A, &best);
+    both.extend(together(B, &fallback));
+    let mut without_a = each_holds([Some(&fallback); 3]);
+    without_a.sessions[A] = SessionWant::Down;
+    let mut back = vec![Event::Connect(A)];
+    back.extend(together(A, &best));
+    let replaced = scenario(
+        "shared attributes: the next-best route replaces one route of an UPDATE",
+        "RFC 4271 §9",
+        "if the NLRI of the new route is identical to the one the route currently has stored in \
+         the Adj-RIB-In, then the new route SHALL replace the older route in the Adj-RIB-In, \
+         thus implicitly withdrawing the older route from service.",
+        vec![
+            step(
+                "two senders, one UPDATE each",
+                both,
+                each_holds([Some(&best); 3]),
+            ),
+            step(
+                "the best of the first withdrawn",
+                gone(A, 1),
+                each_holds([Some(&fallback), Some(&best), Some(&best)]),
+            ),
+            step(
+                "the best of the second made the longer",
+                again(A, 2, &path),
+                each_holds([Some(&fallback), Some(&fallback), Some(&best)]),
+            ),
+            step("A's connection closed", vec![Event::Drop(A)], without_a),
+            step(
+                "A back, with one UPDATE",
+                back,
+                each_holds([Some(&best); 3]),
+            ),
+        ],
+    );
+    vec![changed, withdrawn, replaced]
 }
 
 const COMMUNITY_POLICY: &str = "A BGP speaker receiving a route with the COMMUNITIES path \
@@ -903,6 +1068,7 @@ fn by_name(name: &str) -> Scenario {
         .chain([older_route_does_not_win()])
         .chain(withdrawals())
         .chain([peer_flap()])
+        .chain(shared_attributes())
         .chain(policies())
         .chain(malformed())
         .find(|s| s.name == name)
@@ -956,6 +1122,26 @@ fn controls() -> Vec<Scenario> {
             1,
             |d| matches!(d, Diff::Unexpected { .. }),
             &|s| s.steps[1].events.clear(),
+        ),
+        control(
+            "the change of one route expected on its UPDATE's others",
+            "shared attributes: changing one route of an UPDATE leaves the others",
+            1,
+            |d| {
+                matches!(
+                    d,
+                    Diff::Attribute {
+                        field: "COMMUNITIES",
+                        ..
+                    }
+                )
+            },
+            &|s| {
+                let changed = s.steps[1].want.routes[&prefixes(1)[0]].clone();
+                for a in s.steps[1].want.routes.values_mut() {
+                    *a = changed.clone();
+                }
+            },
         ),
         control(
             "the communities expected unchanged",
@@ -1139,7 +1325,7 @@ mod tests {
     fn controls_alter_their_scenario() {
         let all = all();
         let controls: Vec<_> = all.iter().filter(|s| s.control.is_some()).collect();
-        assert_eq!(controls.len(), 8);
+        assert_eq!(controls.len(), 9);
         for c in controls {
             assert!(
                 c.control.expect("a control").step < c.steps.len(),
