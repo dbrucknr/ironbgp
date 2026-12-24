@@ -15,7 +15,9 @@
 //!   `net/ipv4/nexthop.c`). One deleted with its link has no message, but the
 //!   link does.
 //!
-//! IPv6 needs none of this: its deletions are always notified.
+//! IPv6 needs none of this: its deletions are notified, except those of a link
+//! going down where `net.ipv6.route.skip_notify_on_dev_down` is set, and the
+//! link's own message already starts a dump of both families.
 //!
 //! **Every one of these is sent before the flush**, so a dump requested on
 //! hearing it could still list the routes. The kernel holds the RTNL mutex from

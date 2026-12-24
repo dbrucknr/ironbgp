@@ -504,6 +504,7 @@ mod tests {
             "method",
             "op",
             "reason",
+            "result",
             "state",
             "table",
             "task",

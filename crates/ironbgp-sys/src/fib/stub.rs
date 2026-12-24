@@ -1,303 +1,137 @@
-//! Non-Linux stub for [`FibWriter`].
+//! [`FibWriter`] where there is no kernel integration.
 //!
-//! All methods are no-ops that return `Ok(())`. This file is compiled only on
-//! non-Linux platforms (macOS for development); on Linux the compiler sees
-//! `linux.rs` exclusively, so neither file produces dead-code warnings on the
-//! other platform.
-
-#![allow(clippy::unused_async)]
+//! This file is compiled on non-Linux platforms (macOS for development), where
+//! `linux.rs` is not, and in every platform's tests.
 
 use std::{
+    io,
     net::{Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
 
 use super::{BgpRoutes, FibWrite, ImmediateNextHop, OwnedRoute, RouteLedger};
 
-/// No-op FIB writer for non-Linux platforms.
+/// A route writer that cannot be opened on this platform.
 ///
-/// Preserves the API surface of the Linux [`FibWriter`] so `ironbgpd` can
-/// use `FibWriter` unconditionally without `#[cfg]` at call sites.
-pub struct FibWriter;
+/// Keeps the API `ironbgpd` uses of the Linux `FibWriter`, so that it needs no
+/// `#[cfg]` at call sites. None is ever made: [`new`](Self::new) always fails,
+/// and so would every write, so no route can be reported as installed that no
+/// kernel holds.
+#[derive(Debug)]
+pub struct FibWriter(());
 
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "kernel routes can be installed only on Linux",
+    )
+}
+
+// The signatures of the Linux writer.
+#[allow(clippy::unused_async)]
 impl FibWriter {
-    /// Returns `Ok(Self)` unconditionally — no OS resources are acquired.
+    /// Always fails: routes can be installed only on Linux.
     ///
     /// # Errors
     ///
-    /// Never errors on non-Linux platforms.
-    pub fn new(_table: u32, _metric: u32) -> std::io::Result<Self> {
-        Ok(Self)
+    /// Always [`io::ErrorKind::Unsupported`].
+    pub fn new(_table: u32, _metric: u32) -> io::Result<Self> {
+        Err(unsupported())
     }
 
-    /// No-op.
-    ///
-    /// # Errors
-    ///
-    /// Never errors on non-Linux platforms.
-    pub async fn install_v4(
-        &self,
-        _dst: Ipv4Addr,
-        _prefix_len: u8,
-        _next_hop: ImmediateNextHop,
-    ) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    /// Nothing to record without a kernel table.
+    /// Never called: there is no writer.
     #[must_use]
     pub fn with_ledger(self, _ledger: Arc<dyn RouteLedger>) -> Self {
         self
     }
 
-    /// There is nothing to remove.
+    /// Never called: there is no writer.
     ///
     /// # Errors
     ///
-    /// Never errors on non-Linux platforms.
-    pub async fn remove_left_behind(&self, _route: &OwnedRoute) -> std::io::Result<bool> {
-        Ok(false)
+    /// Always [`io::ErrorKind::Unsupported`].
+    pub async fn remove_left_behind(&self, _route: &OwnedRoute) -> io::Result<bool> {
+        Err(unsupported())
     }
 
-    /// Always empty: there is no kernel table to look in.
+    /// Never called: there is no writer.
     ///
     /// # Errors
     ///
-    /// Never errors on non-Linux platforms.
-    pub async fn bgp_routes(&self) -> std::io::Result<BgpRoutes> {
-        Ok((Vec::new(), Vec::new()))
-    }
-
-    /// No-op.
-    ///
-    /// # Errors
-    ///
-    /// Never errors on non-Linux platforms.
-    pub async fn withdraw_v4(&self, _dst: Ipv4Addr, _prefix_len: u8) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    /// No-op.
-    ///
-    /// # Errors
-    ///
-    /// Never errors on non-Linux platforms.
-    pub async fn install_v6(
-        &self,
-        _dst: Ipv6Addr,
-        _prefix_len: u8,
-        _next_hop: ImmediateNextHop,
-    ) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    /// No-op.
-    ///
-    /// # Errors
-    ///
-    /// Never errors on non-Linux platforms.
-    pub async fn withdraw_v6(&self, _dst: Ipv6Addr, _prefix_len: u8) -> std::io::Result<()> {
-        Ok(())
+    /// Always [`io::ErrorKind::Unsupported`].
+    pub async fn bgp_routes(&self) -> io::Result<BgpRoutes> {
+        Err(unsupported())
     }
 }
 
 impl FibWrite for FibWriter {
-    async fn install_v4(
-        &self,
-        _dst: Ipv4Addr,
-        _prefix_len: u8,
-        _next_hop: ImmediateNextHop,
-    ) -> std::io::Result<()> {
-        Ok(())
+    async fn install_v4(&self, _: Ipv4Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+        Err(unsupported())
     }
 
-    async fn withdraw_v4(&self, _dst: Ipv4Addr, _prefix_len: u8) -> std::io::Result<()> {
-        Ok(())
+    async fn withdraw_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+        Err(unsupported())
     }
 
-    async fn install_v6(
-        &self,
-        _dst: Ipv6Addr,
-        _prefix_len: u8,
-        _next_hop: ImmediateNextHop,
-    ) -> std::io::Result<()> {
-        Ok(())
+    async fn install_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+        Err(unsupported())
     }
 
-    async fn withdraw_v6(&self, _dst: Ipv6Addr, _prefix_len: u8) -> std::io::Result<()> {
-        Ok(())
+    async fn withdraw_blackhole_v4(&self, _: Ipv4Addr, _: u8) -> io::Result<()> {
+        Err(unsupported())
     }
 
-    async fn install_blackhole_v4(&self, _dst: Ipv4Addr, _prefix_len: u8) -> std::io::Result<()> {
-        Ok(())
+    async fn install_v6(&self, _: Ipv6Addr, _: u8, _: ImmediateNextHop) -> io::Result<()> {
+        Err(unsupported())
     }
 
-    async fn withdraw_blackhole_v4(&self, _dst: Ipv4Addr, _prefix_len: u8) -> std::io::Result<()> {
-        Ok(())
+    async fn withdraw_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+        Err(unsupported())
     }
 
-    async fn install_blackhole_v6(&self, _dst: Ipv6Addr, _prefix_len: u8) -> std::io::Result<()> {
-        Ok(())
+    async fn install_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+        Err(unsupported())
     }
 
-    async fn withdraw_blackhole_v6(&self, _dst: Ipv6Addr, _prefix_len: u8) -> std::io::Result<()> {
-        Ok(())
+    async fn withdraw_blackhole_v6(&self, _: Ipv6Addr, _: u8) -> io::Result<()> {
+        Err(unsupported())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::IpAddr;
 
-    use super::{FibWrite, FibWriter, ImmediateNextHop};
+    use super::*;
 
+    /// Issue #65: it opened, and answered every write with success.
     #[test]
-    fn new_returns_ok() {
-        assert!(FibWriter::new(254, 20).is_ok());
+    fn a_writer_without_a_kernel_table_cannot_be_opened() {
+        let error = FibWriter::new(254, 20).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("Linux"), "{error}");
     }
 
     #[tokio::test]
-    async fn there_are_no_routes_without_a_kernel_table() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert_eq!(fw.bgp_routes().await.unwrap(), (vec![], vec![]));
-    }
-
-    #[tokio::test]
-    async fn install_v4_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(
-            fw.install_v4(
-                Ipv4Addr::new(10, 0, 0, 0),
-                8,
-                ImmediateNextHop::direct(Ipv4Addr::new(192, 0, 2, 1).into())
-            )
-            .await
-            .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn withdraw_v4_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(fw.withdraw_v4(Ipv4Addr::new(10, 0, 0, 0), 8).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn install_v6_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
-        assert!(
-            fw.install_v6(
-                "2001:db8::".parse().unwrap(),
-                32,
-                ImmediateNextHop::direct(gw.into())
-            )
-            .await
-            .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn withdraw_v6_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(
-            fw.withdraw_v6("2001:db8::".parse().unwrap(), 32)
-                .await
-                .is_ok()
-        );
-    }
-
-    // The tests above call inherent methods; these exercise the FibWrite trait
-    // impl bodies (separate async fns in `impl FibWrite for FibWriter`) via
-    // explicit UFCS so the coverage tool sees the trait impl as a distinct path.
-    #[tokio::test]
-    async fn fib_write_trait_install_v4_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(
-            <FibWriter as FibWrite>::install_v4(
-                &fw,
-                Ipv4Addr::new(10, 0, 0, 0),
-                8,
-                ImmediateNextHop::direct(Ipv4Addr::new(192, 0, 2, 1).into())
-            )
-            .await
-            .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn fib_write_trait_withdraw_v4_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(
-            <FibWriter as FibWrite>::withdraw_v4(&fw, Ipv4Addr::new(10, 0, 0, 0), 8)
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn fib_write_trait_install_v6_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        let gw: Ipv6Addr = "2001:db8::1".parse().unwrap();
-        assert!(
-            <FibWriter as FibWrite>::install_v6(
-                &fw,
-                "2001:db8::".parse().unwrap(),
-                32,
-                ImmediateNextHop::direct(gw.into())
-            )
-            .await
-            .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn fib_write_trait_withdraw_v6_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(
-            <FibWriter as FibWrite>::withdraw_v6(&fw, "2001:db8::".parse().unwrap(), 32)
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn fib_write_trait_install_blackhole_v4_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(
-            <FibWriter as FibWrite>::install_blackhole_v4(&fw, Ipv4Addr::new(192, 0, 2, 0), 24)
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn fib_write_trait_withdraw_blackhole_v4_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(
-            <FibWriter as FibWrite>::withdraw_blackhole_v4(&fw, Ipv4Addr::new(192, 0, 2, 0), 24)
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn fib_write_trait_install_blackhole_v6_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(
-            <FibWriter as FibWrite>::install_blackhole_v6(&fw, "2001:db8::".parse().unwrap(), 32)
-                .await
-                .is_ok()
-        );
-    }
-
-    #[tokio::test]
-    async fn fib_write_trait_withdraw_blackhole_v6_is_noop() {
-        let fw = FibWriter::new(254, 20).unwrap();
-        assert!(
-            <FibWriter as FibWrite>::withdraw_blackhole_v6(&fw, "2001:db8::".parse().unwrap(), 32)
-                .await
-                .is_ok()
-        );
+    async fn no_write_succeeds() {
+        let w = FibWriter(());
+        let (v4, v6) = (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED);
+        let hop = |gateway: IpAddr| ImmediateNextHop {
+            gateway,
+            interface: None,
+            onlink: false,
+        };
+        for done in [
+            w.install_v4(v4, 0, hop(v4.into())).await,
+            w.withdraw_v4(v4, 0).await,
+            w.install_blackhole_v4(v4, 0).await,
+            w.withdraw_blackhole_v4(v4, 0).await,
+            w.install_v6(v6, 0, hop(v6.into())).await,
+            w.withdraw_v6(v6, 0).await,
+            w.install_blackhole_v6(v6, 0).await,
+            w.withdraw_blackhole_v6(v6, 0).await,
+        ] {
+            assert_eq!(done.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        }
     }
 }

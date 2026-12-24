@@ -9138,3 +9138,82 @@ measured**, so the status above stands.
   they are made and freed. The soak requires them not to grow between rest phases.
 - **Checks.** With the `invariants` feature, the local-origin candidates must read from the
   record `RecordTable` holds for their value, and its count must equal theirs.
+
+---
+
+## ADR-114 — The snapshot of the kernel's table is compared with the kernel, one family every five minutes
+
+**Date:** 2026-12-23  
+**Status:** Accepted (#187)
+
+### Context
+
+Next hops resolve in a copy of the kernel's routing table that follows route notifications.
+When a notification is known to be lost the table is read again. The question was whether
+the copy can be wrong with nothing said.
+
+Read in the Linux sources (v6.12, v6.15, v6.16, v6.18, v7.0 to v7.2), every *loss* on our
+socket is reported: a full receive buffer and a failed copy of the message set `ENOBUFS`
+(`netlink_overrun`), and so does a message that could not be allocated (`rtnl_set_sk_err` in
+`rtmsg_fib` and `inet6_rt_notify`). These are not:
+
+- **Order.** From v6.16, IPv6 routes are added and deleted without the RTNL mutex
+  (`RTNL_FLAG_DOIT_UNLOCKED`). `ip6_route_multipath_add` and `__ip6_del_rt_siblings` notify a
+  multipath route after releasing the table's lock, so a deletion and the addition that
+  follows it can be notified the wrong way round. **Observed** on 7.2: with one process
+  deleting a route and another adding it again, 9 to 32 of 20,000 rounds with 2, 8 or 32
+  paths, none of 20,000 with one path, no `ENOBUFS`, and the route present each time. The
+  copy then lacks it, and routes through it are withheld until something else has the table
+  read.
+- **Changes without a notification**, as to the nexthop object behind a route with
+  `net.ipv4.nexthop_compat_mode` off.
+- **Messages dropped in `netlink-proto` 0.12**: one it cannot decode, and one whose sequence
+  number happens to be that of a request of ours still open.
+
+### Decision
+
+**Compare.** While the copy is ready, one family is dumped every 5 minutes, IPv4 and IPv6 in
+turn, and never sooner than 100 times the last check's length, so that checking takes at most
+about 1% of the time whatever the size of the table.
+
+- **What is compared** is what lookups use: tracked routes and this host's addresses, by
+  prefix, metric, type, next hop and preference. BGP routes are not kept from the dump. Not
+  compared, because a dump does not say or changes it: the protocol of an IPv6 multipath
+  route's later paths, and the order of IPv6 routes at one metric.
+- **A match is believed at once.** A difference is reported only if no notification of that
+  family arrived during the dump, and a second dump 1 s later also differs, with no change to
+  the copy in between.
+- **When it is reported**, the cause is `Diverged`, logged as a warning with one prefix and
+  counted; the table is read again as after a loss. `kernel_fib_tracking_unavailable` holds
+  meanwhile.
+- **A dump the kernel refuses** is counted and changes nothing else. A stall, a lost
+  notification or a lost connection during a check is what it is at any other time.
+
+**Cost.** A dump sends every route of the family, BGP ones included. Measured once on a
+shared machine, not as a benchmark: with 1,000,000 IPv4 BGP routes a check took 0.37 s and as
+much CPU time, on its own task, and memory did not grow with the table, since those routes
+are decoded and dropped. The next check came 36 s later with the interval
+set to 10 ms, as the 1% rule says. Routes that lookups use are held twice while a check
+runs, as in a resynchronisation.
+
+### Alternatives
+
+- **Do nothing**, and let the next link event repair it: on a quiet host there may be none.
+- **Check only from Linux 6.16.** The other two causes are older, and a backport would not
+  show in the version.
+- **Have the kernel leave out BGP routes** (`NETLINK_GET_STRICT_CHK`). A strict dump filters
+  by equality on one protocol and one table, so it cannot ask for all but BGP; it would take
+  a dump for each table and still send the BGP routes, which are in the table next hops
+  resolve in by default.
+- **A second socket for the check.** Its dump would have no order relative to the
+  notifications, and a difference could not be judged.
+
+### Limits
+
+- A divergence lasts until the check of its family: up to 10 minutes, or longer with a large
+  table.
+- A table that changes during every dump, or whose non-BGP routes change every second, is
+  never found to differ, only `inconclusive`.
+- A notification delayed by more than a second after its change, on a kernel that sends it
+  without the lock, would be taken for a divergence. That costs one extra read of the table
+  and a warning.

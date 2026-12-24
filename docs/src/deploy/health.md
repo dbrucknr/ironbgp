@@ -121,6 +121,8 @@ The ones to graph first:
 | `ironbgpd_bgp_fib_displacement_removals_requested_total` | `afi` | learned routes the kernel was asked to remove because an originated route was selected over them |
 | `ironbgpd_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |
 | `ironbgpd_bgp_fib_write_failures_total` | `afi`, `op` | kernel writes that failed |
+| `ironbgpd_fib_snapshot_losses_total`, `ironbgpd_fib_snapshot_resyncs_total` | — | notifications of kernel route changes lost; complete reads of the kernel table that made up for it, or that a link going down called for, the first at startup included |
+| `ironbgpd_fib_snapshot_checks_total` | `result` | periodic comparisons of the daemon's copy of the kernel table with the kernel. `diverged`: they differed though nothing reported a loss, and the table was read again. `inconclusive`: the table was changing. `failed`: it could not be read. Otherwise `matched` |
 | `ironbgpd_sessions_held`, `ironbgpd_replay_timeouts_total` | — | the replay hold is on; the hold ended by timeout instead of `CompleteReplay` |
 | `ironbgpd_replay_incomplete`, `ironbgpd_replay_incomplete_seconds` | — | 1 until the controller calls `CompleteReplay`, and for how long: [End-of-RIB](../glossary.md#end-of-rib) is withheld meanwhile, also after the timeout has started the sessions |
 | `ironbgpd_sidecar_write_failures_total` | — | API changes in effect but not saved |
@@ -188,6 +190,10 @@ ironbgpd_bgp_fib_journal_failing == 1
 
 # Kernel writes failing
 rate(ironbgpd_bgp_fib_write_failures_total[5m]) > 0
+
+# The copy of the kernel table that next hops resolve in was wrong, and nothing
+# had said so. It is repaired; the log names a prefix
+increase(ironbgpd_fib_snapshot_checks_total{result="diverged"}[1h]) > 0
 
 # A peer is owed routes that have waited too long
 ironbgpd_bgp_outbound_oldest_pending_seconds > 5

@@ -88,7 +88,6 @@ pub(crate) async fn run(
             .expect("main refuses a config without usable tables"),
         cfg.daemon.fib_metric,
         RouteInstall::configured(&cfg.daemon),
-        requirements(&cfg).fib,
         ironbgp_sys::FibWriter::new,
         ironbgp_sys::KernelFib::spawn,
     );
@@ -1016,7 +1015,6 @@ pub(super) async fn open_kernel_fib<T>(
     tables: config::FibTables,
     fib_metric: u32,
     install: RouteInstall,
-    need: Need,
     open_writer: impl FnOnce(u32, u32) -> std::io::Result<ironbgp_sys::FibWriter>,
     track: impl FnOnce(ironbgp_sys::KernelFib) -> T,
 ) -> KernelFibParts<ironbgp_sys::FibWriter>
@@ -1028,7 +1026,7 @@ where
     // KernelFib dumps the initial routing table and then tracks RTM_NEWROUTE /
     // RTM_DELROUTE events; KernelOracle exposes the snapshot for next-hop
     // reachability queries.  FibWriter handles the write side (route install /
-    // remove).  On non-Linux platforms both are no-ops.
+    // remove).  Elsewhere there is no table to read and no writer to open.
     //
     // The tracker follows the table next hops are resolved against; the writer
     // owns the one routes are installed into (issue #300).
@@ -1063,14 +1061,11 @@ where
                 slot,
             });
 
-    // Elsewhere the writer does nothing, which is no forwarding to require.
+    // Off Linux this always fails, as where a netlink socket cannot be opened:
+    // nothing is installed, and the daemon says so or, where the FIB is
+    // required, does not start.
     let mut writer = if disabled {
         Err(std::io::Error::other("fib_install = false"))
-    } else if need == Need::Required && !cfg!(target_os = "linux") {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "kernel FIB integration is only available on Linux",
-        ))
     } else {
         open_writer(tables.install, fib_metric)
     };
@@ -1106,6 +1101,7 @@ where
         // through the status channel; it returns only if no netlink socket
         // can be opened at all.
         tokio::spawn(crate_fib::log_fib_status(kernel_fib.status()));
+        tokio::spawn(crate_fib::publish_fib_status(kernel_fib.status()));
         let status = kernel_fib.status();
         snapshot = Some(Box::new(move || match status.borrow().health() {
             SnapshotHealth::Ready { .. } => SnapshotState::Current,

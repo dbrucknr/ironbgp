@@ -927,6 +927,159 @@ fn redescribe_touches_only_mirrored_routes_of_the_described_slot() {
     assert_eq!(m.iter().count(), 0);
 }
 
+// ── Comparison with a dump ───────────────────────────────────────────────────
+
+fn mirror4(routes: &[KernelRouteV4]) -> Mirror4 {
+    let mut m = Mirror4::default();
+    for r in routes {
+        m.insert(r.clone(), Position::Back);
+    }
+    m
+}
+
+fn mirror6(routes: &[KernelRouteV6]) -> Mirror6 {
+    let mut m = Mirror6::default();
+    for r in routes {
+        m.insert(r.clone(), Position::Back);
+    }
+    m
+}
+
+#[test]
+fn a_dump_differs_where_a_lookup_or_an_own_address_would() {
+    let base = [
+        v4("10.0.0.0/8", 0, Some("192.0.2.1")),
+        v4("10.1.0.0/16", 5, None),
+    ];
+    let live = mirror4(&base);
+    assert_eq!(live.differing(&live), (0, None));
+    let own = KernelRouteV4 {
+        kind: RTN_LOCAL,
+        ..v4("10.0.0.1/32", 0, None)
+    };
+    for (what, dumped, at) in [
+        ("missing", vec![base[0].clone()], ("10.1.0.0", 16)),
+        (
+            "surplus",
+            [&base[..], &[v4("10.2.0.0/16", 5, None)]].concat(),
+            ("10.2.0.0", 16),
+        ),
+        (
+            "another gateway",
+            vec![v4("10.0.0.0/8", 0, Some("192.0.2.2")), base[1].clone()],
+            ("10.0.0.0", 8),
+        ),
+        (
+            "another type",
+            vec![
+                base[0].clone(),
+                KernelRouteV4 {
+                    kind: RTN_BLACKHOLE,
+                    ..base[1].clone()
+                },
+            ],
+            ("10.1.0.0", 16),
+        ),
+        (
+            "own address",
+            [&base[..], &[own]].concat(),
+            ("10.0.0.1", 32),
+        ),
+    ] {
+        let dumped = mirror4(&dumped);
+        let expected = (1, Some((at.0.parse().unwrap(), at.1)));
+        assert_eq!(live.differing(&dumped), expected, "{what}");
+        assert_eq!(dumped.differing(&live), expected, "{what}, the other way");
+    }
+    assert_eq!(live.differing(&Mirror4::default()).0, 2, "each is counted");
+}
+
+/// A dump kept only for this comparison leaves BGP routes out, and the
+/// aliases of an IPv4 slot are used in their order.
+#[test]
+fn a_dump_without_the_bgp_routes_agrees_and_ipv4_order_counts() {
+    let (first, second) = (
+        v4("10.0.0.0/8", 0, Some("192.0.2.1")),
+        v4("10.0.0.0/8", 0, Some("192.0.2.2")),
+    );
+    let bgp = bgp4("10.0.0.0/8", 0, Some("192.0.2.3"));
+    let alone = bgp4("10.9.0.0/16", 0, Some("192.0.2.3"));
+    let live = mirror4(&[bgp, first.clone(), second.clone(), alone]);
+    assert_eq!(
+        live.differing(&mirror4(&[first.clone(), second.clone()])).0,
+        0
+    );
+    assert_eq!(live.differing(&mirror4(&[second, first])).0, 1);
+}
+
+/// One IPv6 dump message describes an ECMP set by its first sibling: the
+/// protocols of the others are not in it, whatever the snapshot knows.
+#[test]
+fn what_a_dump_cannot_say_of_an_ecmp_set_is_no_difference() {
+    let net = "2001:db8::/32";
+    let (a, b) = (Some("fe80::1"), Some("fe80::2"));
+    let bgp_first = mirror6(&[bgp6(net, 5, a), inferred(bgp6(net, 5, b))]);
+    let static_first = mirror6(&[v6(net, 5, a), inferred(v6(net, 5, b))]);
+    for (what, live, dumped, differing) in [
+        (
+            "BGP, static",
+            mirror6(&[bgp6(net, 5, a), v6(net, 5, b)]),
+            &bgp_first,
+            0,
+        ),
+        (
+            "static, BGP",
+            mirror6(&[v6(net, 5, a), bgp6(net, 5, b)]),
+            &static_first,
+            0,
+        ),
+        (
+            "both BGP",
+            mirror6(&[bgp6(net, 5, a), bgp6(net, 5, b)]),
+            &bgp_first,
+            0,
+        ),
+        // What it does say counts.
+        (
+            "a sibling too few",
+            mirror6(&[v6(net, 5, a)]),
+            &static_first,
+            1,
+        ),
+        (
+            "the first's protocol",
+            mirror6(&[bgp6(net, 5, a), v6(net, 5, b)]),
+            &static_first,
+            1,
+        ),
+        (
+            "another sibling",
+            mirror6(&[v6(net, 5, a), v6(net, 5, Some("fe80::3"))]),
+            &static_first,
+            1,
+        ),
+    ] {
+        assert_eq!(live.differing(dumped).0, differing, "{what}");
+    }
+}
+
+/// The dump lists a set in one message, so a route of the same metric that is
+/// no sibling moves behind it. Router preference decides between them.
+#[test]
+fn ipv6_order_is_not_compared_but_preference_is() {
+    let net = "2001:db8::/32";
+    let (a, b) = (v6(net, 5, Some("fe80::1")), v6(net, 5, Some("fe80::2")));
+    let device = v6(net, 5, None);
+    let live = mirror6(&[a.clone(), device.clone(), b.clone()]);
+    let dumped = mirror6(&[a.clone(), inferred(b.clone()), device.clone()]);
+    assert_eq!(live.differing(&dumped).0, 0);
+    let preferred = KernelRouteV6 {
+        preference: RoutePreference::High,
+        ..device
+    };
+    assert_eq!(live.differing(&mirror6(&[a, inferred(b), preferred])).0, 1);
+}
+
 // ── IPv4 NLM_F_REPLACE ────────────────────────────────────────────────────────
 
 #[test]

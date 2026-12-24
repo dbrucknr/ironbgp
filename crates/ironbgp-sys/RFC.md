@@ -2,7 +2,7 @@
 
 This crate owns the **kernel integration layer**: Linux routing table (FIB) access via
 rtnetlink and TCP socket options. It is Linux-specific; non-Linux platforms compile against
-no-op stubs so the rest of the workspace builds on macOS for development.
+stubs so the rest of the workspace builds on macOS for development.
 
 **Status key:** ✅ Implemented and tested | ⚠️ Partial — see notes | ❌ Not started  
 **Verified by key:** `test_name` — unit test | `proptest` — property test | `—` — no automated verification
@@ -43,7 +43,7 @@ NEXT_HOP is not selected (§6.3 (a)).
 **Owns:** The kernel half of BLACKHOLE route handling: install and remove
 `RTN_BLACKHOLE` routes via rtnetlink. The `FibWrite` trait exposes
 `install_blackhole_v4/v6` and `withdraw_blackhole_v4/v6`; `FibWriter` (Linux) and
-the stub (non-Linux) implement both.  
+the stub (non-Linux) implement both (the stub cannot be opened).  
 **Boundary:** Detection of the BLACKHOLE community and the decision to program a null
 route lives in `ironbgpd`. The `is_blackhole()` predicate lives in `ironbgp-types`.  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc7999
@@ -54,7 +54,7 @@ route lives in `ironbgpd`. The `is_blackhole()` predicate lives in `ironbgp-type
 | No gateway attribute in blackhole route message | `src/fib/linux.rs` | ✅ | `a_null_route_request_is_a_blackhole_without_a_next_hop` |
 | Blackhole route tagged `RTPROT_BGP` so withdrawal can match it | `src/fib/linux.rs` | ✅ | `a_null_route_request_is_a_blackhole_without_a_next_hop` |
 | Withdrawal uses same `RTM_DELROUTE` path as unicast routes | `src/fib/linux.rs` | ✅ | `a_delete_request_names_exactly_what_the_add_named` (a null route among the cases) |
-| Non-Linux stub returns `Ok(())` for all blackhole methods | `src/fib/stub.rs` | ✅ | `fib_write_trait_install_blackhole_v4_is_noop`, `fib_write_trait_withdraw_blackhole_v4_is_noop`, `fib_write_trait_install_blackhole_v6_is_noop`, `fib_write_trait_withdraw_blackhole_v6_is_noop` |
+| Off Linux no blackhole can be reported as installed: `FibWriter::new` and every write return `Unsupported` | `src/fib/stub.rs` | ✅ | `a_writer_without_a_kernel_table_cannot_be_opened`, `no_write_succeeds` |
 
 ---
 
