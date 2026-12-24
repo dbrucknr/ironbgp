@@ -201,3 +201,70 @@ async fn a_peer_the_daemon_refuses_fails_the_command_and_says_why() {
     );
     assert!(daemon.peers().await.contains(&(ip("192.0.2.50"), 65050)));
 }
+
+/// Issue #170: every option of `peer add` reaches the daemon as the setting of
+/// that name, which the saved peer shows, and what `ironbgpd check` would warn
+/// about is printed without failing the command. The `Site`'s
+/// `graceful_restart_time` of 120 s with the default 120 s between dials is one
+/// such warning, `max_prefixes_v4 = 0` another.
+#[tokio::test]
+async fn every_option_of_peer_add_is_saved_and_its_warnings_are_printed() {
+    let mut site = Site::new("");
+    site.daemon_lines = "confederation_id = 64500".into();
+    let mut daemon = site.start().await;
+    let url = format!("http://127.0.0.1:{}", daemon.grpc_port);
+    let add = |args: &str| {
+        let args: Vec<&str> = ["peer", "add"].into_iter().chain(args.split(' ')).collect();
+        ironbgp(Endpoint::Environment, &url, &args)
+    };
+    let warnings = |out: &Output| -> Vec<String> {
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter_map(|line| line.strip_prefix("warning: "))
+            .map(|warning| warning.split_once(": ").unwrap().0.to_owned())
+            .collect()
+    };
+
+    let external = add(
+        "192.0.2.50 --remote-as 65050 --hold-time 30 --connect-retry-time 5 \
+         --stale-route-time 0 --role customer --blackhole-authorized-prefixes \
+         198.51.100.0/24,2001:db8:100::/40 --ebgp-multihop 4 --import-default-v6 reject \
+         --shutdown-message moving --idle-hold-time 2 --max-idle-hold-time 50 \
+         --automatic-retry-limit 0",
+    );
+    succeeded(Endpoint::Environment, &external);
+    assert!(warnings(&external).is_empty(), "{external:?}");
+    let member = add(
+        "192.0.2.51 --remote-as 65051 --confederation-member --ttl-security-hops 1 \
+         --next-hop-self --max-prefixes-v4 0",
+    );
+    succeeded(Endpoint::Environment, &member);
+    assert_eq!(
+        warnings(&member),
+        ["connect_retry_time", "max_prefixes_v4"],
+        "{member:?}"
+    );
+
+    let saved: toml::Table = site.sidecar_text().parse().unwrap();
+    let peers = saved["peers"].as_array().unwrap();
+    let expected: [toml::Table; 2] = [
+        "address = \"192.0.2.50\"\nremote_as = 65050\nhold_time = 30\nconnect_retry_time = 5\n\
+         stale_route_time = 0\nrole = \"customer\"\n\
+         blackhole_authorized_prefixes = [\"198.51.100.0/24\", \"2001:db8:100::/40\"]\n\
+         ebgp_multihop = 4\nimport_default_v6 = \"reject\"\nshutdown_message = \"moving\"\n\
+         idle_hold_time = 2\nmax_idle_hold_time = 50\nautomatic_retry_limit = 0"
+            .parse()
+            .unwrap(),
+        "address = \"192.0.2.51\"\nremote_as = 65051\nconfederation_member = true\n\
+         ttl_security_hops = 1\nnext_hop_self = true\nmax_prefixes_v4 = 0"
+            .parse()
+            .unwrap(),
+    ];
+    assert_eq!(peers.len(), expected.len());
+    for (saved, expected) in peers.iter().zip(&expected) {
+        for (key, value) in expected {
+            assert_eq!(saved.get(key), Some(value), "{key} in {saved}");
+        }
+    }
+    assert_eq!(daemon.peers().await.len(), 2);
+}

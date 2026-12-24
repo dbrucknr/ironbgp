@@ -64,6 +64,15 @@ impl Issue {
             origin: None,
         }
     }
+
+    /// The finding as the caller of a management request reads it: a request
+    /// is about one peer, so only the setting is named.
+    fn for_request(&self) -> String {
+        match &self.subject {
+            Subject::Peer { field, .. } => format!("{field}: {}", self.message),
+            other => format!("{other}: {}", self.message),
+        }
+    }
 }
 
 impl fmt::Display for Issue {
@@ -147,14 +156,14 @@ impl Report {
     /// The errors as one message for the caller of a management request, or
     /// `None` if there are none. Names each key as the request calls it.
     pub(crate) fn refusal(&self) -> Option<String> {
-        let lines: Vec<String> = self
-            .errors()
-            .map(|issue| match &issue.subject {
-                Subject::Peer { field, .. } => format!("{field}: {}", issue.message),
-                other => format!("{other}: {}", issue.message),
-            })
-            .collect();
+        let lines: Vec<String> = self.errors().map(Issue::for_request).collect();
         (!lines.is_empty()).then(|| lines.join("; "))
+    }
+
+    /// The warnings for the caller of a management request that was carried
+    /// out, each naming its key as the request calls it.
+    pub(crate) fn request_warnings(&self) -> Vec<String> {
+        self.warnings().map(Issue::for_request).collect()
     }
 
     /// Every finding, errors first.

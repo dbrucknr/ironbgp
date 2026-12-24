@@ -38,8 +38,7 @@ use ironbgp_client::{
     DaemonClient as _, IronbgpClient,
     error::ClientError,
     types::{
-        AddPeerParams, AdvertisedNextHop, NextHopRequirement, Origin, OriginateRouteParams,
-        OriginatedNextHop, Route,
+        AddPeerParams, AdvertisedNextHop, NextHopRequirement, Origin, OriginateRouteParams, Route,
     },
 };
 use tempfile::NamedTempFile;
@@ -528,18 +527,9 @@ impl NextHopHarness {
         let (address, asn) = (late.address, late.asn);
         self.client
             .add_peer(AddPeerParams {
-                address,
-                remote_as: asn,
-                port: None,
                 import_default: Some(false),
                 export_default: Some(true),
-                md5_password: None,
-                originated_next_hop_v4: OriginatedNextHop::Rewrite,
-                originated_next_hop_v6: OriginatedNextHop::Rewrite,
-                advertisement_interval: None,
-                max_prefixes_v4: None,
-                max_prefixes_v6: None,
-                max_prefixes_restart: None,
+                ..AddPeerParams::new(address, asn)
             })
             .await
             .expect("add_peer");

@@ -225,7 +225,8 @@ service PeerService {
   /// Status codes (nothing is added, unless said otherwise):
   ///   INVALID_ARGUMENT — address is not a valid IP address, remote_as is 0,
   ///                      remote_as is 23456 (AS_TRANS, RFC 6793), or a
-  ///                      setting is out of its range
+  ///                      setting is one the config file would be refused
+  ///                      for; the message names each
   ///   FAILED_PRECONDITION — the address is still being removed (RemovePeer);
   ///                      retry once ListPeers no longer shows it
   ///   INTERNAL         — the peer could not be saved, or its TCP MD5 key could
@@ -445,6 +446,34 @@ enum OriginatedNextHopMode {
   ORIGINATED_NEXT_HOP_MODE_PRESERVE    = 2;
 }
 
+/// This speaker's side of the relationship with an eBGP peer (RFC 9234 section
+/// 4: each role is named "for the local AS").
+///
+/// The numbers are not those of the capability on the wire, where 0 is
+/// Provider: here 0 has to mean that no role is given.
+enum BgpRole {
+  /// On AddPeer: no role. The capability is not sent, and routes are neither
+  /// marked with nor checked for Only to Customer (OTC).
+  BGP_ROLE_UNSPECIFIED = 0;
+  /// The daemon's AS is a transit provider of the peer's.
+  BGP_ROLE_PROVIDER    = 1;
+  /// The daemon is a route server, and the peer its client.
+  BGP_ROLE_RS          = 2;
+  /// The daemon is a client of the peer, a route server.
+  BGP_ROLE_RS_CLIENT   = 3;
+  /// The daemon's AS is a transit customer of the peer's.
+  BGP_ROLE_CUSTOMER    = 4;
+  /// The two ASes have a lateral peering relationship.
+  BGP_ROLE_PEER        = 5;
+}
+
+/// The settings of a "peers" entry in the config file, with the same meaning
+/// and checked by the same rules. The one it does not have is is_rr_client: a
+/// route reflection client has to be in the file.
+///
+/// A setting this request leaves out has its default, also when the config file
+/// has an entry for the address: AddPeer takes nothing from that entry. The
+/// peer has what the request gives until the daemon restarts and reads the file.
 message AddPeerRequest {
   /// IPv4 or IPv6 address of the new peer.
   string address = 1;
@@ -483,17 +512,77 @@ message AddPeerRequest {
   /// Seconds after closing the session for a prefix limit at which it is
   /// started again, as max_prefixes_restart. Unset or 0: it stays down until
   /// StartPeer. At most 65535, else INVALID_ARGUMENT.
-  ///
-  /// AddPeer takes none of the three from the config file. A peer the file
-  /// names, removed and added again, has the limits this request gives, or
-  /// none, until the daemon restarts and reads the file.
   optional uint32 max_prefixes_restart = 12;
+
+  // The fields from here on need FEATURE_PEER_SETTINGS: a daemon without it
+  // ignores them and adds the peer with the defaults.
+
+  /// The Hold Time proposed in our OPEN, in seconds. Unset: the daemon's
+  /// hold_time. 0 turns the hold timer and our KEEPALIVEs off. 1 and 2 are
+  /// refused (RFC 4271 section 4.2: "MUST be either zero or at least three
+  /// seconds"), as is more than 65535.
+  optional uint32 hold_time = 13;
+  /// Seconds to wait after a failed dial before the next (RFC 4271 section 8,
+  /// ConnectRetryTime). Unset: 120. 1 to 65535.
+  optional uint32 connect_retry_time = 14;
+  /// The longest, in seconds, that a route kept by Graceful Restart may stay
+  /// stale (RFC 8538 section 4.1). Unset: 180. 0 turns this timer off. At most
+  /// 65535.
+  optional uint32 stale_route_time = 15;
+  /// This speaker's BGP Role on the session (RFC 9234). eBGP only. PeerState
+  /// returns it as configured_role.
+  BgpRole role = 16;
+  /// The peer is in another Member-AS of this speaker's confederation (RFC
+  /// 5065). Needs the daemon's confederation_id.
+  bool confederation_member = 17;
+  /// The prefixes, in CIDR notation, that this peer may blackhole (RFC 7999
+  /// section 3.3); any prefix one of them covers may be. Giving any is the
+  /// agreement to honour BLACKHOLE on this session. Empty: none, and an
+  /// announcement tagged BLACKHOLE is ignored. A prefix with host bits set is
+  /// refused.
+  repeated string blackhole_authorized_prefixes = 18;
+  /// The IP TTL (IPv6 hop limit) an eBGP session sends with, 1 to 255. Unset:
+  /// 1, so only a directly connected peer is reached. Refused for iBGP, and
+  /// together with ttl_security_hops.
+  optional uint32 ebgp_multihop = 19;
+  /// GTSM (RFC 5082): send with TTL 255, and have the kernel drop what arrives
+  /// from the peer with a TTL below 256 minus this. 1 (directly connected) to
+  /// 254. Unset: off. The peer needs GTSM too. Linux only.
+  optional uint32 ttl_security_hops = 20;
+  /// import_default for IPv6 routes. UNSPECIFIED means the same as
+  /// import_default.
+  PolicyAction import_default_v6 = 21;
+  /// Send this iBGP peer our own address as the next hop.
+  bool next_hop_self = 22;
+  /// The reason sent when the daemon stops (RFC 9003): at most 128 bytes of
+  /// UTF-8, no control characters. Unset: the daemon's shutdown_message. Set
+  /// but empty: no reason, whatever the daemon's is.
+  optional string shutdown_message = 23;
+  /// Seconds before a session that ended starts again by itself (RFC 4271
+  /// section 8.1.1, IdleHoldTime). Unset: 1. 1 to 65535, and below the daemon's
+  /// graceful_restart_time if that is set.
+  optional uint32 idle_hold_time = 24;
+  /// The longest that wait may grow to while the session keeps failing. Unset:
+  /// 60. Not below idle_hold_time.
+  optional uint32 max_idle_hold_time = 25;
+  /// How many times in a row the session is started again for a peer that keeps
+  /// refusing it, or that keeps passing its prefix limit (RFC 4486 section 4).
+  /// Unset: 10. 0: without bound. At most 65535.
+  optional uint32 automatic_retry_limit = 26;
 }
 
 message AddPeerResponse {
   /// DURABLE, or EPHEMERAL for an address the config file names: at the next
   /// start the config file's entry is used.
   Persistence persistence = 1;
+  /// What `ironbgpd check` warns about in a peer with this request's settings,
+  /// one line each, starting with the name of the setting. The peer was added
+  /// all the same. For an address that was already configured, and so not
+  /// changed, they are still about this request.
+  ///
+  /// Empty also from a daemon without FEATURE_PEER_SETTINGS, which only logs
+  /// them.
+  repeated string warnings = 2;
 }
 
 message RemovePeerRequest {
@@ -1662,6 +1751,9 @@ enum Feature {
   /// AddPeer answers once the peer is added and saved, or fails and says why.
   /// Without it OK means only that the request was accepted.
   FEATURE_PEER_ADD_CONFIRMED = 8;
+  /// AddPeer honours hold_time and every later field of AddPeerRequest up to
+  /// automatic_retry_limit, and returns warnings (ADR-117).
+  FEATURE_PEER_SETTINGS = 9;
 }
 
 message GetFeaturesRequest {}

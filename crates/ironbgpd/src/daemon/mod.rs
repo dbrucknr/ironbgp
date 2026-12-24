@@ -282,6 +282,9 @@ mod max_prefix_hard_reset_tests;
 // Issue #170: a peer added through AddPeer is held to the limits it gives.
 #[cfg(test)]
 mod addpeer_max_prefix_tests;
+// And has every other setting it gives, also after a restart.
+#[cfg(test)]
+mod addpeer_settings_tests;
 // Issue #182: AddPeer answers once the peer is saved and added, or says why
 // not.
 #[cfg(test)]

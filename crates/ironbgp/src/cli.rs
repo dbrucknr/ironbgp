@@ -8,7 +8,7 @@ use std::{ffi::OsStr, path::PathBuf};
 use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
-use ironbgp_client::types::{Md5Password, OriginatedNextHop};
+use ironbgp_client::types::{BgpRole, Md5Password, OriginatedNextHop};
 
 /// BGP origin attribute for an originated route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
@@ -151,6 +151,13 @@ pub enum PeerCommands {
     /// Import and export policy default to RFC 8212 behaviour when omitted:
     /// reject-by-default for eBGP peers, accept-by-default for iBGP peers.
     ///
+    /// Each option is the setting of a `[[peers]]` entry in the daemon's config
+    /// file with the same name, and is checked by the same rules. Nothing is
+    /// taken from the file's entry for this address: an option left out has its
+    /// default. (`is_rr_client` can only be set in the file.) What `ironbgpd
+    /// check` would warn about is printed as a warning, and the peer is added
+    /// all the same.
+    ///
     /// The peer's address is positional because `--address` already names the
     /// daemon's endpoint on every subcommand.
     Add {
@@ -214,9 +221,6 @@ pub enum PeerCommands {
         /// The most IPv4 prefixes the peer may send. One more and the daemon
         /// closes the session with a Cease NOTIFICATION, "Maximum Number of
         /// Prefixes Reached" (RFC 4486 section 4). Omit for no IPv4 limit.
-        ///
-        /// As the config file's key of the same name: nothing is taken from
-        /// the file's entry for this address.
         #[arg(long, value_name = "COUNT")]
         max_prefixes_v4: Option<u32>,
 
@@ -228,6 +232,9 @@ pub enum PeerCommands {
         /// started again. Omit, or 0, to keep it down until the `StartPeer` RPC.
         #[arg(long, value_name = "SECONDS")]
         max_prefixes_restart: Option<u16>,
+
+        #[command(flatten)]
+        settings: PeerSettings,
     },
 
     /// Remove a BGP peer at runtime without restarting the daemon.
@@ -239,6 +246,94 @@ pub enum PeerCommands {
         #[arg(value_name = "ADDRESS")]
         peer: String,
     },
+}
+
+/// The settings of `peer add` that need a daemon with `FEATURE_PEER_SETTINGS`.
+/// An older one would ignore them, so the command then fails and adds nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct PeerSettings {
+    /// The Hold Time to propose, in seconds: 0, which turns the hold timer and
+    /// our KEEPALIVEs off, or at least 3 (RFC 4271 section 4.2). Omit for the
+    /// daemon's own `hold_time`.
+    #[arg(long, value_name = "SECONDS")]
+    pub hold_time: Option<u16>,
+
+    /// Seconds to wait after a failed dial before the next, at least 1. Omit
+    /// for 120.
+    #[arg(long, value_name = "SECONDS")]
+    pub connect_retry_time: Option<u16>,
+
+    /// The longest, in seconds, that a route kept by Graceful Restart may stay
+    /// stale (RFC 8538 section 4.1). 0 turns this timer off. Omit for 180.
+    #[arg(long, value_name = "SECONDS")]
+    pub stale_route_time: Option<u16>,
+
+    /// The daemon's BGP Role on this session: what the daemon's side is to the
+    /// peer (RFC 9234), so `customer` for a peer that is a transit provider.
+    /// eBGP only. Omit for no role and no route-leak prevention.
+    #[arg(long, value_name = "provider|rs|rs_client|customer|peer")]
+    pub role: Option<BgpRole>,
+
+    /// The peer is in another Member-AS of the daemon's confederation (RFC
+    /// 5065). Needs `confederation_id` in the daemon's config file.
+    #[arg(long)]
+    pub confederation_member: bool,
+
+    /// Prefixes, in CIDR notation, that the peer may blackhole, and anything
+    /// they cover (RFC 7999 section 3.3). Separate them with commas or repeat
+    /// the option. Omit to ignore announcements tagged BLACKHOLE.
+    #[arg(long, value_name = "PREFIX", value_delimiter = ',')]
+    pub blackhole_authorized_prefixes: Vec<String>,
+
+    /// The IP TTL to send with, for an eBGP peer up to that many hops away, 1
+    /// to 255. Omit for 1: directly connected.
+    #[arg(
+        long,
+        value_name = "TTL",
+        value_parser = clap::value_parser!(u8).range(1..),
+        conflicts_with = "ttl_security_hops"
+    )]
+    pub ebgp_multihop: Option<u8>,
+
+    /// GTSM (RFC 5082): send with TTL 255 and drop what arrives from the peer
+    /// with a TTL below 256 minus this, 1 (directly connected) to 254. The peer
+    /// needs it too.
+    #[arg(
+        long,
+        value_name = "HOPS",
+        value_parser = clap::value_parser!(u8).range(1..=254)
+    )]
+    pub ttl_security_hops: Option<u8>,
+
+    /// Import-policy default action for IPv6 routes. Omit for the same as
+    /// --import-default.
+    #[arg(long, value_name = "accept|reject")]
+    pub import_default_v6: Option<Decision>,
+
+    /// Send this iBGP peer the daemon's own address as the next hop.
+    #[arg(long)]
+    pub next_hop_self: bool,
+
+    /// The reason sent when the daemon stops (RFC 9003), at most 128 bytes.
+    /// Omit for the daemon's own `shutdown_message`; "" sends none.
+    #[arg(long, value_name = "TEXT")]
+    pub shutdown_message: Option<String>,
+
+    /// Seconds before a session that ended starts again by itself, at least 1.
+    /// Omit for 1.
+    #[arg(long, value_name = "SECONDS")]
+    pub idle_hold_time: Option<u16>,
+
+    /// The longest that wait may grow to while the session keeps failing. Omit
+    /// for 60.
+    #[arg(long, value_name = "SECONDS")]
+    pub max_idle_hold_time: Option<u16>,
+
+    /// How many times in a row to start the session again for a peer that keeps
+    /// refusing it, or keeps passing its prefix limit (RFC 4486 section 4). 0
+    /// for no bound. Omit for 10.
+    #[arg(long, value_name = "COUNT")]
+    pub automatic_retry_limit: Option<u16>,
 }
 
 /// Parses the global `--address`: the daemon's endpoint, a URL with a scheme.
@@ -515,6 +610,7 @@ mod tests {
                     max_prefixes_v4,
                     max_prefixes_v6,
                     max_prefixes_restart,
+                    settings,
                 },
         } = cli.command
         {
@@ -543,12 +639,14 @@ mod tests {
                 (None, None, None),
                 "omitted means no limit"
             );
+            assert_eq!(settings, PeerSettings::default());
         } else {
             panic!("expected peer add");
         }
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one line per option, twice
     fn peer_add_all_flags_parses() {
         let cli = Cli::parse_from([
             "ironbgp",
@@ -577,6 +675,32 @@ mod tests {
             "200",
             "--max-prefixes-restart",
             "300",
+            "--hold-time",
+            "0",
+            "--connect-retry-time",
+            "5",
+            "--stale-route-time",
+            "0",
+            "--role",
+            "rs_client",
+            "--confederation-member",
+            "--blackhole-authorized-prefixes",
+            "192.0.2.0/24,2001:db8::/32",
+            "--blackhole-authorized-prefixes",
+            "198.51.100.0/24",
+            "--ebgp-multihop",
+            "255",
+            "--import-default-v6",
+            "reject",
+            "--next-hop-self",
+            "--shutdown-message",
+            "",
+            "--idle-hold-time",
+            "2",
+            "--max-idle-hold-time",
+            "90",
+            "--automatic-retry-limit",
+            "0",
         ]);
         if let Commands::Peer {
             command:
@@ -593,6 +717,7 @@ mod tests {
                     max_prefixes_v4,
                     max_prefixes_v6,
                     max_prefixes_restart,
+                    settings,
                 },
         } = cli.command
         {
@@ -602,6 +727,29 @@ mod tests {
             assert_eq!(max_prefixes_v4, Some(1000));
             assert_eq!(max_prefixes_v6, Some(200));
             assert_eq!(max_prefixes_restart, Some(300));
+            assert_eq!(
+                settings,
+                PeerSettings {
+                    hold_time: Some(0),
+                    connect_retry_time: Some(5),
+                    stale_route_time: Some(0),
+                    role: Some(BgpRole::RsClient),
+                    confederation_member: true,
+                    blackhole_authorized_prefixes: vec![
+                        "192.0.2.0/24".into(),
+                        "2001:db8::/32".into(),
+                        "198.51.100.0/24".into(),
+                    ],
+                    ebgp_multihop: Some(255),
+                    ttl_security_hops: None,
+                    import_default_v6: Some(Decision::Reject),
+                    next_hop_self: true,
+                    shutdown_message: Some(String::new()),
+                    idle_hold_time: Some(2),
+                    max_idle_hold_time: Some(90),
+                    automatic_retry_limit: Some(0),
+                }
+            );
             assert_eq!(peer, "10.0.0.3");
             assert_eq!(remote_as, 65003);
             assert_eq!(port, Some(1179));

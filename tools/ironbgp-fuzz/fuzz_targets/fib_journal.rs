@@ -101,7 +101,12 @@ fn model(bytes: &[u8], header: &str) -> Result<HashSet<OwnedRoute>, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     let mut lines = text.split_inclusive('\n');
     let first = lines.next().unwrap_or_default().trim_end();
-    if !first.starts_with(MAGIC) {
+    // The name and the version, each a whole word (`ironbgp-fib-journal 10` is
+    // another version's, ADR-116).
+    let mut words = first.split(' ');
+    if words.next() != Some("ironbgp-fib-journal")
+        || words.next().and_then(|v| v.parse::<u64>().ok()) != Some(1)
+    {
         return Err(());
     }
     if first != header {

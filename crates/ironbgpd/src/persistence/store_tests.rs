@@ -171,7 +171,7 @@ fn an_entry_with_as_zero_refuses_the_sidecar() {
 async fn an_unusable_sidecar_is_never_overwritten() {
     for original in [
         "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001 garbage\n",
-        "version = 3\npeers = []\n",
+        "version = 4\npeers = []\n",
         "",
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -325,8 +325,8 @@ async fn sidecar_round_trips_all_fields() {
     let store = DynamicPeerStore::new(dir.path().join("dynamic_peers.toml"));
 
     let full_peer = PeerConfig {
-        ebgp_multihop: None,
-        ttl_security_hops: None,
+        ebgp_multihop: Some(3),
+        ttl_security_hops: Some(4),
         address: "10.0.0.1".parse().unwrap(),
         port: 1179,
         remote_as: 65001,
@@ -335,7 +335,7 @@ async fn sidecar_round_trips_all_fields() {
         export_default: Some(ExportDefault::Accept),
         md5_password: Some("s3cr3t".parse().unwrap()),
         is_rr_client: true,
-        next_hop_self: false,
+        next_hop_self: true,
         originated_next_hop_v4: crate::config::OriginatedNextHop::Preserve,
         originated_next_hop_v6: crate::config::OriginatedNextHop::Rewrite,
         hold_time: Some(60),
@@ -343,13 +343,13 @@ async fn sidecar_round_trips_all_fields() {
             crate::shutdown::ShutdownMessage::try_from("planned maintenance".to_owned()).unwrap(),
         ),
         connect_retry_time: Some(5),
-        advertisement_interval: None,
+        advertisement_interval: Some(7),
         max_prefixes_v4: Some(500_000),
         max_prefixes_v6: Some(100_000),
         max_prefixes_restart: Some(300),
-        idle_hold_time: None,
-        max_idle_hold_time: None,
-        automatic_retry_limit: None,
+        idle_hold_time: Some(8),
+        max_idle_hold_time: Some(90),
+        automatic_retry_limit: Some(0),
         role: Some(PeerRole::Provider),
         confederation_member: true,
         stale_route_time: StaleRouteTime::from(0),
@@ -374,6 +374,22 @@ async fn sidecar_round_trips_all_fields() {
             crate::config::OriginatedNextHop::Rewrite
         ),
         "the originated next-hop settings must round-trip, per family"
+    );
+    assert!(got.next_hop_self);
+    assert_eq!(
+        (got.ebgp_multihop, got.ttl_security_hops),
+        (Some(3), Some(4))
+    );
+    assert_eq!(got.connect_retry_time, Some(5));
+    assert_eq!(got.advertisement_interval, Some(7));
+    assert_eq!(
+        (
+            got.idle_hold_time,
+            got.max_idle_hold_time,
+            got.automatic_retry_limit
+        ),
+        (Some(8), Some(90), Some(0)),
+        "0 (no bound) must round-trip, not come back as the default"
     );
     assert_eq!(got.hold_time, Some(60));
     assert_eq!(
