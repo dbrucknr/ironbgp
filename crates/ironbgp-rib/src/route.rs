@@ -297,6 +297,9 @@ pub struct Route<A: IpAddress> {
     ///
     /// Stored as `u32` (saves 12 bytes vs `Instant`). Best-path selection
     /// does not read it (#73). Set automatically by [`RouteBuilder::build`]. Wraps in year 2106.
+    ///
+    /// Not kept by an [`AdjRibOut`](crate::AdjRibOut): a route read back from
+    /// one has 0.
     pub received_at: u32,
     /// The BGP Identifier (router-id) of the peer this route was learned
     /// from, as advertised in that peer's OPEN message — `None` for locally
@@ -336,6 +339,13 @@ pub struct Route<A: IpAddress> {
 }
 
 impl<A: IpAddress> Route<A> {
+    /// This route as the tables hand theirs out, for code that reads either.
+    #[must_use]
+    #[inline]
+    pub fn view(&self) -> crate::RouteRef<'_, A> {
+        self.into()
+    }
+
     /// Returns the rare attributes, or a static default if absent.
     #[inline]
     pub fn rare_or_default(&self) -> &RareAttrs {

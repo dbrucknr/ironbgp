@@ -52,9 +52,9 @@ pub(crate) enum ImportDecision<A: IpAddress> {
     /// Import policy accepted the route; this is the post-policy form that
     /// becomes the peer's Phase 2 candidate.
     ///
-    /// An `Arc` so that, when policy changed nothing, the Loc-RIB can hold the
-    /// very route the Adj-RIB-In does (see [`import_announcement`]).
-    Accepted(Arc<Route<A>>),
+    /// A `SharedRoute` so that, when policy changed nothing, the Loc-RIB can
+    /// hold the very route the Adj-RIB-In does (see [`import_announcement`]).
+    Accepted(SharedRoute<A>),
     /// An authorized RFC 7999 blackhole request: program a null route, never
     /// a Loc-RIB candidate, never exported.
     Blackhole(AuthorizedBlackhole<A>),
@@ -96,7 +96,7 @@ impl<A: ScopeFamily> ImportPipeline<'_, A> {
     /// sees a blackhole request: RFC 7999 §3.3's "MUST ensure that origin
     /// validation techniques … do not inadvertently block legitimate
     /// announcements carrying the BLACKHOLE community" holds by construction.
-    pub(crate) fn classify(&self, raw: &Route<A>) -> ImportDecision<A> {
+    pub(crate) fn classify(&self, raw: RouteRef<'_, A>) -> ImportDecision<A> {
         if carries_blackhole_community(raw) {
             return match self.blackhole.authorize(raw) {
                 Ok(blackhole) => ImportDecision::Blackhole(blackhole),
@@ -116,7 +116,11 @@ impl<A: ScopeFamily> ImportPipeline<'_, A> {
     /// reconfiguration, Graceful Restart) gets the verdict it got on arrival,
     /// so an ineligible replacement stored there can never be installed by a
     /// re-evaluation.
-    pub(crate) fn classify_gated(&self, gate: &IngressGate, raw: &Route<A>) -> ImportDecision<A> {
+    pub(crate) fn classify_gated(
+        &self,
+        gate: &IngressGate,
+        raw: RouteRef<'_, A>,
+    ) -> ImportDecision<A> {
         if gate.check_route(raw).is_some() {
             ImportDecision::Rejected
         } else {
@@ -130,10 +134,10 @@ impl<A: IpAddress> ImportDecision<A> {
     ///
     /// A top-level [`Decision::Next`] (no term decided and nothing below to
     /// fall through to) is treated as a rejection.
-    pub(crate) fn evaluate_policy(policy: &Policy<Route<A>>, raw: &Route<A>) -> Self {
-        let mut route = raw.clone();
+    pub(crate) fn evaluate_policy(policy: &Policy<Route<A>>, raw: RouteRef<'_, A>) -> Self {
+        let mut route = raw.to_route();
         match policy.evaluate(&mut route) {
-            Decision::Accept => Self::Accepted(Arc::new(route)),
+            Decision::Accept => Self::Accepted(SharedRoute::from(route)),
             Decision::Reject | Decision::Next => Self::Rejected,
         }
     }
@@ -143,11 +147,11 @@ impl<A: IpAddress> ImportDecision<A> {
     /// the Adj-RIB-In hold one route instead of two equal ones. Equal means
     /// equal in every field, so the candidate is exactly what it would have
     /// been either way.
-    pub(crate) fn share_if_unchanged(&mut self, raw: &Arc<Route<A>>) {
+    pub(crate) fn share_if_unchanged(&mut self, raw: &SharedRoute<A>) {
         if let Self::Accepted(route) = self
-            && **route == **raw
+            && route == raw
         {
-            *route = Arc::clone(raw);
+            *route = raw.clone();
         }
     }
 
@@ -181,7 +185,11 @@ impl<A: IpAddress> ImportDecision<A> {
     ) -> ImportEffect<A> {
         match self {
             Self::Accepted(route) => {
-                debug_assert_eq!(&route.nlri, nlri, "decision applied to the wrong prefix");
+                debug_assert_eq!(
+                    &route.view().nlri(),
+                    nlri,
+                    "decision applied to the wrong prefix"
+                );
                 ImportEffect {
                     best: loc_rib.insert(peer, route, oracle),
                     blackhole: book.release(peer, nlri),
@@ -303,8 +311,8 @@ pub(super) fn import_announcement<A: ScopeFamily>(
     tally: &mut ImportTally,
 ) -> ImportEffect<A> {
     let nlri = raw.nlri;
-    let raw = Arc::new(raw);
-    let mut decision = pipeline.classify(&raw);
+    let raw = SharedRoute::from(raw);
+    let mut decision = pipeline.classify(raw.view());
     decision.share_if_unchanged(&raw);
     adj_rib_in.insert(raw);
     tally.record(&decision);
@@ -443,7 +451,7 @@ pub(crate) fn reapply_import_policy_except<A: ScopeFamily>(
         if held(nlri) {
             continue;
         }
-        let mut decision = pipeline.classify_gated(gate, raw);
+        let mut decision = pipeline.classify_gated(gate, raw.view());
         decision.share_if_unchanged(raw);
         tally.record(&decision);
         effects.push(decision.apply(peer, nlri, loc_rib, book, oracle));
@@ -556,11 +564,11 @@ mod tests {
     fn evaluate_maps_policy_decision_to_eligibility() {
         let p = reject_tagged();
         assert_eq!(
-            ImportDecision::evaluate_policy(&p, &route(false)),
-            ImportDecision::Accepted(Arc::new(route(false)))
+            ImportDecision::evaluate_policy(&p, route(false).view()),
+            ImportDecision::Accepted(SharedRoute::from(route(false)))
         );
         assert_eq!(
-            ImportDecision::evaluate_policy(&p, &route(true)),
+            ImportDecision::evaluate_policy(&p, route(true).view()),
             ImportDecision::Rejected
         );
     }
@@ -571,7 +579,7 @@ mod tests {
     fn evaluate_default_reject_is_rejected() {
         let p: Policy<Route<Ipv4Addr>> = Policy::new(DefaultAction::Reject);
         assert_eq!(
-            ImportDecision::evaluate_policy(&p, &route(false)),
+            ImportDecision::evaluate_policy(&p, route(false).view()),
             ImportDecision::Rejected
         );
     }
@@ -582,7 +590,7 @@ mod tests {
     fn apply_rejected_withdraws_peers_selected_candidate() {
         let mut loc_rib = LocRib::new();
         let _ = apply_plain(
-            ImportDecision::Accepted(Arc::new(route(false))),
+            ImportDecision::Accepted(SharedRoute::from(route(false))),
             peer(1),
             &mut loc_rib,
         );
@@ -597,7 +605,7 @@ mod tests {
     fn apply_rejected_without_candidate_is_unchanged() {
         let mut loc_rib = LocRib::new();
         let _ = apply_plain(
-            ImportDecision::Accepted(Arc::new(route(false))),
+            ImportDecision::Accepted(SharedRoute::from(route(false))),
             peer(2),
             &mut loc_rib,
         );
@@ -644,7 +652,7 @@ mod tests {
         );
 
         assert_eq!(second.best, BestPathChange::Withdrawn(nlri()));
-        assert_eq!(adj.get(&nlri()), Some(&route(true)));
+        assert_eq!(adj.get(&nlri()), Some(route(true).view()));
         assert!(loc_rib.best(&nlri()).is_none());
         assert_eq!(
             tally,
@@ -674,12 +682,15 @@ mod tests {
         };
         let raw = bh_route("192.0.2.77/32");
         assert!(matches!(
-            pipeline.classify(&raw),
+            pipeline.classify(raw.view()),
             ImportDecision::Blackhole(b) if b.nlri() == raw.nlri
         ));
         // The same policy rejects an ordinary route: the exemption is for
         // blackhole requests only.
-        assert_eq!(pipeline.classify(&route(false)), ImportDecision::Rejected);
+        assert_eq!(
+            pipeline.classify(route(false).view()),
+            ImportDecision::Rejected
+        );
     }
 
     /// RFC 7999 §3.3 condition 2 / §4: a permissive import policy does not
@@ -694,7 +705,7 @@ mod tests {
             blackhole: &bh,
         };
         assert_eq!(
-            pipeline.classify(&bh_route("192.0.2.77/32")),
+            pipeline.classify(bh_route("192.0.2.77/32").view()),
             ImportDecision::BlackholeDenied(BlackholeDenied::NotAgreed)
         );
     }
@@ -709,7 +720,7 @@ mod tests {
             blackhole: &agreement,
         };
         assert_eq!(
-            pipeline.classify(&bh_route("198.51.100.1/32")),
+            pipeline.classify(bh_route("198.51.100.1/32").view()),
             ImportDecision::BlackholeDenied(BlackholeDenied::OutOfScope)
         );
     }
@@ -733,7 +744,7 @@ mod tests {
         .community(Community::BLACKHOLE)
         .build();
         assert_eq!(
-            pipeline.classify_gated(&gate, &looped),
+            pipeline.classify_gated(&gate, looped.view()),
             ImportDecision::Rejected
         );
     }
@@ -744,10 +755,12 @@ mod tests {
     fn apply_blackhole_evicts_unicast_candidate_and_claims() {
         let agreement =
             BlackholeAgreement::agreed(BlackholeScope::new(["203.0.113.0/24"]).unwrap());
-        let b = agreement.authorize(&bh_route("203.0.113.0/24")).unwrap();
+        let b = agreement
+            .authorize(bh_route("203.0.113.0/24").view())
+            .unwrap();
         let mut loc_rib = LocRib::new();
         let mut book = BlackholeBook::default();
-        let _ = ImportDecision::Accepted(Arc::new(route(false))).apply(
+        let _ = ImportDecision::Accepted(SharedRoute::from(route(false))).apply(
             peer(1),
             &nlri(),
             &mut loc_rib,
@@ -774,7 +787,9 @@ mod tests {
     fn apply_accepted_after_blackhole_releases_the_claim() {
         let agreement =
             BlackholeAgreement::agreed(BlackholeScope::new(["203.0.113.0/24"]).unwrap());
-        let b = agreement.authorize(&bh_route("203.0.113.0/24")).unwrap();
+        let b = agreement
+            .authorize(bh_route("203.0.113.0/24").view())
+            .unwrap();
         let mut loc_rib = LocRib::new();
         let mut book = BlackholeBook::default();
         let _ = ImportDecision::Blackhole(b).apply(
@@ -784,7 +799,7 @@ mod tests {
             &mut book,
             &AlwaysReachable,
         );
-        let effect = ImportDecision::Accepted(Arc::new(route(false))).apply(
+        let effect = ImportDecision::Accepted(SharedRoute::from(route(false))).apply(
             peer(1),
             &nlri(),
             &mut loc_rib,
@@ -802,7 +817,9 @@ mod tests {
     fn apply_denied_does_not_touch_another_peers_null_route() {
         let agreement =
             BlackholeAgreement::agreed(BlackholeScope::new(["203.0.113.0/24"]).unwrap());
-        let b = agreement.authorize(&bh_route("203.0.113.0/24")).unwrap();
+        let b = agreement
+            .authorize(bh_route("203.0.113.0/24").view())
+            .unwrap();
         let mut loc_rib = LocRib::new();
         let mut book = BlackholeBook::default();
         let _ = ImportDecision::Blackhole(b).apply(

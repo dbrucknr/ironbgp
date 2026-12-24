@@ -22,6 +22,7 @@ mod peer;
 mod peer_slots;
 mod resolution_watch;
 mod route;
+mod route_ref;
 pub mod unsent;
 
 #[cfg(test)]
@@ -39,4 +40,5 @@ pub use intern::{RareAttrsInterner, SETTLE_RETRY_MAX, SETTLE_TICKS};
 pub use loc_rib::{BestPathChange, LocRib, RibView};
 pub use peer::PeerId;
 pub use route::{EffectiveRouterId, RareAttrs, Route, RouteBuilder, Staleness};
+pub use route_ref::{RouteRef, SharedRoute};
 pub use unsent::UnsentIndex;

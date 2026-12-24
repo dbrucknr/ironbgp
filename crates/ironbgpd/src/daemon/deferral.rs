@@ -805,7 +805,7 @@ impl DaemonState {
                 policy,
                 blackhole: &blackhole.v4,
             };
-            let mut decision = pipeline.classify_gated(&gate, raw);
+            let mut decision = pipeline.classify_gated(&gate, raw.view());
             decision.share_if_unchanged(raw);
             let _ = decision.apply(
                 PeerId::from(peer_ip),
@@ -819,7 +819,7 @@ impl DaemonState {
         if let Some(best) = self.rib.loc_rib.best(&nlri) {
             effects
                 .best
-                .push(BestPathChange::Announced(nlri, best.clone()));
+                .push(BestPathChange::Announced(nlri, best.to_route()));
         }
         if self.blackholes.v4.is_blackholed(&nlri) {
             effects.blackhole.push(BlackholeChange::Install(nlri));
@@ -855,7 +855,7 @@ impl DaemonState {
                 policy,
                 blackhole: &blackhole.v6,
             };
-            let mut decision = pipeline.classify_gated(&gate, raw);
+            let mut decision = pipeline.classify_gated(&gate, raw.view());
             decision.share_if_unchanged(raw);
             let _ = decision.apply(
                 PeerId::from(peer_ip),
@@ -869,7 +869,7 @@ impl DaemonState {
         if let Some(best) = self.rib.loc_rib_v6.best(&nlri) {
             effects
                 .best
-                .push(BestPathChange::Announced(nlri, best.clone()));
+                .push(BestPathChange::Announced(nlri, best.to_route()));
         }
         if self.blackholes.v6.is_blackholed(&nlri) {
             effects.blackhole.push(BlackholeChange::Install(nlri));

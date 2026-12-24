@@ -36,7 +36,8 @@ use std::{
 
 use ironbgp_policy::{Decision, Policy};
 use ironbgp_rib::{
-    AdjRibIn, AdjRibOut, BestPathChange, LocRib, PeerId, Route, RouteBuilder, oracle::NextHopOracle,
+    AdjRibIn, AdjRibOut, BestPathChange, LocRib, PeerId, Route, RouteBuilder, RouteRef,
+    SharedRoute, oracle::NextHopOracle,
 };
 use ironbgp_session::{
     message::{

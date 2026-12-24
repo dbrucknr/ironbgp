@@ -98,7 +98,7 @@ impl Side {
                 adj.withdraw(&nlri);
                 return DecisionKind::Withdraw;
             };
-            adj.insert(best.clone());
+            adj.insert(best.to_route());
             match adj.owes(&nlri) {
                 Owes::Announcement => DecisionKind::Announce,
                 _ => DecisionKind::NoChange,

@@ -618,8 +618,8 @@ fn check_incremental_matches_full(ops: &[Op]) -> Result<(), String> {
     let _ = settle(&mut rib, &k);
     let mut fresh = rib.clone();
     let _ = fresh.recompute_all(&k);
-    let got: Vec<_> = rib.best_routes().map(|(n, r)| (n, r.clone())).collect();
-    let want: Vec<_> = fresh.best_routes().map(|(n, r)| (n, r.clone())).collect();
+    let got: Vec<_> = rib.best_routes().collect();
+    let want: Vec<_> = fresh.best_routes().collect();
     if got != want {
         return Err(format!("incremental {got:?}\nfrom scratch {want:?}"));
     }
