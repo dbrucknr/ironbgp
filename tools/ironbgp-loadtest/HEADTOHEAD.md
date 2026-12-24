@@ -663,6 +663,12 @@ could not run the two policy scenarios or their control.
   logs "treated as withdraw", but the receiver keeps the earlier route
   (RFC 7606 §4).
 
+The three `shared attributes` scenarios and their control are newer than that
+table. Later the same day, on a busy host, all four daemons matched all three
+(one run each), and ironbgpd with ADR-113's step 2 (`cbc5bda`) matched all 54 it
+can run and had its eight controls caught. The other daemons have not run the
+new control.
+
 **Not covered:** graceful restart, iBGP and interior cost, the AFI/SAFI
 disable reaction (RFC 7606 §7.11), the value of the next hop, and timing.
 

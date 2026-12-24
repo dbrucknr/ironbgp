@@ -505,6 +505,7 @@ mod tests {
             "op",
             "reason",
             "state",
+            "table",
             "task",
             "type_code",
         ];

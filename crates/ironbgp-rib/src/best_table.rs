@@ -191,9 +191,10 @@ impl Candidates {
         }
     }
 
-    /// Removes `peer`'s candidate, if it has one, and returns its attributes. If it was the winner, the
-    /// prefix is left with none until the caller re-runs selection and
-    /// calls [`BestTable::set`] with the winner it read before.
+    /// Removes `peer`'s candidate, if it has one, and returns its attributes.
+    /// If it was the winner, the prefix is left with none until the caller
+    /// re-runs selection and calls [`BestTable::set`] with the winner it read
+    /// before.
     pub(crate) fn remove(&mut self, peer: PeerIdx) -> Option<AttrRecord> {
         let i = self.routes.iter().position(|c| c.peer == peer)?;
         let removed = self.routes.swap_remove(i);

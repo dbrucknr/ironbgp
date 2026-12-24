@@ -39,8 +39,9 @@ impl DaemonState {
     ///
     /// Routes with equal attributes share one stored record through
     /// `originated_records` (ADR-113), and records with equal rare attributes
-    /// one allocation of those through `originated_attrs` (ADR-025); every origination, of either family and
-    /// from any caller, passes through here or `originate_routes_v6`.
+    /// one allocation of those through `originated_attrs` (ADR-025); every
+    /// origination, of either family and from any caller, passes through here
+    /// or `originate_routes_v6`.
     pub(crate) fn originate_routes(&mut self, routes: Vec<Route<Ipv4Addr>>) {
         self.route_activity.originated(false, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
