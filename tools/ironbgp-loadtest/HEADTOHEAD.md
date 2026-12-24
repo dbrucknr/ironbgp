@@ -558,6 +558,10 @@ from the session's establishment until the receiver holds every route.
 - **Loads are not comparable** between daemons that take routes over an API and
   those that read a configuration (below). OpenBGPD's is its parsing of one
   `network` line per route, not its sending.
+- **ironbgpd's load includes listing every route back**, which is how the
+  harness checks that all of them are held. In a profile of 2,900,000 routes the
+  same day the routes were in after about 2.6 s and the listing took another
+  2.7 s. The CPU and time of its loads are overstated by about that share.
 - ExaBGP's time may include part of its load.
 - The set was run in parts: RustyBGP at 1,000,000 followed the others by some
   minutes, and OpenBGPD's second run and ExaBGP at 1,000,000 came last.
