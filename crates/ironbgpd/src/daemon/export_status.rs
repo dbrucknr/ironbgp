@@ -499,7 +499,7 @@ fn status<A: IpAddress>(
     // announced then (found by the model test: MRAI keeps the destination
     // when a later decision changes nothing).
     if view.mrai.is_pending(peer, &nlri)
-        && verdict_kind(&verdict, held) == crate::outbound::DecisionKind::Announce
+        && verdict_kind(&verdict, held, adj.peer_type()) == crate::outbound::DecisionKind::Announce
     {
         queued(&mut out, proto::ExportQueue::Mrai, true);
         return out;
@@ -525,7 +525,12 @@ fn status<A: IpAddress>(
     let revisit = queue.revisits(&nlri).find(|&r| {
         let (Revisit::Walk(mode) | Revisit::FollowUp(mode)) = r;
         let was_held = held_before(mode, adj, &nlri);
-        visit_owes(mode, was_held, verdict_kind(&verdict, held), send)
+        visit_owes(
+            mode,
+            was_held,
+            verdict_kind(&verdict, held, adj.peer_type()),
+            send,
+        )
     });
     match (queue.pending_entry(&nlri), revisit) {
         // The pump builds the UPDATE from the Adj-RIB-Out when it sends: the

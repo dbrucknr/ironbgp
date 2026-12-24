@@ -753,11 +753,12 @@ pub(crate) enum Applied<A: IpAddress> {
 pub(crate) fn verdict_kind<A: IpAddress>(
     verdict: &Verdict<A>,
     held: Option<&Route<A>>,
+    to: PeerType,
 ) -> DecisionKind {
     match verdict {
         Verdict::Withheld(WithheldBy::Deferred) => DecisionKind::NoChange,
         Verdict::Send(route)
-            if held.is_some_and(|held| held.advertises_same(route))
+            if held.is_some_and(|held| held.advertises_same(route, to))
                 && !cost_mutant(CostMutant::UnchangedResent) =>
         {
             DecisionKind::NoChange
@@ -831,11 +832,12 @@ fn apply_send<A: IpAddress>(
     route: Route<A>,
     adj_rib_out: &mut AdjRibOut<A>,
 ) -> Applied<A> {
+    let to = adj_rib_out.peer_type();
     match adj_rib_out.insert(route.clone()) {
         InsertOutcome::Accepted(prev) => {
             if prev
                 .as_ref()
-                .is_some_and(|prev| prev.advertises_same(&route))
+                .is_some_and(|prev| prev.advertises_same(&route, to))
             {
                 if !cost_mutant(CostMutant::UnchangedResent) {
                     return Applied::NoChange;
@@ -6211,6 +6213,10 @@ mod local_pref_egress_tests;
 #[cfg(test)]
 #[path = "outbound_med_tests.rs"]
 mod med_egress_tests;
+
+#[cfg(test)]
+#[path = "outbound_same_route_tests.rs"]
+mod same_route_tests;
 
 #[cfg(test)]
 #[path = "outbound_well_known_tests.rs"]
