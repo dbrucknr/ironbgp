@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use ironbgp_rib::RouteBuilder;
 use ironbgp_session::message::{
-    AsnWidth, BgpMessage, Capability, MAX_LEN, PathAttribute, UpdateMessage,
+    AsnWidth, BgpMessage, Capability, MAX_LEN, MAX_LEN_EXTENDED, PathAttribute, UpdateMessage,
 };
+use ironbgp_session::transport::UPDATE_CHANNEL;
 use ironbgp_types::{AsPath, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
 
@@ -491,12 +492,71 @@ fn the_carry_over_check_fails_when_the_walk_marks_past_whole_updates() {
     );
 }
 
-/// RFC 8654: with Extended Messages, UPDATEs may be up to 65,535 octets and
-/// still decode; the delivery checks hold. (A hold sends at most
-/// `HOLD_PREFIXES` prefixes, so the bound on a hold, not the message size,
-/// limits how full these are.)
+/// The most octets the session's queue holds during a dump of large UPDATEs,
+/// to a peer that takes Extended Messages: the largest total of
+/// [`UPDATE_CHANNEL`] UPDATEs in a row, as encoded. A change made meanwhile
+/// waits behind them (ADR-022). The holds end by their count, never by the
+/// clock, which on a slow host would cut the UPDATEs short.
+fn most_queued_ahead() -> usize {
+    let table = base_table(DUMP);
+    let limits = HoldLimits {
+        time: Duration::from_secs(3600),
+        ..HoldLimits::DAEMON
+    };
+    let (mut state, mut rx) = session(&table, limits, true);
+    let mut peer = Peer::new(MAX_LEN_EXTENDED);
+    run(&mut state, &mut rx, &mut peer, |_, _| {});
+    check_delivery(&peer, &table, DUMP);
+    let attributes = peer.attributes_len.unwrap();
+    let octets: Vec<usize> = peer
+        .updates
+        .iter()
+        .map(|(withdrawn, announced)| {
+            assert!(withdrawn.is_empty());
+            // RFC 4271 §4.3: a prefix is its length in one octet and as many
+            // octets as its bits need.
+            let nlri: usize = announced
+                .iter()
+                .map(|p| 1 + usize::from(p.prefix_len()).div_ceil(8))
+                .sum();
+            19 + 2 + 2 + attributes + nlri
+        })
+        .collect();
+    assert!(
+        octets.len() > UPDATE_CHANNEL,
+        "precondition: more than fills the queue"
+    );
+    octets
+        .windows(UPDATE_CHANNEL)
+        .map(|w| w.iter().sum())
+        .max()
+        .unwrap()
+}
+
+/// #786: the queue's bound on what may wait ahead of a change is "16 UPDATEs of
+/// 4,096 octets", 64 KiB, whatever message size the peer takes.
+#[test]
+fn the_queue_holds_no_more_octets_with_extended_messages() {
+    let most = most_queued_ahead();
+    eprintln!("at most {most} octets in the queue");
+    assert!(most <= 64 * 1024, "{most} octets ahead of a change");
+}
+
+/// Negative control: with UPDATEs filled as far as the peer takes, as before
+/// #786, the check above fails.
+#[test]
+fn the_octet_check_fails_with_extended_messages_filled() {
+    let _on = mutants::activate(Mutant::ExtendedMessagesFilled);
+    let most = most_queued_ahead();
+    assert!(most > 64 * 1024, "only {most} octets with full messages");
+}
+
+/// Filled that far (the control above), every message still goes out within
+/// 65,535 octets and decodes; the daemon sends one over 4,096 only for a
+/// route that needs it (`oversized_route_tests`).
 #[test]
 fn extended_messages_are_delivered_within_their_limit() {
+    let _on = mutants::activate(Mutant::ExtendedMessagesFilled);
     let (peer, expected) = dump(DUMP, true, true);
     check_delivery(&peer, &expected, DUMP);
     assert!(

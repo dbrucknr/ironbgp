@@ -90,7 +90,7 @@ use shutdown_log::log_shutdown_communication;
 /// Small on purpose. The queue is a FIFO: a change made during a table dump
 /// (a block) waits behind every UPDATE already in it, and while the peer
 /// reads slower than the daemon writes it is full. 16 UPDATEs of 4,096
-/// octets are some 64 KiB, the same as the kernel is left to hold
+/// octets, as far as `ironbgpd` fills one to any peer (#786), are some 64 KiB, the same as the kernel is left to hold
 /// (`link::NOTSENT_LOWAT`), which keeps the connection busy between two
 /// pumps; the rest of the dump waits in the daemon, where changes take turns
 /// with it. At 256 a 3M-route dump to a reading-bound receiver kept a mid-dump

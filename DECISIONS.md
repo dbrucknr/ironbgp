@@ -1284,6 +1284,29 @@ End-of-RIB on the wire, re-dumps to a receiver that already held the table.
   holds went over 4 ms.
 
 
+### Amendment (2026-12-24): the queue's bound holds with Extended Messages (#786)
+
+**Context.** The queue's 16 UPDATEs were sized as 64 KiB, at 4,096 octets each. To a peer
+that takes Extended Messages (RFC 8654) an UPDATE was filled to the peer's 65,535 octets,
+or to what one hold sends: 20,534 octets for 4,096 IPv4 /32s. FRR takes them by default. In
+the origination soak (2.9M routes, one FRR 10.7.1 session) up to 322 KB went ahead of a
+single change while the router was slow to read, and the changes' p99 during a load was
+572 ms, over the 500 ms target.
+
+**Decision.** An UPDATE is filled to 4,096 octets whatever the peer takes. Attributes of
+over 2,048 octets fill it to twice their own length, up to the peer's limit, so that they
+are repeated for at most about half of what is sent. A route that needs more on its own
+still goes in an Extended Message (`outbound::fill_limit`). RFC 8654 §4 only permits larger
+messages ("MAY"), and §5 recommends being "conservative in their application and use".
+
+The bound is therefore 64 KiB except behind routes with more than 2,048 octets of
+attributes, which can make each of the 16 larger.
+
+**Alternatives not taken.** Counting the queue in octets would also bound that case, but
+needs a second limit beside the channel's slots, with its own wait for room, on the path
+every UPDATE takes. A shallower queue for such peers would leave each UPDATE, which
+nothing can overtake once it is being sent, five times as long.
+
 ### Amendment (2026-12-14): the Adj-RIB-Out knows what the peer holds
 
 **Context.** The Adj-RIB-Out is what the peer is to hold. A prefix's UPDATE is built from it

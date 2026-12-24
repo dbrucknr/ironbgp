@@ -227,6 +227,9 @@ pub(crate) enum Mutant {
     /// later changes already pending: it waits behind a batch's backlog, as
     /// before ADR-082.
     SingleChangesNotAhead,
+    /// UPDATEs to a peer that takes Extended Messages are filled to its limit,
+    /// as before #786 (`outbound::fill_limit`).
+    ExtendedMessagesFilled,
     /// A prefix offered again after it waited gets a second item in the lane:
     /// it is offered twice in one window, as before #700 (when the item it
     /// had before it waited turned live again beside the new one).

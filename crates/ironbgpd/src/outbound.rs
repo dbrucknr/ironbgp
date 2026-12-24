@@ -15,8 +15,8 @@ use ironbgp_rib::{
     },
 };
 use ironbgp_session::message::{
-    AsnWidth, BgpMessage, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix, UpdateMessage,
-    encode_attributes, nlri_encoded_len, nlri_v6_encoded_len,
+    AsnWidth, BgpMessage, MAX_LEN, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix,
+    UpdateMessage, encode_attributes, nlri_encoded_len, nlri_v6_encoded_len,
 };
 use ironbgp_types::{
     AfiSafi, Aggregator, As4Path, Asn, IpAddress, LocalPref, NextHop, Nlri, PeerType,
@@ -1118,6 +1118,29 @@ const MAX_NLRI_V4_LEN: usize = 5;
 /// The longest IPv6 NLRI on the wire: a length octet and sixteen of prefix.
 const MAX_NLRI_V6_LEN: usize = 17;
 
+/// How far an UPDATE is filled, of the `max_len` octets a peer takes: 4,096
+/// also for a peer that takes Extended Messages, and more only for attributes
+/// of over 2,048 octets, so that they are at most about half of each UPDATE.
+/// `base` is the length without any NLRI.
+///
+/// The session's queue holds a number of UPDATEs, not of octets
+/// (`ironbgp_session::transport::UPDATE_CHANNEL`), and a block made during a
+/// load waits behind all of them (ADR-022, ADR-082). Filled to 65,535 octets
+/// they are a mebibyte (#786). Nothing asks for full messages: RFC 8654 §4,
+/// "A BGP speaker MAY send BGP Extended Messages"; §5, "It is RECOMMENDED that
+/// BGP protocol developers and implementers are conservative in their
+/// application and use of BGP Extended Messages."
+///
+/// Only for a second prefix and later ones: a route that needs more than this
+/// on its own still goes, in up to `max_len`.
+fn fill_limit(max_len: usize, base: usize) -> usize {
+    #[cfg(test)]
+    if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::ExtendedMessagesFilled) {
+        return max_len;
+    }
+    max_len.min(MAX_LEN.max(2 * base))
+}
+
 /// Whether `mutant` is on (test builds only; always
 /// `false` in the daemon).
 #[cfg_attr(not(test), allow(unused_variables))]
@@ -1362,7 +1385,7 @@ impl Iterator for UpdatePackerV4 {
     type Item = PackedUpdate<Ipv4Addr>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let max_len = self.max_len;
+        let max_len = fill_limit(self.max_len, UPDATE_FIXED_OVERHEAD);
 
         // ── Withdrawals ───────────────────────────────────────────────────────
         // Wire: header(19) + withdrawn_len(2) + nlris + attr_len(2)
@@ -1392,7 +1415,9 @@ impl Iterator for UpdatePackerV4 {
         }
 
         // ── Announcements ─────────────────────────────────────────────────────
+        let most = self.max_len;
         let (group, nlris) = self.current_group()?;
+        let max_len = fill_limit(most, group.base);
         let mut batch: Vec<Nlri<Ipv4Addr>> = Vec::new();
         let mut batch_bytes = group.base;
         let one_each = cost_mutant(CostMutant::OneRoutePerUpdate);
@@ -1968,7 +1993,7 @@ impl Iterator for UpdatePackerV6 {
     type Item = PackedUpdate<Ipv6Addr>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let max_len = self.max_len;
+        let max_len = fill_limit(self.max_len, UPDATE_FIXED_OVERHEAD);
 
         // ── MP_UNREACH_NLRI withdrawals ───────────────────────────────────────
         // Each MP_UNREACH_NLRI carries a batch of IPv6 NLRIs in a single UPDATE.
@@ -2004,7 +2029,9 @@ impl Iterator for UpdatePackerV6 {
         // ── MP_REACH_NLRI announcements ───────────────────────────────────────
         // Each group shares the same scalar path attributes + next-hop, which
         // are repeated in every UPDATE the group is split into.
+        let most = self.max_len;
         let (group, nlris) = self.current_group()?;
+        let max_len = fill_limit(most, group.framing.message_len(0));
         let mut batch: Vec<Nlri<Ipv6Addr>> = Vec::new();
         let mut nlri_bytes = 0;
         while let Some(nlri) = nlris.next_if(|nlri| {
@@ -4171,10 +4198,23 @@ mod v6_size_tests {
         }
     }
 
-    /// RFC 8654: toward an Extended Message peer the limit is 65,535, which a
-    /// large enough group passes too. (65535 − 55) / 7 = 9354 per message.
+    /// Toward an Extended Message peer too, UPDATEs are filled to 4,096 octets
+    /// only (#786): RFC 8654 §4 lets a speaker send more, and asks for nothing.
+    /// (4096 − 55) / 7 = 577 per message, so 20,000 need 35.
     #[test]
-    fn large_group_is_split_at_the_extended_message_limit() {
+    fn a_group_is_split_at_4096_octets_for_an_extended_message_peer() {
+        let msgs = flush(announce(0..20_000, GLOBAL), MAX_LEN_EXTENDED, true);
+        assert_eq!(msgs.len(), 35, "{:?}", sizes(&msgs));
+        assert!(sizes(&msgs).iter().all(|&s| s <= MAX_LEN));
+        assert_eq!(announced(&msgs).len(), 20_000);
+    }
+
+    /// RFC 8654 §4: filled as far as the peer takes, as before #786, a group
+    /// is split at 65,535 octets. (65535 − 55) / 7 = 9354 per message.
+    #[test]
+    fn a_group_filled_further_is_split_at_the_extended_message_limit() {
+        use crate::daemon::mutants::{Mutant, activate};
+        let _on = activate(Mutant::ExtendedMessagesFilled);
         let msgs = flush(announce(0..20_000, GLOBAL), MAX_LEN_EXTENDED, true);
         assert_eq!(msgs.len(), 3, "{:?}", sizes(&msgs));
         assert!(sizes(&msgs).iter().all(|&s| s <= MAX_LEN_EXTENDED));
@@ -4238,6 +4278,23 @@ mod v6_size_tests {
         assert!(withdrawn(&msgs).is_empty());
     }
 
+    /// `fill_limit` with attributes of over 4,096 octets themselves: prefixes
+    /// share an UPDATE still, rather than each repeat them. 1,100 communities
+    /// are 4,404 octets with their header, so each UPDATE has room for hundreds
+    /// of 7-octet prefixes; the peer's own limit holds.
+    #[test]
+    fn prefixes_with_large_attributes_share_extended_messages() {
+        let decisions = (0..1000).map(|i| with_communities(i, 0, 1100)).collect();
+        let msgs = flush(decisions, MAX_LEN_EXTENDED, true);
+        assert_eq!(announced(&msgs).len(), 1000);
+        assert_eq!(msgs.len(), 2, "{:?}", sizes(&msgs));
+        assert!(
+            sizes(&msgs).iter().all(|&s| s <= 2 * 4500),
+            "{:?}",
+            sizes(&msgs)
+        );
+    }
+
     /// RFC 6793: toward a two-octet peer AS_PATH takes two octets per AS, so
     /// the size that matters is the one at the session's width. 200 ASNs and
     /// 850 communities are 3,868 octets there and 4,268 with four-octet ASNs.
@@ -4256,8 +4313,9 @@ mod v6_size_tests {
         #![proptest_config(ProptestConfig::with_cases(64))]
 
         /// For groups large enough to need several messages, under either
-        /// limit: nothing exceeds it, each prefix is announced once with its
-        /// own next hop, and a group is not split more than it has to be.
+        /// limit: nothing exceeds 4,096 octets (`fill_limit`), each prefix is
+        /// announced once with its own next hop, and a group is not split more
+        /// than that makes it.
         #[test]
         fn prop_large_v6_groups_respect_the_limit(
             groups in proptest::collection::vec(0u32..2500, 3),
@@ -4274,11 +4332,11 @@ mod v6_size_tests {
                 expected.extend((next..next + count).map(|i| (p48(i), hop)));
                 next += count;
                 let overhead = if hop == WITH_LINK_LOCAL { 71 } else { 55 };
-                expected_messages += (count as usize).div_ceil((max_len - overhead) / 7);
+                expected_messages += (count as usize).div_ceil((MAX_LEN - overhead) / 7);
             }
 
             let msgs = flush(decisions, max_len, true);
-            prop_assert!(sizes(&msgs).iter().all(|&s| s <= max_len), "{:?}", sizes(&msgs));
+            prop_assert!(sizes(&msgs).iter().all(|&s| s <= MAX_LEN), "{:?}", sizes(&msgs));
             prop_assert_eq!(msgs.len(), expected_messages);
             let sent: HashMap<_, _> = announced(&msgs)
                 .into_iter()

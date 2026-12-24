@@ -431,7 +431,8 @@ impl DaemonState {
             .copied()
             .unwrap_or(MAX_LEN);
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
-            let room_for_nlri = max_len.saturating_sub(UPDATE_FIXED_OVERHEAD);
+            // No fuller than `outbound::fill_limit` fills one.
+            let room_for_nlri = max_len.min(MAX_LEN).saturating_sub(UPDATE_FIXED_OVERHEAD);
             for (per_update, longest_nlri) in [
                 (&mut queue.v4.prefixes_per_update, 5),
                 (&mut queue.v6.prefixes_per_update, 17),
