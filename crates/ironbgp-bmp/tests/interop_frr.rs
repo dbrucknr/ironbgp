@@ -16,7 +16,7 @@ use bytes::BytesMut;
 use ironbgp_bmp::message::{MirrorTlv, PeerDownReason, PeerType, StatValue, stat_type};
 use ironbgp_bmp::monitor::{Event, PeerKey, RibKind, RouterMonitor};
 use ironbgp_bmp::{Action, BmpCodec};
-use ironbgp_rib::Route;
+use ironbgp_rib::RouteRef;
 use ironbgp_session::message::{
     BgpMessage, Capability, CeaseError, NotificationError, PathAttribute, Prefix,
 };
@@ -178,8 +178,8 @@ fn step<'a>(steps: &'a [Step], name: &str) -> &'a Step {
 // ── Comparison with FRR's tables ─────────────────────────────────────────────
 
 /// A route in the words of FRR's JSON.
-fn describe<A: IpAddress>(route: &Route<A>) -> Value {
-    let next_hops: Vec<String> = match route.next_hop {
+fn describe<A: IpAddress>(route: RouteRef<'_, A>) -> Value {
+    let next_hops: Vec<String> = match route.next_hop() {
         None => Vec::new(),
         Some(NextHop::V4(a)) => vec![a.to_string()],
         Some(NextHop::V6(a)) => vec![a.to_string()],
@@ -189,9 +189,9 @@ fn describe<A: IpAddress>(route: &Route<A>) -> Value {
     };
     let communities = &route.rare_or_default().communities;
     serde_json::json!({
-        "as_path": route.as_path.to_string(),
-        "origin": route.origin.to_string().to_uppercase(),
-        "med": route.med.map(ironbgp_types::Med::as_u32),
+        "as_path": route.as_path().to_string(),
+        "origin": route.origin().to_string().to_uppercase(),
+        "med": route.med().map(ironbgp_types::Med::as_u32),
         "next_hops": next_hops,
         "communities": communities.iter().map(ToString::to_string).collect::<Vec<_>>(),
     })
@@ -300,7 +300,7 @@ fn local_pref_is_not_in_the_stream() {
         assert_eq!(steps[0].frr_table(table)[prefix]["local_pref"], 200);
         let view = steps[0].station.peer(&key).unwrap().view(rib).unwrap();
         let route = view.v6.get(&prefix.parse().unwrap()).unwrap();
-        assert_eq!(route.local_pref, None, "{table}");
+        assert_eq!(route.local_pref(), None, "{table}");
     }
 }
 
