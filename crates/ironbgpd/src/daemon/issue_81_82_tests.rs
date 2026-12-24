@@ -422,7 +422,7 @@ fn graceful_restart_preserves_local_pref_set_by_import_policy() {
             .rib
             .loc_rib
             .best(&p4(UNICAST_V4))
-            .and_then(|r| r.local_pref),
+            .and_then(ironbgp_rib::RouteRef::local_pref),
         Some(LocalPref::new(300)),
         "precondition: policy applied on arrival"
     );
@@ -432,22 +432,22 @@ fn graceful_restart_preserves_local_pref_set_by_import_policy() {
 
     let v4 = state.rib.loc_rib.best(&p4(UNICAST_V4)).expect("retained");
     assert_eq!(
-        v4.local_pref,
+        v4.local_pref(),
         Some(LocalPref::new(300)),
         "IPv4 LOCAL_PREF lost"
     );
-    assert_eq!(v4.staleness, Staleness::GrStale);
+    assert_eq!(v4.staleness(), Staleness::GrStale);
     let v6 = state
         .rib
         .loc_rib_v6
         .best(&p6(UNICAST_V6))
         .expect("retained");
     assert_eq!(
-        v6.local_pref,
+        v6.local_pref(),
         Some(LocalPref::new(300)),
         "IPv6 LOCAL_PREF lost"
     );
-    assert_eq!(v6.staleness, Staleness::GrStale);
+    assert_eq!(v6.staleness(), Staleness::GrStale);
 }
 
 /// Issue #82, the BLACKHOLE half: a BLACKHOLE route in the Adj-RIB-In must not
@@ -642,7 +642,7 @@ fn graceful_restart_lifecycle_retains_refreshes_and_sweeps() {
     drop_a(&mut state);
     for prefix in [kept4, gone4] {
         let r = state.rib.loc_rib.best(&p4(prefix)).expect("retained (v4)");
-        assert_eq!(r.staleness, Staleness::GrStale, "{prefix}");
+        assert_eq!(r.staleness(), Staleness::GrStale, "{prefix}");
     }
     for prefix in [kept6, gone6] {
         let r = state
@@ -650,7 +650,7 @@ fn graceful_restart_lifecycle_retains_refreshes_and_sweeps() {
             .loc_rib_v6
             .best(&p6(prefix))
             .expect("retained (v6)");
-        assert_eq!(r.staleness, Staleness::GrStale, "{prefix}");
+        assert_eq!(r.staleness(), Staleness::GrStale, "{prefix}");
     }
 
     // Re-establish; the peer refreshes one prefix per family, then sends EOR.
@@ -658,7 +658,11 @@ fn graceful_restart_lifecycle_retains_refreshes_and_sweeps() {
     state.on_route_update(a(), v4_update(kept4, &[]));
     state.on_route_update(a(), v6_update(kept6, &[]));
     assert_eq!(
-        state.rib.loc_rib.best(&p4(kept4)).map(|r| r.staleness),
+        state
+            .rib
+            .loc_rib
+            .best(&p4(kept4))
+            .map(ironbgp_rib::RouteRef::staleness),
         Some(Staleness::Fresh),
         "the refreshed route replaces the stale one"
     );

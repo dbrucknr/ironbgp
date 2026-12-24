@@ -3,6 +3,8 @@ use std::{net::Ipv4Addr, sync::Arc};
 use ipnetx::interfaces::IpAddress;
 use ironbgp_types::{AsPath, AsPathSegment, LocalPref, Med, NextHop, Nlri, Origin, PeerType};
 
+#[cfg(test)]
+use crate::mutants::AttrField;
 use crate::{
     canonical::CanonicalNlri,
     growing::{GrowingMap, GrowingTable},
@@ -137,15 +139,19 @@ pub const DEFERRED_SEEN_MOST: usize = 4096;
 /// # Shared attribute sets
 ///
 /// A stored route is its NLRI and a pointer to its attribute set: every
-/// field of [`Route`] but the NLRI, attributes and bookkeeping alike. Routes
+/// field of [`Route`] but the NLRI and `received_at`. Routes
 /// whose sets are equal in every field share one allocation, so a full table
 /// exported with one attribute set costs a pointer per prefix, not a copy of
 /// the route (ADR-084). The table counts the routes that use each set and
 /// frees a set when the last of them is replaced or withdrawn:
 /// [`attribute_sets`](Self::attribute_sets) is never more than
 /// [`len`](Self::len). Like the shared `AS_PATH`s, the sharing changes
-/// storage only: [`get`](Self::get) returns the route as it was stored, every
-/// field equal, and a set is never shared by routes that differ in any field.
+/// storage only: [`get`](Self::get) returns the route as it was stored, and a
+/// set is never shared by routes that differ in any field it has. When a route
+/// was received is not kept: it is not advertised, and it would keep apart
+/// routes alike in every attribute. A route read back has `received_at` 0
+/// (ADR-113).
+///
 /// A set is the table's own; a route read out of it is a copy, and changing
 /// that copy changes nothing stored.
 ///
@@ -738,12 +744,13 @@ impl<A: IpAddress> AdjRibOut<A> {
     }
 }
 
-/// Everything a stored route holds but its NLRI: its attributes and its
-/// bookkeeping. Routes with equal sets share one (see [shared attribute
+/// Everything a stored route holds but its NLRI: its attributes and what
+/// bookkeeping is kept. Routes with equal sets share one (see [shared attribute
 /// sets](AdjRibOut#shared-attribute-sets)).
 ///
-/// Equality is `Route`'s, field by field, less the NLRI: sharing a set
-/// between two routes never changes what either reads back.
+/// Equality is `Route`'s, field by field, less the NLRI and the time of
+/// receipt, which is not kept: sharing a set between two routes never changes
+/// what either reads back.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Attrs {
     origin: Origin,
@@ -752,7 +759,6 @@ struct Attrs {
     local_pref: Option<LocalPref>,
     med: Option<Med>,
     peer_type: PeerType,
-    received_at: u32,
     peer_bgp_id: Option<Ipv4Addr>,
     rare: Option<Arc<RareAttrs>>,
     staleness: Staleness,
@@ -770,7 +776,8 @@ impl Attrs {
             local_pref,
             med,
             peer_type,
-            received_at,
+            // Not advertised, and nothing reads it from here (ADR-113).
+            received_at: _,
             peer_bgp_id,
             rare,
             staleness,
@@ -782,7 +789,6 @@ impl Attrs {
             local_pref,
             med,
             peer_type,
-            received_at,
             peer_bgp_id,
             rare,
             staleness,
@@ -791,7 +797,7 @@ impl Attrs {
     }
 
     /// The route for `nlri` with these attributes: what [`split`](Self::split)
-    /// took apart.
+    /// took apart, less the time of receipt.
     fn route<A: IpAddress>(&self, nlri: Nlri<A>) -> Route<A> {
         let Self {
             origin,
@@ -800,7 +806,6 @@ impl Attrs {
             local_pref,
             med,
             peer_type,
-            received_at,
             peer_bgp_id,
             rare,
             staleness,
@@ -813,7 +818,7 @@ impl Attrs {
             local_pref: *local_pref,
             med: *med,
             peer_type: *peer_type,
-            received_at: *received_at,
+            received_at: 0,
             peer_bgp_id: *peer_bgp_id,
             rare: rare.clone(),
             staleness: *staleness,
@@ -822,18 +827,30 @@ impl Attrs {
 
     /// Whether `self` and `other` may share one set: equal in every field.
     fn same(&self, other: &Self) -> bool {
-        if active(Mutant::InternKeyIgnoresMed) {
-            return self.without_med() == other.without_med();
+        #[cfg(test)]
+        if let Some(field) = crate::mutants::intern_key_ignores() {
+            return self.without(field) == other.without(field);
         }
         self == other
     }
 
-    /// For [`Mutant::InternKeyIgnoresMed`]: the set with no MED.
-    fn without_med(&self) -> Self {
-        Self {
-            med: None,
-            ..self.clone()
+    /// For [`Mutant::InternKeyIgnores`]: the set with `field` as every other
+    /// set has it.
+    #[cfg(test)]
+    fn without(&self, field: AttrField) -> Self {
+        let mut set = self.clone();
+        match field {
+            AttrField::Origin => set.origin = Origin::Igp,
+            AttrField::AsPath => set.as_path = Arc::default(),
+            AttrField::NextHop => set.next_hop = None,
+            AttrField::LocalPref => set.local_pref = None,
+            AttrField::Med => set.med = None,
+            AttrField::PeerType => set.peer_type = PeerType::Local,
+            AttrField::PeerBgpId => set.peer_bgp_id = None,
+            AttrField::Rare => set.rare = None,
+            AttrField::Staleness => set.staleness = Staleness::Fresh,
         }
+        set
     }
 }
 
@@ -893,8 +910,9 @@ impl Default for AttrSets {
 
 impl AttrSets {
     fn hash(&self, attrs: &Attrs) -> u64 {
-        if active(Mutant::InternKeyIgnoresMed) {
-            return self.hasher.hash_one(attrs.without_med());
+        #[cfg(test)]
+        if let Some(field) = crate::mutants::intern_key_ignores() {
+            return self.hasher.hash_one(attrs.without(field));
         }
         self.hasher.hash_one(attrs)
     }
@@ -1463,16 +1481,19 @@ mod tests {
         .peer_type(PeerType::External)
         .peer_bgp_id(Ipv4Addr::new(192, 0, 2, 9))
         .build();
-        route.received_at = 1_000;
+        // Not kept, so a route read back has 0.
+        route.received_at = 0;
         route
     }
 
     /// A change to one field of a route.
     type Change = fn(&mut Route<Ipv4Addr>);
 
-    /// One variant of [`base_route`] per field of [`Route`] but the NLRI,
-    /// each differing from it in that field alone. The destructuring makes a
-    /// new field of `Route` a compile error here until it has a variant.
+    /// One variant of [`base_route`] per field of [`Route`] but the NLRI and
+    /// the time of receipt, which is not kept
+    /// ([`routes_received_at_different_times_share_a_set`]), each differing
+    /// from it in that field alone. The destructuring makes a new field of
+    /// `Route` a compile error here until it has a variant.
     fn variants(prefix: &str) -> Vec<(&'static str, Route<Ipv4Addr>)> {
         let Route {
             nlri: _,
@@ -1487,7 +1508,7 @@ mod tests {
             rare: _,
             staleness: _,
         } = base_route(prefix);
-        let changes: [(&str, Change); 11] = [
+        let changes: [(&str, Change); 10] = [
             ("origin", |r| r.origin = Origin::Incomplete),
             ("as_path", |r| {
                 r.as_path = Arc::new(AsPath::from_sequence(vec![Asn::new(64497)]));
@@ -1498,7 +1519,6 @@ mod tests {
             ("local_pref", |r| r.local_pref = Some(LocalPref::new(200))),
             ("med", |r| r.med = Some(Med::new(20))),
             ("peer_type", |r| r.peer_type = PeerType::Internal),
-            ("received_at", |r| r.received_at += 1),
             ("peer_bgp_id", |r| {
                 r.peer_bgp_id = Some(Ipv4Addr::new(192, 0, 2, 10));
             }),
@@ -1576,13 +1596,38 @@ mod tests {
         differing_routes_read_back_as_stored().unwrap();
     }
 
-    /// Negative control: a key that ignores the MED shares one set between
-    /// routes that differ only in MED, and the check sees it, by name.
+    /// Negative control: a key that ignores one field shares one set between
+    /// routes that differ only in it, and the check sees it, by name. Every
+    /// field of the key in turn: the destructuring makes a new one a compile
+    /// error here.
     #[test]
-    fn a_key_that_ignores_one_attribute_is_caught() {
-        let _m = activate(Mutant::InternKeyIgnoresMed);
-        let err = differing_routes_read_back_as_stored().unwrap_err();
-        assert!(err.starts_with("med: "), "{err}");
+    fn a_key_that_ignores_one_field_is_caught() {
+        let Attrs {
+            origin: _,
+            as_path: _,
+            next_hop: _,
+            local_pref: _,
+            med: _,
+            peer_type: _,
+            peer_bgp_id: _,
+            rare: _,
+            staleness: _,
+        } = Attrs::split(base_route("10.0.0.0/8")).1;
+        for (field, name) in [
+            (AttrField::Origin, "origin"),
+            (AttrField::AsPath, "as_path"),
+            (AttrField::NextHop, "next_hop"),
+            (AttrField::LocalPref, "local_pref"),
+            (AttrField::Med, "med"),
+            (AttrField::PeerType, "peer_type"),
+            (AttrField::PeerBgpId, "peer_bgp_id"),
+            (AttrField::Rare, "rare"),
+            (AttrField::Staleness, "staleness"),
+        ] {
+            let _m = activate(Mutant::InternKeyIgnores(field));
+            let err = differing_routes_read_back_as_stored().unwrap_err();
+            assert!(err.starts_with(&format!("{name}: ")), "{name}: {err}");
+        }
     }
 
     /// Routes whose attributes are equal but separately allocated, as
@@ -1597,6 +1642,29 @@ mod tests {
         }
         assert_eq!(rib.len(), 1_000);
         assert_eq!(rib.attribute_sets(), 1);
+    }
+
+    /// When a route was received is no attribute of it, and no part of what is
+    /// "carried in the local BGP speaker's UPDATE messages" (RFC 4271 §3.2):
+    /// routes alike but for it share one set, and read back alike.
+    #[test]
+    fn routes_received_at_different_times_share_a_set() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let (a, b) = (nlri("10.0.0.0/16"), nlri("10.1.0.0/16"));
+        for (n, received_at) in [(a, 1_000), (b, 1_001)] {
+            let mut route = base_route("10.0.0.0/8");
+            route.nlri = n;
+            route.received_at = received_at;
+            rib.insert(route);
+        }
+        assert_eq!(rib.len(), 2);
+        assert_eq!(rib.attribute_sets(), 1);
+        for n in [a, b] {
+            let mut want = base_route("10.0.0.0/8");
+            want.nlri = n;
+            want.received_at = 0;
+            assert_eq!(rib.get(&n), Some(want), "the time is not kept");
+        }
     }
 
     /// A deterministic generator, so a failure names its seed and step.
@@ -1898,7 +1966,7 @@ mod tests {
     // what it was last sent, and what the table is to hold.
 
     /// Route variant `v` for 192.0.2.0/24: 0 and 1 differ only in what is
-    /// never encoded (`received_at`), so a peer sees them as one route; 2 and
+    /// never encoded (`peer_bgp_id`), so a peer sees them as one route; 2 and
     /// 3 differ from both, and from each other, in `LOCAL_PREF`.
     fn variant(v: u8) -> Route<Ipv4Addr> {
         let mut route = RouteBuilder::new(nlri("192.0.2.0/24"), Origin::Igp, AsPath::new())
@@ -1908,8 +1976,9 @@ mod tests {
             } else {
                 100
             }))
+            .peer_bgp_id(Ipv4Addr::new(192, 0, 2, 100 + v))
             .build();
-        route.received_at = 1_000 + u32::from(v);
+        route.received_at = 0;
         route
     }
 

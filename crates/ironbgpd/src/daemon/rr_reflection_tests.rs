@@ -497,19 +497,15 @@ fn a_repeat_received_in_a_later_second_is_not_re_advertised() {
         let (mut state, mut rxs) = rr_setup();
         state.on_route_update(IpAddr::V4(CLIENT), announce(family));
         advertised_to(&mut state, &mut rxs, CLIENT_2, family);
-        // As if the first announcement had arrived a second before the repeat.
+        // The held route has no time of receipt (ADR-113), so the repeat
+        // differs from it in that, whenever it arrives.
         let peer = IpAddr::V4(CLIENT_2);
-        if family == Family::V6 {
-            let adj = state.adj_ribs_out_v6.get_mut(&peer).unwrap();
-            let mut route = adj.get(&n6()).unwrap().clone();
-            route.received_at -= 1;
-            adj.insert(route);
+        let held = if family == Family::V6 {
+            state.adj_ribs_out_v6[&peer].get(&n6()).unwrap().received_at
         } else {
-            let adj = state.adj_ribs_out.get_mut(&peer).unwrap();
-            let mut route = adj.get(&n4()).unwrap().clone();
-            route.received_at -= 1;
-            adj.insert(route);
-        }
+            state.adj_ribs_out[&peer].get(&n4()).unwrap().received_at
+        };
+        assert_eq!(held, 0, "precondition");
 
         state.on_route_update(IpAddr::V4(CLIENT), announce(family));
 

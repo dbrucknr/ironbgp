@@ -51,7 +51,7 @@ fn winner(candidates: &[(PeerId, Route<Ipv4Addr>)]) -> PeerId {
     let (best, _) = select_best(&map).unwrap();
     // Selection must not depend on the order the candidates are offered in.
     for rotation in 0..candidates.len() {
-        let mut order: Vec<_> = candidates.iter().map(|(p, r)| (p, r)).collect();
+        let mut order: Vec<_> = candidates.iter().map(|(p, r)| (p, r.view())).collect();
         order.rotate_left(rotation);
         let (p, _) = select_best_among(order.iter().copied(), &AlwaysCostless).unwrap();
         assert_eq!(p, best, "order-dependent winner at rotation {rotation}");
@@ -798,9 +798,9 @@ proptest! {
             expected,
             "{:#?} {:?}", specs, hops
         );
-        let forward = select_best_among(routes.iter().map(|(p, r)| (p, r)), &oracle);
+        let forward = select_best_among(routes.iter().map(|(p, r)| (p, r.view())), &oracle);
         prop_assert_eq!(forward.map(|(p, _)| p), expected);
-        let backward = select_best_among(routes.iter().rev().map(|(p, r)| (p, r)), &oracle);
+        let backward = select_best_among(routes.iter().rev().map(|(p, r)| (p, r.view())), &oracle);
         prop_assert_eq!(backward.map(|(p, _)| p), expected);
     }
 }

@@ -109,14 +109,14 @@ fn terminated_during_the_restart_window_keeps_routes_and_deadline() {
         assert_eq!(
             state.adj_ribs_in[&a()]
                 .get(&p4(ROUTE_V4))
-                .map(|r| r.staleness),
+                .map(ironbgp_rib::RouteRef::staleness),
             Some(Staleness::GrStale),
             "{reason:?}: IPv4 Adj-RIB-In"
         );
         assert_eq!(
             state.adj_ribs_in_v6[&a()]
                 .get(&p6(ROUTE_V6))
-                .map(|r| r.staleness),
+                .map(ironbgp_rib::RouteRef::staleness),
             Some(Staleness::GrStale),
             "{reason:?}: IPv6 Adj-RIB-In"
         );
@@ -297,7 +297,7 @@ async fn failed_handshake_keeps_retained_routes(failure: Failure) {
             .adj_ribs_in
             .get(&PEER)
             .and_then(|rib| rib.get(&prefix))
-            .map(|r| r.staleness)
+            .map(ironbgp_rib::RouteRef::staleness)
     };
 
     let mut conn = next_dial(&daemon).await;

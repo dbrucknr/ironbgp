@@ -32,9 +32,9 @@ pub(crate) enum Mutant {
     /// `LocRib::insert` replacing a candidate through another next hop
     /// leaves the prefix linked to the old one (#522).
     ReplaceKeepsOldNextHopLink,
-    /// An Adj-RIB-Out's attribute sets are matched ignoring the MED, so
-    /// routes that differ only in MED share one set (ADR-084).
-    InternKeyIgnoresMed,
+    /// An Adj-RIB-Out's attribute sets are matched ignoring one field, so
+    /// routes that differ only in it share one set (ADR-084).
+    InternKeyIgnores(AttrField),
     /// An Adj-RIB-Out keeps an attribute set once no stored route uses it
     /// (ADR-084).
     AttrSetsNeverFreed,
@@ -72,6 +72,31 @@ pub(crate) enum Mutant {
     /// `LocRib::insert` does not watch a locally originated route's next
     /// hop, as #506 step 3 proposed (ADR-106).
     LocalRoutesNotWatched,
+}
+
+/// A field of an Adj-RIB-Out's attribute set, for
+/// [`Mutant::InternKeyIgnores`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum AttrField {
+    Origin,
+    AsPath,
+    NextHop,
+    LocalPref,
+    Med,
+    PeerType,
+    PeerBgpId,
+    Rare,
+    Staleness,
+}
+
+/// The field [`Mutant::InternKeyIgnores`] leaves out, if it is on.
+#[cfg(test)]
+pub(crate) fn intern_key_ignores() -> Option<AttrField> {
+    ACTIVE.with(|a| match a.get() {
+        Some(Mutant::InternKeyIgnores(field)) => Some(field),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

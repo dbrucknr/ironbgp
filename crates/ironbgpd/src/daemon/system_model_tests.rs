@@ -1801,13 +1801,13 @@ impl Driver {
                 .rib
                 .loc_rib
                 .best(&prefix_v4(p))
-                .is_some_and(|r| r.peer_type != PeerType::Local),
+                .is_some_and(|r| r.peer_type() != PeerType::Local),
             Fam::V6 => self
                 .state
                 .rib
                 .loc_rib_v6
                 .best(&prefix_v6(p))
-                .is_some_and(|r| r.peer_type != PeerType::Local),
+                .is_some_and(|r| r.peer_type() != PeerType::Local),
         }
     }
 

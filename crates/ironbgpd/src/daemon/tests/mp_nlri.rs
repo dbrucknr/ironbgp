@@ -88,9 +88,9 @@ fn test_handle_update_mp_reach_announces_ipv4_route() {
     assert_eq!(ari.len(), 2, "both MP_REACH prefixes should be in AdjRibIn");
 
     let route = rib.best(&nlri("192.168.1.0/24")).unwrap();
-    assert_eq!(route.local_pref, Some(LP::new(150)));
+    assert_eq!(route.local_pref(), Some(LP::new(150)));
     assert_eq!(
-        route.next_hop,
+        route.next_hop(),
         Some(NextHop::V4("10.0.0.2".parse().unwrap()))
     );
 }
@@ -126,12 +126,12 @@ fn test_handle_update_mp_reach_mixed_with_traditional() {
     assert_eq!(rib.len(), 2);
     // Traditional NLRI uses NEXT_HOP attribute
     assert_eq!(
-        rib.best(&nlri("10.0.0.0/8")).unwrap().next_hop,
+        rib.best(&nlri("10.0.0.0/8")).unwrap().next_hop(),
         Some(NextHop::V4("10.0.0.2".parse().unwrap()))
     );
     // MP_REACH_NLRI uses its own embedded next-hop
     assert_eq!(
-        rib.best(&nlri("172.16.0.0/12")).unwrap().next_hop,
+        rib.best(&nlri("172.16.0.0/12")).unwrap().next_hop(),
         Some(NextHop::V4("10.0.0.3".parse().unwrap()))
     );
 }
@@ -315,7 +315,7 @@ fn test_handle_update_mp_reach_ipv6_inserts_into_loc_rib_v6() {
     assert_eq!(rib_v6.len(), 1, "IPv6 route must enter loc_rib_v6");
     assert!(rib.is_empty(), "IPv4 LocRib must remain empty");
     let route = rib_v6.best(&nlri_v6("2001:db8::/32")).unwrap();
-    assert_eq!(route.origin, Origin::Igp);
+    assert_eq!(route.origin(), Origin::Igp);
 }
 
 #[test]

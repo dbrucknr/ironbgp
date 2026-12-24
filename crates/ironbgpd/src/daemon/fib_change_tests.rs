@@ -300,7 +300,7 @@ fn check_unrelated_change_touches_nothing() -> Result<(), String> {
         .rib
         .loc_rib
         .best_routes()
-        .map(|(n, r)| (n, r.clone()))
+        .map(|(n, r)| (n, r.to_route()))
         .collect();
 
     kernel.add("192.168.0.0/16", FWD);
@@ -316,7 +316,7 @@ fn check_unrelated_change_touches_nothing() -> Result<(), String> {
         .rib
         .loc_rib
         .best_routes()
-        .map(|(n, r)| (n, r.clone()))
+        .map(|(n, r)| (n, r.to_route()))
         .collect();
     if before != after {
         return Err("the Loc-RIB changed".into());

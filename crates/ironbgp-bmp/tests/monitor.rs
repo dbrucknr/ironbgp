@@ -83,8 +83,8 @@ fn route_monitoring_builds_an_adj_rib_in_per_peer() {
     assert_eq!(rib_a.v4.len(), 2);
     assert_eq!(rib_b.v4.len(), 1);
     let route = rib_b.v4.get(&v4("203.0.113.0/24")).unwrap();
-    assert_eq!(route.as_path.to_string(), "64502");
-    assert_eq!(route.peer_bgp_id, Some(Ipv4Addr::new(198, 51, 100, 2)));
+    assert_eq!(route.as_path().to_string(), "64502");
+    assert_eq!(route.peer_bgp_id(), Some(Ipv4Addr::new(198, 51, 100, 2)));
 
     // RFC 7854 §5: "When the initial dump is completed for a given peer,
     // this MUST be indicated by sending an End-of-RIB marker" (RFC 4724 §2:
@@ -220,9 +220,8 @@ fn a_flag_decodes_a_two_octet_as_path() {
         .unwrap()
         .v4
         .get(&v4("203.0.113.0/24"))
-        .unwrap()
-        .clone();
-    assert_eq!(route.as_path.to_string(), "64501 64502");
+        .unwrap();
+    assert_eq!(route.as_path().to_string(), "64501 64502");
 }
 
 #[test]
@@ -245,7 +244,7 @@ fn a_two_octet_update_merges_as4_path() {
     feed(&mut m, &[route_monitoring(&a.flags(FLAG_A), &pdu)]);
     let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
     let route = rib.v4.get(&v4("203.0.113.0/24")).unwrap();
-    assert_eq!(route.as_path.to_string(), "4200000000");
+    assert_eq!(route.as_path().to_string(), "4200000000");
 }
 
 #[test]
@@ -494,7 +493,7 @@ fn local_pref_from_an_ebgp_peer_is_recorded_as_received() {
     );
     let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
     let route = rib.v4.get(&v4("203.0.113.0/24")).unwrap();
-    assert_eq!(route.local_pref, Some(LocalPref::new(500)));
+    assert_eq!(route.local_pref(), Some(LocalPref::new(500)));
 }
 
 #[test]
@@ -516,10 +515,10 @@ fn the_per_peer_timestamp_becomes_the_routes_receive_time() {
     );
     let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
     assert_eq!(
-        rib.v4.get(&v4("203.0.113.0/24")).unwrap().received_at,
+        rib.v4.get(&v4("203.0.113.0/24")).unwrap().received_at(),
         1_700_000_000
     );
-    assert_ne!(rib.v4.get(&v4("10.0.0.0/8")).unwrap().received_at, 0);
+    assert_ne!(rib.v4.get(&v4("10.0.0.0/8")).unwrap().received_at(), 0);
 }
 
 #[test]
@@ -721,7 +720,7 @@ fn a_prefix_withdrawn_and_announced_in_the_classic_fields_is_announced() {
     let rib = view(&m, &a, RibKind::AdjRibInPre).unwrap();
     let route = rib.v4.get(&v4("203.0.113.0/24")).expect("announced");
     assert_eq!(
-        route.as_path.path_length(),
+        route.as_path().path_length(),
         2,
         "the new route replaced the old"
     );

@@ -107,13 +107,13 @@ fn restart_once_without_eor(state: &mut DaemonState, n_bit: bool) {
 fn adj_v4(state: &DaemonState, prefix: &str) -> Option<Staleness> {
     state.adj_ribs_in[&a()]
         .get(&p4(prefix))
-        .map(|r| r.staleness)
+        .map(ironbgp_rib::RouteRef::staleness)
 }
 
 fn adj_v6(state: &DaemonState, prefix: &str) -> Option<Staleness> {
     state.adj_ribs_in_v6[&a()]
         .get(&p6(prefix))
-        .map(|r| r.staleness)
+        .map(ironbgp_rib::RouteRef::staleness)
 }
 
 fn fib_withdrew_v4(fib: &RecordingFib, prefix: Nlri<Ipv4Addr>) -> bool {

@@ -5954,6 +5954,11 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
 - The routes of one received UPDATE are stamped with one `received_at`, read once when
   the UPDATE is processed, so that "arrive in the same second" holds for all of them: built
   one by one, an UPDATE decoded across a second boundary kept two sets in every Adj-RIB-Out.
+- **Amended 2026-12-23 (ADR-113, step 1):** a set no longer keeps `received_at`. Nothing
+  read it from an Adj-RIB-Out, and it kept routes alike in every attribute in one set per
+  second of arrival. A route read back equals the one stored in every other field and has
+  `received_at` 0. A batch and an UPDATE still carry one time each, in the Adj-RIB-In and
+  the Loc-RIB.
 - `insert` hashes the set once and looks it up; `get` copies the set's fields. Both are
   constant time. Measured at 2.9M originated routes and one FRR peer (#506): steady RSS
   1,126 → 834 MiB, the Adj-RIB-Out 356 → 68 MiB in a heap profile, a second peer 380 →
@@ -8741,7 +8746,8 @@ in what order, never matters.
   The age step may have stopped some of them; nothing does now.
 - An upgrade changes the best path of prefixes that were decided by age.
 - `Route::received_at` is no longer read by any decision. It still separates otherwise equal
-  attribute sets (ADR-084), which costs memory for nothing: for #506.
+  attribute sets (ADR-084), which costs memory for nothing: for #506. (Not since
+  2026-12-23: ADR-113, step 1.)
 
 ### Evidence
 
@@ -9033,7 +9039,9 @@ Selection, what is stored and what is sent. In particular:
 ### Steps, one PR each
 
 1. **Reads go through accessors and `RouteRef`.** No storage change and no behaviour change.
-   Also `received_at` out of the Adj-RIB-Out's key.
+   Also `received_at` out of the Adj-RIB-Out's key. The Adj-RIB-In and the Loc-RIB take and
+   hand on a route to store as a `SharedRoute`, which hides the `Arc` behind it, so that one
+   route can still be stored once for both.
 2. **Loc-RIB and Adj-RIB-In store records.** Originated records by lookup, received ones per
    distinct set within an UPDATE. The BMP view keeps its own times.
 3. **Received records across UPDATEs**, only if measurement supports it.

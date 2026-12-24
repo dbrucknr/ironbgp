@@ -22,7 +22,7 @@ use ironbgp_policy::action::{ActionSequence, AddCommunity};
 use ironbgp_policy::condition::AnyCondition;
 use ironbgp_policy::term::PolicyBuilder;
 use ironbgp_policy::{Accept, DefaultAction};
-use ironbgp_rib::Route;
+use ironbgp_rib::{Route, RouteRef};
 use ironbgp_session::message::{
     Capability, GracefulRestartFamily, MpReachNlri, MpUnreachNlri, PathAttribute, Prefix,
     UpdateMessage,
@@ -463,11 +463,11 @@ fn loc_rib<A: ironbgp_types::IpAddress>(
 ) -> Held<A> {
     prefixes
         .filter_map(|nlri| {
-            let best = rib.best(&nlri).cloned();
+            let best = rib.best(&nlri).map(RouteRef::to_route);
             let mut held: Vec<_> = rib
                 .candidates(&nlri)?
                 .into_iter()
-                .map(|(peer, route)| (peer.ip(), route.clone()))
+                .map(|(peer, route)| (peer.ip(), route.to_route()))
                 .collect();
             held.sort_by_key(|(peer, _)| *peer);
             if let Some(best) = best {
@@ -522,12 +522,12 @@ fn assert_shared(world: &World) {
         .state
         .adj_ribs_in
         .values()
-        .flat_map(|r| r.routes().map(|(_, r)| r.rare.clone()));
+        .flat_map(|r| r.routes().map(|(_, r)| r.rare().cloned()));
     let routes_v6 = world
         .state
         .adj_ribs_in_v6
         .values()
-        .flat_map(|r| r.routes().map(|(_, r)| r.rare.clone()));
+        .flat_map(|r| r.routes().map(|(_, r)| r.rare().cloned()));
     for rare in routes_v4.chain(routes_v6).flatten() {
         if let Some(other) = seen.iter().find(|s| ***s == *rare) {
             assert!(
@@ -633,17 +633,15 @@ fn equal_sets_from_two_peers_share_one_allocation() {
         let a = world.state.adj_ribs_in[&ip(0)]
             .get(&v4_prefix(0))
             .unwrap()
-            .rare
-            .clone()
+            .rare()
             .unwrap();
         let b = world.state.adj_ribs_in_v6[&ip(1)]
             .get(&v6_prefix(0))
             .unwrap()
-            .rare
-            .clone()
+            .rare()
             .unwrap();
         assert_eq!(*a, *b);
-        assert_eq!(Arc::ptr_eq(&a, &b), interned, "interned: {interned}");
+        assert_eq!(Arc::ptr_eq(a, b), interned, "interned: {interned}");
     }
 }
 
@@ -665,7 +663,7 @@ fn a_policy_rewrite_of_one_route_never_changes_another_sharing_its_set() {
         extra: 0,
         rare: SHARED,
     });
-    let communities = |r: &Route<Ipv4Addr>| r.rare_or_default().communities.clone();
+    let communities = |r: RouteRef<'_, Ipv4Addr>| r.rare_or_default().communities.clone();
     let sent = vec![Community::from((LOCAL_AS << 16) | 1)];
     let a = world.state.rib.loc_rib.best(&v4_prefix(0)).unwrap();
     assert_eq!(communities(a), sent);
@@ -689,8 +687,8 @@ fn a_policy_rewrite_of_one_route_never_changes_another_sharing_its_set() {
     assert_eq!(communities(later), sent);
     let first = world.state.adj_ribs_in[&ip(0)].get(&v4_prefix(0)).unwrap();
     assert!(Arc::ptr_eq(
-        later.rare.as_ref().unwrap(),
-        first.rare.as_ref().unwrap()
+        later.rare().as_ref().unwrap(),
+        first.rare().as_ref().unwrap()
     ));
     assert_eq!(
         communities(world.state.rib.loc_rib.best(&v4_prefix(0)).unwrap()),

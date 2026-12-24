@@ -15,7 +15,7 @@ use common::*;
 use ironbgp_bmp::message::PeerType;
 use ironbgp_bmp::monitor::{Anomaly, Event, PeerKey, RibKind, RouterMonitor};
 use ironbgp_bmp::{RibView, UpdateError};
-use ironbgp_rib::Route;
+use ironbgp_rib::RouteRef;
 use ironbgp_types::{NextHop, Origin, PeerType as BgpPeerType};
 
 const V4: [u8; 4] = [203, 0, 113, 0];
@@ -123,11 +123,11 @@ fn known_v6() -> Vec<u8> {
     ])
 }
 
-fn v4_route(view: &RibView) -> Option<&Route<Ipv4Addr>> {
+fn v4_route(view: &RibView) -> Option<RouteRef<'_, Ipv4Addr>> {
     view.v4.get(&"203.0.113.0/24".parse().unwrap())
 }
 
-fn v6_route(view: &RibView) -> Option<&Route<Ipv6Addr>> {
+fn v6_route(view: &RibView) -> Option<RouteRef<'_, Ipv6Addr>> {
     view.v6.get(&"2001:db8::/32".parse().unwrap())
 }
 
@@ -163,14 +163,14 @@ fn a_route_with_an_empty_mandatory_attribute_is_kept_as_self_originated() {
         assert!(errors(&events).is_empty(), "{what}: {events:?}");
         assert_eq!(view.out_of_sync(), None, "{what}");
         let route = v4_route(&view).unwrap_or_else(|| panic!("{what}: withdrawn"));
-        assert_eq!(route.peer_type, BgpPeerType::Local, "{what}");
+        assert_eq!(route.peer_type(), BgpPeerType::Local, "{what}");
         let next_hop = (what == "ORIGIN").then_some(NextHop::V4(Ipv4Addr::new(192, 0, 2, 9)));
-        assert_eq!(route.next_hop, next_hop, "{what}: only what was sent");
+        assert_eq!(route.next_hop(), next_hop, "{what}: only what was sent");
         if what == "ORIGIN" || what == "all three" {
             // RFC 4271 §5.1.1 has no "unknown"; INCOMPLETE claims the least.
-            assert_eq!(route.origin, Origin::Incomplete, "{what}");
+            assert_eq!(route.origin(), Origin::Incomplete, "{what}");
         } else {
-            assert_eq!(route.origin, Origin::Igp, "{what}");
+            assert_eq!(route.origin(), Origin::Igp, "{what}");
         }
     }
 }
@@ -184,9 +184,9 @@ fn an_ipv6_route_with_an_empty_next_hop_is_kept_as_self_originated() {
     assert!(errors(&events).is_empty(), "{events:?}");
     assert_eq!(view.out_of_sync(), None);
     let route = v6_route(&view).expect("kept");
-    assert_eq!(route.peer_type, BgpPeerType::Local);
-    assert_eq!(route.next_hop, None);
-    assert_eq!(route.as_path.to_string(), "64999");
+    assert_eq!(route.peer_type(), BgpPeerType::Local);
+    assert_eq!(route.next_hop(), None);
+    assert_eq!(route.as_path().to_string(), "64999");
 }
 
 #[test]
@@ -211,23 +211,23 @@ fn a_zero_next_hop_or_an_empty_as_path_is_self_originated() {
         let (view, events) = send(RibKind::AdjRibOutPre, std::slice::from_ref(pdu));
         assert!(errors(&events).is_empty(), "{what}: {events:?}");
         assert_eq!(
-            v4_route(&view).unwrap().peer_type,
+            v4_route(&view).unwrap().peer_type(),
             BgpPeerType::Local,
             "{what}"
         );
     }
     let (view, _) = send(RibKind::AdjRibOutPre, std::slice::from_ref(&zero_v6));
-    assert_eq!(v6_route(&view).unwrap().peer_type, BgpPeerType::Local);
+    assert_eq!(v6_route(&view).unwrap().peer_type(), BgpPeerType::Local);
 
     for rib in OTHER_VIEWS {
         for (what, pdu) in &v4 {
             let (view, events) = send(rib, std::slice::from_ref(pdu));
             assert!(errors(&events).is_empty(), "{rib:?} {what}: {events:?}");
             let route = v4_route(&view).unwrap();
-            assert_ne!(route.peer_type, BgpPeerType::Local, "{rib:?} {what}");
+            assert_ne!(route.peer_type(), BgpPeerType::Local, "{rib:?} {what}");
         }
         let (view, _) = send(rib, std::slice::from_ref(&zero_v6));
-        assert_ne!(v6_route(&view).unwrap().peer_type, BgpPeerType::Local);
+        assert_ne!(v6_route(&view).unwrap().peer_type(), BgpPeerType::Local);
     }
 }
 
@@ -235,8 +235,8 @@ fn a_zero_next_hop_or_an_empty_as_path_is_self_originated() {
 fn a_route_whose_attributes_are_known_is_not_self_originated() {
     // ORIGIN is zero here, which is a known value: IGP (RFC 4271 §5.1.1).
     let (view, _) = send(RibKind::AdjRibOutPre, &[known_v4(), known_v6()]);
-    assert_eq!(v4_route(&view).unwrap().peer_type, BgpPeerType::External);
-    assert_eq!(v6_route(&view).unwrap().peer_type, BgpPeerType::External);
+    assert_eq!(v4_route(&view).unwrap().peer_type(), BgpPeerType::External);
+    assert_eq!(v6_route(&view).unwrap().peer_type(), BgpPeerType::External);
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn only_the_first_of_a_repeated_attribute_says_whether_it_is_empty() {
         let pdu = v4_update(&[origin_igp(), as_path4(&[64999]), first, second]);
         let (view, _) = send(RibKind::AdjRibOutPre, &[pdu]);
         let route = v4_route(&view).expect("kept");
-        assert_eq!((route.next_hop, route.peer_type), (kept, peer_type));
+        assert_eq!((route.next_hop(), route.peer_type()), (kept, peer_type));
     }
     let empty = || attr(0x40, 1, &[]);
     for (first, second, kept, peer_type) in [
@@ -321,7 +321,7 @@ fn only_the_first_of_a_repeated_attribute_says_whether_it_is_empty() {
         let pdu = v4_update(&[first, as_path4(&[64999]), known_next_hop(), second]);
         let (view, _) = send(RibKind::AdjRibOutPre, &[pdu]);
         let route = v4_route(&view).expect("kept");
-        assert_eq!((route.origin, route.peer_type), (kept, peer_type));
+        assert_eq!((route.origin(), route.peer_type()), (kept, peer_type));
     }
 }
 
@@ -342,10 +342,10 @@ fn each_route_is_judged_by_its_own_next_hop() {
     );
     let (view, events) = send(RibKind::AdjRibOutPre, &[pdu]);
     assert!(errors(&events).is_empty(), "{events:?}");
-    assert_eq!(v4_route(&view).unwrap().peer_type, BgpPeerType::Local);
+    assert_eq!(v4_route(&view).unwrap().peer_type(), BgpPeerType::Local);
     let v6 = v6_route(&view).unwrap();
-    assert_eq!(v6.peer_type, BgpPeerType::External);
-    assert_eq!(v6.next_hop, Some(NextHop::V6(known_nh6())));
+    assert_eq!(v6.peer_type(), BgpPeerType::External);
+    assert_eq!(v6.next_hop(), Some(NextHop::V6(known_nh6())));
 }
 
 /// An UPDATE cut short anywhere, its own lengths left as they were, is refused

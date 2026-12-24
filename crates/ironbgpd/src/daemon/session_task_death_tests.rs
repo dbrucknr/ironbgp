@@ -581,7 +581,7 @@ async fn a_dead_session_task_of_a_graceful_restart_peer_retains_its_routes() {
         let s = daemon.state.read().await;
         let nlri: Nlri<Ipv4Addr> = PREFIX.parse().unwrap();
         let route = s.rib.loc_rib.best(&nlri).expect("the route was deleted");
-        assert_eq!(route.staleness, ironbgp_rib::Staleness::GrStale);
+        assert_eq!(route.staleness(), ironbgp_rib::Staleness::GrStale);
     }
     assert!(
         observer
@@ -609,7 +609,7 @@ async fn a_dead_session_task_of_a_graceful_restart_peer_retains_its_routes() {
                 && s.rib
                     .loc_rib
                     .best(&nlri)
-                    .is_some_and(|r| r.staleness == ironbgp_rib::Staleness::Fresh)
+                    .is_some_and(|r| r.staleness() == ironbgp_rib::Staleness::Fresh)
         })
         .await;
 }
