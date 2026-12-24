@@ -14,7 +14,7 @@ use ironbgp_rib::{Route, RouteBuilder, Staleness};
 use ironbgp_session::message::encode_attributes;
 use ironbgp_types::{
     Aggregator, AsPath, Asn, Community, ExtendedCommunity, IpAddress, LargeCommunity, LocalPref,
-    Med, NextHop, Nlri, Origin, PeerType,
+    Med, NextHop, Nlri, Origin, PartialBits, PeerType,
 };
 use proptest::prelude::*;
 
@@ -26,8 +26,22 @@ const TO: [PeerType; 3] = [
     PeerType::Internal,
 ];
 
+/// The Partial bit (RFC 4271 §4.3) of each optional transitive attribute a
+/// route carries, by the field that carries it. A route here has the bit only
+/// if it has the attribute.
+const PARTIAL: [(&str, PartialBits); 5] = [
+    ("partial communities", PartialBits::COMMUNITIES),
+    ("partial large_communities", PartialBits::LARGE_COMMUNITIES),
+    (
+        "partial extended_communities",
+        PartialBits::EXTENDED_COMMUNITIES,
+    ),
+    ("partial aggregator", PartialBits::AGGREGATOR),
+    ("partial otc", PartialBits::ONLY_TO_CUSTOMER),
+];
+
 /// Every way two routes for a prefix can differ, one bit each.
-const FIELDS: [&str; 18] = [
+const FIELDS: [&str; 23] = [
     "origin",
     "as_path",
     "next_hop",
@@ -46,6 +60,11 @@ const FIELDS: [&str; 18] = [
     "peer_type",
     "peer_bgp_id",
     "staleness",
+    "partial communities",
+    "partial large_communities",
+    "partial extended_communities",
+    "partial aggregator",
+    "partial otc",
 ];
 
 /// The fields no UPDATE to a `to` peer carries: by hand, from RFC 4456 §8
@@ -130,6 +149,16 @@ fn route<A: IpAddress>(nlri: Nlri<A>, next_hops: [NextHop; 2], set: u32) -> Rout
         rare.otc = Some(Asn::new(64500));
     }
     rare.next_hop_required = on("next_hop_required");
+    for (field, bit) in PARTIAL {
+        let carried = match bit {
+            PartialBits::COMMUNITIES => !rare.communities.is_empty(),
+            PartialBits::LARGE_COMMUNITIES => !rare.large_communities.is_empty(),
+            PartialBits::EXTENDED_COMMUNITIES => !rare.extended_communities.is_empty(),
+            PartialBits::AGGREGATOR => rare.aggregator.is_some(),
+            _ => rare.otc.is_some(),
+        };
+        rare.partial.set(bit, carried && on(field));
+    }
     route
 }
 
@@ -183,6 +212,9 @@ fn check(a: u32, b: u32, to: PeerType, four_byte: bool) {
 fn only_a_change_the_peer_would_see_is_a_change() {
     for to in TO {
         for (i, field) in FIELDS.iter().enumerate() {
+            if PARTIAL.iter().any(|(partial, _)| partial == field) {
+                continue; // no attribute to have the bit: see below
+            }
             let changed = 1 << i;
             let unseen = never_sent(to).contains(field);
             assert_eq!(
@@ -205,12 +237,48 @@ fn only_a_change_the_peer_would_see_is_a_change() {
     }
 }
 
+/// RFC 4271 §5: a Partial bit "set to 1 by some previous AS ... MUST NOT be
+/// set back to 0 by the current AS". A peer sent the attribute before the bit
+/// was set must be told, and so a change of that bit alone is a change, unless
+/// the peer is not sent the attribute at all.
+#[test]
+fn a_change_of_a_partial_bit_alone_is_a_change() {
+    let bit = |field: &str| 1u32 << FIELDS.iter().position(|f| *f == field).unwrap();
+    let every: u32 = PARTIAL.iter().map(|(field, _)| bit(field)).sum();
+    let all = ((1 << FIELDS.len()) - 1) & !every;
+    for to in TO {
+        for (field, _) in PARTIAL {
+            assert!(
+                !v4(all).advertises_same(&v4(all | bit(field)), to),
+                "{field}"
+            );
+            assert!(
+                !v4(all | bit(field)).advertises_same(&v4(all), to),
+                "{field}"
+            );
+            assert!(
+                !v6(all).advertises_same(&v6(all | bit(field)), to),
+                "{field}"
+            );
+            check(all, all | bit(field), to, true);
+        }
+        let local_only = bit("non-transitive extended community");
+        let partial = local_only | bit("partial extended_communities");
+        assert_eq!(
+            v4(local_only).advertises_same(&v4(partial), to),
+            to == PeerType::External,
+            "{to:?}"
+        );
+        check(local_only, partial, to, true);
+    }
+}
+
 proptest! {
     /// Any two routes that differ in up to three fields, over any others.
     #[test]
     fn two_routes_are_the_same_exactly_when_their_updates_are(
-        a in 0u32..(1 << 18),
-        flips in prop::collection::vec(0u32..18, 0..4),
+        a in 0u32..(1 << FIELDS.len()),
+        flips in prop::collection::vec(0..FIELDS.len(), 0..4),
         to in prop::sample::select(TO.to_vec()),
         four_byte in any::<bool>(),
     ) {

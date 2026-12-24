@@ -22,6 +22,8 @@ mod open;
 #[cfg(test)]
 mod outbound_bounds_tests;
 #[cfg(test)]
+mod partial_bit_tests;
+#[cfg(test)]
 mod prop_tests;
 mod reason;
 #[cfg(test)]

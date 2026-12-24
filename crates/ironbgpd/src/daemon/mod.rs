@@ -56,7 +56,8 @@ use ironbgp_session::{
     },
 };
 use ironbgp_types::{
-    AfiSafi, AsPath, Asn, LocalPref, Med, NextHop, Nlri, Origin, PeerType, Role, UnknownAttribute,
+    AfiSafi, AsPath, Asn, LocalPref, Med, NextHop, Nlri, Origin, PartialBits, PeerType, Role,
+    UnknownAttribute,
 };
 use tokio::sync::{RwLock, mpsc};
 

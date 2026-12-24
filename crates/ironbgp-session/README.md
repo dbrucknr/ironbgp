@@ -142,7 +142,7 @@ The **Announced NLRIs** and **Withdrawn NLRIs** fields carry IPv4 unicast prefix
 | `AS4_AGGREGATOR` | 18 | 4-byte AGGREGATOR used during transition (RFC 6793) |
 | `LARGE_COMMUNITY` | 32 | Large communities (RFC 8092) |
 
-Each path attribute carries four flag bits in its first byte: **Optional** (well-known vs. optional), **Transitive** (whether an unrecognised attribute is forwarded), **Partial** (set by a router that did not recognise a transitive attribute), and **Extended-length** (whether the length field is 1 or 2 bytes).
+Each path attribute carries four flag bits in its first byte: **Optional** (well-known vs. optional), **Transitive** (whether an unrecognised attribute is forwarded), **Partial** (set by a router that did not recognise a transitive attribute, or that attached one to a route it did not originate; once set it stays set, see `PathAttribute::PartialBits`), and **Extended-length** (whether the length field is 1 or 2 bytes).
 
 ### KEEPALIVE (type 4)
 
