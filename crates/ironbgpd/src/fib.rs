@@ -1958,6 +1958,12 @@ fn log_fib_event(event: FibStatusEvent, status: &FibStatus) {
         FibStatusEvent::Degraded { cause, attempts } if is_routine(cause, attempts) => {
             tracing::info!(%cause, attempts, "kernel FIB snapshot is being read again");
         }
+        // Nothing is known yet, so there is no last state to answer from.
+        FibStatusEvent::Degraded { cause, attempts } if status.resyncs() == 0 => tracing::warn!(
+            %cause,
+            attempts,
+            "the kernel FIB has not been read; no next hop resolves through it until it is"
+        ),
         FibStatusEvent::Degraded { cause, attempts } => tracing::warn!(
             %cause,
             attempts,
@@ -4058,6 +4064,23 @@ mod tests {
             let line = log.lines().pop().unwrap();
             assert_eq!(line.level, level, "{cause:?} after {attempts}");
         }
+    }
+
+    /// Issue #313: before the first complete read there is no "last known
+    /// state" for a next hop to resolve from.
+    #[test]
+    fn a_kernel_table_never_read_is_not_logged_as_stale() {
+        use ironbgp_sys::fib::{DegradedCause, FibStatus};
+
+        use super::{FibStatusEvent, log_fib_event};
+
+        let (log, _on) = crate::log_capture::capture_all();
+        let refused = io::Error::from_raw_os_error(1);
+        let cause = DegradedCause::ConnectFailed((&refused).into());
+        let event = FibStatusEvent::Degraded { cause, attempts: 0 };
+        log_fib_event(event, &FibStatus::default());
+        let line = log.lines().pop().unwrap();
+        assert!(line.message.contains("has not been read"), "{line:?}");
     }
 
     /// PR #125 review: the logger must not treat the status it finds on

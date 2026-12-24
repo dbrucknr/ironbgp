@@ -35,7 +35,7 @@ pub(super) async fn on_fib_recompute(state: &Arc<RwLock<DaemonState>>) -> bool {
 
 /// RFC 4724 §4.2: one or more Graceful Restart windows reached their deadline.
 pub(super) async fn on_gr_deadline(state: &Arc<RwLock<DaemonState>>) {
-    let now = Instant::now();
+    let now = tokio::time::Instant::now();
     let mut s = crate::lock_timing::write_timed(state, "gr_deadline").await;
     let expired = s.gr.drain_expired(now);
     for peer_ip in expired {

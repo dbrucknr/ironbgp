@@ -172,3 +172,16 @@ async fn a_daemon_that_is_ending_by_itself_is_left_to_finish() {
     drop(daemon);
     assert!(start.elapsed() < common::TIMEOUT, "waited for");
 }
+
+/// A failed test prints the end of the daemon's log, and says what it left out.
+#[test]
+fn a_failed_test_prints_the_end_of_the_log() {
+    assert_eq!(
+        common::last_lines("a\nb\nc\n", 2),
+        "--- the daemon's log (1 earlier lines left out) ---\nb\nc"
+    );
+    assert_eq!(
+        common::last_lines("a\nb\n", 2),
+        "--- the daemon's log (0 earlier lines left out) ---\na\nb"
+    );
+}

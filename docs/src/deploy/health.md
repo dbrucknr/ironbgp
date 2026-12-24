@@ -62,8 +62,8 @@ the next start removes them). Run it under systemd with
 | `event_loop_unresponsive` | not ready | the event loop made no progress for 10 s (busy or stuck); the daemon stays live so that sessions are not dropped | lock-hold metrics below |
 | `kernel_fib_journal_unwritable` | not ready (with `fib_install`) | kernel route changes cannot be recorded, so none are made: **the kernel is frozen** | [Troubleshooting](troubleshooting.md#fib-errors) |
 | `kernel_fib_routes_not_applied` | not ready with `fib_required`, else degraded | some prefixes' latest kernel write failed, or another route blocks them | [Troubleshooting](troubleshooting.md#fib-errors) |
-| `kernel_fib_tracking_unavailable` | not ready with `fib_required`, else degraded | the kernel route snapshot is not loaded, or is resynchronising: after a netlink error, or a link going down or an address being removed | |
-| `kernel_fib_unavailable` | degraded | `fib_required = false` and the route writer could not be opened | |
+| `kernel_fib_tracking_unavailable` | not ready with `fib_required`, else degraded | the kernel route snapshot is not loaded, or is resynchronising: after a netlink error, or a link going down or an address being removed. If its detail says the table "was not read", no netlink socket could be opened at startup: routes are not selected or advertised, except through an IPv6 link-local next hop, until a restart that can open one | [Troubleshooting](troubleshooting.md#fib-errors) |
+| `kernel_fib_unavailable` | degraded | `fib_required = false` and the route writer could not be opened: learned routes are selected and advertised, not installed. Next hops still resolve in the kernel table | [Troubleshooting](troubleshooting.md#fib-errors) |
 | `rpki_data_unavailable` | not ready when RPKI rejects invalid routes | no usable validation data | |
 | `rpki_cache_disconnected` | degraded | the RTR cache is unreachable; data is kept while still usable | |
 | `rpki_client_stopped`, `rpki_reevaluation_stopped` | degraded (the process exits instead when RPKI rejects invalid routes) | the RTR client, or the task that re-evaluates imported routes after an RPKI change, has ended | |
@@ -117,7 +117,7 @@ The ones to graph first:
 | `ironbgpd_bgp_outbound_pending_prefixes`, `ironbgpd_bgp_outbound_oldest_pending_seconds` | `peer`, `afi` | routes owed to a peer and not yet queued, and how long the oldest has waited |
 | `ironbgpd_watch_routes_pending_prefixes` | — | prefixes changed and not yet sent to `WatchRoutes` clients: how far behind slow watchers are |
 | `ironbgpd_bgp_initial_export_seconds` | `peer`, `afi` | Established to [End-of-RIB](../glossary.md#end-of-rib) sent: how long a full send took |
-| `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | routes held in the kernel, null routes included; selected routes it does not hold; of those, the ones another route stands in the way of. Uninstalled routes are still advertised |
+| `ironbgpd_bgp_fib_routes_installed`, `_uninstalled`, `_blocked` | `afi` | routes held in the kernel, null routes included; selected routes it does not hold; of those, the ones another route stands in the way of. Uninstalled routes are still advertised. `_uninstalled` and `_blocked` have no series while `kernel_fib_unavailable` holds |
 | `ironbgpd_bgp_fib_displacement_removals_requested_total` | `afi` | learned routes the kernel was asked to remove because an originated route was selected over them |
 | `ironbgpd_bgp_fib_journal_failing` | — | 1 while the journal cannot be written |
 | `ironbgpd_bgp_fib_write_failures_total` | `afi`, `op` | kernel writes that failed |

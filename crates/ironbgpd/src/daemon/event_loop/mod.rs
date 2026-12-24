@@ -179,7 +179,7 @@ pub(crate) async fn run_event_loop_quiescable(
             () = async {
                 let earliest = state.read().await.gr.earliest_deadline();
                 match earliest {
-                    Some(d) => tokio::time::sleep_until(d.into()).await,
+                    Some(d) => tokio::time::sleep_until(d).await,
                     None    => std::future::pending::<()>().await,
                 }
             } => timers::on_gr_deadline(&state).await,
