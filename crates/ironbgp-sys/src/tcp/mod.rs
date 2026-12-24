@@ -8,8 +8,8 @@
 //!   from that peer that is unsigned or wrongly signed. It never means
 //!   anything weaker.
 //! - [`TcpMd5Error::Unsupported`] means no key was installed because this
-//!   host cannot enforce one (kernel built without TCP MD5, a non-Linux
-//!   build, or an IPv6 peer). Callers must treat this as "not protected".
+//!   host cannot enforce one (kernel built without TCP MD5, or a non-Linux
+//!   build). Callers must treat this as "not protected".
 //! - [`TcpMd5Error::Os`] is any other syscall failure.
 //!
 //! What to do when enforcement is unavailable (refuse the connection, or go
@@ -38,10 +38,27 @@
 //! # Deleting a key
 //!
 //! Linux treats a zero key length as "delete the key for this address"
-//! (`net/ipv4/tcp_ipv4.c`, `tcp_v4_parse_md5_keys`:
+//! (`tcp_v4_parse_md5_keys` in `net/ipv4/tcp_ipv4.c` and
+//! `tcp_v6_parse_md5_keys` in `net/ipv6/tcp_ipv6.c`:
 //! `if (!cmd.tcpm_keylen) return tcp_md5_do_del(...)`). That is why
 //! [`TcpMd5Key`] cannot be empty, and why deletion is its own function,
 //! [`remove_tcp_md5_key`].
+//!
+//! # IPv6 peers
+//!
+//! A key belongs to an address, and [`IpAddr`] carries no scope, so two kinds
+//! of address need a word (`tcp_v6_parse_md5_keys`; `__tcp_md5_do_lookup` in
+//! `net/ipv4/tcp_ipv4.c`):
+//!
+//! - **Link-local** (`fe80::/10`). The kernel ignores `sin6_scope_id`, and
+//!   `TCP_MD5SIG_EXT` can bind a key only to a VRF ("right now device MUST be
+//!   an L3 master"), not to an ordinary interface. So the key applies to that
+//!   address on **every** link: another host with the same address on another
+//!   link needs the key as well. That can refuse too much, never too little.
+//! - **IPv4-mapped** (`::ffff:a.b.c.d`). The kernel stores the key under the
+//!   IPv4 address, and checks it on the IPv4 segments such a socket exchanges.
+//!   It protects this socket only: an `AF_INET` listener needs its own key,
+//!   for the IPv4 address.
 
 mod key;
 #[cfg(target_os = "linux")]
@@ -69,20 +86,16 @@ pub enum TcpMd5Unsupported {
     /// This build targets an OS other than Linux, where this crate has no
     /// TCP MD5 adapter.
     Platform,
-    /// The peer is IPv6. This crate only builds the IPv4 (`sockaddr_in`)
-    /// form of the option so far.
-    Ipv6Peer,
 }
 
 impl TcpMd5Unsupported {
-    /// A short, stable label for logs and metrics: `"kernel"`, `"platform"`
-    /// or `"ipv6_peer"`.
+    /// A short, stable label for logs and metrics: `"kernel"` or
+    /// `"platform"`.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Kernel { .. } => "kernel",
             Self::Platform => "platform",
-            Self::Ipv6Peer => "ipv6_peer",
         }
     }
 }
@@ -97,7 +110,6 @@ impl fmt::Display for TcpMd5Unsupported {
                 io::Error::from_raw_os_error(*errno)
             ),
             Self::Platform => f.write_str("TCP MD5 is only implemented on Linux"),
-            Self::Ipv6Peer => f.write_str("TCP MD5 for IPv6 peers is not implemented yet"),
         }
     }
 }
@@ -198,14 +210,18 @@ impl TcpMd5Port for KernelTcpMd5 {
 ///
 /// Call it on an outbound socket before `connect()`, and on a listening
 /// socket before the peer's SYN can arrive; accepted sockets inherit the
-/// listener's keys.
+/// listener's keys. `peer` must be of the socket's address family. For
+/// link-local and IPv4-mapped addresses see the
+/// [module documentation](crate::tcp#ipv6-peers).
 ///
 /// # Errors
 ///
 /// - [`TcpMd5Error::Unsupported`] if this host cannot enforce the key: a
-///   non-Linux build, an IPv6 `peer`, or a kernel that rejects the option
-///   with `ENOPROTOOPT`/`EOPNOTSUPP`. No key is installed.
-/// - [`TcpMd5Error::Os`] for any other `setsockopt` failure.
+///   non-Linux build, or a kernel that rejects the option with
+///   `ENOPROTOOPT`/`EOPNOTSUPP`. No key is installed.
+/// - [`TcpMd5Error::Os`] for any other `setsockopt` failure, including
+///   `EINVAL` when `peer` and `socket` are of different address families. No
+///   key is installed.
 pub fn install_tcp_md5_key(
     socket: BorrowedFd<'_>,
     peer: IpAddr,
@@ -217,7 +233,8 @@ pub fn install_tcp_md5_key(
 /// Removes the TCP MD5 key for `peer` from `socket`.
 ///
 /// This sends the kernel a zero-length key, which Linux reads as a delete
-/// request (`tcp_v4_parse_md5_keys` → `tcp_md5_do_del`). After `Ok(())` the
+/// request (`tcp_v4_parse_md5_keys` or `tcp_v6_parse_md5_keys` →
+/// `tcp_md5_do_del`). After `Ok(())` the
 /// socket neither signs segments to `peer` nor requires signatures from it.
 ///
 /// # Errors
@@ -242,10 +259,7 @@ fn set_md5sig(socket: BorrowedFd<'_>, peer: IpAddr, key: &[u8]) -> Result<(), Tc
 
     #[cfg(target_os = "linux")]
     {
-        let IpAddr::V4(peer) = peer else {
-            return Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Ipv6Peer));
-        };
-        linux::set_md5sig_v4(socket, peer, key).map_err(classify)
+        linux::set_md5sig(socket, peer, key).map_err(classify)
     }
 }
 

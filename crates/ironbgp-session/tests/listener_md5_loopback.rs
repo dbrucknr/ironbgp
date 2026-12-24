@@ -5,8 +5,8 @@
 //! open real TCP connections over loopback and observe the outcome on both
 //! sides: whether the client's handshake completes, and whether
 //! [`BgpListener::accept`] hands the connection over. Client and listener
-//! are both `127.0.0.1`, so the client signs with a key "for 127.0.0.1" and
-//! the listener verifies with its key "for 127.0.0.1". No privileges are
+//! are both `127.0.0.1`, or both `::1` (issue #188), so the client signs with a
+//! key for that address and the listener verifies with its own. No privileges are
 //! needed: `TCP_MD5SIG` is a per-socket option.
 //!
 //! Expected behaviour, from the primary sources:
@@ -20,9 +20,9 @@
 //!   socket for every inbound segment: unsigned from an address with a key
 //!   → `TCP_MD5NOTFOUND`; signed with no key → `TCP_MD5UNEXPECTED`; wrong
 //!   digest → `TCP_MD5FAILURE`. All three drop the segment.
-//! - Linux `tcp_v4_syn_recv_sock` copies the listener's key into the new
-//!   connection when the handshake completes, so a connection that completed
-//!   before the key was installed has none.
+//! - Linux `tcp_v4_syn_recv_sock` and `tcp_v6_syn_recv_sock` copy the
+//!   listener's key into the new connection when the handshake completes, so a
+//!   connection that completed before the key was installed has none.
 //!
 //! **Kernel support.** On a kernel without `CONFIG_TCP_MD5SIG` (Docker
 //! Desktop) or a non-Linux host, the enforcement tests skip, and
@@ -32,21 +32,75 @@
 
 #![cfg(unix)]
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ironbgp_session::message::Capability;
 use ironbgp_session::transport::listener::{
     Admission, BgpListener, Inbound, KeyRefusal, ListenerKeys, ListenerProtection, Rejection,
 };
 use ironbgp_session::transport::tcp_md5::{
     KernelTcpMd5, TcpMd5Auth, TcpMd5Error, TcpMd5Key, TcpMd5Port,
 };
+use ironbgp_session::transport::{SessionConfig, SessionHandle as _, spawn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 
-const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const LOOPBACK_V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+/// Runs each test once with both ends on `127.0.0.1` and once on `::1`: the
+/// kernel's IPv4 and IPv6 TCP each have their own key parsing, lookup and
+/// hashing (`net/ipv4/tcp_ipv4.c`, `net/ipv6/tcp_ipv6.c`).
+macro_rules! on_both_families {
+    ($($test:ident),* $(,)?) => {
+        mod ipv4 {
+            $(#[tokio::test]
+            async fn $test() {
+                super::$test(super::LOOPBACK_V4).await;
+            })*
+        }
+        mod ipv6 {
+            $(#[tokio::test]
+            async fn $test() {
+                super::$test(super::LOOPBACK_V6).await;
+            })*
+        }
+    };
+}
+
+on_both_families!(
+    static_key_admits_only_the_matching_key,
+    dynamically_added_key_is_enforced,
+    rotated_key_replaces_the_old_one,
+    removed_key_is_no_longer_enforced,
+    connection_completed_before_a_dynamic_key_is_rejected,
+    required_key_on_a_host_without_md5_rejects_the_peer,
+    a_keyed_session_dials_only_a_peer_with_its_key,
+);
+
+/// A session toward `peer_addr`, without a key.
+fn session_config(peer_addr: SocketAddr) -> SessionConfig {
+    SessionConfig {
+        ttl: ironbgp_session::transport::ttl::SessionTtl::OsDefault,
+        close_drains: ironbgp_session::transport::CloseDrains::default(),
+        local_as: 65001,
+        local_bgp_id: Ipv4Addr::new(10, 0, 0, 1),
+        hold_time: 90,
+        capabilities: vec![Capability::FourByteAsn(65001)],
+        required_capabilities: vec![],
+        peer_as: Some(65002),
+        confederation_member: false,
+        public_as: 65001,
+        peer_addr,
+        tcp_md5: None,
+        idle_hold: ironbgp_session::transport::IdleHoldPolicy::default(),
+        connect_retry_time: Duration::from_secs(1),
+        send_hold_time: ironbgp_session::fsm::SendHoldTime::default(),
+    }
+}
 
 /// Bounds how long a dropped handshake is waited for. A loopback handshake
 /// takes well under a millisecond; a dropped SYN never gets an answer.
@@ -61,9 +115,20 @@ fn required(s: &str) -> TcpMd5Auth {
 }
 
 /// Whether this host enforces TCP MD5. Fails under `CI` on Linux if not.
-fn host_supports_md5(test: &str) -> bool {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
-    match KernelTcpMd5.install(probe.as_fd(), LOOPBACK, &key("probe")) {
+fn host_supports_md5(loopback: IpAddr, test: &str) -> bool {
+    if let Err(e) = std::net::TcpListener::bind((loopback, 0)) {
+        assert!(
+            loopback.is_ipv6() && std::env::var_os("CI").is_none(),
+            "{test}: bind {loopback}: {e}"
+        );
+        eprintln!("SKIP {test}: no IPv6 loopback: {e}");
+        return false;
+    }
+    // Always asked with an IPv4 key. One kernel option covers both families,
+    // so a refusal of IPv6 alone is a defect for the test to find, not a host
+    // to skip.
+    let probe = std::net::TcpListener::bind((LOOPBACK_V4, 0)).expect("bind probe");
+    match KernelTcpMd5.install(probe.as_fd(), LOOPBACK_V4, &key("probe")) {
         Ok(()) => true,
         Err(TcpMd5Error::Unsupported(why)) => {
             assert!(
@@ -78,8 +143,8 @@ fn host_supports_md5(test: &str) -> bool {
     }
 }
 
-fn bind(keys: &Arc<ListenerKeys>) -> (BgpListener, SocketAddr) {
-    let l = BgpListener::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(keys)).expect("bind");
+fn bind(loopback: IpAddr, keys: &Arc<ListenerKeys>) -> (BgpListener, SocketAddr) {
+    let l = BgpListener::bind(SocketAddr::new(loopback, 0), Arc::clone(keys)).expect("bind");
     let addr = l.local_addr();
     (l, addr)
 }
@@ -88,10 +153,14 @@ fn bind(keys: &Arc<ListenerKeys>) -> (BgpListener, SocketAddr) {
 /// did not complete within [`CONNECT_WAIT`]; panics if it was refused,
 /// which would mean the listener answered instead of dropping silently.
 async fn connect(addr: SocketAddr, md5: Option<&TcpMd5Key>) -> Option<TcpStream> {
-    let s = TcpSocket::new_v4().unwrap();
+    let loopback = addr.ip();
+    let s = match loopback {
+        IpAddr::V4(_) => TcpSocket::new_v4().unwrap(),
+        IpAddr::V6(_) => TcpSocket::new_v6().unwrap(),
+    };
     if let Some(k) = md5 {
         KernelTcpMd5
-            .install(s.as_fd(), LOOPBACK, k)
+            .install(s.as_fd(), loopback, k)
             .expect("install client key");
     }
     match tokio::time::timeout(CONNECT_WAIT, s.connect(addr)).await {
@@ -138,15 +207,14 @@ async fn closed_by_server(mut client: TcpStream) -> bool {
 /// peer): only a client signing with that key gets through. Unsigned and
 /// wrongly signed SYNs are dropped, so those clients time out and nothing
 /// is handed over.
-#[tokio::test]
-async fn static_key_admits_only_the_matching_key() {
-    if !host_supports_md5("static_key_admits_only_the_matching_key") {
+async fn static_key_admits_only_the_matching_key(loopback: IpAddr) {
+    if !host_supports_md5(loopback, "static_key_admits_only_the_matching_key") {
         return;
     }
     let keys = Arc::new(ListenerKeys::default());
-    let _ = keys.set_peer(LOOPBACK, required("static-key"));
-    let (mut l, addr) = bind(&keys);
-    assert_eq!(keys.admission(LOOPBACK), Admission::Authenticated);
+    let _ = keys.set_peer(loopback, required("static-key"));
+    let (mut l, addr) = bind(loopback, &keys);
+    assert_eq!(keys.admission(loopback), Admission::Authenticated);
 
     assert!(connect(addr, None).await.is_none(), "unsigned SYN dropped");
     assert!(
@@ -164,24 +232,23 @@ async fn static_key_admits_only_the_matching_key() {
 /// A key added while the listener is running (a dynamically added peer)
 /// takes effect while the listener runs: before it, an unsigned client gets in;
 /// after it, only the matching key does.
-#[tokio::test]
-async fn dynamically_added_key_is_enforced() {
-    if !host_supports_md5("dynamically_added_key_is_enforced") {
+async fn dynamically_added_key_is_enforced(loopback: IpAddr) {
+    if !host_supports_md5(loopback, "dynamically_added_key_is_enforced") {
         return;
     }
     let keys = Arc::new(ListenerKeys::default());
-    let (mut l, addr) = bind(&keys);
+    let (mut l, addr) = bind(loopback, &keys);
     let before = connect(addr, None).await.expect("no key yet");
     accept_and_talk(&mut l, before).await;
 
     assert_eq!(
-        keys.set_peer(LOOPBACK, required("added-key")),
+        keys.set_peer(loopback, required("added-key")),
         Ok(ListenerProtection::Enforced)
     );
     // Let the listener replace its socket after the key change (see
     // `transport::listener`); until then it rejects the peer.
     assert!(try_accept(&mut l).await.is_none());
-    assert_eq!(keys.admission(LOOPBACK), Admission::Authenticated);
+    assert_eq!(keys.admission(loopback), Admission::Authenticated);
 
     assert!(connect(addr, None).await.is_none(), "unsigned SYN dropped");
     assert!(connect(addr, Some(&key("wrong-key"))).await.is_none());
@@ -195,24 +262,23 @@ async fn dynamically_added_key_is_enforced() {
 /// entry - just update that one"): the old key stops working, the new one
 /// works, and a connection accepted under the old key keeps working because
 /// it holds its own copy.
-#[tokio::test]
-async fn rotated_key_replaces_the_old_one() {
-    if !host_supports_md5("rotated_key_replaces_the_old_one") {
+async fn rotated_key_replaces_the_old_one(loopback: IpAddr) {
+    if !host_supports_md5(loopback, "rotated_key_replaces_the_old_one") {
         return;
     }
     let keys = Arc::new(ListenerKeys::default());
-    let _ = keys.set_peer(LOOPBACK, required("old-key"));
-    let (mut l, addr) = bind(&keys);
+    let _ = keys.set_peer(loopback, required("old-key"));
+    let (mut l, addr) = bind(loopback, &keys);
     let mut established = connect(addr, Some(&key("old-key"))).await.expect("old key");
     let mut server = try_accept(&mut l).await.expect("accepted").into_stream();
 
     assert_eq!(
-        keys.set_peer(LOOPBACK, required("new-key")),
+        keys.set_peer(loopback, required("new-key")),
         Ok(ListenerProtection::Enforced)
     );
     // Let the listener replace its socket after the key change.
     assert!(try_accept(&mut l).await.is_none());
-    assert_eq!(keys.admission(LOOPBACK), Admission::Authenticated);
+    assert_eq!(keys.admission(loopback), Admission::Authenticated);
 
     assert!(connect(addr, Some(&key("old-key"))).await.is_none());
     let client = connect(addr, Some(&key("new-key")))
@@ -229,17 +295,16 @@ async fn rotated_key_replaces_the_old_one() {
 /// Removing the key (with the separate remove operation) ends enforcement:
 /// unsigned clients get through again, and a client that still signs is
 /// now dropped (`TCP_MD5UNEXPECTED`).
-#[tokio::test]
-async fn removed_key_is_no_longer_enforced() {
-    if !host_supports_md5("removed_key_is_no_longer_enforced") {
+async fn removed_key_is_no_longer_enforced(loopback: IpAddr) {
+    if !host_supports_md5(loopback, "removed_key_is_no_longer_enforced") {
         return;
     }
     let keys = Arc::new(ListenerKeys::default());
-    let _ = keys.set_peer(LOOPBACK, required("temporary"));
-    let (mut l, addr) = bind(&keys);
+    let _ = keys.set_peer(loopback, required("temporary"));
+    let (mut l, addr) = bind(loopback, &keys);
 
-    assert_eq!(keys.remove_peer(LOOPBACK).ok(), Some(true));
-    assert_eq!(keys.admission(LOOPBACK), Admission::Unkeyed);
+    assert_eq!(keys.remove_peer(loopback).ok(), Some(true));
+    assert_eq!(keys.admission(loopback), Admission::Unkeyed);
 
     assert!(connect(addr, Some(&key("temporary"))).await.is_none());
     let client = connect(addr, None).await.expect("unsigned connects");
@@ -249,25 +314,27 @@ async fn removed_key_is_no_longer_enforced() {
 /// The race: a connection whose handshake completed before the key was
 /// added carries no key, so the kernel would not check its segments. The
 /// listener must close it instead of handing it over.
-#[tokio::test]
-async fn connection_completed_before_a_dynamic_key_is_rejected() {
-    if !host_supports_md5("connection_completed_before_a_dynamic_key_is_rejected") {
+async fn connection_completed_before_a_dynamic_key_is_rejected(loopback: IpAddr) {
+    if !host_supports_md5(
+        loopback,
+        "connection_completed_before_a_dynamic_key_is_rejected",
+    ) {
         return;
     }
     let keys = Arc::new(ListenerKeys::default());
-    let (mut l, addr) = bind(&keys);
+    let (mut l, addr) = bind(loopback, &keys);
     let early = connect(addr, None).await.expect("no key yet");
     // Let the server finish its side of the handshake so it is queued.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let _ = keys.set_peer(LOOPBACK, required("late-key"));
+    let _ = keys.set_peer(loopback, required("late-key"));
 
     assert!(
         try_accept(&mut l).await.is_none(),
         "early connection held back"
     );
     assert!(closed_by_server(early).await, "and closed");
-    assert_eq!(keys.admission(LOOPBACK), Admission::Authenticated);
+    assert_eq!(keys.admission(loopback), Admission::Authenticated);
     let client = connect(addr, Some(&key("late-key")))
         .await
         .expect("matching key connects");
@@ -278,28 +345,56 @@ async fn connection_completed_before_a_dynamic_key_is_rejected() {
 /// `CONFIG_TCP_MD5SIG`), a required key fails closed: the handshake
 /// completes because nothing in the kernel checks it, but the listener
 /// closes the connection and never hands it over.
-#[tokio::test]
-async fn required_key_on_a_host_without_md5_rejects_the_peer() {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+async fn required_key_on_a_host_without_md5_rejects_the_peer(loopback: IpAddr) {
+    let Ok(probe) = std::net::TcpListener::bind((loopback, 0)) else {
+        eprintln!("SKIP: {loopback} cannot be bound");
+        return;
+    };
     let Err(TcpMd5Error::Unsupported(why)) =
-        KernelTcpMd5.install(probe.as_fd(), LOOPBACK, &key("probe"))
+        KernelTcpMd5.install(probe.as_fd(), loopback, &key("probe"))
     else {
         eprintln!("SKIP: this host enforces TCP MD5; see the enforcement tests");
         return;
     };
 
     let keys = Arc::new(ListenerKeys::default());
-    let (mut l, addr) = bind(&keys);
+    let (mut l, addr) = bind(loopback, &keys);
     let err = keys
-        .set_peer(LOOPBACK, required("k"))
+        .set_peer(loopback, required("k"))
         .expect_err("required key that cannot be enforced");
     assert_eq!(err.refusal(), KeyRefusal::NotEnforceable(why));
     assert_eq!(
-        keys.admission(LOOPBACK),
+        keys.admission(loopback),
         Admission::Rejected(Rejection::KeyNotInstalled(KeyRefusal::NotEnforceable(why)))
     );
 
     let client = connect(addr, None).await.expect("kernel does not drop it");
     assert!(try_accept(&mut l).await.is_none(), "never handed over");
     assert!(closed_by_server(client).await, "closed by the listener");
+}
+
+/// The outbound half, through the session that dials: a session configured
+/// with a key signs its SYN to the peer. A listener with the same key accepts
+/// it; one with another key, or none, never sees the connection, and the
+/// session doesn't fall back to an unsigned one.
+async fn a_keyed_session_dials_only_a_peer_with_its_key(loopback: IpAddr) {
+    if !host_supports_md5(loopback, "a_keyed_session_dials_only_a_peer_with_its_key") {
+        return;
+    }
+    for (peer_key, connects) in [(Some("right"), true), (Some("wrong"), false), (None, false)] {
+        let keys = Arc::new(ListenerKeys::default());
+        if let Some(k) = peer_key {
+            let _ = keys.set_peer(loopback, required(k));
+        }
+        let (mut l, addr) = bind(loopback, &keys);
+        let handle = spawn(SessionConfig {
+            tcp_md5: Some(required("right")),
+            ..session_config(addr)
+        });
+        handle.start().await;
+        // Long enough for a second dial: `connect_retry_time` is a second.
+        let accepted = tokio::time::timeout(CONNECT_WAIT, l.accept()).await.is_ok();
+        assert_eq!(accepted, connects, "peer's key: {peer_key:?}");
+        handle.stop().await;
+    }
 }

@@ -82,14 +82,13 @@ RFC 8538 "N" bit and stale timer; Route Refresh and Enhanced Route Refresh;
 Extended Messages (RFC 8654); route reflection and confederations; BGP Roles
 and OTC (RFC 9234); RFC 7606 error handling; the RFC 9687 Send Hold Timer;
 RPKI origin validation over RTR; the RFC 7999 BLACKHOLE community, received
-under an explicit per-peer agreement; TCP MD5 (IPv4 peers, Linux) and GTSM;
+under an explicit per-peer agreement; TCP MD5 (Linux) and GTSM;
 per-peer maximum-prefix limits; RFC 9003 shutdown messages.
 
 Not supported, or not yet: ADD-PATH ([#330](https://github.com/dbrucknr/ironbgp/issues/330)),
 ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), route flap
 damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending BMP
-([#335](https://github.com/dbrucknr/ironbgp/issues/335)), TCP MD5 for IPv6 peers
-([#188](https://github.com/dbrucknr/ironbgp/issues/188)), jitter on
+([#335](https://github.com/dbrucknr/ironbgp/issues/335)), jitter on
 `advertisement_interval` ([#206](https://github.com/dbrucknr/ironbgp/issues/206)), peer groups and
 dynamic neighbours ([#245](https://github.com/dbrucknr/ironbgp/issues/245)),
 configuration reload ([#244](https://github.com/dbrucknr/ironbgp/issues/244)),
@@ -615,7 +614,7 @@ The CLI connects with `--address https://198.51.100.2:50051 --tls-ca … --tls-c
 
 | Protection | Setting | Notes |
 |---|---|---|
-| TCP MD5 (RFC 2385) | `md5_password = "…"` on the peer, 1–80 bytes | Linux, IPv4 peers, a kernel with `CONFIG_TCP_MD5SIG`. Where it cannot be enforced the session does not connect (`tcp_md5_enforcement = "required"`, the default); `"best-effort"` connects **unauthenticated** and is for development only. Changing a configured peer's key is a restart ([TCP MD5](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#tcp-md5-authentication-rfc-2385)) |
+| TCP MD5 (RFC 2385) | `md5_password = "…"` on the peer, 1–80 bytes | Linux, a kernel with `CONFIG_TCP_MD5SIG`. Where it cannot be enforced the session does not connect (`tcp_md5_enforcement = "required"`, the default); `"best-effort"` connects **unauthenticated** and is for development only. Changing a configured peer's key is a restart ([TCP MD5](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#tcp-md5-authentication-rfc-2385)) |
 | GTSM (RFC 5082) | `ttl_security_hops = 1` on the peer | Linux only; configure it on the router too. Cannot be combined with `ebgp_multihop` ([Session TTL](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#session-ttl-ebgp-multihop-and-gtsm)) |
 | Unknown sources | none needed | A connection from an address no peer has is closed |
 | Firewall | yours | Allow TCP 179 from your routers only |
@@ -1280,7 +1279,7 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | Peer `Idle`, `ironbgpd_sessions_held` is 1 | `replay_timeout` holds sessions until `CompleteReplay` | Expected after a start; the controller must call it, or the timeout starts them |
 | Peer stays `Idle`/connecting, router shows no attempt | Firewall, or the router is more than one hop away (eBGP sends at TTL 1) | Check reachability both ways; set `ebgp_multihop` |
 | `NOTIFICATION received … OPEN Message Error/Bad Peer AS` | `local_as` / `remote_as` disagree with the router | Compare both ends |
-| `refusing to connect to <peer>: TCP MD5 is required but cannot be enforced` | MD5 set, but not enforceable here (IPv6 peer, no kernel support) | Run on a kernel with MD5, or remove the password on both ends |
+| `refusing to connect to <peer>: TCP MD5 is required but cannot be enforced` | MD5 set, but not enforceable here (not Linux, or no kernel support) | Run on a kernel with MD5, or remove the password on both ends |
 | MD5 session never connects | Password mismatch: the kernel drops the unsigned or wrongly signed SYN without a reply | Compare the passwords on both ends |
 | Peer `Idle` after many Ceases; `the peer keeps refusing the session with a Cease` | `automatic_retry_limit` reached | Fix the router, then `StartPeer`; consider `automatic_retry_limit = 0` |
 | Peer `Idle` after `max-prefix: …` | The router sent more than `max_prefixes_v4/_v6` | Find out why, then `StartPeer` |
@@ -1352,8 +1351,6 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
   ([#206](https://github.com/dbrucknr/ironbgp/issues/206)). KEEPALIVEs and
   repeated dials do: each interval is cut by up to a quarter at random
   (RFC 4271 §10). The first dial after a start or a lost session has none.
-- TCP MD5 for IPv6 peers is not supported
-  ([#188](https://github.com/dbrucknr/ironbgp/issues/188)).
 - A dead session task is replaced and reported, not prevented
   ([ADR-032](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)); a
   lost required task ends the process without NOTIFICATIONs

@@ -53,10 +53,10 @@ The pages in this part:
 |---|---|---|
 | BGP sessions, RIB, policy, management API | yes | yes |
 | Installing routes in the kernel (rtnetlink) | yes: `fib_table`, `next_hop_table`, the [route journal](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#the-route-journal) | no: the daemon warns, installs nothing and reports `kernel_fib_unavailable`. `fib_required = true` makes startup fail there |
-| TCP MD5 (RFC 2385) | yes, IPv4 peers, with a kernel built with `CONFIG_TCP_MD5SIG` | no |
+| TCP MD5 (RFC 2385) | yes, with a kernel built with `CONFIG_TCP_MD5SIG` | no |
 
 A peer with `md5_password` on a host that cannot enforce it (no
-`CONFIG_TCP_MD5SIG`, not Linux, or an IPv6 peer) is refused by default
+`CONFIG_TCP_MD5SIG`, or not Linux) is refused by default
 (`tcp_md5_enforcement = "required"`); `"best-effort"` connects
 unauthenticated with a warning. Docker Desktop's LinuxKit kernel is one such
 host. Details:
