@@ -1338,8 +1338,7 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
   table in memory, and do not notice a daemon restart between pages.
 - `RemovePeer` answers before the removal is applied and saved, so a save
   failure is seen only in the log and `ironbgpd_sidecar_write_failures_total`.
-- `AddPeer` cannot set hold time, ConnectRetry, the stale timer, multihop or GTSM: such
-  peers must be in the file ([#170](https://github.com/dbrucknr/ironbgp/issues/170)).
+- `AddPeer` cannot make a peer a route reflection client: `is_rr_client` needs the file.
 - There is no configuration reload or `UpdatePeer`
   ([#244](https://github.com/dbrucknr/ironbgp/issues/244)): changes are
   restarts.

@@ -543,11 +543,14 @@ base_ipv6 = "accept"
   and the directory is flushed. After a crash or power loss the file holds the old state or the
   new. A write reported as failed is undone. A leftover `dynamic_peers.tmp` from an interrupted
   write is ignored and replaced.
-- **Format versions.** Version 2 is current: it adds the peer key `advertisement_interval`
-  (ADR-091). A file is written as version 2 only when a dynamic peer sets that key, and as
-  version 1 otherwise, so a rollback to a build that reads only version 1 is refused (as
-  newer) only when it would lose the setting. The unversioned format of earlier releases is
-  still read and becomes version 1 or 2 at the next write.
+- **Format versions.** Version 3 is current. Version 2 added the peer key
+  `advertisement_interval` (ADR-091); version 3 adds `ebgp_multihop`, `ttl_security_hops`,
+  `idle_hold_time`, `max_idle_hold_time` and `automatic_retry_limit` (ADR-117). A file is written
+  in the oldest version that has every key its peers set, so a rollback to a build that does not
+  read version 3 is refused (as newer) only when it would lose one of those settings. The other
+  settings `AddPeer` gained with ADR-117 have always been version 1 keys, and an older build that
+  reads the version applies them. The unversioned format of earlier releases is still read and
+  gets a version at the next write.
 - **Going back to an earlier release loses stored policy.** Earlier releases ignore the `version`
   key and `[[policy]]`, so they run **without the stored restrictions**, and their next write
   deletes them. Put restrictions you cannot lose into the config file before a rollback.

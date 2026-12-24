@@ -9306,3 +9306,44 @@ runs, as in a resynchronisation.
 - A notification delayed by more than a second after its change, on a kernel that sends it
   without the lock, would be taken for a divergence. That costs one extra read of the table
   and a warning.
+
+## ADR-117 — `AddPeer` takes the config file's peer settings, and answers with its warnings
+
+**Date:** 2026-12-24. **Issue:** #170.
+
+### Context
+
+`AddPeer` carried a part of what a `[[peers]]` entry can say. A peer added over the API had the
+defaults for the rest (hold time, reconnect timers, stale timer, role, TTL, confederation
+membership, blackhole agreement), and what `ironbgpd check` would have warned about was only in
+the daemon's log.
+
+### Decision
+
+- **Every peer key of the file is in the request, except `is_rr_client`.** A test reads the keys
+  from the parser and fails when one is missing. Which peers are route reflection clients, and
+  with it whether this speaker reflects at all, is fixed when the daemon starts.
+- **One meaning, one set of rules.** The request becomes the same `PeerConfig` as a file entry and
+  passes the same validation. Unset is kept apart from 0 wherever 0 means something; a value that
+  does not fit is refused, not cut.
+- **Nothing comes from the file's entry for the address.** A setting left out has its default, as
+  for the prefix limits (#712). A mixture would depend on a file the caller may not see. The file
+  applies again at the next start.
+- **The response has the warnings** of that peer's validation. They do not fail the call. Warnings
+  about `[daemon]` as a whole are not included.
+- **One feature flag**, `FEATURE_PEER_SETTINGS`. An older daemon ignores fields it does not know
+  and would report success, so the client asks first and sends nothing to one without it.
+- **Sidecar version 3**, for `ebgp_multihop`, `ttl_security_hops`, `idle_hold_time`,
+  `max_idle_hold_time` and `automatic_retry_limit`. Before, no caller could set these, and the
+  version 1 key list did not have them: a file holding one would have been refused at the next
+  start by the build that wrote it. A file is written in the oldest version that has its keys.
+
+### Consequences
+
+- A build that reads the sidecar's version but not version 3 refuses to start on a version 3 file.
+  Files without those five keys it loads, and applies.
+- A saved peer is validated against `[daemon]` at each start. Removing `confederation_id` while
+  the sidecar holds a member stops the start, with the sidecar named.
+- In proto3 an empty `blackhole_authorized_prefixes` cannot be told from an unset one. Both mean
+  no agreement.
+- `send_hold_time` is not a setting of the file (#205), so it is not one here.
