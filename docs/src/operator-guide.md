@@ -1244,21 +1244,90 @@ pilot:
 
 ### Upgrades and rollback
 
-There is no compatibility contract yet for the configuration, the sidecar, the
-API or kernel state across versions
-([#238](https://github.com/dbrucknr/ironbgp/issues/238)). An upgrade is a
-restart, with everything above. Before each one:
+An upgrade is a restart with another binary. Versions promise each other
+compatibility **from one release to the next and back**, starting with the first
+release after v0.1.0:
+[Compatibility between versions](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#compatibility-between-versions).
+
+**No upgrade or rollback between two versions has been rehearsed**, since only
+one release exists. Below, *tested* means that a test in this repository
+exercises the daemon's part of the step, with one version; every other step is
+**not rehearsed**.
+
+**Before**, with the old daemon running:
 
 1. Read the [changelog fragments](https://github.com/dbrucknr/ironbgp/tree/main/changelog.d)
-   since the commit you run, for changed defaults and refused settings.
-2. Back up the sidecar (`ironbgpd sidecar export`) and keep the old binary.
-3. Run the **new** binary's `ironbgpd check` on the current configuration.
-4. Stop, replace the binary, start, and watch the controller replay.
+   since the version you run: changed defaults and refused settings.
+2. Keep the old binary (or image digest) and copy the configuration. Back up the
+   sidecar with the **old** binary: `ironbgpd sidecar export <config> <new file>`
+   (*tested*).
+3. Run the **new** binary's `check` as the daemon's user:
+   `sudo -u ironbgpd ./ironbgpd check /etc/ironbgpd/ironbgpd.toml`. It reads the
+   configuration, the sidecar and the route journal, and changes nothing
+   (*tested*). If it reports an error, stop here: nothing has happened yet.
+4. Use none of the new version's settings, in the file or in `AddPeer`, until
+   you have decided not to go back.
+5. Make sure the router will keep the routes: the running daemon was **started**
+   with `shutdown_mode = "retain"`, and the
+   [Graceful Restart checks](deploy/graceful-restart.md#verify-it-before-you-rely-on-it)
+   pass. If not, every route goes at the stop and returns with the replay.
 
-To roll back, do the same with the old binary. An older release may not read a
-newer sidecar's stored policy and would run without those restrictions; put
-any you cannot lose into the configuration file first
-([The sidecar](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#the-sidecar)).
+**Upgrade.** With several speakers announcing the same set, do one at a time, and
+the next only after step 4 on the last.
+
+1. Stop the daemon and note the time. The router's restart clock starts here, and
+   **covers everything until a session is back, a failed attempt and the rollback
+   included** ([The time budget](deploy/graceful-restart.md#the-time-budget)).
+   Decide now the time at which you will go back.
+2. Replace the binary, and start it.
+3. The controller sees a new `daemon_instance_id`, replays its whole set and
+   calls `CompleteReplay` (*tested*).
+4. Check `ironbgpd --version`, `/readyz` without `degraded`, every session
+   `Established`, every dynamic peer and stored policy present
+   (`ironbgp peer list`, `ironbgp policy list`), and at the router the whole set,
+   none of it stale.
+
+**If the new version does not come up:**
+
+- **It exits with status 1 at once.** The log says why. Stop the unit, or systemd
+  goes on trying. A refused configuration or file is left as it was, and uses
+  nothing up (*tested*): start the old binary.
+- **It starts, but fails later or misbehaves.** Stop it and roll back.
+  `forwarding_state_after_crash = "replay"` still sets the F bit after this, if
+  the controller replays in time. With
+  `forwarding_state_after_restart` alone, a new version that got past its
+  configuration and then **failed** has used up the record of your planned stop
+  (*tested*), so the router drops the routes when the old version's session
+  returns, until they are sent again.
+
+**Rollback:**
+
+1. Run the **old** binary's `check`, with the new daemon still running if it is.
+   It refuses what it cannot read:
+
+   | It refuses | Do |
+   |---|---|
+   | a key or value in the configuration | put the old configuration back |
+   | the sidecar, as newer | in step 3, `ironbgpd sidecar restore <config> <backup>` with the **old** binary (*tested*). Peers and policy changed since the backup are lost: make them again |
+   | the route journal, by its version | in step 3, remove the kernel routes it names, then the file. Traffic on those routes stops until they are learned again |
+
+2. If the new version's session came up, first let it finish: `CompleteReplay`
+   called, and no stale route left at the router. A router that did not exchange
+   the "N" bit with us (IOS-XR) otherwise deletes at the second stop every route
+   still stale from the first (RFC 4724 §4.2, RFC 8538 §4.1). Skip this if the
+   new version is doing harm.
+3. Stop the new daemon, put the old binary back, make the repairs, run `check`
+   again, and start it.
+4. The controller replays again, and you check as in step 4 of the upgrade.
+
+With `fib_install = true` both directions remove the last process's kernel routes
+at the start and install them again as they are learned, so this host's
+forwarding has a gap, whatever the peers do.
+
+**Never go back to v0.1.0**: it ignores stored policy, and runs without those
+restrictions. A version that still had the originated-route store needs its
+[leftover file deleted first](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#coming-from-a-version-with-the-originated-route-store).
+
 A controller should check `GetFeatures` before relying on a newer request
 field, as `ironbgp-client` does before sending an exact next-hop request or a
 `preserve` setting.

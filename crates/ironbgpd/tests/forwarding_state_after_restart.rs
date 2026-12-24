@@ -236,6 +236,47 @@ async fn a_crash_after_a_planned_restart_claims_nothing() {
     assert_eq!(session.forwarding_state_bits(), [false, false]);
 }
 
+/// ADR-116: a record with a line this version does not know, as a later one
+/// might write to limit its claim, is not believed. RFC 4724 §4.1: the bit
+/// "can be set only if the forwarding state has indeed been preserved".
+#[tokio::test]
+async fn a_record_with_an_unknown_line_claims_nothing() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let (daemon, _session) = first_run(&site, &peer).await;
+    stop(daemon).await;
+    let mut text = std::fs::read_to_string(record(&site)).unwrap();
+    text.push_str("families = ipv4\n");
+    std::fs::write(record(&site), text).unwrap();
+
+    let mut daemon = site.start().await;
+    assert!(!record(&site).exists(), "it is removed all the same");
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+}
+
+/// The failed upgrade of the operator's guide: the new version refuses the
+/// configuration, and the old one is started again. The refused start used
+/// nothing up, so the one that comes up is still the first after the planned
+/// stop.
+#[tokio::test]
+async fn a_start_refused_at_its_configuration_does_not_use_up_the_record() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, true);
+    let (daemon, _session) = first_run(&site, &peer).await;
+    stop(daemon).await;
+
+    let good = std::fs::read_to_string(site.config()).unwrap();
+    std::fs::write(site.config(), format!("no_such_key = 1\n{good}")).unwrap();
+    let refused = site.command().output().unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(record(&site).exists());
+
+    let mut daemon = site.start().await;
+    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [true, true]);
+}
+
 /// The first start after a planned stop, made to find its management port
 /// taken: the port is held on loopback and offered to the harness first.
 /// The daemon removes the record before it binds that port (ADR-027), so

@@ -9367,3 +9367,77 @@ a fix in Debian 12.
 - The SBOM does not name C code compiled into a crate (jemalloc, AWS-LC) apart from the
   crate.
 - The provenance says which workflow and commit built a file, not that the commit is good.
+
+---
+
+## ADR-116 — Compatibility is promised between one release and the next, both ways; a file that cannot be honoured in full is refused
+
+**Date:** 2026-12-24
+**Status:** Proposed (#238)
+
+### Context
+
+The daemon reads five files it or an operator wrote earlier (configuration, sidecar, FIB journal,
+planned-restart record, restart marker), and serves an API to clients built from another version.
+Nothing said which versions may meet. What each did with another version's file, observed on
+2026-12-24 with the binary from before this change:
+
+| | Later version | Damaged | `check` |
+|---|---|---|---|
+| Configuration | unknown key refused (ADR-056) | refused | agrees |
+| Sidecar | refused as newer (ADR-056) | refused | agrees |
+| FIB journal | version 2 refused as "not a route journal"; **version 10 taken for another boot's, and replaced with an empty one**, because the header was compared as a prefix. The routes it named would have stayed in the kernel with no owner | a bad line refused | **said ok** |
+| Planned-restart record | **believed, and F set, whatever other lines it had** | F = 0 | not concerned |
+| Restart marker | a restart | a restart | not concerned |
+
+RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding State" bit for an address family in
+the capability can be set only if the forwarding state has indeed been preserved for that address
+family during the restart." RFC 8538 §4 asks both ends to set the bit when a session returns after a
+NOTIFICATION; it does not make a lost state count as preserved. A record this version does not
+fully understand is no evidence of it: a later version might add a line that limits its claim.
+
+Nothing is deployed, and the only release, v0.1.0, is from before the rename. It had other names
+for its files and settings, and it ignores stored policy.
+
+### Decision
+
+1. **The contract covers one release to the next, and back**, from the first release after v0.1.0.
+   Not v0.1.0, not skipped releases, not builds of `main`. Those may work; if a file does not fit,
+   it is refused like any other.
+2. **Refuse rather than read in part.** A start that meets a configuration, sidecar or journal it
+   cannot honour in full exits before binding anything and leaves the file as it was. A record is not
+   believed, which is F = 0, the RFC's default. The marker counts by existing, so its contents never
+   get a meaning.
+3. **`check` answers for every file that can stop a start**, the journal now included. Running the
+   other version's `check` first is the compatibility test an operator can do.
+4. **The journal's version is compared as a number; the record may hold only the line this version
+   writes**, comments aside. The record needs no version number: a line that is not known has the
+   same effect, and an older version then refuses what a newer one adds.
+5. **Kernel routes are never adopted**, by any version: the journal says which to remove.
+6. **The protobuf package only grows.** Rules in
+   [PERSISTENCE.md](crates/ironbgpd/PERSISTENCE.md#changing-the-management-api).
+7. **Files of each format are committed** in `crates/ironbgpd/tests/formats/`. Tests read them and
+   compare what is written now. The API is compared with a text rendering of its descriptor set.
+
+### Alternatives
+
+- **Support skipping releases**, or a fixed period. More combinations than anyone would test, for no
+  known deployment. It can be widened later; a promise cannot be narrowed.
+- **Migrate a newer file on rollback.** An older version cannot know what a newer key means. The
+  backup made before the upgrade is the way back.
+- **Ignore what is not known**, as proto3 does. It drops a setting the operator made, or a limit on a
+  claim, without a word (ADR-056).
+- **`buf breaking`** for the schema. One more tool to install and pin, and it would not cover the
+  list of served features. A test of ours needs only `prost-types`, already a dependency.
+- **Compare with the last tag's schema** instead of a committed file. CI's checkout has no tags, and
+  v0.1.0's schema is in another package.
+
+### Consequences
+
+- A journal in another format stops a start with `fib_install = true` even after a reboot, when its
+  routes are gone. An operator then deletes it.
+- An empty journal, or one cut short inside its header after the version, still counts as holding
+  nothing. No write of ours leaves either (the file is synced, then renamed), and the start warns of
+  BGP routes it has no record of.
+- A field added since the last release is protected only once the snapshot is updated, at the release.
+- **Not shown:** an upgrade or a rollback between two different versions. That needs a second release.

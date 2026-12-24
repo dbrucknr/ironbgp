@@ -164,6 +164,23 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
         host,
         &mut report,
     );
+    // Only Linux has routes to record. A journal that cannot be read at all is
+    // reported above; one that is not a file is never opened here.
+    if cfg!(target_os = "linux")
+        && let Some(path) = journal.filter(|path| path.is_file())
+        && let Err(e) = crate::fib::journal::check(path, &crate::fib::journal::kernel_scope())
+        && e.kind() == std::io::ErrorKind::InvalidData
+    {
+        report.error(
+            Subject::Other(format!("the FIB journal {}", path.display())),
+            format!(
+                "{e}. It may name routes a previous run left in the kernel, so it is neither \
+                 replaced nor ignored. Start the version that wrote it, or remove those routes \
+                 (`ip route show table all proto bgp`, and the same with `ip -6`, list all \
+                 BGP routes) and then the file"
+            ),
+        );
+    }
 
     match management {
         Some(management) if report.is_valid() => Ok(Prepared {
