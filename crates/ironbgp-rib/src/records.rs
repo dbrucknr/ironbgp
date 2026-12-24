@@ -389,9 +389,9 @@ pub struct RecordSet {
     /// The last record given out: the routes of an UPDATE mostly repeat it,
     /// and comparing it costs no hash.
     last: Option<AttrRecord>,
-    /// Every record, once there have been two.
-    records: GrowingTable<AttrRecord>,
-    hasher: ahash::RandomState,
+    /// Every record, once there have been two. Most sets never have, and one
+    /// is made for each UPDATE, so until then not even the hasher is.
+    all: Option<(GrowingTable<AttrRecord>, ahash::RandomState)>,
 }
 
 impl RecordSet {
@@ -409,14 +409,15 @@ impl RecordSet {
         if same(last.attrs(), &attrs) {
             return last.clone();
         }
-        let Self {
-            records, hasher, ..
-        } = self;
-        if records.is_empty() {
-            let first = last.clone();
-            let hash = hash(hasher, first.attrs());
-            records.insert_new(hash, first, |r| self::hash(hasher, r.attrs()));
-        }
+        let (records, hasher) = self.all.get_or_insert_with(|| {
+            let hasher = ahash::RandomState::new();
+            let mut records = GrowingTable::new();
+            let hash = hash(&hasher, last.attrs());
+            records.insert_new(hash, last.clone(), |r: &AttrRecord| {
+                self::hash(&hasher, r.attrs())
+            });
+            (records, hasher)
+        });
         let hash = hash(hasher, &attrs);
         let record = if let Some(held) = records.find(hash, |r| same(r.attrs(), &attrs)) {
             held.clone()

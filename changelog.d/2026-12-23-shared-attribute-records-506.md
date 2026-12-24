@@ -6,7 +6,14 @@ peer's index), whether the route is stale, and a pointer to a read-only record
 that the routes with the same attributes share: 16 bytes for IPv4. Routes
 received in one UPDATE share a record per next hop; originated routes share one
 per distinct set of attributes. What is selected, stored and sent does not
-change. The memory saved is still to be measured.
+change.
+
+| | Before | After |
+|---|---|---|
+| 2.9M originated routes, two receivers, peak | 835 MiB | 523 MiB |
+| Full tables from 1 / 4 / 8 peers, peak | 350 / 1,034 / 1,928 MiB | 254 / 633 / 1,144 MiB |
+
+Originating took 5% less time, taking in the full tables 3 to 4% less.
 
 - **New metrics.** `ironbgpd_rib_stored_routes{table}` and
   `ironbgpd_rib_attribute_records`. The second follows the variety of routes

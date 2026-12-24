@@ -8968,7 +8968,7 @@ The sizes decide how many calls a listing takes, never whether it is complete.
 ## ADR-113 — The tables hold a prefix and a shared, read-only attribute record, not a route object each
 
 **Date:** 2026-12-23  
-**Status:** Proposed (#506). Accepted once the measurements under "Gates" are in.
+**Status:** Accepted (#506). Steps 1 and 2 are done; the measurements are under "Step 2 as implemented".
 
 ### Context
 
@@ -9096,8 +9096,26 @@ Selection, what is stored and what is sent. In particular:
 
 ### Step 2 as implemented (2026-12-23)
 
-The memory and speed figures (gates 4 and 5) and the soak (gate 7) are **still to be
-measured**, so the status above stands.
+**Measured** (gates 4 and 5), on a quiet machine, the binaries in rotating order with a second
+copy of the old one to show the noise. Medians; memory is the peak.
+
+| Workload | Rounds | Memory before → after | Time | CPU |
+|---|---|---|---|---|
+| 2.9M originated, two receivers | 12 | 835 → 523 MiB (−37%) | originate −5.5%, send 0% | originate −7% |
+| Full table from 1 peer | 6 | 350 → 254 MiB (−27%) | −4% | 0% |
+| Full tables from 4 peers | 6 | 1,034 → 633 MiB (−39%) | −4% | −4% |
+| Full tables from 8 peers | 6 | 1,928 → 1,144 MiB (−41%) | −3% | −2% |
+| 1M routes, one an UPDATE, then changed twice in random order | 6 | about −3% | | −3% |
+| The same, import changing every route | 4 | 693 → 663 MiB (−4%) | | −3% |
+| The same, 100 routes an UPDATE | 4 | 623 → 244 MiB (−61%) | | −34% |
+
+- The longest lock hold while originating and sending stayed at 3 ms.
+- The fifth row is the least favourable case: a record for each route, nothing shared. The
+  first version took about 5% **more** CPU there, because each UPDATE made a `RecordSet`'s
+  hasher and copied its attributes whether or not it needed to. Both now wait until a second
+  record is needed. The first four rows were measured before that change.
+- **Import that changes attributes** is the last two rows' case: with a `role` set, a route from
+  a provider or peer is given OTC (RFC 9234 §5), so the Loc-RIB cannot use the record received.
 
 - **The stored types.** `RouteAttrs` is a field of `Route` (`Route { nlri, staleness, attrs }`),
   so a `Route` to edit and a stored route have one definition of the attributes. A

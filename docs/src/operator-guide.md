@@ -401,10 +401,10 @@ keeps the blocks already in place:
 
 So set it **below the router's maximum-prefix limit** (its teardown value; if the
 router counts other sources against the same limit, leave room for them), and
-**within this host's memory budget**. About 263 bytes a route with one IPv4
-receiver is an estimate from the code and the 3M-route runs (PR-13), from before
-routes with equal attributes shared one stored record (ADR-113; not measured
-again yet), and not a guarantee: measure the process at your expected peak, with your number of peers
+**within this host's memory budget**. At 2.9M IPv4 routes that share
+their attributes, the process took 122 bytes a route, and about 30 more for each
+receiver (measured 2026-12-23 with two). Routes with different attributes take
+more. This is not a guarantee: measure the process at your expected peak, with your number of peers
 and distinct attribute sets, and leave headroom for a replay. And set it above
 the largest table you expect, since reaching it means new blocks are not placed.
 

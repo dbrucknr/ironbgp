@@ -1993,8 +1993,9 @@ pub(super) fn process_update(
 /// in next hop at most, since classic NLRI and each `MP_REACH_NLRI` have their
 /// own (RFC 4271 §4.3, RFC 4760 §3).
 struct UpdateRecords {
-    /// What the routes have in common.
-    attrs: RouteAttrs,
+    /// What the routes have in common, until the first record takes it: most
+    /// UPDATEs need no second.
+    attrs: Option<RouteAttrs>,
     /// The last record made. The routes of one next hop follow each other, so
     /// there is no earlier one to find.
     last: Option<AttrRecord>,
@@ -2002,7 +2003,10 @@ struct UpdateRecords {
 
 impl UpdateRecords {
     fn new(attrs: RouteAttrs) -> Self {
-        Self { attrs, last: None }
+        Self {
+            attrs: Some(attrs),
+            last: None,
+        }
     }
 
     /// The record of the UPDATE's routes with `next_hop`, made for the first.
@@ -2016,10 +2020,12 @@ impl UpdateRecords {
         {
             return last.clone();
         }
-        let record = AttrRecord::new(RouteAttrs {
-            next_hop,
-            ..self.attrs.clone()
-        });
+        let common = match (self.attrs.take(), &self.last) {
+            (Some(attrs), _) => attrs,
+            (None, Some(last)) => last.attrs().clone(),
+            (None, None) => unreachable!("the first record keeps the attributes"),
+        };
+        let record = AttrRecord::new(RouteAttrs { next_hop, ..common });
         self.last.insert(record).clone()
     }
 }
