@@ -188,6 +188,8 @@ mod origination_interning_tests;
 mod peer_slot_tests;
 #[cfg(test)]
 mod received_interning_tests;
+#[cfg(test)]
+mod shared_attrs_tests;
 // Issue #160: session loss must withdraw or replace routes in both families.
 #[cfg(test)]
 mod session_log_tests;
