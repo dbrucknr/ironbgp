@@ -458,6 +458,7 @@ impl<'a> Attributes<'a> {
                 PathAttribute::OriginatorId(id) => b.originator_id(*id),
                 PathAttribute::ClusterList(list) => b.cluster_list(list.clone()),
                 PathAttribute::OnlyToCustomer(asn) => b.otc(*asn),
+                PathAttribute::PartialBits(bits) => b.partial(*bits),
                 // Every other attribute, whatever its flags: it was in the
                 // RIB the router reported.
                 PathAttribute::Unknown {

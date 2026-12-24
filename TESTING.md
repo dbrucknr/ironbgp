@@ -88,7 +88,8 @@ as a degradation, so the failure looks like anything but a collision. In order o
    with `choose_bgp_port`, `choose_metrics_port` and `choose_health_port`, and starts again on
    others if one is taken. Read the ports from the `Daemon`, not the `Site`.
 3. For the daemon in the test process, `start_free` and `start_free_with` (`supervision_tests.rs`) do
-   the same.
+   the same. `start_free_but` does it for a test that holds one of the ports itself, or that expects the
+   daemon to lose one.
 
 For a port that must be taken, hold `taken_port()` for the whole test. For one that must refuse
 connections, use `ClosedPort`: on Linux it holds the port bound without listening. macOS drops such
@@ -370,7 +371,13 @@ took it, ironbgpd read an HTTP reply as a BGP header, and the test failed (#447)
 [ports](#ports-in-tests-that-start-the-daemon). The e2e harness did the same with the host ports it gave
 Docker, and two retries hid it, along with any other intermittent failure (#598).
 
-**Check.** Is a number used after the socket that reserved it is gone?
+A closed socket can also stay open for a moment: a child process that another test is starting has a copy
+of every descriptor until it calls `exec`. A test bound a released port at once and was refused, and the
+daemon bound it a moment later. Only `cargo test` does this, never nextest, which gives each test its own
+process: 0 failures in 300 runs alone, about one in four beside tests that start processes (#253).
+
+**Check.** Is a number used after the socket that reserved it is gone? If a failure doesn't come back, was
+it run the same way, with the same tests beside it in the process?
 
 ### 7. Wait on an observation, never on a sleep or a yield count
 

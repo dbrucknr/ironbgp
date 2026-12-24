@@ -72,7 +72,9 @@ use proto::{
     policy_service_client::PolicyServiceClient, rib_service_client::RibServiceClient,
     rpki_service_client::RpkiServiceClient,
 };
-use types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, OriginatedNextHop};
+use types::{
+    AddPeerOutcome, AddPeerParams, NextHopRequirement, OriginateRouteParams, OriginatedNextHop,
+};
 
 /// A heap-allocated, `Send` stream of fallible items.
 ///
@@ -284,10 +286,19 @@ impl IronbgpClient {
     /// # Errors
     ///
     /// [`ClientError::Unsupported`], with nothing sent, if `params` sets an
-    /// originated next-hop mode other than the default, an
-    /// `advertisement_interval`, or a `max_prefixes_*` setting, and the daemon
-    /// does not implement it; otherwise as the RPC fails.
-    pub async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {
+    /// originated next-hop mode other than the default, or any later setting
+    /// from `advertisement_interval` on, and the daemon does not implement it;
+    /// otherwise as the RPC fails.
+    pub async fn add_peer(&mut self, params: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
+        // An older daemon would ignore the settings and add the peer with the
+        // defaults: without GTSM, say.
+        if params.gives_peer_settings() {
+            self.require(
+                proto::Feature::PeerSettings,
+                "AddPeer settings from hold_time to automatic_retry_limit",
+            )
+            .await?;
+        }
         // An older daemon would ignore the limits and add the peer without
         // them: a peer meant to be limited would not be.
         if params.max_prefixes_v4.is_some()
@@ -316,10 +327,14 @@ impl IronbgpClient {
             )
             .await?;
         }
-        self.peers
+        let response = self
+            .peers
             .add_peer(proto::AddPeerRequest::from(params))
-            .await?;
-        Ok(())
+            .await?
+            .into_inner();
+        Ok(AddPeerOutcome {
+            warnings: response.warnings,
+        })
     }
 
     /// Inject a single locally originated route into the daemon's Loc-RIB.

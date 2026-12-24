@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ironbgp_types::{
     Afi, AfiSafi, Aggregator, AsPath, AsPathSegment, Asn, Community, LargeCommunity, NextHop, Nlri,
-    Origin, Safi,
+    Origin, PartialBits, Safi,
 };
 use proptest::prelude::*;
 
@@ -122,6 +122,25 @@ fn arb_path_attribute() -> impl Strategy<Value = PathAttribute> {
     ]
 }
 
+/// The Partial bits of `attributes`, if any, for the recognised optional
+/// transitive ones among them chosen by `mask`: RFC 4271 §4.3 gives the bit a
+/// meaning on no other attribute.
+fn partial_bits_of(attributes: &[PathAttribute], mask: u8) -> Option<PathAttribute> {
+    let mut bits = PartialBits::NONE;
+    for (i, (type_code, bit)) in [
+        (7, PartialBits::AGGREGATOR),
+        (8, PartialBits::COMMUNITIES),
+        (32, PartialBits::LARGE_COMMUNITIES),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let present = attributes.iter().any(|a| a.type_code() == type_code);
+        bits.set(bit, present && mask & (1 << i) != 0);
+    }
+    (!bits.is_empty()).then_some(PathAttribute::PartialBits(bits))
+}
+
 // ── Roundtrip properties ─────────────────────────────────────────────────
 
 proptest! {
@@ -211,11 +230,12 @@ proptest! {
         withdrawn   in prop::collection::vec(arb_nlri_v4(), 0..5),
         attributes  in prop::collection::vec(arb_path_attribute(), 0..5),
         announced   in prop::collection::vec(arb_nlri_v4(), 0..5),
+        partial     in any::<u8>(),
     ) {
         // Deduplicate by type code — RFC 7606 §7.3 treats duplicate attributes
         // as errors, so the roundtrip only holds for well-formed messages.
         let mut seen = std::collections::HashSet::new();
-        let attributes: Vec<_> = attributes
+        let mut attributes: Vec<_> = attributes
             .into_iter()
             .filter(|a| seen.insert(a.type_code()))
             .collect();
@@ -228,6 +248,11 @@ proptest! {
             .partition(|a| matches!(a, PathAttribute::MpReachNlri(_)));
         rest.sort_by_key(PathAttribute::type_code);
         expected.extend(rest);
+        // The Partial bits too, wherever the caller put them.
+        if let Some(bits) = partial_bits_of(&attributes, partial) {
+            expected.push(bits.clone());
+            attributes.insert(0, bits);
+        }
         let msg = BgpMessage::Update(UpdateMessage {
             withdrawn: withdrawn.clone(),
             attributes,

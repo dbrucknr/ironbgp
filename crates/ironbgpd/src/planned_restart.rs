@@ -24,7 +24,8 @@
 //!   that line.
 //! - **Removed** by every start, the setting on or off, before any session
 //!   exists (`take`). A record this start removed is believed only if it
-//!   holds [`PLANNED`] and is no older than the Restart Time.
+//!   holds [`PLANNED`] and nothing else but comments, and is no older than the
+//!   Restart Time.
 //! - **A record that cannot be removed is not believed, and is tainted** so
 //!   that a later start does not believe it: the start that found it is the
 //!   first after the stop, and a later one is not. Removing it needs
@@ -145,7 +146,7 @@ pub(crate) fn beside_config(config: &Path) -> PathBuf {
 }
 
 /// Removes the record at `path`, and says whether it is evidence of a planned
-/// restart: it holds [`PLANNED`] and is no older than `restart_time`, the
+/// restart: it holds [`PLANNED`] alone and is no older than `restart_time`, the
 /// Restart Time this configuration advertises.
 ///
 /// Called once per start, before any session is spawned, whatever the
@@ -219,8 +220,8 @@ fn take_on(path: &Path, restart_time: Duration, disk: &dyn Disk) -> Taken {
                 planned,
                 ?age,
                 restart_time_secs = restart_time.as_secs(),
-                "a planned-restart record that is untrusted, damaged, unreadable, older than \
-                 the Restart Time or of unknown age is not believed: this start counts as \
+                "a planned-restart record that is untrusted, damaged, unreadable, from another \
+                 version, older than the Restart Time or of unknown age is not believed: this start counts as \
                  unplanned"
             );
             Taken::Unknown
@@ -265,10 +266,15 @@ fn open_regular(path: &Path, write: bool) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Whether [`PLANNED`] is all the record says, comments aside. A line this
+/// version does not know may limit what the stop claimed (a record of a later
+/// version, say), so a record with one is not evidence (ADR-116).
 fn holds_planned(contents: &[u8]) -> bool {
     String::from_utf8_lossy(contents)
         .lines()
-        .any(|line| line.trim() == PLANNED)
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .eq([PLANNED])
 }
 
 /// Makes the record at `path` unbelievable without its directory, through
@@ -443,6 +449,10 @@ mod tests {
             "# a comment\n",
             "state = untrusted\n",
             "state = planned-ish\n",
+            "state = planned\nstate = untrusted\n",
+            // What a later version might write (ADR-116).
+            "version = 2\nstate = planned\n",
+            "state = planned\nfamilies = ipv4\n",
         ] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(
@@ -452,6 +462,28 @@ mod tests {
             );
             assert!(!path.exists());
         }
+    }
+
+    /// `tests/formats/planned-restart`, a record an ironbgpd wrote (ADR-116),
+    /// is still evidence, and the lines written now, comments aside, are still
+    /// its lines, so that the version that wrote it would believe them.
+    #[test]
+    fn the_committed_record_is_believed_and_still_what_is_written() {
+        let committed = include_str!("../tests/formats/planned-restart");
+        let says = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| !line.starts_with('#'))
+                .map(str::to_owned)
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ironbgpd.toml.planned-restart");
+        std::fs::write(&path, committed).unwrap();
+        assert_eq!(take(&path, HOUR).previous_stop(), PreviousStop::Planned);
+
+        record(&path).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(says(&written), says(committed));
     }
 
     /// A disk that records each directory flush, with whether the record

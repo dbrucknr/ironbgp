@@ -31,6 +31,7 @@ mod next_hop_validation;
 mod otc_confederation;
 mod otc_roles;
 mod outbound_attributes;
+mod partial_bit;
 mod peering_rules;
 mod propagation;
 mod rfc8538;

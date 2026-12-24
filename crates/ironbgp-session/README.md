@@ -142,7 +142,7 @@ The **Announced NLRIs** and **Withdrawn NLRIs** fields carry IPv4 unicast prefix
 | `AS4_AGGREGATOR` | 18 | 4-byte AGGREGATOR used during transition (RFC 6793) |
 | `LARGE_COMMUNITY` | 32 | Large communities (RFC 8092) |
 
-Each path attribute carries four flag bits in its first byte: **Optional** (well-known vs. optional), **Transitive** (whether an unrecognised attribute is forwarded), **Partial** (set by a router that did not recognise a transitive attribute), and **Extended-length** (whether the length field is 1 or 2 bytes).
+Each path attribute carries four flag bits in its first byte: **Optional** (well-known vs. optional), **Transitive** (whether an unrecognised attribute is forwarded), **Partial** (set by a router that did not recognise a transitive attribute, or that attached one to a route it did not originate; once set it stays set, see `PathAttribute::PartialBits`), and **Extended-length** (whether the length field is 1 or 2 bytes).
 
 ### KEEPALIVE (type 4)
 
@@ -241,7 +241,7 @@ The same bilateral decision also fixes how every ASN in `AS_PATH` and `AGGREGATO
 | AS 0 in `AGGREGATOR`, `AS4_PATH` or `AS4_AGGREGATOR` | attribute discard (RFC 7607, RFC 7606 §7.7, RFC 6793 §6) |
 | `AS_SET` or `AS_CONFED_SET` in `AS_PATH` or `AS4_PATH` | treat-as-withdraw (RFC 9774); no setting permits them |
 
-The last two groups surface as `BgpMessage::MalformedUpdate`; for treat-as-withdraw the offending attribute stays in `update.attributes`, so it can be inspected. The session also never starts while its own AS is 0. The **encoder writes what it is given**: a program that originates routes through `SessionHandle::update_sender` must not send AS 0 or set segments itself.
+The last two groups surface as `BgpMessage::MalformedUpdate`; for treat-as-withdraw the offending attribute stays in `update.attributes`, so it can be inspected. The session also never starts while its own AS is 0. The **encoder writes what it is given**: a program that originates routes through an `UpdateSender` must not send AS 0 or set segments itself (the type's documentation lists the rules).
 
 ---
 

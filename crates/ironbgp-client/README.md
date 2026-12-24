@@ -292,7 +292,8 @@ sent for an originated route; `PeerState` reports them, and `Route::advertised_n
 [the daemon README](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#services).
 The same check is made for an `AddPeer` that sets `max_prefixes_v4`, `max_prefixes_v6` or
 `max_prefixes_restart` (`FEATURE_PEER_MAX_PREFIXES`): an older daemon would add the peer with no
-limit at all.
+limit at all. It is made for the settings from `hold_time` on in `AddPeerParams` too
+(`FEATURE_PEER_SETTINGS`).
 
 **Originated routes do not survive a daemon restart**, and a call that times out may or may not
 have taken effect. Keep them right with a loop that compares `originated_routes()` with what you
@@ -420,25 +421,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = IronbgpClient::connect("http://127.0.0.1:50051")?;
 
     // Add an eBGP peer — sessions starts immediately
-    client.add_peer(AddPeerParams {
-        address:        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
-        remote_as:      65003,
-        port:           None,           // defaults to 179
+    let added = client.add_peer(AddPeerParams {
         import_default: Some(true),     // accept all routes from this peer
         export_default: Some(true),     // advertise all best routes to this peer
-        md5_password:   None,           // no TCP MD5 (see below)
         // Send this peer originated routes with the next hop they were given.
         originated_next_hop_v4: OriginatedNextHop::Preserve,
-        originated_next_hop_v6: OriginatedNextHop::Rewrite,
-        advertisement_interval: None,
         // RFC 4486 §4: one IPv4 prefix over 1,000 closes the session with a
         // Cease, and it stays down until start_peer (no restart wait given).
-        max_prefixes_v4:      Some(1_000),
-        max_prefixes_v6:      None,     // no IPv6 limit
-        max_prefixes_restart: None,
+        max_prefixes_v4: Some(1_000),
+        hold_time:       Some(30),
+        // Everything else has its default.
+        ..AddPeerParams::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 65003)
     }).await?;
 
     println!("Peer added.");
+    for warning in &added.warnings {
+        println!("warning: {warning}"); // what `ironbgpd check` would say
+    }
 
     // Later: remove the peer — routes are withdrawn from the Loc-RIB first
     client.remove_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))).await?;

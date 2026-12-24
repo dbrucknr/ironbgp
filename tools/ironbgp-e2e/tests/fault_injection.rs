@@ -15,7 +15,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use ironbgp_client::DaemonClient;
-use ironbgp_client::types::SessionState;
+use ironbgp_client::types::{ExpectedScope, SessionState};
 use ironbgp_e2e::{
     FaultInjectionHarness, Harness, wait_for_docker_log, wait_for_established, wait_for_route,
     wait_for_route_withdrawn,
@@ -28,6 +28,23 @@ async fn assert_control_peer_established(h: &mut FaultInjectionHarness) {
     wait_for_established(&mut h.client, control_peer, Duration::from_secs(30))
         .await
         .expect("control peer session did not reach/stay Established");
+}
+
+/// The generation of the fault peer's Established session: "a new value for
+/// every Established session of any peer, 0 with none" (`ExportScope`). Two
+/// equal readings are of one session, which `SessionState::Established` read
+/// twice does not show.
+async fn fault_peer_session(h: &mut FaultInjectionHarness) -> u64 {
+    h.client
+        .get_export_status(
+            h.fault_peer.into(),
+            vec!["10.99.0.0/24".to_owned()],
+            ExpectedScope::default(),
+        )
+        .await
+        .expect("get_export_status(fault_peer)")
+        .scope
+        .session_generation
 }
 
 /// RFC 4271 §6.1: a corrupted marker must not wedge the daemon — the control
@@ -213,14 +230,24 @@ async fn truncated_during_open_exchange_does_not_wedge_daemon() {
     assert_control_peer_established(&mut h).await;
 }
 
-/// RFC 7606: an UPDATE with an invalid ORIGIN value must be treated as a
-/// withdraw (session stays up) — over a real BGP session with the real wire
+/// RFC 7606 §7.1: "An UPDATE message with a malformed ORIGIN attribute SHALL be
+/// handled using the approach of 'treat-as-withdraw'", and the session stays
+/// up — over a real BGP session with the real wire
 /// codec on both ends, not just hand-built `UpdateMessage` structs in unit
 /// tests.
 #[tokio::test]
 async fn malformed_update_origin_treated_as_withdraw_session_stays_up() {
     let mut h = FaultInjectionHarness::new("malformed-update-origin").await;
     assert_control_peer_established(&mut h).await;
+
+    // The fault peer's own session first: waiting for the route must not also
+    // cover the time that takes (#253).
+    let fault_peer = h.fault_peer;
+    wait_for_established(&mut h.client, fault_peer, Duration::from_secs(30))
+        .await
+        .expect("fault peer session did not reach Established within 30 s");
+    let session = fault_peer_session(&mut h).await;
+    assert_ne!(session, 0, "the fault peer's session ended by itself");
 
     // The first, clean UPDATE must land.
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
@@ -234,6 +261,13 @@ async fn malformed_update_origin_treated_as_withdraw_session_stays_up() {
     wait_for_route_withdrawn(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 was not withdrawn within 15 s after the malformed ORIGIN UPDATE");
+    // A session that ended would have withdrawn the route too.
+    assert_eq!(
+        fault_peer_session(&mut h).await,
+        session,
+        "RFC 7606 §7.1: the fault peer's session must stay up (0: it has none now; \
+         another value: it was reset and came back)"
+    );
 
     assert_control_peer_established(&mut h).await;
 }

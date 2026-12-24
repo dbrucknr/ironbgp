@@ -229,10 +229,11 @@ mod tests {
 
     use super::UNTIL_CLOSED;
 
-    /// A process that holds `path` open for `secs`, as bgpd holds its dump.
+    /// A process that holds `path` open for `secs`, as bgpd holds its dump. One
+    /// process, so that killing it ends the hold: the shell becomes the `sleep`.
     fn holder(path: &std::path::Path, secs: u32) -> Child {
         let child = Command::new("sh")
-            .args(["-c", "exec 3>>\"$1\"; sleep \"$2\"", "sh"])
+            .args(["-c", "exec 3>>\"$1\"; exec sleep \"$2\"", "sh"])
             .arg(path)
             .arg(secs.to_string())
             .spawn()

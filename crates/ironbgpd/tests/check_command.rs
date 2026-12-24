@@ -868,3 +868,63 @@ fn check_and_a_start_give_the_same_graceful_restart_warnings() {
         assert!(log.contains(warning), "not logged: {warning}\n{log}");
     }
 }
+
+/// A file another version left (ADR-116) stops both `check` and a start,
+/// which name its version, and neither changes it. So `check` with the binary
+/// about to be started, an older one included, tells before the running one is
+/// stopped.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_of_a_later_version_is_refused_by_both_and_left_alone() {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let namespace = fs::read_link("/proc/self/ns/net").unwrap();
+    // This boot's, so the routes it names could still be in the kernel.
+    let journal = |version: u32| {
+        format!(
+            "ironbgp-fib-journal {version} {} {}\n+ 9999 20 192.0.2.0 24 blackhole\n",
+            boot.trim(),
+            namespace.display()
+        )
+    };
+    for (file, text, says) in [
+        (
+            "dynamic_peers.toml",
+            "version = 99\npeers = []\n".to_owned(),
+            "format version 99 is newer",
+        ),
+        (
+            "ironbgpd.toml.fib-journal",
+            journal(2),
+            "it is in format version 2",
+        ),
+        // Not to be read as version 1 with something after it.
+        (
+            "ironbgpd.toml.fib-journal",
+            journal(10),
+            "it is in format version 10",
+        ),
+    ] {
+        let site = Site::new(&format!(
+            "{BASE}{}fib_table = 9999\nnext_hop_table = 254\n",
+            ports()
+        ));
+        fs::write(site.dir.path().join(file), text).unwrap();
+        let before = site.files();
+
+        let checked = site.check();
+        assert_eq!(
+            checked.status.code(),
+            Some(1),
+            "{says}: {}",
+            stdout(&checked)
+        );
+        assert!(stderr(&checked).contains(says), "{}", stderr(&checked));
+
+        let started = site
+            .start(Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("started on a file of another version: {says}"));
+        assert_ne!(started.status.code(), Some(0));
+        assert!(stderr(&started).contains(says), "{}", stderr(&started));
+        assert_eq!(site.files(), before, "{says}");
+    }
+}

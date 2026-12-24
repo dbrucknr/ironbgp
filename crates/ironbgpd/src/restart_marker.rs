@@ -224,6 +224,22 @@ mod tests {
         assert!(matches!(detect(&path), Ok(Detection::Restarted)));
     }
 
+    /// `tests/formats/restart-marker`, a marker an ironbgpd wrote (ADR-116),
+    /// and one of any other version: a restart, and left as it is.
+    #[test]
+    fn a_marker_of_any_version_is_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = marker(&dir);
+        for text in [
+            include_str!("../tests/formats/restart-marker"),
+            "version = 9\n",
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(matches!(detect(&path), Ok(Detection::Restarted)));
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
     /// Read failure: a path through a regular file cannot be looked up
     /// (ENOTDIR, whoever runs the test). Nothing is created.
     #[test]

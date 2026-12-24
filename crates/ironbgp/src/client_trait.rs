@@ -334,11 +334,12 @@ pub(crate) mod tests {
         async fn add_peer(
             &mut self,
             _params: ironbgp_client::types::AddPeerParams,
-        ) -> Result<(), ironbgp_client::error::ClientError> {
+        ) -> Result<ironbgp_client::types::AddPeerOutcome, ironbgp_client::error::ClientError>
+        {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
-            Ok(())
+            Ok(ironbgp_client::types::AddPeerOutcome::default())
         }
 
         async fn remove_peer(
