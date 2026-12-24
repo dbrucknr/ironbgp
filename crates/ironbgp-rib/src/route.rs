@@ -267,6 +267,41 @@ impl RareAttrs {
     pub fn into_shared(self) -> Option<Arc<Self>> {
         (self != Self::default()).then(|| Arc::new(self))
     }
+
+    /// Whether an UPDATE to a `to` peer carries the same for both: see
+    /// [`Route::advertises_same`].
+    fn sent_alike(&self, other: &Self, to: PeerType) -> bool {
+        // Destructured so that a new field must be classified here.
+        let Self {
+            communities,
+            large_communities,
+            extended_communities,
+            cluster_list,
+            atomic_aggregate,
+            aggregator,
+            originator_id,
+            otc,
+            unknown,
+            next_hop_required: _,
+        } = self;
+        let leaves_as = to == PeerType::External;
+        let reflection_sent = !leaves_as && to != PeerType::ConfedMember;
+        let extended = |list: &[ExtendedCommunity]| -> Vec<ExtendedCommunity> {
+            let kept = list.iter().filter(|c| !leaves_as || c.is_transitive());
+            kept.copied().collect()
+        };
+        *communities == other.communities
+            && *large_communities == other.large_communities
+            && *atomic_aggregate == other.atomic_aggregate
+            && *aggregator == other.aggregator
+            && *otc == other.otc
+            && *unknown == other.unknown
+            && (!reflection_sent
+                || (*originator_id == other.originator_id && *cluster_list == other.cluster_list))
+            && (*extended_communities == other.extended_communities
+                || (leaves_as
+                    && extended(extended_communities) == extended(&other.extended_communities)))
+    }
 }
 
 /// A route's attributes: everything in it but its prefix and whether it is
@@ -384,11 +419,20 @@ impl RouteAttrs {
     /// Whether `self` and `other` carry the same path attributes: equal in
     /// every field an UPDATE's path attributes are made from. Two such routes
     /// encode to the same attributes for any one session, so they can share an
-    /// UPDATE (RFC 4271 §9.2). `peer_type` and the bookkeeping that
-    /// [`Route::advertises_same`] ignores are ignored too. A shared `AS_PATH` or rare-attribute
+    /// UPDATE (RFC 4271 §9.2). `peer_type` and `peer_bgp_id`, never encoded,
+    /// are ignored. A shared `AS_PATH` or rare-attribute
     /// allocation is compared by pointer before by value.
     #[must_use]
     pub fn same_path_attributes(&self, other: &Self) -> bool {
+        self.same_but_rare(other)
+            && match (&self.rare, &other.rare) {
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+                _ => self.rare_or_default() == other.rare_or_default(),
+            }
+    }
+
+    /// [`same_path_attributes`](Self::same_path_attributes), but for `rare`.
+    fn same_but_rare(&self, other: &Self) -> bool {
         // Destructured so that a new field must be classified here.
         let Self {
             origin,
@@ -398,17 +442,13 @@ impl RouteAttrs {
             med,
             peer_type: _,
             peer_bgp_id: _,
-            rare,
+            rare: _,
         } = self;
         *origin == other.origin
             && (Arc::ptr_eq(as_path, &other.as_path) || *as_path == other.as_path)
             && *next_hop == other.next_hop
             && *local_pref == other.local_pref
             && *med == other.med
-            && match (rare, &other.rare) {
-                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
-                _ => self.rare_or_default() == other.rare_or_default(),
-            }
     }
 
     /// The `ORIGINATOR_ID` this route carries (RFC 4456 §8), if any.
@@ -473,25 +513,32 @@ impl<A: IpAddress> Route<A> {
         self.into()
     }
 
-    /// Whether `self` and `other` are the same route as advertised: equal in
-    /// everything an UPDATE carries for them. Local bookkeeping that is never
-    /// encoded is ignored: the BGP Identifier of the peer it came from
-    /// (`peer_bgp_id`; a reflected route carries it as `ORIGINATOR_ID`, which
-    /// is compared), and whether it is retained across a Graceful Restart
-    /// (`staleness`). `peer_type` is compared, though not encoded: a route that
-    /// changes kind of source while keeping its attributes is rare, and sending
-    /// it again is harmless.
+    /// Whether a `to` peer would be sent the same thing for `self` and
+    /// `other`, two routes export has prepared for it: equal in everything an
+    /// UPDATE to it carries. What it is never sent does not count: whether the
+    /// route is stale, the kind and BGP Identifier of the peer it came from,
+    /// [`next_hop_required`](RouteAttrs::next_hop_required), and what is taken
+    /// off only as an UPDATE to such a peer is encoded:
+    ///
+    /// - toward another AS or Member-AS, `ORIGINATOR_ID` and `CLUSTER_LIST`
+    ///   (RFC 4456 §8: "optional, non-transitive");
+    /// - toward another AS, non-transitive extended communities (RFC 4360 §6).
     ///
     /// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible
     /// BGP route from its Adj-RIB-Out if it would produce an UPDATE message
-    /// containing the same BGP route as was previously advertised." `==`
-    /// compares the bookkeeping too, so a route kept across a Graceful Restart
-    /// and repeated would be re-advertised.
+    /// containing the same BGP route as was previously advertised." When in
+    /// doubt the answer is `false`: a route sent again is harmless, a change
+    /// never sent is not.
     #[must_use]
-    pub fn advertises_same(&self, other: &Self) -> bool {
+    pub fn advertises_same(&self, other: &Self, to: PeerType) -> bool {
         self.nlri == other.nlri
-            && self.peer_type == other.peer_type
-            && self.same_path_attributes(other)
+            && self.same_but_rare(other)
+            && match (&self.rare, &other.rare) {
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => true,
+                _ => self
+                    .rare_or_default()
+                    .sent_alike(other.rare_or_default(), to),
+            }
     }
 }
 
@@ -928,12 +975,14 @@ mod tests {
         later.peer_bgp_id = Some(Ipv4Addr::new(3, 3, 3, 3));
         later.staleness = Staleness::GrStale;
         assert_ne!(later, route, "`==` sees the bookkeeping");
-        assert!(later.advertises_same(&route));
+        later.peer_type = PeerType::Local;
+        assert!(later.advertises_same(&route, PeerType::External));
         // No rare attributes, stored as `None` or as their defaults.
         later.rare = Some(Arc::default());
-        assert!(later.advertises_same(&route));
+        later.peer_type = PeerType::Local;
+        assert!(later.advertises_same(&route, PeerType::External));
 
-        let changes: [(&str, Change); 8] = [
+        let changes: [(&str, Change); 7] = [
             ("nlri", |r| r.nlri = "10.0.0.0/9".parse().unwrap()),
             ("origin", |r| r.origin = Origin::Incomplete),
             ("as_path", |r| {
@@ -944,7 +993,6 @@ mod tests {
             }),
             ("local_pref", |r| r.local_pref = Some(LocalPref::new(200))),
             ("med", |r| r.med = Some(Med::new(5))),
-            ("peer_type", |r| r.peer_type = PeerType::Internal),
             ("communities", |r| {
                 r.rare_mut()
                     .communities
@@ -954,8 +1002,14 @@ mod tests {
         for (field, change) in changes {
             let mut changed = route.clone();
             change(&mut changed);
-            assert!(!changed.advertises_same(&route), "{field}");
-            assert!(!route.advertises_same(&changed), "{field}");
+            assert!(
+                !changed.advertises_same(&route, PeerType::External),
+                "{field}"
+            );
+            assert!(
+                !route.advertises_same(&changed, PeerType::External),
+                "{field}"
+            );
         }
     }
 
@@ -985,7 +1039,10 @@ mod tests {
         other.peer_bgp_id = Some(Ipv4Addr::new(192, 0, 2, 9));
         other.staleness = Staleness::GrStale;
         assert!(other.same_path_attributes(&route));
-        assert!(!other.advertises_same(&route), "the NLRI differs");
+        assert!(
+            !other.advertises_same(&route, PeerType::External),
+            "the NLRI differs"
+        );
         // Equal, but not shared.
         other.as_path = Arc::new((*route.as_path).clone());
         other.rare = Some(Arc::new(route.rare_or_default().clone()));

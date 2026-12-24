@@ -278,7 +278,8 @@ impl<A: IpAddress> LocRib<A> {
     ///
     /// - [`BestPathChange::Announced`] when the inserted route, or another
     ///   candidate, becomes the new best, or when the current winner's route
-    ///   was replaced.
+    ///   was replaced, even by an equal one: whether a peer has anything to be
+    ///   sent is for [`AdjRibOut::insert`](crate::AdjRibOut::insert) to say.
     /// - [`BestPathChange::Withdrawn`] when the prefix had a best route and
     ///   the replacement left it with no feasible candidate — e.g. the sole
     ///   selected route is replaced by one whose `NEXT_HOP` is unresolvable.
