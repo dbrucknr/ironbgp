@@ -152,7 +152,7 @@ fn check_replay_leaves_time(config: &Config, report: &mut Report) {
             format!(
                 "a replay that uses all {hold} s leaves {} s of the {restart} s that peers keep \
                  our routes (graceful_restart_time), for the downtime and for connecting, and \
-                 one failed dial to {} alone costs {} s (connect_retry_time). Raise \
+                 one failed dial to {} alone costs up to {} s (connect_retry_time). Raise \
                  graceful_restart_time, or lower replay_timeout to what a full replay needs; \
                  see {PAGE}",
                 left.as_secs(),
@@ -167,10 +167,10 @@ fn check_replay_leaves_time(config: &Config, report: &mut Report) {
 /// if that is too late: not before peers have dropped our routes.
 ///
 /// The first dial comes after `idle_hold_time`. If it fails, at once or by
-/// getting no answer, the next comes one `connect_retry_time` later, exactly:
-/// the timer has no jitter (RFC 4271 §10's SHOULD is not implemented). So the
-/// second dial is at the sum of the two at the earliest. After a restart the
-/// downtime takes the place of `idle_hold_time`.
+/// getting no answer, the next comes at most one `connect_retry_time` later:
+/// jitter takes up to a quarter off it, at random (RFC 4271 §10), and never
+/// adds. A setting is safe only if it is at its longest, so this is the sum of
+/// the two. After a restart the downtime takes the place of `idle_hold_time`.
 ///
 /// `None` also for an `idle_hold_time` that is too long by itself: an error.
 pub(super) fn retry_after_restart_time(peer: &PeerConfig, restart: u16) -> Option<u64> {

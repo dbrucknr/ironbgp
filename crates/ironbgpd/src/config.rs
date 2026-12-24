@@ -1403,8 +1403,9 @@ pub struct PeerConfig {
     /// RFC 4271 §8.1 ConnectRetry timer in seconds.
     ///
     /// How long to wait before retrying a failed TCP connection to this peer.
-    /// Defaults to 120 s per the RFC recommendation. A session that ended
-    /// starts again after `idle_hold_time`, not this.
+    /// Defaults to 120 s per the RFC recommendation. Each wait is this less up
+    /// to a quarter, at random (RFC 4271 §10 jitter), but at least 1 s. A
+    /// session that ended starts again after `idle_hold_time`, not this.
     ///
     /// ```toml
     /// [[peers]]
@@ -1657,8 +1658,8 @@ impl PeerConfig {
         }
     }
 
-    /// How long after a failed dial the session dials again: `connect_retry_time`,
-    /// or its default.
+    /// How long after a failed dial the session dials again, at most:
+    /// `connect_retry_time`, or its default, before jitter.
     pub fn connect_retry(&self) -> Duration {
         self.connect_retry_time
             .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {

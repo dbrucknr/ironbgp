@@ -21,6 +21,7 @@
 mod candidate_idle_tests;
 mod drains;
 mod failure_log;
+mod jitter;
 #[cfg(test)]
 mod late_dial_tests;
 mod line_budget;
@@ -69,6 +70,7 @@ pub use crate::fsm::{IdleHoldPolicy, MIN_IDLE_HOLD_TIME};
 
 pub use drains::CloseDrains;
 use failure_log::{Failure, FailureLog};
+pub use jitter::TimerJitter;
 pub use link::{Acknowledged, BgpReader, BgpTransport, BgpWriter, MessagesWritten};
 use link::{CloseStep, FramedBgpTransport, Link, Outbound, ready_now};
 use malformed_log::MalformedLog;
@@ -347,6 +349,12 @@ pub const DEFAULT_CONNECT_RETRY_TIME: std::time::Duration = std::time::Duration:
 /// sufficiently large to allow TCP initialization."
 pub const MIN_CONNECT_RETRY_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The shortest time the session waits on its `KeepaliveTimer`, whatever the
+/// jitter. RFC 4271 §4.4: "KEEPALIVE messages MUST NOT be sent more frequently
+/// than one per second." With a negotiated `HoldTime` of 3 to 5 s the interval
+/// is 1 s already, so it gets no jitter.
+const MIN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Configuration for a BGP session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -358,7 +366,8 @@ pub struct SessionConfig {
     /// [`DEFAULT_CONNECT_RETRY_TIME`] for the RFC-recommended 120 s default.
     /// It paces dials in Connect and Active only: a session in Idle starts
     /// again on the `IdleHoldTimer` (`idle_hold`). A value below
-    /// [`MIN_CONNECT_RETRY_TIME`] is raised to it.
+    /// [`MIN_CONNECT_RETRY_TIME`] is raised to it. Each wait is this value less
+    /// up to a quarter ([`TimerJitter`]), and never below the minimum.
     pub connect_retry_time: std::time::Duration,
     /// How long the session stays in Idle before it starts again by itself
     /// after a failure (RFC 4271 §8.1.1 `IdleHoldTime`, with
@@ -918,6 +927,7 @@ fn spawn_observing_candidates_and_states(
 ) {
     let (mut session, handle) = Session::<FramedBgpTransport>::new(config);
     session.connect_factory = Some(Box::new(FramedBgpTransport::from_stream));
+    session.jitter = TimerJitter::none();
     let (validated, validated_rx) = mpsc::unbounded_channel();
     session.test_candidate_validated = Some(validated);
     let (states, states_rx) = mpsc::unbounded_channel();
@@ -951,8 +961,19 @@ fn spawn_with_collision_timeout(
 /// Use this in tests that need a controllable transport without binding real
 /// TCP sockets, or in production integrations that supply their own I/O layer.
 pub fn spawn_with<T: BgpTransport>(config: SessionConfig, transport: T) -> SpawnedSessionHandle {
+    spawn_with_jitter(config, transport, TimerJitter::random())
+}
+
+/// [`spawn_with`], with the jitter of the session's timers from `jitter`, so
+/// that a test on paused time can say when each one expires.
+pub fn spawn_with_jitter<T: BgpTransport>(
+    config: SessionConfig,
+    transport: T,
+    jitter: TimerJitter,
+) -> SpawnedSessionHandle {
     let span = session_span(&config);
     let (mut session, handle) = Session::<T>::new(config);
+    session.jitter = jitter;
     session.pending_transport = Some(transport);
     tokio::spawn(session.run().instrument(span));
     handle
@@ -995,8 +1016,11 @@ struct Session<T: BgpTransport> {
     refusal_log: RefusalLog,
     write_batch: WriteBatch,
     event_backlog_limit: EventBacklogLimit,
-    // The interval the FSM last armed the KeepaliveTimer with, so that sending
-    // an UPDATE can restart it.
+    // Shortens the KeepaliveTimer and the ConnectRetryTimer each time one is
+    // armed (RFC 4271 §10).
+    jitter: TimerJitter,
+    // The interval the FSM last started the KeepaliveTimer with, before
+    // jitter, so that sending an UPDATE can restart it.
     keepalive_interval: Option<Duration>,
     // The value the FSM started the SendHoldTimer with, so that sending a
     // message can restart it. `None` while it is stopped.
@@ -1137,6 +1161,7 @@ impl<T: BgpTransport> Session<T> {
             refusal_log: RefusalLog::default(),
             write_batch: WriteBatch::DEFAULT,
             event_backlog_limit: EventBacklogLimit::DEFAULT,
+            jitter: TimerJitter::random(),
             keepalive_interval: None,
             send_hold_interval: None,
             abort_on_close: false,
@@ -1682,10 +1707,45 @@ impl<T: BgpTransport> Session<T> {
         if let Some(interval) = self.keepalive_interval
             && self.deadlines.get(Timer::Keepalive).is_some()
         {
-            self.deadlines
-                .arm(Timer::Keepalive, Instant::now() + interval);
+            self.arm_keepalive_timer(interval);
         }
         None
+    }
+
+    /// Arms the `KeepaliveTimer` with `interval` less a new jitter.
+    ///
+    /// Not called with a negotiated `HoldTime` of zero: "periodic KEEPALIVE
+    /// messages MUST NOT be sent" then (RFC 4271 §4.4), so the FSM never
+    /// starts the timer.
+    fn arm_keepalive_timer(&mut self, interval: Duration) {
+        let floor = if crate::mutants::active(crate::mutants::Mutant::KeepaliveJitterHasNoFloor) {
+            Duration::ZERO
+        } else {
+            MIN_KEEPALIVE_INTERVAL
+        };
+        let wait = self.jitter.apply(interval, floor);
+        self.deadlines.arm(Timer::Keepalive, Instant::now() + wait);
+    }
+
+    /// Arms the `ConnectRetryTimer` with the configured time less a new jitter.
+    fn arm_connect_retry_timer(&mut self) {
+        let wait = self
+            .jitter
+            .apply(self.config.connect_retry_time, MIN_CONNECT_RETRY_TIME);
+        self.deadlines
+            .arm(Timer::ConnectRetry, Instant::now() + wait);
+    }
+
+    /// Arms the `HoldTimer` with exactly `hold_time`: RFC 4271 §10 asks for no
+    /// jitter on it, and the peer relies on the negotiated value (§6.5).
+    fn arm_hold_timer(&mut self, hold_time: Duration) {
+        let wait = if crate::mutants::active(crate::mutants::Mutant::JitterOnHoldTimer) {
+            self.jitter.apply(hold_time, Duration::ZERO)
+        } else {
+            hold_time
+        };
+        self.deadlines.arm(Timer::Hold, Instant::now() + wait);
+        self.hold_grace.reset();
     }
 
     /// RFC 9687 §4.3: "Each time the local system sends a BGP message, it
@@ -2878,15 +2938,14 @@ impl<T: BgpTransport> Session<T> {
                     all_sent &= self.send_message(msg);
                 }
                 FsmOutput::StartHoldTimer(d) => {
-                    self.deadlines.arm(Timer::Hold, Instant::now() + d);
-                    self.hold_grace.reset();
+                    self.arm_hold_timer(d);
                 }
                 FsmOutput::StopHoldTimer => {
                     self.deadlines.cancel(Timer::Hold);
                 }
                 FsmOutput::StartKeepaliveTimer(d) => {
                     self.keepalive_interval = Some(d);
-                    self.deadlines.arm(Timer::Keepalive, Instant::now() + d);
+                    self.arm_keepalive_timer(d);
                 }
                 FsmOutput::StopKeepaliveTimer => {
                     self.deadlines.cancel(Timer::Keepalive);
@@ -2900,11 +2959,7 @@ impl<T: BgpTransport> Session<T> {
                     self.deadlines.cancel(Timer::SendHold);
                     self.deadlines.cancel(Timer::SendHoldCheck);
                 }
-                FsmOutput::StartConnectRetryTimer(_) => {
-                    let delay = self.config.connect_retry_time.max(MIN_CONNECT_RETRY_TIME);
-                    self.deadlines
-                        .arm(Timer::ConnectRetry, Instant::now() + delay);
-                }
+                FsmOutput::StartConnectRetryTimer(_) => self.arm_connect_retry_timer(),
                 FsmOutput::StopConnectRetryTimer => {
                     self.deadlines.cancel(Timer::ConnectRetry);
                 }
@@ -3597,6 +3652,7 @@ mod tests {
     mod refusal_limit;
     mod refused_connection_log;
     mod session_log;
+    mod timer_jitter;
     mod unread_notification;
 
     use std::io;

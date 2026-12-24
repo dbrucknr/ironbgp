@@ -31,6 +31,17 @@ pub(crate) enum Mutant {
     LinesUnbounded,
     /// A connection the session or the listener refuses is not counted.
     RefusalUncounted,
+    /// The jitter factor is from 0.5 to 1.0, not RFC 4271 §10's 0.75 to 1.0.
+    JitterFactorOutOfRange,
+    /// The jitter factor is drawn once for each session, not each time a timer
+    /// is set (RFC 4271 §10).
+    JitterDrawnOnce,
+    /// The `HoldTimer` gets jitter too, so it expires before the negotiated
+    /// `HoldTime` (RFC 4271 §6.5).
+    JitterOnHoldTimer,
+    /// Jitter takes a one-second KEEPALIVE interval below one second (RFC 4271
+    /// §4.4).
+    KeepaliveJitterHasNoFloor,
 }
 
 #[cfg(test)]

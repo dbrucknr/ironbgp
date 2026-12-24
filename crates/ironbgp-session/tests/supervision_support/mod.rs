@@ -16,7 +16,7 @@ use ironbgp_session::framing::FramingError;
 use ironbgp_session::message::{BgpMessage, Capability, OpenMessage, PathAttribute, UpdateMessage};
 use ironbgp_session::transport::{
     BgpReader, BgpTransport, BgpWriter, DEFAULT_CONNECT_RETRY_TIME, MessagesWritten, SessionConfig,
-    SessionEvent, SessionHandle, SpawnedSessionHandle, spawn_with,
+    SessionEvent, SessionHandle, SpawnedSessionHandle, TimerJitter, spawn_with_jitter,
 };
 use ironbgp_types::{Nlri, Origin};
 
@@ -357,13 +357,15 @@ pub async fn established_with_updates(
     established_on(config, mock()).await
 }
 
-/// [`established_with_updates`] on the given mock connection.
+/// [`established_with_updates`] on the given mock connection. The session's
+/// timers get no jitter (RFC 4271 §10), so that a test can say when each one
+/// expires.
 pub async fn established_on(
     config: SessionConfig,
     (transport, mut peer): (MockTransport, MockPeer),
 ) -> (SpawnedSessionHandle, MockPeer, mpsc::Sender<UpdateMessage>) {
     let hold = config.hold_time;
-    let mut handle = spawn_with(config, transport);
+    let mut handle = spawn_with_jitter(config, transport, TimerJitter::none());
     handle.start().await;
     assert!(matches!(peer.next_sent().await.msg, BgpMessage::Open(_)));
     peer.push(peer_open(hold));
