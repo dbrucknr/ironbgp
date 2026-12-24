@@ -891,10 +891,9 @@ struct Model {
     v6: OldTables<Ipv6Addr>,
     rules: [Rules; 4],
     up: [bool; 4],
-    /// What each peer has been sent and not had withdrawn: the attributes,
-    /// and the kind of source, a change of which is sent again
-    /// (`Route::advertises_same`).
-    held: BTreeMap<(IpAddr, String), (String, PeerType)>,
+    /// What each peer has been sent and not had withdrawn: the attributes. A
+    /// route that would be the same UPDATE is not sent again (RFC 4271 §9.2).
+    held: BTreeMap<(IpAddr, String), String>,
 }
 
 impl Model {
@@ -1059,7 +1058,7 @@ impl Model {
     /// What `peer` is to hold for each prefix, from the best routes as they
     /// are: not a route back to its source, nor an internal peer's to another
     /// (RFC 4271 §9.2), and the rest as the export transforms make them.
-    fn exports(&self, state: &DaemonState, peer: usize) -> BTreeMap<String, (String, PeerType)> {
+    fn exports(&self, state: &DaemonState, peer: usize) -> BTreeMap<String, String> {
         let to = PeerId::from(ip(peer));
         let to_type = peer_type(peer);
         let mut exports = BTreeMap::new();
@@ -1087,9 +1086,8 @@ impl Model {
                 state.rib.next_hop_treatment_v4(&ip(peer)),
             );
             if let Export::Send(route) = export {
-                let kind = route.peer_type;
                 let attributes = route_to_attributes(&route, to_type, false);
-                exports.insert(v4_prefix(i).to_string(), (shown(&attributes, None), kind));
+                exports.insert(v4_prefix(i).to_string(), shown(&attributes, None));
             }
         }
         for i in 0..V6_PREFIXES {
@@ -1112,11 +1110,10 @@ impl Model {
                 state.rib.next_hop_treatment_v6(&ip(peer)),
             );
             if let Export::Send(route) = export {
-                let kind = route.peer_type;
                 let (attributes, mp) = route_v6_to_attributes(&route, to_type, false);
                 exports.insert(
                     v6_prefix(i).to_string(),
-                    (shown(&attributes, Some(mp.next_hop)), kind),
+                    shown(&attributes, Some(mp.next_hop)),
                 );
             }
         }
@@ -1144,7 +1141,7 @@ impl Model {
             for (prefix, export) in exports {
                 let key = (ip(peer), prefix);
                 if self.held.get(&key) != Some(&export) {
-                    sent.insert(key.clone(), export.0.clone());
+                    sent.insert(key.clone(), export.clone());
                     self.held.insert(key, export);
                 }
             }

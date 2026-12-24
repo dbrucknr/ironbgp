@@ -404,12 +404,13 @@ impl<A: IpAddress> AdjRibOut<A> {
             held,
             refreshing,
             refreshes,
+            peer_type,
             ..
         } = self;
         let settling = (!*refreshing).then_some(*refreshes);
         let Some(stored) = routes.get_mut(key) else {
             // The peer holds nothing for the prefix, or what `held` keeps.
-            let settled = settles(held, nlri, &attrs, settling);
+            let settled = settles(held, nlri, &attrs, settling, *peer_type);
             routes.insert_new(Stored {
                 nlri,
                 attrs,
@@ -424,7 +425,7 @@ impl<A: IpAddress> AdjRibOut<A> {
         let replaced = std::mem::replace(&mut stored.attrs, attrs);
         let prev = replaced.attrs.route(nlri);
         let same = Arc::ptr_eq(&replaced, &stored.attrs)
-            || prev.advertises_same(&stored.attrs.attrs.route(nlri));
+            || prev.advertises_same(&stored.attrs.attrs.route(nlri), *peer_type);
         sets.release(&replaced);
         if same {
             // Nothing the peer would see changed: it holds what it held.
@@ -440,7 +441,7 @@ impl<A: IpAddress> AdjRibOut<A> {
                 },
             );
             stored.sent = false;
-        } else if settles(held, nlri, &stored.attrs, settling) {
+        } else if settles(held, nlri, &stored.attrs, settling, *peer_type) {
             stored.sent = true;
             return InsertOutcome::Held(Some(prev));
         }
@@ -970,6 +971,7 @@ fn settles<A: IpAddress>(
     nlri: Nlri<A>,
     attrs: &Arc<Shared>,
     settling: Option<u64>,
+    to: PeerType,
 ) -> bool {
     let Some(refreshes) = settling else {
         return false;
@@ -985,7 +987,7 @@ fn settles<A: IpAddress>(
                     .attrs
                     .attrs
                     .route(nlri)
-                    .advertises_same(&attrs.attrs.route(nlri)))
+                    .advertises_same(&attrs.attrs.route(nlri), to))
     });
     if settled {
         held.remove(&nlri);
@@ -1945,7 +1947,11 @@ mod tests {
         ));
         assert!(matches!(rib.owed(&n), Owed::Nothing));
         assert_eq!(rib.held_aside(), 0, "nothing is kept once it is undone");
-        assert!(rib.get(&n).unwrap().advertises_same(&variant(0)));
+        assert!(
+            rib.get(&n)
+                .unwrap()
+                .advertises_same(&variant(0), PeerType::External)
+        );
     }
 
     /// A → withdrawn (unsent) → A: nothing owed. And a route announced and
@@ -2123,7 +2129,7 @@ mod tests {
                     Op::Send => {
                         match rib.owed(&n) {
                             Owed::Announce(route) => {
-                                proptest::prop_assert!(desired.is_some_and(|d| variant(d).advertises_same(&route)));
+                                proptest::prop_assert!(desired.is_some_and(|d| variant(d).advertises_same(&route, PeerType::External)));
                                 peer = desired;
                             }
                             Owed::Withdraw => peer = None,

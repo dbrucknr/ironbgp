@@ -17,7 +17,9 @@ impl DaemonState {
     /// each route is re-evaluated under the peer's current export policy as
     /// the walk reaches it, and what the Adj-RIB-Out then holds is sent again,
     /// or withdrawn if the peer held it and no longer may; a prefix already
-    /// pending stays where it is. A request while another pass is under way
+    /// pending stays where it is, and may go twice: once as the change it is,
+    /// once for the walk (accepted, #595: ADR-022, amendment of 2026-12-24). A
+    /// request while another pass is under way
     /// (the initial walk, say) is a follow-up full pass once it ends, never
     /// the rest of the current one: so a request during the initial update
     /// re-advertises what it already sent too, not only the rest. No

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4a0783a90e503f82f44840fff45ff1ef56780559cafe4f81e90d554e7ea8d5a6 # shrinks to ops = [Originate { v6: false, prefixes: [6], next_hop: 0, attrs: Attrs { origin: Igp, extra_hops: 0, med: None, local_pref: None, community: 0, large: false, aggregate: false } }, Update { peer: 3, update: Update { withdrawn: [], withdrawn_v6: [], classic: ([6], 0), mp: None }, attrs: Attrs { origin: Igp, extra_hops: 0, med: None, local_pref: None, community: 0, large: false, aggregate: false } }, Policy { peer: 3, rules: Split }]

@@ -489,6 +489,54 @@ fn repeating_an_announcement_does_not_re_advertise_the_reflected_route() {
     }
 }
 
+/// RFC 4271 §9.2 again (#77): `ORIGINATOR_ID` and `CLUSTER_LIST` stay in the
+/// AS (RFC 4456 §8), so a change in them alone is an UPDATE for the other
+/// client and none for an external peer. A change the external peer can see
+/// follows at once, so nothing but the comparison held the first one back.
+#[test]
+fn a_change_only_internal_peers_can_see_is_not_sent_to_an_external_one() {
+    let external = Ipv4Addr::new(10, 0, 0, 5);
+    let reflected = |hops: &[u32], community: u16| {
+        [
+            PathAttribute::OriginatorId(Ipv4Addr::new(9, 9, 9, 9)),
+            PathAttribute::ClusterList(hops.to_vec()),
+            PathAttribute::Communities(vec![ironbgp_types::Community::from_parts(
+                65100, community,
+            )]),
+        ]
+    };
+    for family in FAMILIES {
+        let (mut state, mut rxs) =
+            make_rr_state(LOCAL_AS, CLUSTER_ID, &[CLIENT, CLIENT_2], &[external]);
+        Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::ff".parse().unwrap());
+        establish(&mut state, CLIENT, CLIENT_ID, PeerType::Internal);
+        establish(&mut state, CLIENT_2, CLIENT_2_ID, PeerType::Internal);
+        establish(&mut state, external, NON_CLIENT_ID, PeerType::External);
+        drain(&mut state, &mut rxs);
+
+        let announce = |state: &mut DaemonState, hops: &[u32], community| {
+            let update = announce_with(family, &reflected(hops, community));
+            state.on_route_update(IpAddr::V4(CLIENT), update);
+        };
+        announce(&mut state, &[7], 1);
+        advertised_to(&mut state, &mut rxs, external, family);
+        advertised_to(&mut state, &mut rxs, CLIENT_2, family);
+
+        announce(&mut state, &[7, 8], 1);
+        let msgs = sent_to(&mut state, &mut rxs, external);
+        assert!(msgs.is_empty(), "{family:?}: {msgs:?}");
+        let msg = advertised_to(&mut state, &mut rxs, CLIENT_2, family);
+        assert_eq!(
+            rr_attrs_of(&msg).1,
+            Some(vec![CLUSTER_ID, 7, 8]),
+            "{family:?}"
+        );
+
+        announce(&mut state, &[7, 8], 2);
+        advertised_to(&mut state, &mut rxs, external, family);
+    }
+}
+
 /// RFC 4456 §5: only an iBGP-learned route is "reflected". The reflector's own
 /// routes and eBGP-learned routes gain neither attribute.
 #[test]
