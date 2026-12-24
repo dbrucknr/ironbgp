@@ -849,8 +849,8 @@ impl DaemonState {
             self.arm_stale_timers(peer_ip, gr_v4, gr_v6);
 
             // GR helper path — retain covered routes; arm deadline timer.
-            let deadline =
-                Instant::now() + std::time::Duration::from_secs(u64::from(gr_restart_time));
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(u64::from(gr_restart_time));
             self.gr.deadlines.insert(peer_ip, deadline);
             // A TCP termination (RFC 4724 §4.2) and a NOTIFICATION with the
             // "N" bit (RFC 8538 §4) both lead here; `reason` says which, with

@@ -752,6 +752,29 @@ async fn the_restart_time_deadline_updates_the_rib_gauges() {
     );
 }
 
+/// RFC 4724 §4.2: the retained routes are deleted "if the session does not get
+/// re-established within the "Restart Time" that the peer advertised
+/// previously", so not sooner and not later. The deadline is set and waited
+/// for on one clock: here tokio's is a minute ahead of the machine's, and a
+/// deadline taken from the machine's would be long past (#253).
+#[tokio::test(start_paused = true)]
+async fn the_restart_time_is_counted_on_the_clock_its_timer_uses() {
+    const RESTART_TIME: u16 = 5;
+    let prefix = "198.51.100.0/24";
+    let daemon = Loop::start_with(RESTART_TIME).await;
+    daemon.announce(prefix).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    daemon.lose().await;
+
+    tokio::time::sleep(Duration::from_secs(u64::from(RESTART_TIME) - 1)).await;
+    assert!(
+        daemon.holds(prefix).await,
+        "deleted before the Restart Time"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!daemon.holds(prefix).await, "held past the Restart Time");
+}
+
 // ── A real session ──────────────────────────────────────────────────────────
 
 mod real_session {
