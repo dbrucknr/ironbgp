@@ -407,16 +407,16 @@ fn deadline_expiry_notifies_fib_manager() {
 #[test]
 fn drain_expired_removes_past_deadlines_leaves_future() {
     let mut gr = GracefulRestartState::new();
-    let past = Instant::now()
+    let past = tokio::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap();
-    let future = Instant::now() + std::time::Duration::from_secs(300);
+    let future = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     let expired_ip = Ipv4Addr::new(10, 0, 0, 1);
     let live_ip = Ipv4Addr::new(10, 0, 0, 2);
     gr.deadlines.insert(IpAddr::V4(expired_ip), past);
     gr.deadlines.insert(IpAddr::V4(live_ip), future);
 
-    let drained = gr.drain_expired(Instant::now());
+    let drained = gr.drain_expired(tokio::time::Instant::now());
 
     assert_eq!(
         drained,
