@@ -1098,18 +1098,9 @@ use ironbgp_client::types::AddPeerParams;
 
 fn add_peer_params(import_default: Option<bool>, export_default: Option<bool>) -> AddPeerParams {
     AddPeerParams {
-        address: "10.0.0.1".parse().unwrap(),
-        remote_as: 65001,
-        port: None,
         import_default,
         export_default,
-        md5_password: None,
-        originated_next_hop_v6: Default::default(),
-        advertisement_interval: None,
-        max_prefixes_v4: None,
-        max_prefixes_v6: None,
-        max_prefixes_restart: None,
-        originated_next_hop_v4: Default::default(),
+        ..AddPeerParams::new("10.0.0.1".parse().unwrap(), 65001)
     }
 }
 

@@ -61,6 +61,82 @@ impl std::fmt::Display for OriginatedNextHop {
     }
 }
 
+/// The daemon's BGP Role on a session with an eBGP peer (RFC 9234 §4), named
+/// "for the local AS": what the daemon's side is to the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[non_exhaustive]
+pub enum BgpRole {
+    /// The daemon's AS is a transit provider of the peer's.
+    Provider,
+    /// The daemon is a route server, and the peer its client.
+    Rs,
+    /// The daemon is a client of the peer, a route server.
+    RsClient,
+    /// The daemon's AS is a transit customer of the peer's.
+    Customer,
+    /// The two ASes have a lateral peering relationship.
+    Peer,
+}
+
+impl BgpRole {
+    const ALL: [Self; 5] = [
+        Self::Provider,
+        Self::Rs,
+        Self::RsClient,
+        Self::Customer,
+        Self::Peer,
+    ];
+
+    /// The spelling the daemon's configuration, [`PeerState::configured_role`]
+    /// and the CLI use.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Rs => "rs",
+            Self::RsClient => "rs_client",
+            Self::Customer => "customer",
+            Self::Peer => "peer",
+        }
+    }
+}
+
+impl std::fmt::Display for BgpRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Not the name of a [`BgpRole`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseBgpRoleError(String);
+
+impl std::fmt::Display for ParseBgpRoleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "'{}' is not a BGP Role: use \"provider\", \"rs\", \"rs_client\", \"customer\" or \
+             \"peer\"",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParseBgpRoleError {}
+
+impl std::str::FromStr for BgpRole {
+    type Err = ParseBgpRoleError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|role| role.as_str() == text)
+            .ok_or_else(|| ParseBgpRoleError(text.to_owned()))
+    }
+}
+
 /// Not `rewrite` or `preserve`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseOriginatedNextHopError(String);
@@ -572,6 +648,11 @@ pub struct StoredPolicy {
 ///
 /// # Secrets
 ///
+/// These are the settings of a `[[peers]]` entry in the daemon's config file,
+/// with the same meaning and checked by the same rules; only `is_rr_client` is
+/// missing, which needs the file. Nothing is taken from
+/// the file's entry for the same address: a setting left out has its default.
+///
 /// `Debug` never prints the TCP MD5 password: [`Md5Password`] redacts itself,
 /// so these parameters can be logged.
 ///
@@ -586,18 +667,11 @@ pub struct StoredPolicy {
 /// use ironbgp_client::types::{AddPeerParams, Md5Password};
 ///
 /// let params = AddPeerParams {
-///     address: "10.0.0.3".parse()?,
-///     remote_as: 65003,
-///     port: None,
-///     import_default: None,
-///     export_default: None,
 ///     md5_password: Some(Md5Password::new("s3cr3t")?),
-///     originated_next_hop_v4: Default::default(),
-///     originated_next_hop_v6: Default::default(),
-///     advertisement_interval: None,
 ///     max_prefixes_v4: Some(1_000),
-///     max_prefixes_v6: None,
-///     max_prefixes_restart: None,
+///     hold_time: Some(30),
+///     // Everything else as the daemon's defaults.
+///     ..AddPeerParams::new("10.0.0.3".parse()?, 65003)
 /// };
 /// assert!(!format!("{params:?}").contains("s3cr3t"));
 ///
@@ -639,9 +713,7 @@ pub struct AddPeerParams {
     pub advertisement_interval: Option<u16>,
     /// The most IPv4 prefixes this peer may send: one more and the daemon
     /// closes the session with a NOTIFICATION Cease, subcode "Maximum Number
-    /// of Prefixes Reached" (RFC 4486 §4). `None`: no IPv4 limit. As the
-    /// config file's `max_prefixes_v4`; nothing is taken from the file's entry
-    /// for the same address.
+    /// of Prefixes Reached" (RFC 4486 §4). `None`: no IPv4 limit.
     #[cfg_attr(feature = "serde", serde(default))]
     pub max_prefixes_v4: Option<u32>,
     /// The same for IPv6, checked independently.
@@ -652,6 +724,174 @@ pub struct AddPeerParams {
     /// [`start_peer`](crate::DaemonClient::start_peer).
     #[cfg_attr(feature = "serde", serde(default))]
     pub max_prefixes_restart: Option<u16>,
+    /// The Hold Time the daemon proposes in its OPEN, in seconds. `None`: the
+    /// daemon's own `hold_time`. `Some(0)` turns the hold timer and the
+    /// daemon's KEEPALIVEs off; 1 and 2 are refused (RFC 4271 §4.2).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub hold_time: Option<u16>,
+    /// Seconds to wait after a failed dial before the next (RFC 4271 §8). At
+    /// least 1. `None`: 120.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub connect_retry_time: Option<u16>,
+    /// The longest, in seconds, that a route kept by Graceful Restart may stay
+    /// stale (RFC 8538 §4.1). `None`: 180. `Some(0)` turns this timer off.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stale_route_time: Option<u16>,
+    /// The daemon's BGP Role on this session (RFC 9234), eBGP only. `None`: the
+    /// capability is not sent, and there is no route-leak prevention.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub role: Option<BgpRole>,
+    /// The peer is in another Member-AS of the daemon's confederation (RFC
+    /// 5065). The daemon refuses it without a `confederation_id` of its own.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub confederation_member: bool,
+    /// The prefixes, in CIDR notation, that this peer may blackhole (RFC 7999
+    /// §3.3), and anything they cover. Giving any is the agreement to honour
+    /// BLACKHOLE on this session. Empty: an announcement tagged BLACKHOLE is
+    /// ignored.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub blackhole_authorized_prefixes: Vec<String>,
+    /// The IP TTL an eBGP session sends with, 1 to 255. `None`: 1, so only a
+    /// directly connected peer is reached. Not together with
+    /// `ttl_security_hops`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ebgp_multihop: Option<u8>,
+    /// GTSM (RFC 5082): send with TTL 255, and drop what arrives from the peer
+    /// with a TTL below 256 minus this. 1 (directly connected) to 254. The peer
+    /// needs GTSM too. `None`: off.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ttl_security_hops: Option<u8>,
+    /// `import_default` for IPv6 routes. `None`: the same as `import_default`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub import_default_v6: Option<bool>,
+    /// Send this iBGP peer the daemon's own address as the next hop.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub next_hop_self: bool,
+    /// The reason sent when the daemon stops (RFC 9003): at most 128 bytes, no
+    /// control characters. `None`: the daemon's own `shutdown_message`.
+    /// `Some("")`: no reason, whatever the daemon's is.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub shutdown_message: Option<String>,
+    /// Seconds before a session that ended starts again by itself (RFC 4271
+    /// §8.1.1). At least 1, and below the daemon's `graceful_restart_time` if
+    /// that is set. `None`: 1.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub idle_hold_time: Option<u16>,
+    /// The longest that wait may grow to while the session keeps failing.
+    /// `None`: 60.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_idle_hold_time: Option<u16>,
+    /// How many times in a row the session is started again for a peer that
+    /// keeps refusing it, or keeps passing its prefix limit (RFC 4486 §4).
+    /// `None`: 10. `Some(0)`: without bound.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub automatic_retry_limit: Option<u16>,
+}
+
+impl AddPeerParams {
+    /// A peer with every other setting left to the daemon's default. Fill the
+    /// rest in with struct update syntax, which also keeps the code compiling
+    /// when a setting is added.
+    #[must_use]
+    pub const fn new(address: IpAddr, remote_as: u32) -> Self {
+        Self {
+            address,
+            remote_as,
+            port: None,
+            import_default: None,
+            export_default: None,
+            md5_password: None,
+            originated_next_hop_v4: OriginatedNextHop::Rewrite,
+            originated_next_hop_v6: OriginatedNextHop::Rewrite,
+            advertisement_interval: None,
+            max_prefixes_v4: None,
+            max_prefixes_v6: None,
+            max_prefixes_restart: None,
+            hold_time: None,
+            connect_retry_time: None,
+            stale_route_time: None,
+            role: None,
+            confederation_member: false,
+            blackhole_authorized_prefixes: Vec::new(),
+            ebgp_multihop: None,
+            ttl_security_hops: None,
+            import_default_v6: None,
+            next_hop_self: false,
+            shutdown_message: None,
+            idle_hold_time: None,
+            max_idle_hold_time: None,
+            automatic_retry_limit: None,
+        }
+    }
+
+    /// The settings that a daemon without `FEATURE_PEER_SETTINGS` would ignore
+    /// and add the peer without, if any is given. Taken apart field by field,
+    /// so that a new setting is a compile error here until it is put on one
+    /// side or the other.
+    pub(crate) fn gives_peer_settings(&self) -> bool {
+        let Self {
+            // Always understood.
+            address: _,
+            remote_as: _,
+            port: _,
+            import_default: _,
+            export_default: _,
+            md5_password: _,
+            // With features of their own.
+            originated_next_hop_v4: _,
+            originated_next_hop_v6: _,
+            advertisement_interval: _,
+            max_prefixes_v4: _,
+            max_prefixes_v6: _,
+            max_prefixes_restart: _,
+            hold_time,
+            connect_retry_time,
+            stale_route_time,
+            role,
+            confederation_member,
+            blackhole_authorized_prefixes,
+            ebgp_multihop,
+            ttl_security_hops,
+            import_default_v6,
+            next_hop_self,
+            shutdown_message,
+            idle_hold_time,
+            max_idle_hold_time,
+            automatic_retry_limit,
+        } = self;
+        [
+            hold_time,
+            connect_retry_time,
+            stale_route_time,
+            idle_hold_time,
+            max_idle_hold_time,
+            automatic_retry_limit,
+        ]
+        .into_iter()
+        .any(Option::is_some)
+            || ebgp_multihop.is_some()
+            || ttl_security_hops.is_some()
+            || role.is_some()
+            || import_default_v6.is_some()
+            || shutdown_message.is_some()
+            || *confederation_member
+            || *next_hop_self
+            || !blackhole_authorized_prefixes.is_empty()
+    }
+}
+
+/// The result of [`DaemonClient::add_peer`].
+///
+/// [`DaemonClient::add_peer`]: crate::DaemonClient::add_peer
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct AddPeerOutcome {
+    /// What `ironbgpd check` warns about in a peer with these settings, each
+    /// starting with the name of the setting. The peer was added all the same.
+    ///
+    /// Empty also from a daemon that does not list `FEATURE_PEER_SETTINGS`:
+    /// it only logs them.
+    pub warnings: Vec<String>,
 }
 
 // ── Streaming watch events ────────────────────────────────────────────────────

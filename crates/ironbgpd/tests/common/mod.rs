@@ -332,6 +332,7 @@ impl Site {
                     // That daemon has been stopped; what it dialled is not
                     // this start's.
                     discard_connections_to(&self.peers);
+                    discard_connections_to(&self.sidecar_text());
                     if self.record_on_retry == RecordOnRetry::PutBack
                         && let Some(record) = record
                     {
@@ -1574,20 +1575,7 @@ pub fn ip(address: &str) -> IpAddr {
 }
 
 pub fn dynamic_peer(address: &str, remote_as: u32) -> AddPeerParams {
-    AddPeerParams {
-        address: ip(address),
-        remote_as,
-        port: None,
-        import_default: None,
-        export_default: None,
-        md5_password: None,
-        originated_next_hop_v4: Default::default(),
-        originated_next_hop_v6: Default::default(),
-        advertisement_interval: None,
-        max_prefixes_v4: None,
-        max_prefixes_v6: None,
-        max_prefixes_restart: None,
-    }
+    AddPeerParams::new(ip(address), remote_as)
 }
 
 pub fn static_peer(address: &str, remote_as: u32) -> String {
