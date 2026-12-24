@@ -214,8 +214,11 @@ release's files, and a runbook for both with peers up.
 
 ### PR-9: Harden release artifacts and runtime packaging
 
-**Open:** [#239](https://github.com/dbrucknr/ironbgp/issues/239): checksums,
-signed provenance, an SBOM, scanning, and base images pinned by digest. The
+**Open:** [#239](https://github.com/dbrucknr/ironbgp/issues/239). The publish
+workflow makes checksums, signed provenance and SBOMs, scans what it publishes,
+and builds from base images pinned by digest (ADR-115), but it has not run yet:
+the gate needs one image and one release published by it and checked with the
+[documented commands](docs/src/deploy/index.md#verifying-what-you-downloaded). The
 image already runs as a non-root user (ADR-102); whether `no-new-privileges`
 withholds its file capabilities is not settled, and the e2e tests and labs still
 run the daemon as root.

@@ -94,7 +94,9 @@ docker pull ghcr.io/dbrucknr/ironbgp:main
 
 It holds `ironbgpd` and the `ironbgp` client.
 Every push to `main` publishes `:main` and an immutable `:sha-<commit>`, not
-`:latest`; `v*.*.*` tags publish version tags
-([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)). A Compose example with
+`:latest`; `v*.*.*` tags publish version tags and `:latest`
+([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)).
+To check where an image came from, see
+[Verifying what you downloaded](../deploy/index.md#verifying-what-you-downloaded). A Compose example with
 GoBGP is in [Topologies](../topologies/index.md#ironbgpd-and-gobgp-in-docker-compose).
 Releases: [RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md).
