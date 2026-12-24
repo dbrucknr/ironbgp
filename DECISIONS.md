@@ -7732,7 +7732,10 @@ first makes its own gap, and gets it without delay.
   up to the interval, 600 s at most. A withdrawal of a more-specific route does not wait for it:
   the peer still holds the older version of the covering route, so the address is covered.
   Plainly: **if that older version does not block, the address is not blocked for up to the
-  interval**, although the controller made the covering route block first.
+  interval**, although the controller made the covering route block first. "Up to the interval"
+  includes the daemon's own delay in acting on its end: a held change goes out at the event
+  loop's next turn, and a withdrawal handled before that turn still goes first (added
+  2026-12-23, found by the system model, #607).
 
   This rests on withdrawals not being held by the interval at all (ADR-091), which is a
   **documented deviation from RFC 4271**, not compliance with it. RFC 4271 §9.2.1.1 applies the

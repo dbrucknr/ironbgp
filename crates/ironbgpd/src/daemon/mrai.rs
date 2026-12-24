@@ -492,7 +492,16 @@ impl<A: IpAddress> MraiTracker<A> {
         for (peer, held_for) in held_for {
             crate::metrics::on_mrai_released(peer, &held_for);
         }
-        ready.into_iter().collect()
+        let ready: Vec<Nlri<A>> = ready.into_iter().collect();
+        // In tests, one order in every run: `system_model_tests` repeats a
+        // failure exactly.
+        #[cfg(test)]
+        let ready = {
+            let mut ready = ready;
+            ready.sort_unstable();
+            ready
+        };
+        ready
     }
 
     /// The first moment a held-back destination may be released, if any is
