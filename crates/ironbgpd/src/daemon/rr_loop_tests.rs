@@ -252,12 +252,12 @@ fn best_source(state: &DaemonState, family: Family) -> Option<Ipv4Addr> {
             .rib
             .loc_rib
             .best(&n4())
-            .map(|r| r.peer_bgp_id.unwrap()),
+            .map(|r| r.peer_bgp_id().unwrap()),
         Family::V6 => state
             .rib
             .loc_rib_v6
             .best(&n6())
-            .map(|r| r.peer_bgp_id.unwrap()),
+            .map(|r| r.peer_bgp_id().unwrap()),
     }
 }
 

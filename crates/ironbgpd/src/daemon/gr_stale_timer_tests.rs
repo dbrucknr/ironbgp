@@ -256,7 +256,7 @@ fn a_reannounced_route_is_not_removed() {
     assert_eq!(
         state.adj_ribs_in[&a()]
             .get(&p4(ROUTE_V4))
-            .map(|r| r.staleness),
+            .map(ironbgp_rib::RouteRef::staleness),
         Some(Staleness::Fresh)
     );
     assert!(state.rib.loc_rib.best(&p4(ROUTE_V4)).is_some());

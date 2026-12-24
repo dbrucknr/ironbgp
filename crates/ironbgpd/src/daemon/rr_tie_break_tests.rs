@@ -179,7 +179,7 @@ fn reflected_routes_are_selected_by_originator_id_not_reflector_id() {
 
         // Ingestion stored the attributes exactly as received.
         let stored_a = state.adj_ribs_in[&IpAddr::V4(RR_A)].get(&prefix).unwrap();
-        assert_eq!(stored_a.peer_bgp_id, Some(RR_A_ID));
+        assert_eq!(stored_a.peer_bgp_id(), Some(RR_A_ID));
         assert_eq!(stored_a.originator_id(), Some(Ipv4Addr::new(9, 9, 9, 9)));
         assert_eq!(stored_a.cluster_list_len(), 1);
 
@@ -381,7 +381,7 @@ fn assert_rr_attributes_discarded_from(peer_type: PeerType) {
     let stored = state.adj_ribs_in[&IpAddr::V4(attacker)]
         .get(&prefix)
         .expect("attribute discard keeps the route");
-    assert_eq!(stored.peer_type, peer_type, "precondition");
+    assert_eq!(stored.peer_type(), peer_type, "precondition");
     assert_eq!(
         stored.originator_id(),
         None,

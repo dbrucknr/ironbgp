@@ -206,7 +206,7 @@ pub(super) fn still_stale_among<A: ironbgp_types::IpAddress>(
         return awaited;
     }
     match adj_rib_in {
-        Some(adj) => awaited.retain(|nlri| adj.get(nlri).is_some_and(|r| r.staleness.is_stale())),
+        Some(adj) => awaited.retain(|nlri| adj.get(nlri).is_some_and(|r| r.staleness().is_stale())),
         None => awaited.clear(),
     }
     awaited
@@ -236,7 +236,7 @@ pub(super) fn count_stale_removed(
 fn still_stale<A: ironbgp_types::IpAddress>(adj_rib_in: &AdjRibIn<A>) -> HashSet<Nlri<A>> {
     adj_rib_in
         .routes()
-        .filter(|(_, route)| route.staleness.is_stale())
+        .filter(|(_, route)| route.staleness().is_stale())
         .map(|(nlri, _)| *nlri)
         .collect()
 }

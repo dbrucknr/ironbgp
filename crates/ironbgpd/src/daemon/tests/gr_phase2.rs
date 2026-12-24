@@ -797,7 +797,7 @@ fn stale_marking_keeps_equally_preferred_route_selected() {
 
     let best_after = state.rib.loc_rib.best(&nlri("10.0.0.0/8"));
     assert_eq!(
-        best_after.map(|r| r.staleness),
+        best_after.map(ironbgp_rib::RouteRef::staleness),
         Some(ironbgp_rib::Staleness::GrStale),
         "the retained route is marked stale"
     );

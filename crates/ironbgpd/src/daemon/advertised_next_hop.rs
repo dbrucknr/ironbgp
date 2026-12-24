@@ -86,7 +86,7 @@ impl DaemonState {
                 let policy = self.export_policies.get(&peer)?;
                 let local_next_hop = self.rib.own_next_hop_v4(&peer);
                 let export = export_route_v4(
-                    route,
+                    route.view(),
                     policy,
                     PeerId::from(peer),
                     peer_type,
@@ -120,7 +120,7 @@ impl DaemonState {
             .filter_map(|(peer, peer_type)| {
                 let policy = self.export_policies_v6.get(&peer)?;
                 let export = export_route_v6(
-                    route,
+                    route.view(),
                     policy,
                     PeerId::from(peer),
                     peer_type,
