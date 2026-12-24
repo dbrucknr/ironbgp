@@ -110,8 +110,9 @@ pub(super) fn warn_if_md5_best_effort(enforcement: Md5Enforcement, peers: &[conf
 
 impl SpawnConfig {
     /// The first-open F bit `cfg` asks for: `forwarding_state_after_restart`
-    /// and a planned restart (ADR-027), or `forwarding_state_after_crash = "replay"` and `CompleteReplay` before
-    /// any session (ADR-073's amendment).
+    /// and a planned restart (ADR-027), or `forwarding_state_after_crash =
+    /// "replay"` and `CompleteReplay` before any session (ADR-073's
+    /// amendment).
     pub(super) fn first_open_forwarding(cfg: &config::Config) -> FirstOpenForwarding {
         let decide = |replay| {
             first_open_forwarding(

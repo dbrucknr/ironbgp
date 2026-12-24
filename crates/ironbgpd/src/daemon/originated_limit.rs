@@ -9,8 +9,9 @@
 //! # Why a request claims its routes
 //!
 //! A batch is checked whole and then applied in many holds of the state lock
-//! (ADR-064). Other changes are applied in between. So a request registers a [`Claim`] on its prefixes when it is checked, and holds
-//! it until it has ended. What is compared with the limit is
+//! (ADR-064). Other changes are applied in between. So a request registers a
+//! [`Claim`] on its prefixes when it is checked, and holds it until it has
+//! ended. What is compared with the limit is
 //!
 //! > the routes originated now, plus the *slots* every claim still holds,
 //! > plus the routes the request would add.
