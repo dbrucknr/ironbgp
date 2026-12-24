@@ -9,7 +9,7 @@
 //! file. A file is added to, never edited, except as "Changing a format" in
 //! `PERSISTENCE.md` says.
 
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::{collections::BTreeSet, fmt::Write as _, path::Path};
 
 use prost::Message as _;
 use prost_types::{
@@ -79,7 +79,7 @@ fn every_configuration_key_is_still_read() {
         (d.fib_table, d.next_hop_table, d.fib_metric),
         (100, Some(254), 30)
     );
-    assert_eq!(d.fib_journal.as_deref().unwrap(), "/run/i/journal");
+    assert_eq!(d.fib_journal.as_deref(), Some(Path::new("/run/i/journal")));
     assert_eq!(
         (
             d.graceful_restart_time,
@@ -89,10 +89,13 @@ fn every_configuration_key_is_still_read() {
         (120, 5, 60)
     );
     assert!(d.restarting && d.forwarding_state_after_restart);
-    assert_eq!(d.restart_marker.as_deref().unwrap(), "/var/lib/i/marker");
     assert_eq!(
-        d.planned_restart_record.as_deref().unwrap(),
-        "/var/lib/i/planned"
+        d.restart_marker.as_deref(),
+        Some(Path::new("/var/lib/i/marker"))
+    );
+    assert_eq!(
+        d.planned_restart_record.as_deref(),
+        Some(Path::new("/var/lib/i/planned"))
     );
     assert_eq!(
         d.forwarding_state_after_crash,
@@ -115,7 +118,7 @@ fn every_configuration_key_is_still_read() {
     assert!(m.reflection && m.allow_insecure);
     assert_eq!(m.max_connections.get(), 32);
     let tls = m.tls.as_ref().unwrap();
-    assert_eq!(tls.certificate, std::path::Path::new("server.pem"));
+    assert_eq!(tls.certificate, Path::new("server.pem"));
     assert_eq!((tls.read_clients.len(), tls.write_clients.len()), (1, 2));
 
     let r = d.rpki.as_ref().unwrap();
@@ -331,7 +334,7 @@ fn the_api_still_has_everything_the_last_release_had() {
             text.push_str(line);
             text.push('\n');
         }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(API_PATH);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(API_PATH);
         std::fs::write(path, text).unwrap();
     }
 }
