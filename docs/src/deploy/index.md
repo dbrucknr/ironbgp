@@ -76,6 +76,64 @@ predates the rename and carries the old program names; build from source, or
 use the image's `:main` or `:sha-<commit>` tag
 ([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)).
 
+### Verifying what you downloaded
+
+> **Not run yet against ironbgp's own files.** Publishing with checksums,
+> provenance and an SBOM starts with the first image pushed, and the first release
+> tagged, after 2026-12-24. Images pushed earlier, and v0.1.0, have none of the
+> three, and the `gh` commands below fail on them.
+
+Each published image and release file has a signed record of the workflow run
+and commit that built it (GitHub's
+[artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations)).
+Checking it needs the [GitHub CLI](https://cli.github.com), logged in (`gh auth login`).
+
+The container image:
+
+```sh
+gh attestation verify oci://ghcr.io/dbrucknr/ironbgp:main \
+  --repo dbrucknr/ironbgp \
+  --signer-workflow dbrucknr/ironbgp/.github/workflows/publish.yml
+```
+
+It prints the image's digest. A tag can move, so deploy what was checked:
+`ghcr.io/dbrucknr/ironbgp@sha256:<digest>`.
+
+A release's archives, for the version in `TAG`:
+
+```sh
+TAG=v0.2.0
+gh release download "$TAG" --repo dbrucknr/ironbgp \
+  --pattern "*-$TAG-x86_64-unknown-linux-musl.*" --pattern SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+gh attestation verify "ironbgpd-$TAG-x86_64-unknown-linux-musl.tar.gz" \
+  --repo dbrucknr/ironbgp \
+  --signer-workflow dbrucknr/ironbgp/.github/workflows/publish.yml \
+  --source-ref "refs/tags/$TAG"
+```
+
+`SHA256SUMS` alone finds a damaged download, not a replaced one: whoever could
+replace an archive could replace it too. The attestation finds both.
+
+**What is inside.** An SBOM (SPDX JSON) lists the Rust crates in the binaries,
+and for the image its Debian packages. Each release archive has its own beside
+it, `<archive name>.spdx.json`. The image's is attested:
+
+```sh
+gh attestation verify oci://ghcr.io/dbrucknr/ironbgp:main \
+  --repo dbrucknr/ironbgp \
+  --predicate-type https://spdx.dev/Document/v2.3 \
+  --format json --jq '.[0].verificationResult.statement.predicate' > ironbgp.spdx.json
+```
+
+It does not list C code compiled into a crate, such as jemalloc and AWS-LC,
+other than by the crate that carries it.
+
+**Known vulnerabilities.** A release is not published while a High or Critical
+finding in it has a fix. Those without one are listed in the summary of the
+workflow run. `:main` is only reported on, and scanned again every week
+([ADR-115](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
+
 ### Privileges
 
 | Needed for | Capability | Without it |
