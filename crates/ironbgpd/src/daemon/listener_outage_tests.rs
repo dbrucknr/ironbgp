@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 
-use ironbgp_session::transport::listener::ListenerKeys;
+use ironbgp_session::transport::listener::{BgpListener, ListenerKeys};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use socket2::{Domain, Socket, Type};
 use tokio::sync::mpsc;
@@ -57,7 +57,13 @@ impl Blocker {
         self.0.set_reuse_address(false).unwrap();
     }
 
-    fn addr(&self) -> SocketAddr {
+    /// Lets the listener bind again, and still holds the port: the system
+    /// gives it to nobody who asks for any port.
+    pub(super) fn unblock(&self) {
+        self.0.set_reuse_address(true).unwrap();
+    }
+
+    pub(super) fn addr(&self) -> SocketAddr {
         self.0.local_addr().unwrap().as_socket().unwrap()
     }
 }
@@ -106,6 +112,46 @@ struct Rig {
     sides: Vec<Side>,
 }
 
+/// A listener beside the blocker that `choose` returns. The system gives a
+/// blocker's port to nobody, but a process that had chosen it before can still
+/// listen there first, since the blocker allows one listener: then another is
+/// chosen (#253).
+fn blocked(
+    mut choose: impl FnMut() -> Blocker,
+    keys: &Md5Keys<FakePort>,
+) -> (Blocker, BgpListener<FakePort>) {
+    for _ in 0..8 {
+        let blocker = choose();
+        match super::peer::bind_bgp_listener(blocker.addr(), Arc::clone(keys)) {
+            Ok(listener) => return (blocker, listener),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+            Err(e) => panic!("{}: {e}", blocker.addr()),
+        }
+    }
+    panic!("8 ports were each taken by another process");
+}
+
+#[tokio::test]
+async fn a_port_another_process_listens_on_first_is_replaced() {
+    let any = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0);
+    let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(true)));
+    let mut other = None;
+    let mut taken = None;
+    let choose = || {
+        let blocker = Blocker::beside(any).unwrap();
+        if taken.is_none() {
+            taken = Some(blocker.addr());
+            // As the other process does: std sets `SO_REUSEADDR`.
+            other = Some(std::net::TcpListener::bind(blocker.addr()).unwrap());
+        }
+        blocker
+    };
+    let (blocker, listener) = blocked(choose, &keys);
+    assert_eq!(listener.local_addr(), blocker.addr());
+    assert_ne!(Some(blocker.addr()), taken);
+    drop(other);
+}
+
 /// Serves a listener on each loopback address, as `start_bgp_listeners` does
 /// on the unspecified ones.
 async fn rig() -> Rig {
@@ -117,9 +163,9 @@ async fn rig() -> Rig {
         (ListenerFamily::Ipv4, IpAddr::from(Ipv4Addr::LOCALHOST)),
         (ListenerFamily::Ipv6, IpAddr::from(Ipv6Addr::LOCALHOST)),
     ] {
-        let blocker = Blocker::beside(SocketAddr::new(ip, 0)).unwrap();
+        let any = SocketAddr::new(ip, 0);
+        let (blocker, listener) = blocked(|| Blocker::beside(any).unwrap(), &keys);
         let addr = blocker.addr();
-        let listener = super::peer::bind_bgp_listener(addr, Arc::clone(&keys)).unwrap();
         let (to_session, session) = mpsc::channel(4);
         incoming.write().await.insert(ip, to_session);
         health.listener_bound(family);
