@@ -530,42 +530,21 @@ impl Shared {
         self.checkpoint(&mut checks, EMPTY, false).await
     }
 
-    /// The steady phase: the toggled probe address, ending unblocked and one
-    /// toggle before the bursts, so that its last change is judged at rest.
-    ///
-    /// The router is at rest only once it has worked through the load. FRR
-    /// had taken every octet of 2.9M routes and applied a block sent 5 s
-    /// later only after 2 to 4.5 s more, or never, as the unblock overtook it
-    /// (2026-12-24). So the toggles wait for the block that ended the load.
     async fn steady(
         &self,
         client: &mut IronbgpClient,
         cycle: usize,
         start: f64,
     ) -> Result<(), Stopped> {
-        let p = &self.plan.params;
         self.fault_in_steady(cycle).await?;
-        while !self.router.discards(TOGGLE).await? {
-            if now() - start > CATCH_UP {
-                return Err(format!(
-                    "the router had not applied the block of {TOGGLE} that ended the load after {CATCH_UP} s"
-                ));
-            }
-            self.pause(0.1).await?;
-        }
-        eprintln!(
-            "soak: cycle {cycle}: the router caught up {:.1} s after the load",
-            now() - start
-        );
-        self.pause(p.toggle).await?;
-        self.request(client, one(Set::Toggle, false)).await?;
-        while now() - start + 3.0 * p.toggle < p.steady {
-            for announce in [true, false] {
-                self.pause(p.toggle).await?;
-                self.request(client, one(Set::Toggle, announce)).await?;
-            }
-        }
-        self.pause((start + p.steady - now()).max(p.toggle)).await
+        let mut run = Running {
+            shared: self,
+            client,
+        };
+        let p = &self.plan.params;
+        let caught_up = steady_toggles(&mut run, start, p.steady, p.toggle).await?;
+        eprintln!("soak: cycle {cycle}: the router caught up {caught_up:.1} s after the load");
+        Ok(())
     }
 
     /// Withdraws a scattered part of the table and announces it again at
@@ -742,6 +721,81 @@ pub async fn complete_replay(client: &mut IronbgpClient) -> Result<(), String> {
     }
 }
 
+/// What the steady phase needs of the run, so that its order is tested
+/// against a pretend router and clock.
+trait Steady {
+    fn now(&self) -> f64;
+    async fn pause(&mut self, secs: f64) -> Result<(), Stopped>;
+    /// Whether the router has applied the block that ended the load.
+    async fn applied(&mut self) -> Result<bool, Stopped>;
+    async fn toggle(&mut self, announce: bool) -> Result<(), Stopped>;
+}
+
+struct Running<'a> {
+    shared: &'a Shared,
+    client: &'a mut IronbgpClient,
+}
+
+impl Steady for Running<'_> {
+    fn now(&self) -> f64 {
+        now()
+    }
+
+    async fn pause(&mut self, secs: f64) -> Result<(), Stopped> {
+        self.shared.pause(secs).await
+    }
+
+    async fn applied(&mut self) -> Result<bool, Stopped> {
+        self.shared.router.discards(TOGGLE).await
+    }
+
+    async fn toggle(&mut self, announce: bool) -> Result<(), Stopped> {
+        self.shared
+            .request(self.client, one(Set::Toggle, announce))
+            .await
+    }
+}
+
+/// The steady phase from `start`: the toggled probe address, ending unblocked
+/// and one toggle before the bursts, so that its last change is judged at rest.
+/// Gives back how long after the load the router caught up.
+///
+/// The router is at rest only once it has worked through the load. FRR had
+/// taken every octet of 2.9M routes and applied a block sent 5 s later only
+/// after 2 to 4.5 s more, or never, as the unblock overtook it (2026-12-24). So
+/// the toggles wait for the block that ended the load. At least one block is
+/// then made at rest, and the phase lasts longer than planned if it must.
+async fn steady_toggles(
+    run: &mut impl Steady,
+    start: f64,
+    steady: f64,
+    toggle: f64,
+) -> Result<f64, Stopped> {
+    while !run.applied().await? {
+        if run.now() - start > CATCH_UP {
+            return Err(format!(
+                "the router had not applied the block of {TOGGLE} that ended the load after {CATCH_UP} s"
+            ));
+        }
+        run.pause(0.1).await?;
+    }
+    let caught_up = run.now() - start;
+    run.pause(toggle).await?;
+    run.toggle(false).await?;
+    loop {
+        for announce in [true, false] {
+            run.pause(toggle).await?;
+            run.toggle(announce).await?;
+        }
+        if run.now() - start + 3.0 * toggle >= steady {
+            break;
+        }
+    }
+    let left = start + steady - run.now();
+    run.pause(left.max(toggle)).await?;
+    Ok(caught_up)
+}
+
 /// Whether `c` goes by `OriginateRoute` or `WithdrawOriginatedRoute`, as a
 /// controller sends one block or unblock. ironbgpd puts only those ahead of a
 /// batch's backlog, whatever the batch's size (ADR-082): one route sent as a
@@ -802,6 +856,119 @@ mod tests {
             };
             assert!(!by_single_call(pool));
         }
+    }
+
+    /// A router that applies the load's last block at `applies`, on a clock
+    /// that only pauses move.
+    struct Pretend {
+        clock: f64,
+        applies: f64,
+        /// Control: says it has applied the block from the start.
+        gate_open: bool,
+        toggles: Vec<(f64, bool)>,
+    }
+
+    impl Steady for Pretend {
+        fn now(&self) -> f64 {
+            self.clock
+        }
+        async fn pause(&mut self, secs: f64) -> Result<(), Stopped> {
+            self.clock += secs.max(0.0);
+            Ok(())
+        }
+        async fn applied(&mut self) -> Result<bool, Stopped> {
+            Ok(self.gate_open || self.clock >= self.applies)
+        }
+        async fn toggle(&mut self, announce: bool) -> Result<(), Stopped> {
+            self.toggles.push((self.clock, announce));
+            Ok(())
+        }
+    }
+
+    /// One steady phase from t = 100, with toggles of 5 s.
+    async fn pretend(
+        steady: f64,
+        applies: f64,
+        gate_open: bool,
+    ) -> (Pretend, Result<f64, Stopped>) {
+        let mut run = Pretend {
+            clock: 100.0,
+            applies: 100.0 + applies,
+            gate_open,
+            toggles: vec![],
+        };
+        let r = steady_toggles(&mut run, 100.0, steady, 5.0).await;
+        (run, r)
+    }
+
+    /// Every way the phase's toggles are not what the judge is told they are.
+    fn wrong(run: &Pretend, steady: f64) -> Vec<&'static str> {
+        let mut bad = vec![];
+        if run.toggles.iter().any(|(t, _)| *t < run.applies) {
+            bad.push("a change before the router had caught up");
+        }
+        if !run.toggles.iter().any(|(_, announce)| *announce) {
+            bad.push("no block at rest");
+        }
+        // It starts and ends unblocked, in turn, each for a whole toggle.
+        let turns = run.toggles.iter().enumerate();
+        if turns
+            .clone()
+            .any(|(i, (_, announce))| *announce != (i % 2 == 1))
+            || run.toggles.len().is_multiple_of(2)
+        {
+            bad.push("not in turn");
+        }
+        let times: Vec<f64> = run
+            .toggles
+            .iter()
+            .map(|(t, _)| *t)
+            .chain([run.clock])
+            .collect();
+        if times.windows(2).any(|w| w[1] - w[0] < 5.0 - 1e-6) {
+            bad.push("a change cut short");
+        }
+        if run.clock < 100.0 + steady - 1e-6 {
+            bad.push("a phase cut short");
+        }
+        bad
+    }
+
+    /// The toggles wait for the router, and one block at least is made at
+    /// rest however short the phase or late the router.
+    #[tokio::test]
+    async fn changes_at_rest_wait_for_the_router_and_there_is_always_a_block() {
+        for steady in [20.0, 45.0, 180.0] {
+            for applies in [0.0, 0.3, 9.6, 25.0, 59.0] {
+                let (run, r) = pretend(steady, applies, false).await;
+                let caught_up = r.unwrap();
+                assert!((applies..applies + 0.2).contains(&caught_up), "{caught_up}");
+                assert_eq!(
+                    wrong(&run, steady),
+                    Vec::<&str>::new(),
+                    "{steady} {applies}"
+                );
+            }
+        }
+    }
+
+    /// Negative control: without the wait, the check above fails.
+    #[tokio::test]
+    async fn the_check_fails_when_the_wait_is_skipped() {
+        let (run, _) = pretend(45.0, 9.6, true).await;
+        assert_eq!(
+            wrong(&run, 45.0),
+            ["a change before the router had caught up"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_router_that_never_catches_up_stops_the_run() {
+        let (run, r) = pretend(45.0, f64::INFINITY, false).await;
+        let why = r.unwrap_err();
+        assert!(why.contains("had not applied the block"), "{why}");
+        assert!(run.toggles.is_empty());
+        assert!((160.0..161.0).contains(&run.clock), "{}", run.clock);
     }
 
     #[test]

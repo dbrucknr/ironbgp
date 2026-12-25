@@ -90,6 +90,8 @@ applied a block sent 5 s after 2.9M routes only seconds later, though it
 arrived within a millisecond. So the block that ends the load is reported and
 not held to the 2 s limit, and the changes that are begin once it has taken
 effect. The run prints how long that took, and fails after 60 s of it.
+At least one block is always made at rest: when the router is late or
+`--steady` is short, the phase lasts longer than planned.
 
 The single changes go on through load, steady and burst, by the API's
 single-change calls: only those go ahead of a batch's backlog (ADR-082). They are sent on
