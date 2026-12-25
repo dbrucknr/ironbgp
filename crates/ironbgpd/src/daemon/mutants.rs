@@ -120,6 +120,12 @@ pub(crate) enum Mutant {
     /// #529.
     SemanticNlriAccepted,
 
+    // daemon/last_acts.rs
+    /// Closing the sessions after a loss blocks its thread for good.
+    LastActsBlock,
+    /// Closing the sessions after a loss panics.
+    LastActsPanic,
+
     // daemon/listener_outage.rs
     /// Any accept error is reported as the listener being down, also at the
     /// descriptor limit, when it still listens.

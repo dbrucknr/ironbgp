@@ -60,6 +60,13 @@ first would never remove them. So the contract is: a new
 | Planned-restart record | none | written, if `forwarding_state_after_restart` is on and the stop completed | none |
 | Exit status | 0, 1, or 3 when a peer did not confirm the withdrawal by the deadline | 0 or 1 | none |
 
+A daemon that loses a task it cannot run without exits with status 1. To peers
+and the kernel that is the crash column, in either `shutdown_mode`. If the lost
+task cannot have left the state half-changed, the daemon first closes its
+sessions: a Graceful Restart peer with N and one without Graceful Restart then
+get a Cease with subcode 0, which changes nothing about our routes
+([ADR-120](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
+
 "Graceful Restart peer" means our last OPEN listed families
 (`graceful_restart_time > 0`) and the peer's carried the capability. The stop
 sequence, its deadline and the exit statuses are on

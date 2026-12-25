@@ -66,7 +66,7 @@ The health record lives in
 
 - **live** is true while no failure has been recorded. A failure is
   recorded when a required task ends (`fn lose`) or startup fails; the
-  process then exits with status 1.
+  process then exits with status 1, within about 2 seconds.
 - **ready** is live, plus no reason in `not_ready`. The reasons are:
   `starting` (startup has not finished), `event_loop_unresponsive` (the event
   loop has not beaten its heartbeat for more than `EVENT_LOOP_STALL_AFTER`,
@@ -177,7 +177,8 @@ Lines worth recognising, and where each is written:
 The last row is worth memorising. A stop always ends with one of those
 lines, and the line names the shutdown mode and what happened to sessions
 and kernel routes. A process that ends with none of them did not stop: it
-crashed, was killed, or lost a required task.
+crashed, was killed, or lost a required task (the last line is then
+`ironbgpd exiting`, with the task).
 
 ## The CLI: look out of the window
 

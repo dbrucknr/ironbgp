@@ -383,11 +383,23 @@ requirements (`not_ready`) apart from optional impairments (`degraded`):
 `status` is `ok`, `degraded`, `not_ready` or `failed`. `reason` values are stable;
 `detail` is for people.
 
-Exiting on a lost task is abrupt: no NOTIFICATION is sent (peers see the TCP connection
-close, and apply Graceful Restart if negotiated), and installed kernel routes stay until
-the next start removes them. A startup failure found after the peers have been
-configured can likewise follow the first dials. Run the daemon under something that
-restarts it on failure.
+### What a daemon that lost a required task still does
+
+The exit status is 1 and the last line of the log is the failure, whatever happens here
+(`Task::last_acts`, `daemon/last_acts.rs`, ADR-120):
+
+| Lost | Before the exit |
+|---|---|
+| Management gRPC server, health listener, last BGP listener, RPKI client, kernel route tracking | the shutdown sequence below, as for a restart, within 2 s (or `shutdown_deadline` if that is shorter) |
+| Event loop, command processor, a management handler, RPKI re-evaluation | nothing: the lost task may have left routes or peers half-changed |
+| FIB writer | nothing: only it can finish the kernel routes |
+
+The sequence is `Ending::TaskLost`: sessions stop for a restart in either `shutdown_mode`, so
+a Graceful Restart peer goes on holding our routes, and the kernel routes stay until the
+next start removes them. The supervisor goes on watching, and the loss of a task from the
+other rows ends the sequence. A panic in it is caught, and a thread outside the runtime
+ends the process if the runtime is blocked. Where nothing is done the peers just see the
+connection close. Run the daemon under something that restarts it on failure.
 
 ---
 
@@ -396,7 +408,9 @@ restarts it on failure.
 `crates/ironbgpd/src/shutdown/` is the coordinator and `daemon/shutdown.rs` its adapters.
 SIGINT and SIGTERM (`signals`) reach `daemon::bootstrap::run_until`, which stops
 supervising (every task from here ends on purpose) and runs `coordinator::shut_down`
-over three ports, each with its own part of the deadline (`policy::ShutdownDeadline`):
+over three ports, each with its own part of the deadline (`policy::ShutdownDeadline`). The
+loss of some required tasks runs the same sequence, as described
+[above](#what-a-daemon-that-lost-a-required-task-still-does):
 
 | Step | Port | What the daemon does |
 |---|---|---|

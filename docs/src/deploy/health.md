@@ -31,7 +31,7 @@ curl -s http://127.0.0.1:9180/readyz
 | Ready | live, startup complete, the event loop has made progress in the last 10 s, every requirement met | 200 | 200, `"status":"ok"` |
 | Degraded | ready, with something optional impaired | 200 | 200, `"status":"degraded"` and the reasons |
 | Not ready | a requirement is unmet, or the daemon is stopping | 200 | 503, `"status":"not_ready"` and the reasons |
-| Failed | a required task was lost; the process exits with status 1 | — | — |
+| Failed | a required task was lost; the process exits with status 1 | 503 until it exits, after about 2 s at most | 503, `"status":"failed"` and the reasons |
 
 Both endpoints return the same JSON, keeping unmet requirements
 (`not_ready`) apart from optional impairments (`degraded`). `reason` values
@@ -49,9 +49,12 @@ does not answer; `IRONBGP_HEALTHCHECK=ready` makes not ready unhealthy too, for
 setups where nothing restarts an unhealthy container ([Container image](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#health-and-supervision)).
 
 **Nothing restarts the daemon but you.** A lost required task ends the process
-with status 1, abruptly (no NOTIFICATION; installed kernel routes stay until
-the next start removes them). Run it under systemd with
-`Restart=on-failure`, or a container restart policy.
+with status 1. Run it under systemd with `Restart=on-failure`, or a container
+restart policy. Whatever `shutdown_mode` says, a router with Graceful Restart
+keeps our routes as stale meanwhile, one without drops them, and installed
+kernel routes stay until the next start removes them.
+[If a required task is lost](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#if-a-required-task-is-lost)
+says what peers are sent.
 
 ### Reason codes you are most likely to see
 

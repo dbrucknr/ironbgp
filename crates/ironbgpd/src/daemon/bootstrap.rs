@@ -31,6 +31,7 @@ use super::{
     deferral::SelectionDeferral,
     event_loop::{forward_events, run_event_loop_quiescable},
     gr_local::{LocalRestartBits, SessionHistory},
+    last_acts,
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::policy_defaults,
     rpki_feed::{RovPolicy, install_rpki},
@@ -43,7 +44,9 @@ use crate::{
     config, fib as crate_fib, grpc,
     management::ManagementListener,
     planned_restart,
-    shutdown::{self, ShutdownDeadline, ShutdownMessage, ShutdownMode, Signal, StopRequests},
+    shutdown::{
+        self, ShutdownDeadline, ShutdownMessage, ShutdownMode, Signal, StopRequests, policy::Ending,
+    },
     supervision::{
         FatalFailure, Startup, Supervisor, Task,
         health::{Condition, Health, ListenerFamily, Need, Requirements},
@@ -296,18 +299,35 @@ where
         Err(exit) => return exit,
     };
     let Booted {
-        supervisor,
+        mut supervisor,
         lifecycle,
         sessions,
         kernel,
     } = booted;
 
     let signal = tokio::select! {
-        failure = supervisor.run() => return Exit::Failed(failure),
-        signal = stop.next() => signal,
+        failure = supervisor.run() => Err(failure),
+        signal = stop.next() => Ok(signal),
     };
-    // Supervision ends with the selection above: from here every task is
-    // stopped on purpose.
+    let signal = match signal {
+        Ok(signal) => signal,
+        Err(failure) => {
+            let deadline = policy.deadline.after_a_loss();
+            last_acts::perform(
+                &failure,
+                &mut supervisor,
+                deadline,
+                &lifecycle,
+                &sessions,
+                &kernel,
+            )
+            .await;
+            return Exit::Failed(failure);
+        }
+    };
+    // Supervision ends here: every task is now stopped on purpose, and none
+    // that ends is to be reported as lost.
+    drop(supervisor);
     tracing::info!(
         %signal,
         mode = %policy.mode,
@@ -320,8 +340,10 @@ where
     let outcome = tokio::select! {
         report = shutdown::coordinator::shut_down(
             policy.deadline,
-            policy.mode,
-            policy.message.as_ref(),
+            Ending::Stop {
+                mode: policy.mode,
+                message: policy.message.as_ref(),
+            },
             &lifecycle,
             &sessions,
             &kernel,
@@ -686,6 +708,8 @@ where
         events: tokio::sync::Mutex::new(None),
         close_drains: state.read().await.close_drains.clone(),
     };
+    #[cfg(test)]
+    health.record_state(&state);
     let state_for_start = Arc::clone(&state);
     let stop_for_start = Arc::clone(&stop_senders);
     supervisor.watch(

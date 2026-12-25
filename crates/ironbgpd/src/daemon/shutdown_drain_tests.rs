@@ -60,6 +60,7 @@ use super::{
 use crate::shutdown::{
     ShutdownDeadline, ShutdownMessage, ShutdownMode,
     coordinator::{Closed, GRACE, Management, Report, shut_down},
+    policy::Ending,
 };
 
 const LOCAL_AS: u32 = 65001;
@@ -95,8 +96,7 @@ async fn stop(
 ) -> Report {
     shut_down(
         deadline,
-        mode,
-        message,
+        Ending::Stop { mode, message },
         &NoManagement,
         sessions,
         &KernelRoutes(None),
