@@ -606,7 +606,8 @@ restart. ironbgpd runs in a container too (`--ironbgpd-image`).
 
 **Verdict.** The receiver's table is read from the UPDATEs on the wire:
 prefixes, ORIGIN, AS_PATH, MED, LOCAL_PREF, communities and every other
-attribute except the next hop, which depends on the topology. Each
+attribute except the next hop, which depends on the topology. The Partial bit
+is compared only in the scenarios about it. Each
 expectation comes from RFC text quoted beside it in
 `src/bin/headtohead/reference/cases.rs`, never from what a daemon does.
 After each step every sender announces a marker route, and the step counts
@@ -622,9 +623,10 @@ not run; another daemon's difference is only reported.
 **Scenarios.** RFC 4271 §9.1.2.2's tie-breakers, one each; withdraw with and
 without a fallback; a peer flap; routes announced in one UPDATE and then
 changed, replaced and withdrawn one at a time (a daemon may store their
-attributes once, ADR-113); export policy that rewrites communities; and
+attributes once, ADR-113); the Partial bit of attributes passed on (RFC 4271
+§5); export policy that rewrites communities; and
 RFC 7606's reactions to malformed attributes. The tie-breaker routes arrive in
-both orders. Nine negative controls (a wrong expectation or an altered event
+both orders. Ten negative controls (a wrong expectation or an altered event
 stream) run every time and must be reported as differences.
 
 **Settings that bring a daemon to the RFC's behaviour**, or let it run:
@@ -663,11 +665,26 @@ could not run the two policy scenarios or their control.
   logs "treated as withdraw", but the receiver keeps the earlier route
   (RFC 7606 §4).
 
-The three `shared attributes` scenarios and their control are newer than that
-table. Later the same day, on a busy host, all four daemons matched all three
-(one run each), and ironbgpd with ADR-113's step 2 (`cbc5bda`) matched all 54 it
-can run and had its eight controls caught. The other daemons have not run the
-new control.
+**Results, 2026-12-24**, one run, on a busy host, ironbgpd at `b25b0759`, 56
+scenarios and 9 controls per daemon: those above and the three `shared
+attributes` scenarios with their control. ironbgpd matched the 54 it can run,
+BIRD and FRR all 56, and GoBGP 49, with the same seven differences. Every
+control a daemon could run was caught.
+
+The two Partial bit scenarios and their control are newer still, and were run on
+their own the same day:
+
+| Daemon | Set by an earlier AS, kept | Set on an unrecognised attribute |
+|---|---|---|
+| ironbgpd with #511 (`92820276`) | matches | matches |
+| ironbgpd without it (`b25b0759`) | **differs** | matches |
+| BIRD 3.4.1 | matches | matches |
+| FRR 10.7.1 | **differs** | matches |
+| GoBGP 4.12.0 | matches | matches |
+
+- **FRR, and ironbgpd before #511:** AGGREGATOR, COMMUNITIES, Extended
+  Communities and Large Communities that arrive with the bit set are sent on
+  without it. RFC 4271 §5: "it MUST NOT be set back to 0 by the current AS".
 
 **Not covered:** graceful restart, iBGP and interior cost, the AFI/SAFI
 disable reaction (RFC 7606 §7.11), the value of the next hop, and timing.
