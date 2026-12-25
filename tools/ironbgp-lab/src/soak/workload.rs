@@ -427,7 +427,9 @@ impl Shared {
         let (mut client, single) = (self.client()?, self.client()?);
         let (mut at, mut bursts) = (0, 0usize);
         let begun = now();
-        while now() - begun < p.duration {
+        // The phases' start and end so far.
+        let mut ran: Option<(f64, f64)> = None;
+        while ran.is_none_or(|(start, end)| !p.long_enough(start, end)) {
             let cycle = *cycles;
             let version = u16::try_from(cycle + 1).unwrap_or(u16::MAX);
             let mut phase = |kind, start: f64, end: f64| -> Result<f64, String> {
@@ -476,7 +478,8 @@ impl Shared {
             let t = phase(PhaseKind::Burst, busy?, stopped)?;
             self.fault_in_quiet(&mut client, cycle).await?;
             self.pause(t + p.quiet - now()).await?;
-            phase(PhaseKind::Quiet, t, now())?;
+            let end = phase(PhaseKind::Quiet, t, now())?;
+            ran = Some((ran.map_or(start, |(first, _)| first), end));
             self.checkpoint(&mut checks, &format!("cycle {cycle}"), cycle == 0)
                 .await?;
             *cycles += 1;
