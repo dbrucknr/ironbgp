@@ -10,21 +10,24 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use clap::ValueEnum as _;
 use ironbgp_client::IronbgpClient;
 use ironbgp_client::types::{NextHopRequirement, Origin, OriginateRouteParams};
 use serde::Serialize;
 
+use crate::catalogue::{Category, Suite};
 use crate::evidence::{RunDir, first_line, output};
 use crate::exec::{docker_exec, now, run};
 use crate::kernel::{RouteEvent, parse_monitor_log};
 use crate::lab::{Helper, Lab};
 use crate::probe::{self, Streams};
+use crate::record::{self, IDENTITY, IMAGES, ROUTER_VERSION, What, node_images};
 use crate::router::{BgpRoute, Family, KernelRoute, Observed, Prefix, Receiver, check_continuity};
 use crate::verdict::{AssertionResult, Failure, Outcome, Report, Verdict};
 
-/// Schema of `results.json`; provisional until #291 settles the record. Runs from
-/// before the rename (ADR-081) wrote the same record as version 0 under the
-/// previous name; nothing that reads `results.json` checks the id, so those still load.
+/// Schema of `run.json` and `results.json`, from which the run's evidence
+/// record is made (`record.rs`). Runs from before the rename (ADR-081) wrote
+/// the same as version 0 under the previous name.
 pub const RECORD_SCHEMA: &str = "ironbgp-lab.run/1";
 pub const SCENARIO: &str = "block-unblock";
 pub const SCENARIO_VERSION: u32 = 1;
@@ -131,6 +134,11 @@ pub enum Fault {
     KillFibmon,
     /// Do not record one declared assertion.
     SkipAssertion,
+    /// Lose what the router said its version is, before the run's record is
+    /// made: every assertion passes, and the record is incomplete.
+    IncompleteRecord,
+    /// Put something else in place of the image's ID: the record is invalid.
+    InvalidRecord,
 }
 
 impl Fault {
@@ -142,6 +150,7 @@ impl Fault {
             Fault::KillSender | Fault::KillSink => id::HELPERS,
             Fault::KillCapture | Fault::KillFibmon => id::NODES_RUNNING,
             Fault::SkipAssertion => id::CONTROL_UNAFFECTED,
+            Fault::IncompleteRecord | Fault::InvalidRecord => id::COLLECTION,
         }
     }
 }
@@ -850,7 +859,7 @@ impl Run {
                 )
                 .await
             }
-            Fault::SkipAssertion => return,
+            Fault::SkipAssertion | Fault::IncompleteRecord | Fault::InvalidRecord => return,
         };
         if let Err(e) = r {
             println!("  fault injection failed: {e}");
@@ -970,8 +979,12 @@ impl Run {
 
         let mut collect_errors = Vec::new();
         self.nodes_running().await;
-        let images = node_images(&self.lab).await;
-        self.dir.write_json("images.json", &images);
+        match node_images(&self.lab).await {
+            Ok(images) => {
+                self.dir.write_json(IMAGES, &images);
+            }
+            Err(e) => collect_errors.push(format!("images: {e}")),
+        }
         self.collect(router, &mut collect_errors).await;
         self.analyse();
 
@@ -990,8 +1003,43 @@ impl Run {
         } else {
             self.fail(id::COLLECTION, "", collect_errors.join("; "), vec![]);
         }
-        let report = self.verdict.finish();
-        let record = Record {
+        let mut report = self.verdict.finish();
+        self.write_results(&report);
+        let written = std::mem::take(&mut self.dir.write_errors);
+        let made = if written.is_empty() {
+            self.break_record();
+            record::finish(&self.dir.root, &self.settings.repo)
+                .await
+                .map(|_| ())
+        } else {
+            Err(written.join("; "))
+        };
+        if let Err(why) = made {
+            report = without_record(report, &why);
+            // So that `results.json` does not say otherwise.
+            self.write_results(&report);
+        }
+        report
+    }
+
+    /// The faults that spoil the record.
+    fn break_record(&mut self) {
+        match self.settings.fault {
+            Some(Fault::IncompleteRecord) => {
+                let _ = std::fs::remove_file(self.dir.path(ROUTER_VERSION));
+            }
+            Some(Fault::InvalidRecord) => {
+                let path = self.dir.path(IDENTITY);
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                self.dir
+                    .write(IDENTITY, text.replace("\"sha256:", "\"unknown:"));
+            }
+            _ => {}
+        }
+    }
+
+    fn write_results(&mut self, report: &Report) {
+        let results = Results {
             schema: RECORD_SCHEMA,
             scenario: SCENARIO,
             scenario_version: SCENARIO_VERSION,
@@ -1005,10 +1053,10 @@ impl Run {
             failures: &report.failures,
             measurements: &self.measurements,
             cycles: &self.cycles,
+            declared: &report.declared,
             results: &report.results,
         };
-        self.dir.write_json("results.json", &record);
-        finish_record(report, &std::mem::take(&mut self.dir.write_errors))
+        self.dir.write_json("results.json", &results);
     }
 
     async fn nodes_running(&mut self) {
@@ -1063,7 +1111,7 @@ impl Run {
         }
         match router.version().await {
             Ok(v) => {
-                self.dir.write("router/version-reported.txt", v.value);
+                self.dir.write(ROUTER_VERSION, v.value);
             }
             Err(e) => errors.push(format!("router version: {e}")),
         }
@@ -1400,18 +1448,16 @@ async fn grpc<T, E: std::fmt::Display>(
     }
 }
 
-/// The report after `results.json` was written: a run whose record could not
-/// be written has no evidence, so it fails, whatever the verdict was.
-fn finish_record(mut report: Report, write_errors: &[String]) -> Report {
-    if !write_errors.is_empty() {
-        let why = write_errors.join("; ");
-        println!("  FAIL {} writing the record: {why}", id::COLLECTION);
-        report.passed = false;
-        report.failures.push(crate::verdict::Failure::Failed {
-            id: id::COLLECTION.to_owned(),
-            reason: format!("writing the record: {why}"),
-        });
-    }
+/// The report of a run whose results or evidence record could not be written:
+/// it has no evidence, so it fails, whatever the verdict was.
+#[must_use]
+pub fn without_record(mut report: Report, why: &str) -> Report {
+    println!("  FAIL {} {why}", id::COLLECTION);
+    report.passed = false;
+    report.failures.push(Failure::Failed {
+        id: id::COLLECTION.to_owned(),
+        reason: why.to_owned(),
+    });
     report
 }
 
@@ -1433,8 +1479,9 @@ async fn wait_for_line(path: &std::path::Path, needle: &str, timeout: f64) -> Re
     }
 }
 
+#[allow(clippy::struct_field_names)] // `results` is the file's own field.
 #[derive(Serialize)]
-struct Record<'a> {
+struct Results<'a> {
     schema: &'static str,
     scenario: &'static str,
     scenario_version: u32,
@@ -1448,6 +1495,7 @@ struct Record<'a> {
     failures: &'a [crate::verdict::Failure],
     measurements: &'a [Measurement],
     cycles: &'a [Cycle],
+    declared: &'a [String],
     results: &'a [AssertionResult],
 }
 
@@ -1506,19 +1554,39 @@ pub async fn environment(settings: &Settings, lab: &Lab) -> serde_json::Value {
     })
 }
 
-/// Image references and IDs of every node, after deployment.
-pub async fn node_images(lab: &Lab) -> serde_json::Value {
-    let mut m = serde_json::Map::new();
-    for node in NODES {
-        let c = lab.container(node);
-        let v = first_line(
-            "docker",
-            &["inspect", "-f", "{{.Config.Image}} {{.Image}}", &c],
-        )
-        .await;
-        m.insert((*node).to_owned(), serde_json::Value::String(v));
+/// What the run's evidence record says about it.
+#[must_use]
+pub fn what(settings: &Settings) -> What {
+    let (p, usual) = (&settings.params, Params::default());
+    let name = |v: Option<clap::builder::PossibleValue>| {
+        v.map(|v| v.get_name().to_owned()).unwrap_or_default()
+    };
+    let control = match (settings.control, settings.fault) {
+        (Control::None, None) => None,
+        (c, None) => Some(name(c.to_possible_value())),
+        (_, Some(f)) => Some(name(f.to_possible_value())),
+    };
+    let other_limits = [
+        ("block_latency", p.block_latency, usual.block_latency),
+        ("unblock_latency", p.unblock_latency, usual.unblock_latency),
+    ]
+    .into_iter()
+    .filter(|(_, is, usual)| is.total_cmp(usual).is_ne())
+    .map(|(name, is, usual)| format!("{name} {is} s, not {usual}"))
+    .collect();
+    What {
+        run: settings.lab_name.clone(),
+        category: Category::Enforcement,
+        suite: Suite::Block,
+        scenario: SCENARIO.into(),
+        scenario_version: SCENARIO_VERSION,
+        implementation: settings.router_kind.clone(),
+        workload: format!("{} cycle(s)", p.cycles),
+        seed: None,
+        parameters: serde_json::json!(p),
+        control,
+        other_limits,
     }
-    serde_json::Value::Object(m)
 }
 
 #[cfg(test)]
@@ -1607,13 +1675,15 @@ mod tests {
             Fault::KillCapture,
             Fault::KillFibmon,
             Fault::SkipAssertion,
+            Fault::IncompleteRecord,
+            Fault::InvalidRecord,
         ] {
             assert!(id::ALL.contains(&f.must_fail()), "{f:?}");
         }
     }
 
     #[test]
-    fn a_record_that_could_not_be_written_fails_a_passing_run() {
+    fn a_run_without_a_record_fails_although_every_assertion_passed() {
         let mut v = Verdict::new();
         v.declare("x");
         v.record(AssertionResult {
@@ -1625,8 +1695,7 @@ mod tests {
         });
         let report = v.finish();
         assert!(report.passed);
-        assert!(finish_record(report.clone(), &[]).passed);
-        let failed = finish_record(report, &["results.json: disk full".into()]);
+        let failed = without_record(report, "results.json: disk full");
         assert!(!failed.passed);
         assert_eq!(failed.failures[0].assertion(), Some(id::COLLECTION));
     }

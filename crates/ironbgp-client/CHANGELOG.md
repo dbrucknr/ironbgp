@@ -15,6 +15,14 @@ records every change to the daemon and its tools.
   `max_prefixes_v6: Option<u32>` and `max_prefixes_restart: Option<u16>`** (issue #170). A
   struct literal must add them; `None` for all three adds the peer with no prefix limit, as
   before. With `serde`, each defaults to `None` when absent.
+- **`AddPeerParams` has every other peer setting of the config file but `is_rr_client`**
+  (issue #170, ADR-117): `hold_time`, `connect_retry_time`, `stale_route_time`, `role`,
+  `confederation_member`, `blackhole_authorized_prefixes`, `ebgp_multihop`, `ttl_security_hops`,
+  `import_default_v6`, `next_hop_self`, `shutdown_message`, `idle_hold_time`,
+  `max_idle_hold_time` and `automatic_retry_limit`. End a struct literal with
+  `..AddPeerParams::new(address, remote_as)`, which gives each its default.
+- **`add_peer` returns `AddPeerOutcome`**, not `()`: its `warnings` are what `ironbgpd check`
+  would warn about in the peer. Implementations of `DaemonClient` must return one.
 
 - **`DaemonClient` has two new required methods**, `origination_limits` (issue #656) and
   `expect_daemon_instance` (issue #644). Every implementation of the trait, including test fakes,
@@ -48,12 +56,13 @@ records every change to the daemon and its tools.
   daemon's config keys of the same names. `add_peer` sends them only to a daemon that reports
   `FEATURE_PEER_MAX_PREFIXES`, and otherwise returns `ClientError::Unsupported` with nothing
   sent: an older daemon would add the peer with no limit.
+- `AddPeerParams::new(address, remote_as)`, `BgpRole` and `AddPeerOutcome`. The settings added with
+  them are sent only to a daemon that reports `FEATURE_PEER_SETTINGS`.
 
 ### Upgrading from 0.2
 
-Add `advertisement_interval: None`, `max_prefixes_v4: None`, `max_prefixes_v6: None` and
-`max_prefixes_restart: None` to every `AddPeerParams` literal, and `origination_limits`
-and `expect_daemon_instance` to every implementation of `DaemonClient`. Code that expects the first
+End every `AddPeerParams` literal with `..AddPeerParams::new(address, remote_as)`, and add
+`origination_limits` and `expect_daemon_instance` to every implementation of `DaemonClient`. Code that expects the first
 event of a watch stream to be `Current` or `EndInitial` must let `Instance` pass.
 
 ## 0.2.0

@@ -190,6 +190,15 @@ fn attribute_diffs(prefix: Prefix, want: &Attrs, got: &Attrs) -> Vec<Diff> {
         };
         fields.push((attribute_name(code), hex(want), hex(got)));
     }
+    if want.partial.is_some() {
+        let types = |a: &Attrs| {
+            format!(
+                "on types {:?}",
+                a.partial.iter().flatten().collect::<Vec<_>>()
+            )
+        };
+        fields.push(("Partial bit", types(want), types(got)));
+    }
     fields
         .into_iter()
         .filter(|(_, want, got)| want != got)
@@ -320,15 +329,21 @@ mod tests {
     }
 
     fn send(seen: &mut Seen, p: Prefix, a: &Attrs) {
+        let flags = |code: &u8| {
+            let partial = a.partial.iter().flatten().any(|c| c == code);
+            wire::OPTIONAL_TRANSITIVE | if partial { wire::PARTIAL } else { 0 }
+        };
+        // Sent here, not by `announce`, which gives them no Partial bit.
+        let communities: Vec<u8> = a.communities.iter().flat_map(|c| c.to_be_bytes()).collect();
         let r = Route {
             origin: a.origin.unwrap(),
             path: a.as_path.split(' ').map(|n| n.parse().unwrap()).collect(),
             med: a.med,
-            communities: a.communities.iter().copied().collect(),
-            extra: a
-                .others
-                .iter()
-                .map(|(c, v)| wire::attr(wire::OPTIONAL_TRANSITIVE, *c, v.clone()))
+            communities: vec![],
+            extra: std::iter::once((&wire::COMMUNITIES, &communities))
+                .filter(|(_, v)| !v.is_empty())
+                .chain(&a.others)
+                .map(|(c, v)| wire::attr(flags(c), *c, v.clone()))
                 .collect(),
         };
         seen.apply(&announce(&[p], &r, NH, None)[19..]);
@@ -469,7 +484,7 @@ mod tests {
         type Change = fn(&mut Attrs);
         let (want, seen) = met();
         let p = *want.routes.keys().next().unwrap();
-        let changes: [(&str, Change); 6] = [
+        let changes: [(&str, Change); 7] = [
             ("ORIGIN", |a| a.origin = Some(2)),
             ("AS_PATH", |a| a.as_path.push_str(" 1")),
             ("MULTI_EXIT_DISC", |a| a.med = Some(0)),
@@ -478,6 +493,7 @@ mod tests {
             ("attribute 9", |a| {
                 a.others.insert(9, vec![1]);
             }),
+            ("Partial bit", |a| a.partial = Some([8].into())),
         ];
         for (name, change) in changes {
             let mut want = want.clone();

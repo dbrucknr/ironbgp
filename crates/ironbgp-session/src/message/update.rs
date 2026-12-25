@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ironbgp_types::{
     AfiSafi, Aggregator, As4Path, AsPath, AsPathSegment, Asn, Community, ExtendedCommunity,
-    LargeCommunities, LargeCommunity, NextHop, Nlri, Origin, PeerType,
+    LargeCommunities, LargeCommunity, NextHop, Nlri, Origin, PartialBits, PeerType,
 };
 
 use super::as_rules::apply_receive_rules;
@@ -518,6 +518,7 @@ fn decode_path_attributes(
     let mut attrs = Vec::new();
     let mut errors: Vec<AttributeDecodeError> = Vec::new();
     let mut seen = [false; 256];
+    let mut partial = PartialBits::NONE;
 
     for attribute in Attributes::new(field) {
         let RawAttribute {
@@ -619,13 +620,26 @@ fn decode_path_attributes(
                     }),
             };
         match decoded {
-            Ok(attr) => attrs.push(attr),
+            Ok(attr) => {
+                if flags & FLAG_PARTIAL != 0 {
+                    partial = partial.union(partial_bit(&attr));
+                }
+                attrs.push(attr);
+            }
             Err(e) => errors.push(e),
         }
     }
 
     apply_receive_rules(&mut attrs, &mut errors);
-    reconcile_as4_attributes(&mut attrs, &mut errors, asn_width);
+    reconcile_as4_attributes(&mut attrs, &mut errors, &mut partial, asn_width);
+    // What was discarded or merged away since has no flags to keep.
+    let kept = attrs
+        .iter()
+        .fold(PartialBits::NONE, |kept, a| kept.union(partial_bit(a)));
+    let partial = partial.intersection(kept);
+    if !partial.is_empty() {
+        attrs.push(PathAttribute::PartialBits(partial));
+    }
 
     (attrs, errors)
 }
@@ -935,13 +949,16 @@ fn decode_as_path_segments(
 ///   - when both `AGGREGATOR` and `AS4_AGGREGATOR` are present, an
 ///     `AGGREGATOR` whose AS is not `AS_TRANS` means "the `AS4_AGGREGATOR`
 ///     attribute and the `AS4_PATH` attribute SHALL be ignored"; otherwise
-///     `AS4_AGGREGATOR` replaces `AGGREGATOR`;
+///     `AS4_AGGREGATOR` replaces `AGGREGATOR`, which is then partial if either
+///     was: the information it carries on is the one an earlier AS marked, and
+///     RFC 4271 §5 lets nobody take that mark off;
 ///   - a surviving `AS4_PATH` is merged into `AS_PATH` with
 ///     [`AsPath::reconstruct_with_as4_path`];
 ///   - an `AS4_AGGREGATOR` with no `AGGREGATOR` to supersede is ignored.
 fn reconcile_as4_attributes(
     attrs: &mut Vec<PathAttribute>,
     errors: &mut Vec<AttributeDecodeError>,
+    partial: &mut PartialBits,
     asn_width: AsnWidth,
 ) {
     let has_as4 = attrs.iter().any(|a| {
@@ -1011,6 +1028,9 @@ fn reconcile_as4_attributes(
         if let Some(agg) = slot {
             if agg.asn.is_trans() {
                 *agg = Aggregator::new(Asn::new(as4_asn), as4_id);
+                if partial.contains(PartialBits::AS4_AGGREGATOR) {
+                    partial.set(PartialBits::AGGREGATOR, true);
+                }
             } else {
                 // §4.2.3: AGGREGATOR's AS is not AS_TRANS, so AS4_AGGREGATOR
                 // *and* AS4_PATH are ignored.
@@ -1065,8 +1085,9 @@ pub fn nlri_v6_encoded_len(nlri: &Nlri<Ipv6Addr>) -> usize {
 #[must_use]
 pub fn encode_attributes(attrs: &[PathAttribute]) -> Vec<u8> {
     let mut out = Writer::new();
+    let partial = partial_bits(attrs);
     for attr in attrs {
-        encode_one_path_attr(&mut out, attr, AsnWidth::Four);
+        encode_one_path_attr(&mut out, attr, partial, AsnWidth::Four);
     }
     out.finish()
 }
@@ -1121,9 +1142,10 @@ fn encode_ordered<'a>(
         missing_as4_attributes(attrs)
     };
     let mut missing = missing.iter().flatten().peekable();
+    let partial = partial_bits(attrs);
     for attr in ordered {
         while let Some(as4) = missing.next_if(|as4| wire_position(as4) < wire_position(attr)) {
-            encode_one_path_attr(&mut out, as4, asn_width);
+            encode_one_path_attr(&mut out, as4, partial, asn_width);
         }
         let skip = match attr {
             // RFC 7606 §7.8, §7.10, §7.14, RFC 8092 §6: a community attribute
@@ -1137,11 +1159,11 @@ fn encode_ordered<'a>(
             _ => false,
         };
         if !skip {
-            encode_one_path_attr(&mut out, attr, asn_width);
+            encode_one_path_attr(&mut out, attr, partial, asn_width);
         }
     }
     for as4 in missing {
-        encode_one_path_attr(&mut out, as4, asn_width);
+        encode_one_path_attr(&mut out, as4, partial, asn_width);
     }
     out.finish()
 }
@@ -1149,8 +1171,52 @@ fn encode_ordered<'a>(
 /// Where `attr` goes among the path attributes of an UPDATE: before every
 /// attribute with a higher position. RFC 7606 §5.1 puts the multiprotocol ones
 /// first; RFC 4271 §5 puts the others "in ascending order of attribute type".
+/// [`PathAttribute::PartialBits`], which is not written, goes last, where it is
+/// put and so costs no reordering.
 fn wire_position(attr: &PathAttribute) -> (bool, u8) {
-    (!is_mp_nlri_attribute(attr), attr.type_code())
+    let type_code = match attr {
+        PathAttribute::PartialBits(_) => u8::MAX,
+        _ => attr.type_code(),
+    };
+    (!is_mp_nlri_attribute(attr), type_code)
+}
+
+/// The bit of [`PartialBits`] that stands for `attr`: none for an attribute
+/// that is not a recognised optional transitive one.
+const fn partial_bit(attr: &PathAttribute) -> PartialBits {
+    match attr {
+        PathAttribute::Aggregator(_) => PartialBits::AGGREGATOR,
+        PathAttribute::Communities(_) => PartialBits::COMMUNITIES,
+        PathAttribute::ExtendedCommunities(_) => PartialBits::EXTENDED_COMMUNITIES,
+        PathAttribute::As4Path(_) => PartialBits::AS4_PATH,
+        PathAttribute::As4Aggregator { .. } => PartialBits::AS4_AGGREGATOR,
+        PathAttribute::LargeCommunities(_) => PartialBits::LARGE_COMMUNITIES,
+        PathAttribute::OnlyToCustomer(_) => PartialBits::ONLY_TO_CUSTOMER,
+        PathAttribute::Origin(_)
+        | PathAttribute::AsPath(_)
+        | PathAttribute::NextHop(_)
+        | PathAttribute::Med(_)
+        | PathAttribute::LocalPref(_)
+        | PathAttribute::AtomicAggregate
+        | PathAttribute::OriginatorId(_)
+        | PathAttribute::ClusterList(_)
+        | PathAttribute::MpReachNlri(_)
+        | PathAttribute::MpReachNlriUndecoded(_)
+        | PathAttribute::MpUnreachNlri(_)
+        | PathAttribute::Unknown { .. }
+        | PathAttribute::PartialBits(_) => PartialBits::NONE,
+    }
+}
+
+/// What [`PathAttribute::PartialBits`] says of `attrs`, if it is among them.
+fn partial_bits(attrs: &[PathAttribute]) -> PartialBits {
+    attrs
+        .iter()
+        .find_map(|attr| match attr {
+            PathAttribute::PartialBits(bits) => Some(*bits),
+            _ => None,
+        })
+        .unwrap_or(PartialBits::NONE)
 }
 
 /// `attrs` in wire order, or `None` if they are in it already, which costs one
@@ -1212,9 +1278,22 @@ fn missing_as4_attributes(attrs: &[PathAttribute]) -> [Option<PathAttribute>; 2]
     [as4_path, as4_aggregator]
 }
 
-/// Write one complete path attribute (flags + type + length + value) into `w`.
-fn encode_one_path_attr(w: &mut Writer, attr: &PathAttribute, asn_width: AsnWidth) {
-    let (flags, type_code, value) = encode_attr_value(attr, asn_width);
+/// Write one complete path attribute (flags + type + length + value) into `w`,
+/// with the Partial bit if it is among those `partial` names. Nothing is
+/// written for [`PathAttribute::PartialBits`].
+fn encode_one_path_attr(
+    w: &mut Writer,
+    attr: &PathAttribute,
+    partial: PartialBits,
+    asn_width: AsnWidth,
+) {
+    let Some((mut flags, type_code, value)) = encode_attr_value(attr, asn_width) else {
+        return;
+    };
+    // RFC 4271 §5: once set, it "MUST NOT be set back to 0".
+    if !partial.intersection(partial_bit(attr)).is_empty() {
+        flags |= FLAG_PARTIAL;
+    }
     // The flags written describe what is written (RFC 4271 §4.3), never what
     // an unrecognised attribute was received with. The Extended Length bit
     // says how wide the length field written next is: a peer may set it on a
@@ -1223,7 +1302,7 @@ fn encode_one_path_attr(w: &mut Writer, attr: &PathAttribute, asn_width: AsnWidt
     // bits ... MUST be zero when sent", and "for optional non-transitive
     // attributes, the Partial bit MUST be set to 0".
     let ext_len = value.len() > 255;
-    let mut flags = flags & !(FLAG_EXT_LEN | FLAGS_UNUSED);
+    flags &= !(FLAG_EXT_LEN | FLAGS_UNUSED);
     if ext_len {
         flags |= FLAG_EXT_LEN;
     }
@@ -1242,9 +1321,13 @@ fn encode_one_path_attr(w: &mut Writer, attr: &PathAttribute, asn_width: AsnWidt
     w.put_slice(&value);
 }
 
+/// The flags, type code and value to write for `attr`, or `None` for
+/// [`PathAttribute::PartialBits`], which is not an attribute.
 #[allow(clippy::too_many_lines)]
-fn encode_attr_value(attr: &PathAttribute, asn_width: AsnWidth) -> (u8, u8, Vec<u8>) {
-    match attr {
+fn encode_attr_value(attr: &PathAttribute, asn_width: AsnWidth) -> Option<(u8, u8, Vec<u8>)> {
+    Some(match attr {
+        PathAttribute::PartialBits(_) => return None,
+
         PathAttribute::Origin(origin) => (FLAGS_WKM, ATTR_ORIGIN, vec![origin.as_u8()]),
 
         PathAttribute::AsPath(path) => {
@@ -1376,7 +1459,7 @@ fn encode_attr_value(attr: &PathAttribute, asn_width: AsnWidth) -> (u8, u8, Vec<
             };
             (flags, *type_code, value.clone())
         }
-    }
+    })
 }
 
 /// The two-octet wire form of `asn`: itself when mappable, otherwise
@@ -1524,10 +1607,24 @@ pub enum PathAttribute {
         type_code: u8,
         value: Vec<u8>,
     },
+    /// Not an attribute on the wire: the Partial bits of the recognised
+    /// optional transitive attributes beside it, which have no room for one of
+    /// their own (an [`Unknown`](Self::Unknown) one has its `flags`).
+    ///
+    /// Decoding adds it, last, only when at least one of them was received
+    /// with the bit set. Encoding sets the bit on each attribute it names and
+    /// writes nothing for it; a name with no such attribute has no effect,
+    /// except that `AS4_PATH` and `AS4_AGGREGATOR` stand for the ones the
+    /// encoder adds for a two-octet peer too. A speaker that passes a received
+    /// path on must keep it: RFC 4271 §5, the Partial bit "MUST NOT be set
+    /// back to 0 by the current AS" (ADR-119).
+    PartialBits(PartialBits),
 }
 
 impl PathAttribute {
-    /// Returns the BGP type code for this attribute (used for duplicate detection).
+    /// Returns the BGP type code for this attribute (used for duplicate
+    /// detection), or 0, which IANA reserves, for
+    /// [`PartialBits`](Self::PartialBits).
     #[must_use]
     pub fn type_code(&self) -> u8 {
         match self {
@@ -1549,6 +1646,7 @@ impl PathAttribute {
             Self::LargeCommunities(_) => ATTR_LARGE_COMMUNITY,
             Self::OnlyToCustomer(_) => ATTR_ONLY_TO_CUSTOMER,
             Self::Unknown { type_code, .. } => *type_code,
+            Self::PartialBits(_) => 0,
         }
     }
 }
@@ -1747,7 +1845,7 @@ mod tests {
     fn test_only_to_customer_encodes_as_optional_transitive() {
         // RFC 9234 §3: OTC must be optional (0x80) + transitive (0x40) = 0xC0.
         let attr = PathAttribute::OnlyToCustomer(Asn::new(65000));
-        let (flags, type_code, _) = encode_attr_value(&attr, AsnWidth::Four);
+        let (flags, type_code, _) = encode_attr_value(&attr, AsnWidth::Four).unwrap();
         assert_eq!(flags, FLAGS_OT);
         assert_eq!(type_code, 35);
     }

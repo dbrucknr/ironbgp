@@ -459,6 +459,11 @@ lab-controls *args:
     docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
     cargo run -q -p ironbgp-lab -- controls --speaker-image "$tag" {{args}}
 
+# What the evidence records of a commit show, and what nothing shows (#291).
+# Usage: just lab-records [--commit v0.4.0] [--export FILE.jsonl] [RUN_DIRS...]
+lab-records *args:
+    @cargo run -q -p ironbgp-lab -- records {{args}}
+
 # The route-by-route judge on lab/frr-judge (#287): builds a uniquely tagged
 # ironbgpd image, runs the scenarios, judges every route per family.
 # Usage: just lab-judge --scenario low        (or all, or a,b,c; see --help)

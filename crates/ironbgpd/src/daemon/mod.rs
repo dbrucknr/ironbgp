@@ -56,7 +56,8 @@ use ironbgp_session::{
     },
 };
 use ironbgp_types::{
-    AfiSafi, AsPath, Asn, LocalPref, Med, NextHop, Nlri, Origin, PeerType, Role, UnknownAttribute,
+    AfiSafi, AsPath, Asn, LocalPref, Med, NextHop, Nlri, Origin, PartialBits, PeerType, Role,
+    UnknownAttribute,
 };
 use tokio::sync::{RwLock, mpsc};
 
@@ -85,6 +86,7 @@ mod gr_local;
 mod gr_rules;
 mod import;
 mod ingress;
+mod last_acts;
 mod listener_outage;
 mod max_prefix_cease;
 mod mrai;
@@ -281,6 +283,9 @@ mod max_prefix_hard_reset_tests;
 // Issue #170: a peer added through AddPeer is held to the limits it gives.
 #[cfg(test)]
 mod addpeer_max_prefix_tests;
+// And has every other setting it gives, also after a restart.
+#[cfg(test)]
+mod addpeer_settings_tests;
 // Issue #182: AddPeer answers once the peer is saved and added, or says why
 // not.
 #[cfg(test)]

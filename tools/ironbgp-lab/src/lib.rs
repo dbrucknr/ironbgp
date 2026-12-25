@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod catalogue;
 pub mod ceos;
 pub mod evidence;
 pub mod exec;
@@ -16,7 +17,9 @@ pub mod kernel;
 pub mod lab;
 pub mod live;
 pub mod probe;
+pub mod record;
 pub mod router;
 pub mod scenario;
 pub mod soak;
+pub mod summary;
 pub mod verdict;

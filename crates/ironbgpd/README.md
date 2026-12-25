@@ -448,7 +448,7 @@ blackhole_authorized_prefixes = ["192.0.2.0/24", "2001:db8:100::/40"]
   4724 §4.2), re-judged by the same rules, and removed at End-of-RIB if not refreshed or when the
   Restart Time expires.
 - Must be a non-empty list of canonical prefixes (no host bits); an empty list or `192.0.2.5/24`
-  is a config error. Peers added over gRPC have no BLACKHOLE agreement.
+  is a config error.
 
 ### Full example
 
@@ -665,9 +665,39 @@ holding its sessions for a replay (`replay_timeout`), a stop does not wait for e
 stale routes are not kept for a session that no longer exists, and a held session has nothing to
 close.
 
-**What this does not cover.** A daemon that exits because a task it cannot run without is lost
-(see [Health and supervision](#health-and-supervision)) stops at once, without a NOTIFICATION,
-and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/ironbgp/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
+**What this does not cover.** SIGKILL and a crash end the daemon at once, without a
+NOTIFICATION, and leave its kernel routes for the next start. SIGHUP is not handled.
+
+### If a required task is lost
+
+A daemon that loses a task it cannot run without (see
+[Health and supervision](#health-and-supervision)) exits with status `1`, and the last line of
+its log is `ironbgpd exiting` with the task and what happened to it. Nobody asked for this end
+and a service manager should start the daemon again, so **it is never a withdrawal, whatever
+`shutdown_mode` says** (ADR-120):
+
+- A Graceful Restart peer keeps our routes as stale, as after a crash. A peer without
+  Graceful Restart drops them.
+- The kernel routes stay, and the next start removes them. If the daemon is not started
+  again, they stay until something removes them.
+- No planned restart is recorded for `forwarding_state_after_restart`.
+
+After the loss of the management server, the health listener, the last BGP listener, the RPKI
+client or kernel route tracking, the daemon first closes its sessions, for at most 2 seconds (or
+`shutdown_deadline` if that is shorter). It refuses changes, applies the kernel changes still
+waiting, and sends:
+
+| Graceful Restart peer **with** "N" | Graceful Restart peer **without** "N" | Peer without Graceful Restart |
+|---|---|---|
+| Cease, subcode 0 (6/0) | No NOTIFICATION, the connection is closed | Cease 6/0 |
+
+`shutdown_message` is not sent: it explains a stop that somebody asked for. A SIGTERM or SIGINT
+during this time changes nothing.
+
+After the loss of any other required task the daemon exits at once and peers see only the
+connection close: the event loop, the command processor, a management handler and the RPKI
+re-evaluation may have left routes or peers half-changed, and only the route writer can finish the
+kernel routes. The log then says `exiting without closing the BGP sessions`, and `why`.
 
 What a peer keeps across a `retain` stop goes when the new process's session comes up, unless a
 Forwarding State setting is on: see [Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md).
@@ -1488,7 +1518,7 @@ daemon. Other sessions are never interrupted.
 
 | Field | Required | Description |
 |---|---|---|
-| `address` | ✓ | IPv4 or IPv6 address of the new peer. An IPv6 link-local one is accepted, with a warning in the daemon's log only: ironbgpd cannot dial it |
+| `address` | ✓ | IPv4 or IPv6 address of the new peer. An IPv6 link-local one is accepted, with a warning: ironbgpd cannot dial it |
 | `remote_as` | ✓ | Remote AS number. AS 0 and AS 23456 (AS_TRANS) are rejected. AS 0 is also refused in the config file (`local_as`, `confederation_id`, `remote_as`). |
 | `port` | — | TCP port; defaults to 179 |
 | `import_default` | — | `POLICY_ACTION_ACCEPT` or `POLICY_ACTION_REJECT`; defaults to RFC 8212 (reject for eBGP, accept for iBGP) |
@@ -1498,10 +1528,23 @@ daemon. Other sessions are never interrupted.
 | `max_prefixes_v4`, `max_prefixes_v6` | — | The most prefixes of that family the peer may send; one more closes the session with Cease / Maximum Number of Prefixes Reached (RFC 4486 §4), as for the config keys. Unset: no limit; `0` is accepted with a logged warning. Listed in `GetFeatures` as `FEATURE_PEER_MAX_PREFIXES` |
 | `max_prefixes_restart` | — | Seconds after such a Cease at which the session starts again; unset or `0` keeps it down until `StartPeer`. Over 65535 → `INVALID_ARGUMENT` |
 | `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `ironbgp-client` takes an `Md5Password`, which cannot be empty, and the CLI rejects `--md5-password ""` |
+| `hold_time` | — | Hold Time for our OPEN, in seconds: `0` (no hold timer, no KEEPALIVEs) or 3–65535. Unset: `[daemon] hold_time`. Like every field below, `FEATURE_PEER_SETTINGS` in `GetFeatures` |
+| `connect_retry_time`, `idle_hold_time`, `max_idle_hold_time`, `automatic_retry_limit` | — | The reconnect settings, as the config keys. `automatic_retry_limit = 0` is no limit |
+| `stale_route_time` | — | RFC 8538 §4.1 stale timer in seconds; `0` turns it off, unset is 180 |
+| `role` | — | `BGP_ROLE_PROVIDER`, `_RS`, `_RS_CLIENT`, `_CUSTOMER` or `_PEER`: what **this daemon** is to the peer (RFC 9234 §4). eBGP only |
+| `confederation_member` | — | The peer is in another Member-AS of `[daemon] confederation_id`, which must be set |
+| `blackhole_authorized_prefixes` | — | The RFC 7999 agreement: the prefixes the peer may blackhole within. Empty: no agreement |
+| `ebgp_multihop`, `ttl_security_hops` | — | The TTL settings, as the config keys; not both |
+| `import_default_v6` | — | `import_default` for IPv6 alone; unset follows it |
+| `next_hop_self` | — | iBGP: send our own address as next hop |
+| `shutdown_message` | — | RFC 9003 text for this peer; `""` sends none, unset uses `[daemon] shutdown_message` |
 
 `AddPeer` is idempotent — calling it for an already-configured peer is a no-op.
 It takes nothing from the config file: a peer the file names, removed and added again,
-has only the settings the request gives (its prefix limits included) until the next restart.
+has only the settings the request gives until the next restart, and the defaults for the rest.
+Every peer setting of the config file is there except `is_rr_client`: which peers are route
+reflection clients is fixed at startup. The same rules apply as to the file, and the response's
+`warnings` say what `ironbgpd check` would warn about in the peer.
 `RemovePeer` returns `NOT_FOUND` if the address is not a configured peer.
 
 `AddPeer` answers once the peer is saved and in the routing state (`FEATURE_PEER_ADD_CONFIRMED`
@@ -2176,8 +2219,8 @@ restart keeps our routes until its own timers remove them.
 
 ironbgpd has no administrative reset operation, so it never sends Cease / Administrative
 Reset. Stopping the daemon with SIGTERM or SIGINT sends Cease / Administrative Shutdown (see
-[Stopping ironbgpd](#stopping-ironbgpd)); only a crash or SIGKILL sends no NOTIFICATION,
-and leaves peers to retain its routes as for any lost session.
+[Stopping ironbgpd](#stopping-ironbgpd)). A crash or SIGKILL sends no NOTIFICATION, nor does
+the loss of [some required tasks](#if-a-required-task-is-lost), and leaves peers to retain its routes as for any lost session.
 
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.

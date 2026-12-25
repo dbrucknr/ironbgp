@@ -6242,7 +6242,7 @@ on a session task's panic, which ADR-032 recovers from.
 
 - A defect in a handler ends the daemon, as one in the event loop does, rather
   than leaving the RIB and Adj-RIB-Out in disagreement until a restart. The exit
-  is abrupt, as for any required task (no NOTIFICATION).
+  is abrupt (no NOTIFICATION; ADR-120 keeps it so).
 - Not covered: a panic while a `WatchRoutes` or `WatchPeers` stream is polled for
   its next message, which happens outside the request's future. Those streams
   read state.
@@ -7705,7 +7705,7 @@ removed and the PINGs removed.
 **Date:** 2026-12-19
 **Status:** Accepted (issue #673, found by #607). The promise is the owner's decision of
 2026-12-19, reworded and its two exceptions decided by the owner on 2026-12-21. The rules are
-implemented. The cost of the index is measured, and its fix (#706) is still to be measured (open
+implemented. The cost that remains, 7–9% of a full-table send's CPU, is measured and accepted (open
 question 3). Amends ADR-064 and ADR-082.
 
 > **What this promises, and what it does not.** Coverage never lapses: a covering route is in
@@ -8095,8 +8095,20 @@ and memory with a large load pending. No figure is claimed here.
    attributes are held? **Decided 2026-12-21: yes**, as stated under "Not promised", where the
    deviation from RFC 4271 §9.2.1.1 it rests on is recorded.
 3. **The cost of the index.** Measured (#706): 9–10% of a full-table send, from the walk's own
-   prefixes. Those are now noted instead (see "What a walk marks"). Acceptable if the
-   measurements of that change, on a quiet machine, bring the send back within noise.
+   prefixes. Those are now noted instead (see "What a walk marks").
+
+   Measured again on a quiet machine (2026-12-22, 3M IPv4 routes, one receiver, medians of 3):
+
+   | CPU seconds | Before this record | As first built | Now |
+   |---|---|---|---|
+   | Send the table | 2.06 | 2.68 | 2.21 |
+   | Send it again after a reset | 2.05 | 2.60 | 2.23 |
+
+   About 75% of the cost is gone. 0.15–0.18 s remains (+7–9%), outside the noise. **Decided
+   2026-12-24 (owner): accepted**, to be
+   looked at again only if benchmarks show a severe regression or a bottleneck. It is about 0.06 µs a route, in the queue's look-ups in `walked` and
+   the pending changes, with no single part to remove, and it buys the promise that an address
+   stays covered.
 
 ### Evidence
 
@@ -9441,3 +9453,243 @@ for its files and settings, and it ignores stored policy.
   BGP routes it has no record of.
 - A field added since the last release is protected only once the snapshot is updated, at the release.
 - **Not shown:** an upgrade or a rollback between two different versions. That needs a second release.
+
+---
+
+## ADR-117 — `AddPeer` takes the config file's peer settings, and answers with its warnings
+
+**Date:** 2026-12-24. **Issue:** #170.
+
+### Context
+
+`AddPeer` carried a part of what a `[[peers]]` entry can say. A peer added over the API had the
+defaults for the rest (hold time, reconnect timers, stale timer, role, TTL, confederation
+membership, blackhole agreement), and what `ironbgpd check` would have warned about was only in
+the daemon's log.
+
+### Decision
+
+- **Every peer key of the file is in the request, except `is_rr_client`.** A test reads the keys
+  from the parser and fails when one is missing. Which peers are route reflection clients, and
+  with it whether this speaker reflects at all, is fixed when the daemon starts.
+- **One meaning, one set of rules.** The request becomes the same `PeerConfig` as a file entry and
+  passes the same validation. Unset is kept apart from 0 wherever 0 means something; a value that
+  does not fit is refused, not cut.
+- **Nothing comes from the file's entry for the address.** A setting left out has its default, as
+  for the prefix limits (#712). A mixture would depend on a file the caller may not see. The file
+  applies again at the next start.
+- **The response has the warnings** of that peer's validation. They do not fail the call. Warnings
+  about `[daemon]` as a whole are not included.
+- **One feature flag**, `FEATURE_PEER_SETTINGS`. An older daemon ignores fields it does not know
+  and would report success, so the client asks first and sends nothing to one without it.
+- **Sidecar version 3**, for `ebgp_multihop`, `ttl_security_hops`, `idle_hold_time`,
+  `max_idle_hold_time` and `automatic_retry_limit`. Before, no caller could set these, and the
+  version 1 key list did not have them: a file holding one would have been refused at the next
+  start by the build that wrote it. A file is written in the oldest version that has its keys.
+
+### Consequences
+
+- A build that reads the sidecar's version but not version 3 refuses to start on a version 3 file.
+  Files without those five keys it loads, and applies.
+- A saved peer is validated against `[daemon]` at each start. Removing `confederation_id` while
+  the sidecar holds a member stops the start, with the sidecar named.
+- In proto3 an empty `blackhole_authorized_prefixes` cannot be told from an unset one. Both mean
+  no agreement.
+- `send_hold_time` is not a setting of the file (#205), so it is not one here.
+
+---
+
+## ADR-118 — One small record per lab run, kept with the release it is about
+
+**Date:** 2026-12-24  
+**Status:** Accepted (#291, #276)
+
+### Context
+
+A claim that a commit is ready rests on runs of the block lab, the route judge and the soak.
+Each wrote its results in a form of its own, none was checked for being whole, and the run
+directories are on whichever machine ran them: a day's soak is 12 GB, and CI's artifacts expire.
+Nothing said which scenarios had not been run on a commit, and a result from before an assertion
+changed looked like one from after.
+
+### Decision
+
+- **One record per run, the same for all three**: `record.json`, schema `ironbgp-lab.record/1`
+  ([fields](lab/README.md#the-record)). It is made from the files each part already writes, which
+  keep their formats, so the record is one more reader of them and not a fourth format to write.
+- **It fails closed.** A field that is missing, unknown or not what it should be, a verdict that
+  contradicts its assertions, or a missing capture or log fails the run. What is needed about the
+  checkout, image, topology and host is found out before anything is deployed.
+- **Assertions and scenarios have versions.** Records of different versions, router versions or
+  workloads are counted apart. A test pins each suite's assertion names, and the soak's agreed
+  limits, to its version; a change in what an assertion means is for the author and reviewer.
+- **Records are attached to the GitHub release they are about**, as one `.jsonl` file. A release
+  is what a promotion is decided on, its assets do not expire, and adding one changes no commit.
+  Until there is a release, they stay in the run directories.
+- **Raw files may be deleted.** The record holds the SHA-256 of each. CI keeps its own for 30 days.
+- **An operator's records stay with the operator.** Runs on a topology outside the repository are
+  not exported, and a record holds no host name, path or private image name.
+- **A record counts for one commit only**: the checkout and the image must be of it, without
+  changes. The image is tied to its commit by the tag the `just` recipes give it.
+
+### Alternatives
+
+- **Records in the repository.** Committing the record of a commit makes a new commit, for which
+  there is no record; and the repository grows with every run.
+- **A branch or repository of records.** One more place to find and look after.
+- **CI artifacts only.** They expire, and the soak and the licensed routers do not run in CI.
+- **A JSON Schema file.** A second definition that can disagree with the types that read and write
+  the record, and it could not say that a verdict agrees with its assertions.
+
+### Limits
+
+- The tag is the recipe's word, not proof of what is in the image.
+- A record is not signed. Whoever can edit the release can replace it.
+- What implementations were observed to do differently (#289's comparisons) has no field: nothing
+  produces it yet. Adding one makes the next schema version.
+
+---
+
+## ADR-119 — The Partial bit is kept as one octet beside the attributes a route shares
+
+**Date:** 2026-12-24  
+**Status:** Accepted (#511)
+
+### Context
+
+RFC 4271 §5: "If a path with a recognized, transitive optional attribute is accepted and
+passed along to other BGP peers and the Partial bit in the Attribute Flags octet is set to 1
+by some previous AS, it MUST NOT be set back to 0 by the current AS." The decoder read
+AGGREGATOR, COMMUNITIES, EXTENDED_COMMUNITIES, LARGE_COMMUNITY and ONLY_TO_CUSTOMER into
+types without flags, and the encoder wrote them all with the bit clear.
+
+No later RFC changes the clause. RFC 7606 §3(c) changes which flags make an attribute
+malformed, to "the Optional or Transitive bits", so a Partial bit is never an error. RFC
+1997, 4360, 5701, 8092, 6793 and 9234 say nothing about the bit of the attributes they
+define.
+
+The same section, of an attribute attached on the way: "If they are not attached by the
+originator, the Partial bit in the Attribute Flags octet is set to 1." And: "All optional
+attributes (both transitive and non-transitive), MAY be updated (if appropriate) by BGP
+speakers in the path", with nothing said of the bit then.
+
+### Decision
+
+| Attribute | Received and passed on | Attached or changed here |
+|---|---|---|
+| AGGREGATOR | the bit received; partial too if it was taken from a partial AS4_AGGREGATOR (RFC 6793 §4.2.3) | never attached to a received route |
+| COMMUNITIES, EXTENDED_COMMUNITIES, LARGE_COMMUNITY | the bit received | attached by policy to a received route that has none: 1. Values added, removed or replaced: the bit stays. Attribute removed: the bit goes with it |
+| ONLY_TO_CUSTOMER | the bit received | attached to a received route (RFC 9234 §5): 1 |
+| AS4_PATH, AS4_AGGREGATOR | constructed for each two-octet peer (RFC 6793 §4.2.2), so always attached here | received route: 1. Originated route: 0 |
+| Any of these on a route originated here | — | 0: we are the originator |
+| Not recognised (IPv6 extended communities, RFC 5701, among them) | always 1, as before | — |
+
+- **Where it is kept.** `PartialBits`, one octet with a bit for each attribute, is a field of
+  `RareAttrs`. That record exists for every route with one of these attributes, and the octet
+  fits in its padding: `RareAttrs` is 152 bytes with and without it, `RouteAttrs` 72, and a
+  stored IPv4 route 16. A route with none of them stores nothing.
+- **On the message.** `PathAttribute::PartialBits` stands beside the attributes in an UPDATE's
+  list, only when a bit is set. It is not an attribute, and is never written.
+- **A change of a bit alone is advertised.** `Route::advertises_same` compares the bits of the
+  attributes the peer is sent, and UPDATEs group by them.
+
+### Alternatives
+
+- **A flags field in each attribute's variant**, or one on `UpdateMessage`: the type would
+  force every reader to see it, but several hundred constructions would change for a bit that
+  is almost always clear.
+- **Always 1 for what a policy attaches, originated or not**, or always 0 as the encoder did:
+  each contradicts §5 for one of the two kinds. BIRD follows it (`bgp_export_attr`, "Set
+  partial bit if new opt-trans attribute is attached to non-local route", read 2026-12-24);
+  FRR keeps a received bit and leaves an attached attribute's clear.
+- **Storing the bits of a received AS4_PATH and AS4_AGGREGATOR.** The attributes themselves
+  are merged away, and the rule for constructed ones already gives a value that never clears
+  a bit.
+
+### Limits
+
+- A prefix whose best route changes between an originated and a received one, equal in all a
+  peer is sent, is not sent again. For a two-octet peer that leaves the Partial bit of
+  AS4_PATH and AS4_AGGREGATOR as it was first sent.
+- Two routes that differ only in a Partial bit no longer share a `RareAttrs`.
+- The bit is not shown by the management API.
+
+---
+
+## ADR-120 — After the loss of a required task the sessions are closed as for a restart, never withdrawn, unless the task may have left the state half-changed
+
+**Date:** 2026-12-24
+**Status:** Accepted (issue #343). That `withdraw` does not apply (decision 2) is a policy choice
+that the owner may want to revisit.
+
+### Context
+
+A stop on a signal runs a sequence (ADR-017): refuse changes, close the sessions, finish the
+kernel routes. An exit because a required task was lost ran none of it. The lost task may be
+what the sequence needs, so running it could hang the exit or hide the failure.
+
+What a peer does when the connection just dies is already right for a daemon that will be
+restarted. RFC 4724 §4.2: a helper "MUST retain the routes received from the peer". A
+NOTIFICATION can take that away. RFC 4724 §4: "the normal BGP procedures MUST be followed when
+the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message". Only
+with "N" exchanged does one other than a Hard Reset leave the routes retained (RFC 8538 §4). For
+a speaker that originates blocking routes, having them dropped is worse than an abrupt end.
+
+### Decision
+
+1. **Each task has its last acts** (`Task::last_acts`).
+
+   | Lost | Last acts | Why |
+   |---|---|---|
+   | Management server, health listener, last BGP listener, RPKI client, kernel route tracking | close the sessions | They accept, serve or read. None changes routes, peers or the kernel |
+   | Event loop, command processor, management handler, RPKI re-evaluation | none | They change routes or peers under a lock that a panic releases rather than poisons (ADR-087). What is half-changed must not be finished in the kernel |
+   | FIB writer | none | Only it can finish the kernel routes |
+
+   The table goes by task, not by whether the task panicked or returned: neither proves that
+   the state is whole.
+2. **It is never a withdrawal, in either `shutdown_mode`.** Sessions get `StopForRestart`
+   (ADR-026) and the kernel routes stay (`Ending::TaskLost`). Which routes every peer and the
+   kernel hold afterwards is what it was before this decision.
+3. **The Cease has subcode 0 and no message.** RFC 4271 §4.5: "If no appropriate Error Subcode
+   is defined, then a zero (Unspecific) value is used". "Administrative Shutdown" would be
+   untrue, and RFC 4486 §4 recommends that a peer damp its retries after it. `shutdown_message`
+   explains a stop that somebody asked for.
+4. **At most 2 s**, or `shutdown_deadline` if that is shorter. It is time in which nothing can
+   restart the daemon. Correctness holds at any value (decision 6).
+5. **Nothing in it can keep the process from exiting with the failure**, status 1, logged last:
+   - a peer, a task or a lock that does not answer: the deadline;
+   - a second loss: the supervisor goes on watching. The tasks that the sequence has return
+     may return; if one panics, or another from the "none" rows is lost, the sequence ends.
+     Both losses are logged, counted and in `/readyz`, and the exit names the first;
+   - a panic, such as on a poisoned lock: caught. Unwinding `main` would exit with 101;
+   - a blocked thread: a thread of its own ends the process 1 s after the deadline, since a
+     runtime whose workers are all blocked fires no timer. On a starved machine it can come
+     before a panic's report, whose backtrace is slow to write; the exit is the same.
+6. **Cut short at any point, it leaves what no sequence leaves.** The connections end. The kernel
+   step is the writer's ordinary batch, with each change in the journal before it is made, so the
+   next start removes what is left, as after a SIGKILL.
+7. **No planned restart is recorded** (ADR-027): the next start clears the Forwarding State bit
+   unless `forwarding_state_after_crash` provides for it.
+
+### Options considered
+
+- **Follow `shutdown_mode`.** In `withdraw`, the default, peers would drop every route on an
+  internal failure from which a restart recovers in seconds.
+- **In `withdraw`, remove the kernel routes but let peers retain ours.** Peers would go on
+  sending traffic to a router that no longer has the routes for it, which is what the order
+  of a stop avoids.
+- **Close the sessions after every loss.** It needs neither the event loop nor the state, so it
+  could be done. A peer would gain a Cease that changes nothing about our routes, and a daemon
+  known to be inconsistent would run for up to 2 s longer.
+
+### Consequences
+
+- What is gained is small and safe: peers with "N" and peers without Graceful Restart are told
+  that the speaker closed the session, connections end cleanly, and kernel changes that were
+  waiting are made. No peer drops a route that it would have kept.
+- With `withdraw` and no restart, kernel routes outlive the daemon, as before.
+- The exit can come up to 2 s later than before, when a peer does not end its side.
+- If the state lock is held throughout, the event loop cannot hand over, no session is closed
+  and the deadline ends the process. A requested stop has the same weakness.
+- Tests: `daemon/lost_task_tests.rs`. Each task is lost in a child process with real sessions,
+  and judged on what the peer read, the exit status and the log.

@@ -544,11 +544,14 @@ base_ipv6 = "accept"
   and the directory is flushed. After a crash or power loss the file holds the old state or the
   new. A write reported as failed is undone. A leftover `dynamic_peers.tmp` from an interrupted
   write is ignored and replaced.
-- **Format versions.** Version 2 is current: it adds the peer key `advertisement_interval`
-  (ADR-091). A file is written as version 2 only when a dynamic peer sets that key, and as
-  version 1 otherwise, so a rollback to a build that reads only version 1 is refused (as
-  newer) only when it would lose the setting. The unversioned format of v0.1.0 is
-  still read and becomes version 1 or 2 at the next write. What versions promise each other:
+- **Format versions.** Version 3 is current. Version 2 added the peer key
+  `advertisement_interval` (ADR-091); version 3 adds `ebgp_multihop`, `ttl_security_hops`,
+  `idle_hold_time`, `max_idle_hold_time` and `automatic_retry_limit` (ADR-117). A file is written
+  in the oldest version that has every key its peers set, so a rollback to a build that does not
+  read version 3 is refused (as newer) only when it would lose one of those settings. The other
+  settings `AddPeer` gained with ADR-117 have always been version 1 keys, and an older build that
+  reads the version applies them. The unversioned format of v0.1.0 is still read and gets a
+  version at the next write. What versions promise each other:
   [Compatibility between versions](#compatibility-between-versions).
 - **Never go back to v0.1.0 with stored policy.** It ignores the `version` key and `[[policy]]`,
   so it runs **without the stored restrictions**, and its next write deletes them.
@@ -653,10 +656,9 @@ one, and check that this version still writes the same.
 - **A request field that asks for something needs a `Feature`.** proto3 lets an older daemon ignore
   the field and answer `OK`. List it in `FEATURES` (`grpc.rs`), and have `ironbgp-client` ask before
   sending. A listed feature is never taken out.
-- **An enum value a daemon does not know in a request is refused** with `INVALID_ARGUMENT`. Two
-  places do not do so yet: `AddPeer` reads an unknown `import_default` or `export_default` as unset,
-  and the origination calls read an unknown `origin` as INCOMPLETE. Fix that before adding a value
-  to either enum.
+- **An enum value a daemon does not know in a request is refused** with `INVALID_ARGUMENT`. One
+  place does not do so yet: the origination calls read an unknown `origin` as INCOMPLETE. Fix that
+  before adding a value to that enum.
 
 `the_api_still_has_everything_the_last_release_had` compares the compiled schema with
 `tests/formats/management-api.txt` on every CI run. It fails on a removal or a change and lets

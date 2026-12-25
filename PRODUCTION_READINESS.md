@@ -98,8 +98,10 @@ A change to the default exposure must update the warning above and the one in
   side after a Cease at full table, and set `shutdown_deadline` and the unit's
   `TimeoutStopSec` above it. Until then a `withdraw` stop may exit 3 and leave
   routes stale for the restart time.
-- A lost required task still ends the process without NOTIFICATIONs
-  ([#343](https://github.com/dbrucknr/ironbgp/issues/343)).
+- A lost required task ends the process with status 1. Its sessions are closed first as
+  for a restart, within 2 s, unless the lost task may have left the state half-changed
+  or is the FIB writer (ADR-120). Tested in-process and over loopback TCP, not against
+  another implementation.
 - What a stop, a SIGKILL and the next start do to the kernel routes is tested with
   the real binary on a real kernel (`tools/ironbgp-e2e/tests/shutdown_fib.rs`). A
   removal the kernel refuses, or a journal that cannot be written, during a stop is
@@ -295,7 +297,8 @@ for IPv4 and IPv6 (2026-12-03,
 been observed. This shows what was stored, not forwarding, discard, recovery or
 behaviour under load, and closes no gate. This record, the dated measurements and the finished exit criteria
 are in [this page as it was on 2026-12-23](https://github.com/dbrucknr/ironbgp/blob/f21f055de22fb3974c3391b1f38f68c67d5af4b9/PRODUCTION_READINESS.md).
-New evidence goes in its issue ([#291](https://github.com/dbrucknr/ironbgp/issues/291)).
+New evidence is a [lab record](lab/README.md#keeping-records), attached to the release
+it is about.
 
 ## Maintaining this document
 

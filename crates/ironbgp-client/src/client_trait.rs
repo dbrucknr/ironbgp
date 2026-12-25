@@ -79,8 +79,8 @@
 //!     fn watch_peers(&mut self) -> impl Future<Output = Result<ironbgp_client::BoxStream<ironbgp_client::types::PeerEvent>, ClientError>> + Send {
 //!         async { Ok(Box::pin(futures::stream::empty()) as ironbgp_client::BoxStream<_>) }
 //!     }
-//!     fn add_peer(&mut self, _: ironbgp_client::types::AddPeerParams) -> impl Future<Output = Result<(), ClientError>> + Send {
-//!         async { Ok(()) }
+//!     fn add_peer(&mut self, _: ironbgp_client::types::AddPeerParams) -> impl Future<Output = Result<ironbgp_client::types::AddPeerOutcome, ClientError>> + Send {
+//!         async { Ok(Default::default()) }
 //!     }
 //!     fn remove_peer(&mut self, _: IpAddr) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
@@ -117,10 +117,10 @@ use crate::{
         ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest,
     },
     types::{
-        AddPeerParams, AdvertisedNextHop, DaemonInstanceId, ExpectedScope, ExportReadback,
-        OriginateRouteParams, OriginateRoutesOutcome, OriginatedRoutes, OriginatedRoutesPage,
-        OriginationLimits, PeerEvent, PeerState, PolicyDirection, ReplayOutcome, RoaValidity,
-        Route, RouteEvent, RpkiStatus, StoredPolicy,
+        AddPeerOutcome, AddPeerParams, AdvertisedNextHop, DaemonInstanceId, ExpectedScope,
+        ExportReadback, OriginateRouteParams, OriginateRoutesOutcome, OriginatedRoutes,
+        OriginatedRoutesPage, OriginationLimits, PeerEvent, PeerState, PolicyDirection,
+        ReplayOutcome, RoaValidity, Route, RouteEvent, RpkiStatus, StoredPolicy,
     },
 };
 
@@ -387,7 +387,7 @@ pub trait DaemonClient {
 
     /// Add a new BGP peer at runtime without restarting the daemon.
     ///
-    /// Idempotent — calling this for an already-configured address returns `Ok(())`
+    /// Idempotent — calling this for an already-configured address returns `Ok`
     /// without modifying the existing session.
     ///
     /// `Ok` means the daemon has the peer, and has saved it unless its config
@@ -395,12 +395,16 @@ pub trait DaemonClient {
     /// older than this answer (one that does not list
     /// `FEATURE_PEER_ADD_CONFIRMED`) returns `Ok` before it applies the peer.
     ///
+    /// [`AddPeerOutcome::warnings`] is worth showing to whoever asked for the
+    /// peer: settings that are allowed, but may not do what was meant.
+    ///
     /// # Errors
     ///
     /// Returns [`ClientError::Rpc`], with nothing added, for:
     ///
     /// - `INVALID_ARGUMENT`: a malformed address, `remote_as = 0`,
-    ///   `remote_as = 23456 (AS_TRANS)`, or a setting out of range;
+    ///   `remote_as = 23456 (AS_TRANS)`, or a setting the daemon's config file
+    ///   would be refused for. The message names each;
     /// - `FAILED_PRECONDITION`: the address is still being removed; retry once
     ///   [`list_peers`](Self::list_peers) no longer shows it;
     /// - `INTERNAL`: the peer could not be saved, or its TCP MD5 key could not
@@ -411,7 +415,7 @@ pub trait DaemonClient {
     fn add_peer(
         &mut self,
         params: AddPeerParams,
-    ) -> impl Future<Output = Result<(), ClientError>> + Send;
+    ) -> impl Future<Output = Result<AddPeerOutcome, ClientError>> + Send;
 
     /// Remove a BGP peer at runtime.
     ///
@@ -773,7 +777,7 @@ impl DaemonClient for IronbgpClient {
         Ok(crate::watch::until_first_error(stream))
     }
 
-    async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {
+    async fn add_peer(&mut self, params: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
         IronbgpClient::add_peer(self, params).await
     }
 
@@ -995,8 +999,8 @@ mod tests {
             Ok(Box::pin(futures::stream::empty()))
         }
 
-        async fn add_peer(&mut self, _: AddPeerParams) -> Result<(), ClientError> {
-            Ok(())
+        async fn add_peer(&mut self, _: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
+            Ok(AddPeerOutcome::default())
         }
 
         async fn remove_peer(&mut self, _: IpAddr) -> Result<(), ClientError> {
@@ -1082,20 +1086,10 @@ mod tests {
         assert!(c.watch_routes(Some("10.0.0.1")).await.is_ok());
         assert!(c.watch_peers().await.is_ok());
         assert!(
-            c.add_peer(AddPeerParams {
-                address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                remote_as: 65001,
-                port: None,
-                import_default: None,
-                export_default: None,
-                md5_password: None,
-                originated_next_hop_v4: Default::default(),
-                originated_next_hop_v6: Default::default(),
-                advertisement_interval: None,
-                max_prefixes_v4: None,
-                max_prefixes_v6: None,
-                max_prefixes_restart: None,
-            })
+            c.add_peer(AddPeerParams::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                65001
+            ))
             .await
             .is_ok()
         );
@@ -1223,20 +1217,10 @@ mod tests {
         ));
         assert!(matches!(c.watch_peers().await, Err(ClientError::Rpc(_))));
         assert!(matches!(
-            c.add_peer(AddPeerParams {
-                address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                remote_as: 65001,
-                port: None,
-                import_default: None,
-                export_default: None,
-                md5_password: None,
-                originated_next_hop_v4: Default::default(),
-                originated_next_hop_v6: Default::default(),
-                advertisement_interval: None,
-                max_prefixes_v4: None,
-                max_prefixes_v6: None,
-                max_prefixes_restart: None,
-            })
+            c.add_peer(AddPeerParams::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                65001
+            ))
             .await,
             Err(ClientError::Rpc(_))
         ));
@@ -1389,8 +1373,8 @@ mod tests {
             async fn watch_peers(&mut self) -> Result<BoxStream<PeerEvent>, ClientError> {
                 Ok(Box::pin(futures::stream::empty()))
             }
-            async fn add_peer(&mut self, _: AddPeerParams) -> Result<(), ClientError> {
-                Ok(())
+            async fn add_peer(&mut self, _: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
+                Ok(AddPeerOutcome::default())
             }
             async fn remove_peer(&mut self, _: IpAddr) -> Result<(), ClientError> {
                 Ok(())
@@ -1480,20 +1464,10 @@ mod tests {
         assert!(client.watch_peers().await.is_ok());
         assert!(
             client
-                .add_peer(AddPeerParams {
-                    address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                    remote_as: 65001,
-                    port: None,
-                    import_default: None,
-                    export_default: None,
-                    md5_password: None,
-                    originated_next_hop_v4: Default::default(),
-                    originated_next_hop_v6: Default::default(),
-                    advertisement_interval: None,
-                    max_prefixes_v4: None,
-                    max_prefixes_v6: None,
-                    max_prefixes_restart: None,
-                })
+                .add_peer(AddPeerParams::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                    65001
+                ))
                 .await
                 .is_ok()
         );

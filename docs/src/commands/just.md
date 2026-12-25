@@ -65,6 +65,7 @@ commands, which the pages in this chapter quote exactly.
 | `just loadtest <mrt> <args>` | Release build, then `./target/release/loadtest --mrt <mrt> <args>` |
 | `just equivalence <mrt> [ref] <args>` | Builds `ref` (default `main`) in a temporary worktree and this tree, then compares them |
 | `just soak <args>` | Release build, then `./target/release/soak <args>` (smoke by default) |
+| `just lab-records <args>` | What the [evidence records](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md#the-record) of a commit show, by category and router, and what nothing shows |
 | `just lab-soak <args>` | Release image, then the [origination soak](https://github.com/dbrucknr/ironbgp/blob/main/lab/soak/README.md) against an FRR router in containerlab (15 minutes by default) |
 | `just lab-soak-controls <args>` | A small soak that must pass, then one per injected fault that must fail |
 | `just lab-soak-dashboard <run dir>` | Grafana on a running soak, until Ctrl-C |

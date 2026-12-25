@@ -41,9 +41,9 @@ use super::{DaemonCommand, DaemonState, event_loop::Events};
 use crate::{
     fib::FibManager,
     shutdown::{
-        ShutdownMessage, ShutdownMode,
+        ShutdownMode,
         coordinator::{Closed, Kernel, KernelOutcome, Sessions},
-        policy::{closing_commands, reason_for},
+        policy::{Ending, closing_commands, commands_after_a_loss, reason_for},
     },
 };
 
@@ -100,12 +100,7 @@ impl Sessions for DaemonSessions {
         }
     }
 
-    async fn close(
-        &self,
-        mode: ShutdownMode,
-        message: Option<&ShutdownMessage>,
-        until: Instant,
-    ) -> Closed {
+    async fn close(&self, ending: Ending<'_>, until: Instant) -> Closed {
         let senders: Vec<(IpAddr, mpsc::Sender<SessionCommand>)> = self
             .sessions
             .lock()
@@ -114,22 +109,29 @@ impl Sessions for DaemonSessions {
             .map(|(peer, sender)| (*peer, sender.clone()))
             .collect();
         // A state lock that cannot be had costs the peers' own reasons, not
-        // the NOTIFICATIONs.
-        let reasons = if let Ok(state) = timeout_at(until, self.state.read()).await {
+        // the NOTIFICATIONs. After a loss no reason is sent, and the lock is
+        // not asked for.
+        let reasons = if ending == Ending::TaskLost {
+            Default::default()
+        } else if let Ok(state) = timeout_at(until, self.state.read()).await {
             state.shutdown_messages.clone()
         } else {
             tracing::warn!("daemon state is locked; peers get the daemon's reason, if any");
             Default::default()
         };
-        tracing::info!(sessions = senders.len(), %mode, "closing BGP sessions");
+        tracing::info!(sessions = senders.len(), mode = %ending.mode(), "closing BGP sessions");
 
         // Every session at once: one that cannot take a command must not
         // delay the others.
         let mut sending: FuturesUnordered<_> = senders
             .into_iter()
             .map(|(peer, sender)| {
-                let reason = reason_for(reasons.get(&peer), message);
-                let commands = closing_commands(mode, reason);
+                let commands = match ending {
+                    Ending::Stop { mode, message } => {
+                        closing_commands(mode, reason_for(reasons.get(&peer), message))
+                    }
+                    Ending::TaskLost => commands_after_a_loss(),
+                };
                 async move {
                     for command in commands {
                         if sender.send(command).await.is_err() {
@@ -282,6 +284,13 @@ mod tests {
     const LOST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     const HEALTHY: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
 
+    fn stop(mode: ShutdownMode) -> Ending<'static> {
+        Ending::Stop {
+            mode,
+            message: None,
+        }
+    }
+
     fn daemon_sessions(
         senders: Vec<(IpAddr, mpsc::Sender<SessionCommand>)>,
         events: Events,
@@ -317,7 +326,7 @@ mod tests {
         *sessions.events.lock().await = None;
         let start = Instant::now();
         let until = start + Duration::from_secs(4);
-        let closed = sessions.close(ShutdownMode::Withdraw, None, until).await;
+        let closed = sessions.close(stop(ShutdownMode::Withdraw), until).await;
         (closed, start.elapsed())
     }
 
@@ -380,7 +389,7 @@ mod tests {
         }
         let sessions = daemon_sessions(senders, rx);
         sessions
-            .close(mode, None, Instant::now() + Duration::from_secs(2))
+            .close(stop(mode), Instant::now() + Duration::from_secs(2))
             .await
     }
 

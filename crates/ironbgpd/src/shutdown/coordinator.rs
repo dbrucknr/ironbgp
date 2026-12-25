@@ -25,7 +25,7 @@ use std::{future::Future, time::Duration};
 
 use tokio::time::Instant;
 
-use super::policy::{ShutdownDeadline, ShutdownMessage, ShutdownMode};
+use super::policy::{Ending, ShutdownDeadline, ShutdownMode};
 
 /// Stops the daemon taking requests that change state.
 pub trait Management {
@@ -64,15 +64,9 @@ pub trait Sessions {
     /// on, and discards what was queued for peers. Returns once it has.
     fn quiesce(&self) -> impl Future<Output = ()> + Send;
 
-    /// Closes every session as `mode` says, with `message` as the reason where
-    /// a peer has none of its own, and returns when each has written its
+    /// Closes every session as `ending` says, and returns when each has written its
     /// NOTIFICATION, or failed to, or `until` has passed.
-    fn close(
-        &self,
-        mode: ShutdownMode,
-        message: Option<&ShutdownMessage>,
-        until: Instant,
-    ) -> impl Future<Output = Closed> + Send;
+    fn close(&self, ending: Ending<'_>, until: Instant) -> impl Future<Output = Closed> + Send;
 
     /// From now on, every closed connection is read until its peer ends it,
     /// or until `until` (ADR-075). Called before anything is closed.
@@ -144,8 +138,7 @@ pub(crate) const GRACE: Duration = Duration::from_millis(250);
 /// Runs the sequence.
 pub async fn shut_down<M, S, K>(
     deadline: ShutdownDeadline,
-    mode: ShutdownMode,
-    message: Option<&ShutdownMessage>,
+    ending: Ending<'_>,
     management: &M,
     sessions: &S,
     kernel: &K,
@@ -155,6 +148,7 @@ where
     S: Sessions,
     K: Kernel,
 {
+    let mode = ending.mode();
     let start = Instant::now();
     let end = start + deadline.total();
     let sessions_until = start + deadline.sessions_budget();
@@ -168,7 +162,7 @@ where
 
     let closed = tokio::time::timeout_at(sessions_until + GRACE, async {
         sessions.quiesce().await;
-        sessions.close(mode, message, sessions_until).await
+        sessions.close(ending, sessions_until).await
     })
     .await
     .ok();
@@ -203,7 +197,7 @@ where
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use super::*;
+    use super::{super::policy::ShutdownMessage, *};
 
     /// What each port was asked, in order.
     type Log = Arc<Mutex<Vec<String>>>;
@@ -264,16 +258,13 @@ mod tests {
             self.note("quiesce");
         }
 
-        async fn close(
-            &self,
-            mode: ShutdownMode,
-            message: Option<&ShutdownMessage>,
-            _until: Instant,
-        ) -> Closed {
-            self.note(format!(
-                "close {mode} {:?}",
-                message.map(ShutdownMessage::as_str)
-            ));
+        async fn close(&self, ending: Ending<'_>, _until: Instant) -> Closed {
+            self.note(match ending {
+                Ending::Stop { mode, message } => {
+                    format!("close {mode} {:?}", message.map(ShutdownMessage::as_str))
+                }
+                Ending::TaskLost => "close after a loss".to_string(),
+            });
             if let Some(takes) = self.close_takes {
                 tokio::time::sleep(takes).await;
             }
@@ -311,7 +302,11 @@ mod tests {
     async fn run(fake: &Fake, mode: ShutdownMode, seconds: u16) -> Report {
         let deadline = ShutdownDeadline::try_from(seconds).unwrap();
         let message = ShutdownMessage::try_from("upgrade".to_string()).unwrap();
-        shut_down(deadline, mode, Some(&message), fake, fake, fake).await
+        let ending = Ending::Stop {
+            mode,
+            message: Some(&message),
+        };
+        shut_down(deadline, ending, fake, fake, fake).await
     }
 
     /// The order is the contract: nothing is closed while a management change

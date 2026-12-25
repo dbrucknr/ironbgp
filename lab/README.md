@@ -120,8 +120,22 @@ community) is still open in [#279]. The well-known BLACKHOLE community of
 Requirements: Linux, Docker, containerlab run as root or as a member of the
 `clab_admins` group, and Rust. Tested with containerlab 0.83.0, Docker
 29.10.1 and Linux 7.2 (x86-64); older versions may work but are untested.
-Each run records the versions it ran with in `run.json`. macOS needs a Linux
-VM; not tried.
+Each run records the versions it ran with.
+
+**macOS is not supported.** Nobody has run the lab there, in a virtual machine
+or otherwise. What is known:
+
+- containerlab needs a Linux kernel, so it would have to be a Linux VM with
+  Docker, containerlab, Rust and this checkout in it.
+  [containerlab's guide](https://containerlab.dev/macos/) describes one. The
+  runner has to be in the VM too: it reaches the containers by their addresses.
+- On Apple silicon the FRR and `netshoot` images have `arm64` builds. The
+  published ironbgpd image is `amd64` only, and the XRd and vJunos images are
+  for x86-64.
+
+Not known: whether the ironbgpd image builds and runs on `arm64`, whether such
+a VM's kernel has all the lab uses (`drop-session` needs `ss -K`), and whether
+its clock and scheduling are steady enough for the deadlines.
 
 From a fresh clone nothing else is needed: `just lab` builds the ironbgpd
 image, containerlab pulls the pinned images, and evidence goes to the
@@ -165,10 +179,17 @@ IRONBGP_LAB_NAME=dbg CLAB_LABDIR_BASE=/tmp containerlab destroy -t topology.clab
 
 ### CI
 
-CI's End-to-end job runs `just demo`'s script on `frr-block`, and once with a
-router that refuses the route, which must fail. The harness itself is not in
-CI yet: [#276] stays open for that; the record format is to be agreed with
-[#291].
+CI's End-to-end job runs, on every pull request and on `main`, against
+`frr-block` and the ironbgpd image it has just built:
+
+- `just demo`'s script, and again with a router that refuses the route, which
+  must fail;
+- `run --cycles 10`, which must pass;
+- `run --fault kill-sink`, which must fail, on `harness.helpers`.
+
+Both run directories are uploaded as the artifact `lab-evidence`, whether the
+job passed or not, and kept for 30 days. The job's summary page shows what
+`ironbgp-lab records` says about them.
 
 ## What a run asserts, and from where
 
@@ -205,7 +226,7 @@ the driver; its own RIB and logs count for nothing.
 | `harness.nodes_running` | every container is still running, exit code 0, no restarts |
 | `harness.captures` | both packet captures hold packets |
 | `harness.fib_monitor` | the route log parses and is not empty |
-| `harness.collection`, `harness.teardown` | every evidence file was written, `results.json` included (a run whose record cannot be written fails even after the verdict); `containerlab destroy` succeeded and no container of the lab remains |
+| `harness.collection`, `harness.teardown` | every evidence file was written, and [the record](#the-record) made from them is complete and valid (a run without one fails even after the verdict); `containerlab destroy` succeeded and no container of the lab remains |
 
 Deadlines are judged from recorded event times (the kernel's netlink event,
 the probe's send and receive times), not from when the runner looked. All
@@ -232,6 +253,8 @@ is `skip-assertion`, whose run must show its target missing and nothing else
 | `kill-sender`, `kill-sink` (faults) | a probe helper is killed after the first block | `harness.helpers` |
 | `kill-capture`, `kill-fibmon` (faults) | a sidecar is killed after the first block | `harness.nodes_running` |
 | `skip-assertion` (fault) | one declared assertion is never recorded | `traffic.control_unaffected` (missing) |
+| `incomplete-record` (fault) | the router's version is lost before the record is made; every assertion has passed | `harness.collection` |
+| `invalid-record` (fault) | the image's ID is replaced by something that is not one; every assertion has passed | `harness.collection` |
 
 Only a control declared not applicable to a router may be skipped, and it is
 listed as `NOT APPLICABLE`: cEOS has no counterpart of FRR's `table-map`
@@ -242,18 +265,97 @@ from any directory in the checkout.
 
 ## Evidence
 
-Each run directory holds `run.json` (commit and dirty flag, host `uname`,
-`uptime` and CPU count, containerlab and Docker versions, the speaker image
-tag and ID, parameters, environment), `images.json` (every node's image
-reference and ID), `results.json` (schema `ironbgp-lab.run/1`: every
-assertion result with its time and evidence, failures, per-cycle RPC times
-and latencies; runs from before the rename in ADR-081 wrote the same
-record as version 0 under the previous name), `topology/` (the files deployed), `observations/` (the raw
-router output each assertion was decided from), `logs/` (every container),
-`router/` (running config, BGP and route tables, version), `probes/` (sender
-and sink logs), `captures/` and the containerlab deploy and destroy output.
+Each run directory holds `record.json` ([below](#the-record)), `run.json`
+(commit and changed files, host, tools, image, parameters, environment),
+`identity.json` (what the record says about the run, found out before anything
+is deployed), `images.json` (every node's image reference and ID),
+`results.json` (schema `ironbgp-lab.run/1`: every assertion result with its
+time and evidence, failures, per-cycle RPC times and latencies), `topology/`
+(the files deployed), `observations/` (the raw router output each assertion was
+decided from), `logs/` (every container), `router/` (running config, BGP and
+route tables, version), `probes/` (sender and sink logs), `captures/` and the
+containerlab deploy and destroy output.
 
-The record schema is provisional until [#291].
+### The record
+
+Every run of this lab, of the [route judge](frr-judge/README.md) and of the
+[soak](soak/README.md) ends by writing `record.json`: the same small file for
+all three, schema `ironbgp-lab.record/1`. It says what ran, against what, what
+each assertion found, and the SHA-256 of every file in the run directory: the
+captures and logs can be deleted, and a copy somebody kept can still be told to
+be the one
+([ADR-118](../DECISIONS.md#adr-118--one-small-record-per-lab-run-kept-with-the-release-it-is-about)).
+
+A run whose record is incomplete or invalid fails, and leaves `record-error.txt`
+in place of the record. What is needed before the run is found out before
+anything is deployed. A run that broke early has a record too, which says so;
+one that was killed (`SIGKILL`) has none, and `records` below reports it.
+
+`Record::read` in `tools/ironbgp-lab/src/record.rs` is the check, wherever a
+record is read. Every field must be there, `null` where the table allows it,
+and no other.
+
+| Field | What it holds |
+|---|---|
+| `schema` | `ironbgp-lab.record/1`. Another set of fields is another number |
+| `identity` | what was known before the run: the next seven rows |
+| `what` | `run` (the lab's unique name), `category` (`interoperability`, `enforcement`, `recovery` or `sustained-load`), `suite` (`block`, `judge` or `soak`), `scenario`, `scenario_version`, `implementation` (`frr`, `ceos`, `xrd` or `vjunos`), `workload` (how much was asked for), `seed` or null, `parameters` (all of them), `control` (the defect put in on purpose, or null), `other_limits` (limits that are not the lab's own) |
+| `started` | seconds since the Unix epoch, as is every time here |
+| `harness` | the checkout the lab ran from: `commit`, and `dirty` if files differed |
+| `speaker` | ironbgpd's image: `image_id`, and `built_from`, the commit in the tag that the `just` recipes give it, or null for any other tag |
+| `topology` | `directory` in the repository (null for a topology of your own), `topology_sha256` of `topology.clab.yml`, `configuration_sha256` over every file in the directory and in `common/`, except Markdown |
+| `host` | `architecture`, `kernel`, `processors`, `containerlab` and `docker` versions |
+| `catalogue_version` | the version of the suite's assertions: below |
+| `judged_by` | the checkout that reached the verdicts. Not the harness's when a soak was judged again |
+| `recorded` | when the record was made |
+| `implementation_version` | what the router says it is, or null if it was never up |
+| `images` | by node: `reference` if it names a digest, else null; `id` |
+| `passed`, `interrupted` | the verdict; why the run did not get to its end, or null |
+| `assertions` | every assertion of the suite: `id`, `outcome` (`pass`, `fail`, `not_applicable`, `not_run`), `reason` (of the first failure, or why it does not apply; else null), `checked` and `failed` (how many times) |
+| `measurements` | by name: `unit`, `count`, `p50`, `p99`, `max`. Latencies; the soak adds memory, descriptors, threads and CPU per cycle |
+| `files` | every file of the run directory: `path`, `bytes`, `sha256` |
+
+A record that says `passed` must also have the router's version, the images of
+speaker and router, and the suite's captures, logs and results, none empty; and
+no assertion that failed or was not run.
+
+**Versions.** `catalogue_version` is raised when an assertion is added, removed
+or renamed, or what makes it pass changes; `scenario_version` when a scenario
+does something else (`tools/ironbgp-lab/src/catalogue.rs`). Results of
+different versions are never counted together.
+
+### What the records of a commit show
+
+```sh
+just lab-records                             # HEAD, runs in $IRONBGP_LAB_OUT
+just lab-records --commit v0.4.0 evidence-v0.4.0.jsonl
+```
+
+For each category it lists how many runs of each scenario passed against each
+router, apart for each version, router version and set of parameters (the seed
+aside), then every scenario and router with no record: the gaps. A record is
+shown but not counted if it is a negative control, was judged by other limits or
+by a checkout with uncommitted changes, or was made with such changes or an
+image not built from that commit. The exit status is 1 if a run
+directory has no valid record; a gap is not an error.
+
+### Keeping records
+
+Records are kept with the release they are about, as one file:
+
+```sh
+just lab-records --commit v0.4.0 --export evidence-v0.4.0.jsonl RUN_DIRS...
+gh release upload v0.4.0 evidence-v0.4.0.jsonl
+```
+
+The raw files stay where the run left them and may be deleted; CI's expire
+after 30 days. Nothing goes in the repository. **A record of your own
+environment stays with you:** `--export` leaves out any run on a topology that
+is not the repository's. Records hold no host name, path or name of an image of
+your own, but do read `parameters` before you publish one.
+
+`ironbgp-lab record --dir RUN_DIR` makes a record again from the run's files,
+for example when the disk was full at the end.
 
 ## Adding a router
 
@@ -277,9 +379,7 @@ forwarding is not the Linux kernel of its container (XRd's data plane may
 not be) needs its own `kernel_routes` and its own timestamped route log in
 place of the `fibmon` sidecar; the traffic oracle stays the same.
 
-[#276]: https://github.com/dbrucknr/ironbgp/issues/276
 [#277]: https://github.com/dbrucknr/ironbgp/issues/277
 [#279]: https://github.com/dbrucknr/ironbgp/issues/279
-[#291]: https://github.com/dbrucknr/ironbgp/issues/291
 [RFC 5635]: https://www.rfc-editor.org/rfc/rfc5635.html
 [RFC 7999]: https://www.rfc-editor.org/rfc/rfc7999.html

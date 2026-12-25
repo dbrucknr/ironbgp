@@ -69,6 +69,18 @@ impl Router {
         Ok(docker_exec(&self.container, &args, timeout).await?.stdout)
     }
 
+    /// What the router says it is.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be asked or does not say.
+    pub async fn version(&self) -> Result<String, String> {
+        let frr = Frr {
+            container: self.container.clone(),
+        };
+        Ok(frr.version().await?.value)
+    }
+
     /// Which session the router has, now.
     pub async fn session(&self) -> RouterRead {
         let frr = Frr {

@@ -20,13 +20,15 @@ fn stored(direction: Direction) -> StoredPolicy {
     )
 }
 
-/// A peer with every field set to something that is written out. Listing all
-/// fields makes adding one a compile error here: see the module docs on what
+/// A peer with every field set to something that is written out: a field left
+/// `None` would not be, and `a_new_peer_field_needs_a_new_format_version` would
+/// not see it. (Together they are no peer that validation would accept.) Listing
+/// all fields makes adding one a compile error here: see the module docs on what
 /// a new field requires.
 fn full_peer() -> PeerConfig {
     PeerConfig {
-        ebgp_multihop: None,
-        ttl_security_hops: None,
+        ebgp_multihop: Some(2),
+        ttl_security_hops: Some(1),
         address: "192.0.2.1".parse().unwrap(),
         port: 1179,
         remote_as: 65099,
@@ -47,15 +49,27 @@ fn full_peer() -> PeerConfig {
         max_prefixes_v4: Some(10),
         max_prefixes_v6: Some(20),
         max_prefixes_restart: Some(30),
-        idle_hold_time: None,
-        max_idle_hold_time: None,
-        automatic_retry_limit: None,
+        idle_hold_time: Some(2),
+        max_idle_hold_time: Some(120),
+        automatic_retry_limit: Some(0),
         role: Some(PeerRole::Provider),
         confederation_member: true,
         stale_route_time: StaleRouteTime::from(0),
         blackhole_authorized_prefixes: Some(
             crate::blackhole::BlackholeScope::new(["192.0.2.0/24"]).unwrap(),
         ),
+    }
+}
+
+/// [`full_peer`] without the keys version 3 added.
+fn version_2_peer() -> PeerConfig {
+    PeerConfig {
+        ebgp_multihop: None,
+        ttl_security_hops: None,
+        idle_hold_time: None,
+        max_idle_hold_time: None,
+        automatic_retry_limit: None,
+        ..full_peer()
     }
 }
 
@@ -74,7 +88,7 @@ const ENTRY: &str = "[[peers]]\naddress = \"192.0.2.1\"\nremote_as = 65001\n";
 fn a_new_peer_field_needs_a_new_format_version() {
     let table = toml::Table::try_from(full_peer()).unwrap();
     let mut written: Vec<&str> = table.keys().map(String::as_str).collect();
-    let mut known = [PEER_KEYS_V1, PEER_KEYS_ADDED_V2].concat();
+    let mut known = [PEER_KEYS_V1, PEER_KEYS_ADDED_V2, PEER_KEYS_ADDED_V3].concat();
     written.sort_unstable();
     known.sort_unstable();
     assert_eq!(written, known);
@@ -82,7 +96,7 @@ fn a_new_peer_field_needs_a_new_format_version() {
 
 #[test]
 fn what_is_written_is_version_2_and_reads_back() {
-    let text = encode(&peers_only(vec![full_peer()])).unwrap();
+    let text = encode(&peers_only(vec![version_2_peer()])).unwrap();
     assert!(text.starts_with("version = 2\n"), "{text}");
 
     let sidecar = decode(&text).unwrap();
@@ -95,7 +109,7 @@ fn what_is_written_is_version_2_and_reads_back() {
 /// version 1 can still be rolled back to (ADR-056 decision 4, ADR-091).
 #[test]
 fn what_is_written_without_a_version_2_key_is_version_1() {
-    let mut peer = full_peer();
+    let mut peer = version_2_peer();
     peer.advertisement_interval = None;
     let text = encode(&peers_only(vec![peer])).unwrap();
     assert!(text.starts_with("version = 1\n"), "{text}");
@@ -103,6 +117,50 @@ fn what_is_written_without_a_version_2_key_is_version_1() {
     let sidecar = decode(&text).unwrap();
     assert_eq!(sidecar.version, FormatVersion::V1);
     assert_eq!(encode(&sidecar.contents).unwrap(), text);
+}
+
+/// ADR-117: each key version 3 added, on its own beside a plain peer, makes the
+/// file version 3, whatever else it holds, and every setting reads back. Before,
+/// a file with one was written as version 1, which the same build then refused
+/// as corrupt, so the daemon could not start again.
+#[test]
+fn each_version_3_key_makes_the_file_version_3() {
+    let plain = || PeerConfig {
+        address: "192.0.2.2".parse().unwrap(),
+        advertisement_interval: None,
+        ..version_2_peer()
+    };
+    let lines = [
+        "ebgp_multihop = 2",
+        "ttl_security_hops = 1",
+        "idle_hold_time = 2",
+        "max_idle_hold_time = 120",
+        "automatic_retry_limit = 0",
+    ];
+    for line in lines {
+        let peer: PeerConfig = toml::from_str(&format!(
+            "address = \"192.0.2.1\"\nremote_as = 65001\n{line}\n"
+        ))
+        .unwrap();
+        for peers in [vec![peer.clone(), plain()], vec![plain(), peer.clone()]] {
+            let text = encode(&peers_only(peers)).unwrap();
+            assert!(text.starts_with("version = 3\n"), "{line}: {text}");
+            assert!(text.contains(line), "{line}: {text}");
+            let sidecar = decode(&text).unwrap();
+            assert_eq!(sidecar.version, FormatVersion::V3);
+            assert_eq!(encode(&sidecar.contents).unwrap(), text);
+        }
+        // In a file of an older version it was damaged or edited by hand.
+        for version in [1, 2] {
+            let FormatError::Corrupt(why) =
+                refused(&format!("version = {version}\n{ENTRY}{line}\n"))
+            else {
+                panic!("{line} in version {version}: not refused as corrupt");
+            };
+            assert!(why.contains("unknown key"), "{line}: {why}");
+        }
+    }
+    assert_eq!(lines.len(), PEER_KEYS_ADDED_V3.len(), "a key is not tested");
 }
 
 /// A version 1 file never held `advertisement_interval`: one that does was
@@ -158,12 +216,12 @@ fn a_reader_that_predates_versions_still_finds_the_peers() {
 #[test]
 fn a_newer_version_is_refused_as_newer() {
     for text in [
-        "version = 3\npeers = []\n".to_owned(),
+        "version = 4\npeers = []\n".to_owned(),
         // Nothing about the rest of a newer file is assumed.
         "version = 7\n[neighbours]\n".to_owned(),
     ] {
         assert!(
-            matches!(refused(&text), FormatError::Newer { found } if found > 2),
+            matches!(refused(&text), FormatError::Newer { found } if found > 3),
             "{text}"
         );
     }
@@ -337,6 +395,19 @@ fn the_committed_sidecar_means_what_it_did() {
 
     let v2 = decode(&committed(2)).unwrap().contents;
     assert_eq!(v2.peers[0].advertisement_interval, Some(0));
+
+    let v3 = decode(&committed(3)).unwrap().contents;
+    let peer = &v3.peers[0];
+    assert_eq!(
+        (peer.ebgp_multihop, peer.ttl_security_hops),
+        (Some(2), Some(1))
+    );
+    assert_eq!(
+        (peer.idle_hold_time, peer.max_idle_hold_time),
+        (Some(2), Some(120))
+    );
+    // 0: started again without bound.
+    assert_eq!(peer.automatic_retry_limit, Some(0));
 }
 
 /// The committed files hold every key of their version, so none can be dropped
@@ -344,7 +415,11 @@ fn the_committed_sidecar_means_what_it_did() {
 #[test]
 fn the_committed_sidecars_hold_every_key() {
     let mut keys: Vec<&str> = PEER_KEYS_V1.to_vec();
-    for (version, added) in [(1, &[][..]), (2, PEER_KEYS_ADDED_V2)] {
+    for (version, added) in [
+        (1, &[][..]),
+        (2, PEER_KEYS_ADDED_V2),
+        (3, PEER_KEYS_ADDED_V3),
+    ] {
         keys.extend(added);
         let document: toml::Table = toml::from_str(&committed(version)).unwrap();
         let peer = document["peers"][0].as_table().unwrap();

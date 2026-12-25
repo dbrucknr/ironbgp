@@ -44,6 +44,9 @@
 //
 // An UPDATE that decodes clean must decode again, equal, from its own
 // encoding at the same width (RFC 4271 §5: attributes pass along unchanged).
+// That encoding gives each recognised optional transitive attribute the Partial
+// bit it was received with (§5: "set to 1 by some previous AS, it MUST NOT be
+// set back to 0"; and nothing sets it that attached nothing).
 
 use std::collections::BTreeMap;
 
@@ -146,6 +149,27 @@ struct Expect {
     /// family whose encoding is not implemented: (type code, AFI, SAFI,
     /// value). It must be kept as that family whatever else is wrong.
     other_family: Vec<(u8, u16, u8, Vec<u8>)>,
+    /// The Partial bit each recognised optional transitive attribute must be
+    /// passed on with, if the UPDATE decodes clean: (type code, set).
+    partial: Vec<(u8, bool)>,
+}
+
+/// RFC 4271 §5 for the attributes a route keeps. `AS4_PATH` is merged into
+/// `AS_PATH`, which has no Partial bit (§4.3). RFC 6793 §4.2.3: when
+/// `AGGREGATOR` holds `AS_TRANS`, `AS4_AGGREGATOR` "SHALL be taken as the
+/// information about the aggregating node", so its bit goes with it.
+fn partial_to_send(first: &BTreeMap<u8, Attr<'_>>, width: AsnWidth) -> Vec<(u8, bool)> {
+    let bit = |t: u8| first.get(&t).is_some_and(|a| a.flags & 0x20 != 0);
+    [AGGREGATOR, COMMUNITY, EXT_COMMUNITY, LARGE_COMMUNITY, OTC]
+        .into_iter()
+        .filter(|t| first.contains_key(t))
+        .map(|t| {
+            let superseded = t == AGGREGATOR
+                && width == AsnWidth::Two
+                && first[&t].value.starts_with(&23456u16.to_be_bytes());
+            (t, bit(t) || (superseded && bit(AS4_AGGREGATOR)))
+        })
+        .collect()
 }
 
 /// RFC 4760 §5 and RFC 2545: the families whose next-hop and NLRI encodings
@@ -271,6 +295,8 @@ fn oracle(body: &[u8], width: AsnWidth, peer: PeerType) -> Expect {
         e.framed.push(a.type_code);
         first.insert(a.type_code, a);
     }
+
+    e.partial = partial_to_send(&first, width);
 
     for a in first.values() {
         let t = a.type_code;
@@ -420,8 +446,10 @@ fn by_type(u: &UpdateMessage) -> Vec<PathAttribute> {
 /// RFC 4271 §4.3 on what is sent: "The lower-order four bits of the
 /// Attribute Flags octet are unused. They MUST be zero when sent", and "For
 /// well-known attributes and for optional non-transitive attributes, the
-/// Partial bit MUST be set to 0." Also that every attribute frames.
-fn sent_flags_ok(msg: &[u8], ctx: &dyn Fn() -> String) {
+/// Partial bit MUST be set to 0." Also that every attribute frames. Returns
+/// the flags sent with each type code.
+fn sent_flags_ok(msg: &[u8], ctx: &dyn Fn() -> String) -> BTreeMap<u8, u8> {
+    let mut sent = BTreeMap::new();
     let body = &msg[HEADER_LEN..];
     let wl = usize::from(u16::from_be_bytes([body[0], body[1]]));
     let al = usize::from(u16::from_be_bytes([body[2 + wl], body[3 + wl]]));
@@ -455,8 +483,10 @@ fn sent_flags_ok(msg: &[u8], ctx: &dyn Fn() -> String) {
             "sent attribute overruns; {}",
             ctx()
         );
+        sent.insert(rest[1], flags);
         rest = &rest[head + len..];
     }
+    sent
 }
 
 fn check(body: &[u8], width: AsnWidth, peer: PeerType) {
@@ -563,6 +593,10 @@ fn check(body: &[u8], width: AsnWidth, peer: PeerType) {
     // §3(g): one instance of each attribute at most.
     let mut seen = [false; 256];
     for a in &update.attributes {
+        // Stands for flags, not for an attribute.
+        if matches!(a, PathAttribute::PartialBits(_)) {
+            continue;
+        }
         let t = usize::from(a.type_code());
         assert!(!seen[t], "attribute {t} kept twice; {}", ctx());
         seen[t] = true;
@@ -684,7 +718,15 @@ fn check(body: &[u8], width: AsnWidth, peer: PeerType) {
 
     // Clean: the encoding decodes again to the same UPDATE.
     let again = BgpMessage::Update(update.clone()).encode_with(width);
-    sent_flags_ok(&again, &ctx);
+    let sent = sent_flags_ok(&again, &ctx);
+    for (t, partial) in &e.partial {
+        assert_eq!(
+            sent.get(t).map(|flags| flags & 0x20 != 0),
+            Some(*partial),
+            "Partial bit of attribute {t}; {}",
+            ctx()
+        );
+    }
     match BgpMessage::decode_with_limit_and_caps(&again, MAX_LEN_EXTENDED, width, peer) {
         Ok(BgpMessage::Update(u2)) => {
             assert_eq!(u2.withdrawn, update.withdrawn, "withdrawn; {}", ctx());
