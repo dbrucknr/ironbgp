@@ -142,6 +142,7 @@ def render_extracts(pages):
         ("tools/ironbgp-stress/results/2026-12-22-remeasure.md", "Compared with other open-source daemons", "gen/extract/comparison-2026-12-22.md", 1),
         ("tools/ironbgp-stress/results/2026-12-22-remeasure.md", "Headline", "gen/extract/capacity-2026-12-22-headline.md", 0),
         ("tools/ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md", "Headline", "gen/extract/capacity-2026-12-04-headline.md", 0),
+        ("tools/ironbgp-loadtest/HEADTOHEAD.md", "Findings", "gen/extract/headtohead-findings.md", 0),
         ("tools/ironbgp-loadtest/HEADTOHEAD.md", "Caveats", "gen/extract/headtohead-caveats.md", 0),
     ]
     for source, heading, out, demote in extracts:

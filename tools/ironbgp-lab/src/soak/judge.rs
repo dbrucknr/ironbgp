@@ -303,8 +303,12 @@ fn complete(out: &mut Out, p: &Params, end: &End, phases: &[Phase], requests: &[
         (Some(a), Some(b)) => b.end - a.start,
         _ => 0.0,
     };
-    if spent < p.duration {
-        bad.push(format!("cycles ran for {spent:.0} s of {} s", p.duration));
+    if !phases
+        .first()
+        .zip(phases.last())
+        .is_some_and(|(a, b)| p.long_enough(a.start, b.end))
+    {
+        bad.push(format!("cycles ran for {spent:.3} s of {} s", p.duration));
     }
     let want = (0..end.cycles).flat_map(|c| {
         [

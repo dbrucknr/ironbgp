@@ -198,6 +198,16 @@ pub fn disk(p: &Params) -> Vec<DiskItem> {
         .collect()
 }
 
+impl Params {
+    /// Whether phases from `start` to `end` are as long as was asked for. The
+    /// workload stops by it and the judge counts by it: the checkpoint after the
+    /// last phase is in neither.
+    #[must_use]
+    pub fn long_enough(&self, start: f64, end: f64) -> bool {
+        end - start >= self.duration
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +231,20 @@ mod tests {
             probe_rate: 20.0,
             toggle: 2.0,
         }
+    }
+
+    /// The first and last times of the phases of the run of 2026-12-24: 22 ms
+    /// short of 900 s, though its last checkpoint ended after them.
+    #[test]
+    fn a_run_is_as_long_as_its_phases() {
+        let p = Params {
+            duration: 900.0,
+            ..params()
+        };
+        let (start, end) = (1_798_147_725.334_587, 1_798_148_625.312_089_7);
+        assert!(!p.long_enough(start, end));
+        assert!(p.long_enough(start, start + 900.0));
+        assert!(p.long_enough(start, end + 100.0));
     }
 
     #[test]

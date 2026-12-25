@@ -17,9 +17,10 @@ use std::{
 use super::{
     verdict::{Diff, SessionWant, Want},
     wire::{
-        AGGREGATOR, AS_PATH, ATOMIC_AGGREGATE, Attrs, CLUSTER_LIST, COMMUNITIES, Defect, IGP,
-        INCOMPLETE, LARGE_COMMUNITIES, LOCAL_PREF, MED, NEXT_HOP, OPTIONAL, OPTIONAL_TRANSITIVE,
-        ORIGIN, ORIGINATOR_ID, Prefix, RawAttr, Route, WELL_KNOWN, attr,
+        AGGREGATOR, AS_PATH, ATOMIC_AGGREGATE, Attrs, CLUSTER_LIST, COMMUNITIES, Defect,
+        EXTENDED_COMMUNITIES, IGP, INCOMPLETE, LARGE_COMMUNITIES, LOCAL_PREF, MED, NEXT_HOP,
+        OPTIONAL, OPTIONAL_TRANSITIVE, ORIGIN, ORIGINATOR_ID, PARTIAL, Prefix, RawAttr, Route,
+        WELL_KNOWN, attr,
     },
 };
 use crate::configs::DAEMON_AS;
@@ -167,6 +168,7 @@ fn sent_on(r: &Route) -> Attrs {
         local_pref: None,
         communities: r.communities.iter().copied().collect(),
         others: r.extra.iter().map(|a| (a.code, a.value.clone())).collect(),
+        partial: None,
     }
 }
 
@@ -206,6 +208,7 @@ pub fn all() -> Vec<Scenario> {
     v.extend(withdrawals());
     v.push(peer_flap());
     v.extend(shared_attributes());
+    v.extend(partial_bit());
     v.extend(policies());
     v.extend(malformed());
     v.extend(controls());
@@ -501,6 +504,75 @@ fn peer_flap() -> Scenario {
             },
         ],
     )
+}
+
+/// A type IANA has not assigned, so that no daemon recognises it.
+const UNRECOGNISED: u8 = 98;
+
+/// The Partial bit of optional transitive attributes on their way through.
+fn partial_bit() -> Vec<Scenario> {
+    let passed_on = |name, quote, r: Route, partial: &[u8]| {
+        let mut want = sent_on(&r);
+        want.partial = Some(partial.iter().copied().collect());
+        // Sent with flags of its own, but read as any COMMUNITIES.
+        if let Some(v) = want.others.remove(&COMMUNITIES) {
+            let values = v.as_chunks::<4>().0;
+            want.communities = values.iter().map(|c| u32::from_be_bytes(*c)).collect();
+        }
+        scenario(
+            name,
+            "RFC 4271 §5",
+            quote,
+            vec![Step {
+                what: "announce",
+                events: announce_all(A, &r),
+                want: holds(prefixes(1).map(|p| (p, want.clone()))),
+            }],
+        )
+    };
+    let kept = OPTIONAL_TRANSITIVE | PARTIAL;
+    vec![
+        passed_on(
+            "partial bit: set by an earlier AS, it is kept",
+            "If a path with a recognized, transitive optional attribute is accepted and passed \
+             along to other BGP peers and the Partial bit in the Attribute Flags octet is set to \
+             1 by some previous AS, it MUST NOT be set back to 0 by the current AS.",
+            Route {
+                communities: vec![],
+                extra: vec![
+                    // AS 65201, 192.0.2.1.
+                    attr(kept, AGGREGATOR, [0, 0, 0xfe, 0xb1, 192, 0, 2, 1]),
+                    attr(kept, COMMUNITIES, tag(A).to_be_bytes()),
+                    // Route target 65201:1.
+                    attr(kept, EXTENDED_COMMUNITIES, [0, 2, 0xfe, 0xb1, 0, 0, 0, 1]),
+                    attr(
+                        kept,
+                        LARGE_COMMUNITIES,
+                        [0, 0, 0xfe, 0xb1, 0, 0, 0, 1, 0, 0, 0, 2],
+                    ),
+                ],
+                ..route(A)
+            },
+            &[
+                AGGREGATOR,
+                COMMUNITIES,
+                EXTENDED_COMMUNITIES,
+                LARGE_COMMUNITIES,
+            ],
+        ),
+        passed_on(
+            "partial bit: set on an unrecognised attribute",
+            "If a path with an unrecognized transitive optional attribute is accepted and passed \
+             to other BGP peers, then the unrecognized transitive optional attribute of that path \
+             MUST be passed, along with the path, to other BGP peers with the Partial bit in the \
+             Attribute Flags octet set to 1.",
+            Route {
+                extra: vec![attr(OPTIONAL_TRANSITIVE, UNRECOGNISED, [1, 2, 3])],
+                ..route(A)
+            },
+            &[UNRECOGNISED],
+        ),
+    ]
 }
 
 /// Which prefixes the shared-attribute scenarios announce together.
@@ -1069,6 +1141,7 @@ fn by_name(name: &str) -> Scenario {
         .chain(withdrawals())
         .chain([peer_flap()])
         .chain(shared_attributes())
+        .chain(partial_bit())
         .chain(policies())
         .chain(malformed())
         .find(|s| s.name == name)
@@ -1140,6 +1213,29 @@ fn controls() -> Vec<Scenario> {
                 let changed = s.steps[1].want.routes[&prefixes(1)[0]].clone();
                 for a in s.steps[1].want.routes.values_mut() {
                     *a = changed.clone();
+                }
+            },
+        ),
+        control(
+            "the Partial bit never set by an earlier AS",
+            "partial bit: set by an earlier AS, it is kept",
+            0,
+            |d| {
+                matches!(
+                    d,
+                    Diff::Attribute {
+                        field: "Partial bit",
+                        ..
+                    }
+                )
+            },
+            &|s| {
+                for e in &mut s.steps[0].events {
+                    if let Event::Announce { route, .. } = e {
+                        for a in &mut route.extra {
+                            a.flags &= !PARTIAL;
+                        }
+                    }
                 }
             },
         ),
@@ -1325,7 +1421,7 @@ mod tests {
     fn controls_alter_their_scenario() {
         let all = all();
         let controls: Vec<_> = all.iter().filter(|s| s.control.is_some()).collect();
-        assert_eq!(controls.len(), 9);
+        assert_eq!(controls.len(), 10);
         for c in controls {
             assert!(
                 c.control.expect("a control").step < c.steps.len(),

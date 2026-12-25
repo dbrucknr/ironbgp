@@ -7705,7 +7705,7 @@ removed and the PINGs removed.
 **Date:** 2026-12-19
 **Status:** Accepted (issue #673, found by #607). The promise is the owner's decision of
 2026-12-19, reworded and its two exceptions decided by the owner on 2026-12-21. The rules are
-implemented. The cost of the index is measured, and its fix (#706) is still to be measured (open
+implemented. The cost that remains, 7–9% of a full-table send's CPU, is measured and accepted (open
 question 3). Amends ADR-064 and ADR-082.
 
 > **What this promises, and what it does not.** Coverage never lapses: a covering route is in
@@ -8095,8 +8095,20 @@ and memory with a large load pending. No figure is claimed here.
    attributes are held? **Decided 2026-12-21: yes**, as stated under "Not promised", where the
    deviation from RFC 4271 §9.2.1.1 it rests on is recorded.
 3. **The cost of the index.** Measured (#706): 9–10% of a full-table send, from the walk's own
-   prefixes. Those are now noted instead (see "What a walk marks"). Acceptable if the
-   measurements of that change, on a quiet machine, bring the send back within noise.
+   prefixes. Those are now noted instead (see "What a walk marks").
+
+   Measured again on a quiet machine (2026-12-22, 3M IPv4 routes, one receiver, medians of 3):
+
+   | CPU seconds | Before this record | As first built | Now |
+   |---|---|---|---|
+   | Send the table | 2.06 | 2.68 | 2.21 |
+   | Send it again after a reset | 2.05 | 2.60 | 2.23 |
+
+   About 75% of the cost is gone. 0.15–0.18 s remains (+7–9%), outside the noise. **Decided
+   2026-12-24 (owner): accepted**, to be
+   looked at again only if benchmarks show a severe regression or a bottleneck. It is about 0.06 µs a route, in the queue's look-ups in `walked` and
+   the pending changes, with no single part to remove, and it buys the promise that an address
+   stays covered.
 
 ### Evidence
 

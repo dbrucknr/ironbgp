@@ -98,6 +98,7 @@
 - [Performance and comparisons](performance/index.md)
   - [How we test ironbgp under load](performance/load-tests.md)
   - [Inbound: a real internet table](performance/inbound.md)
+  - [Where the time goes: originating and sending 2.9M routes](performance/origination.md)
   - [Synthetic stress test and allocator](performance/stress.md)
   - [Capacity data](gen/capacity.md)
   - [Recorded results](gen/results/index.md)
