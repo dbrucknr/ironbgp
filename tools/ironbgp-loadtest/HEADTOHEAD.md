@@ -1,44 +1,124 @@
 # Head-to-head: ironbgpd and other open-source BGP daemons on a real table
 
-Measured 2026-12-22 with `just headtohead` (`src/bin/headtohead/`), and
-before that on 2026-12-11 ([earlier results](#earlier-results-2026-12-11))
-and 2026-12-02 ([earlier results](#earlier-results-2026-12-02)). One
-machine, inbound only: how fast each daemon takes in full tables from 1, 4 and
-8 eBGP peers, and what that costs in memory and CPU.
+One machine, two directions:
 
-The harness also runs OpenBGPD 9.3, RustyBGP 0.2.0 and Holo 0.9.0 (added
-2026-12-22; [versions](#method) and [configuration](#method) below). They have
-not been measured yet: the results below cover ironbgpd, BIRD, FRR and GoBGP
-only. The 2026-12-22 results below were measured before each peer began
-prepending its own AS to every path, the last run without it
-([workload change](#workload-change-2026-12-22)); later runs are not strictly
-comparable with them.
-
-The other direction, sending an originated table to one receiver, is the
-[outbound mode](#outbound-sending-a-table---mode-outbound), added 2026-12-22
-and not yet measured.
+- **Inbound** (`just headtohead`): how fast each daemon takes in full tables
+  from 1, 4 and 8 eBGP peers, and what that costs in memory and CPU.
+- **[Outbound](#outbound-sending-a-table---mode-outbound)**
+  (`just headtohead-outbound`): how fast each sends routes it originates to
+  one receiver.
 
 A third mode compares outcomes instead of speed: the
-[reference scenarios](#reference-scenarios---mode-reference), added
-2026-12-23.
+[reference scenarios](#reference-scenarios---mode-reference).
+
+Measured 2026-12-24. Earlier inbound results:
+[2026-12-22](#earlier-results-2026-12-22),
+[2026-12-11](#earlier-results-2026-12-11) and
+[2026-12-02](#earlier-results-2026-12-02).
 
 ## Findings
 
-From the 2026-12-22 runs, ironbgpd at `5c71cc0`:
+From the 2026-12-24 runs, ironbgpd at `b25b0759`:
 
-- **One peer: ironbgpd converges fastest.** 1.14 s for one collector peer's
-  full table against BIRD's 1.44 s, GoBGP's 3.06 s and FRR's 6.54 s.
-- **Four peers: ironbgpd converges fastest, with GoBGP close behind.** 7.60 s
-  and 8.00 s; BIRD takes 11.9 s. GoBGP spends 77.9 s of CPU on it, ironbgpd
-  10.9 s. On 2026-12-11 GoBGP was ahead at four peers.
-- **Eight peers: GoBGP converges fastest, by using many cores.** 18.77 s
-  against ironbgpd's 21.26 s, FRR's 33.99 s and BIRD's 35.04 s, with 198.1 s
-  of CPU and 7.2 GB of memory.
-- **ironbgpd uses the least CPU at every size**: 1.2 s, 10.9 s and 28.3 s for
-  1, 4 and 8 peers, against BIRD's 1.6 / 15.4 / 45.8 s.
-- **BIRD 3 uses the least memory at every size**: 401 MiB, 844 MiB and
-  1,445 MiB, against ironbgpd's 411 MiB, 1,227 MiB and 2,369 MiB. At one peer
-  the two are within 10 MiB.
+- **ironbgpd uses the least memory at every size**, in both directions. Taking
+  in 1, 4 and 8 full tables: 258, 635 and 1,145 MiB, against 404, 850 and
+  1,457 MiB for BIRD, the next lowest. On 2026-12-22 ironbgpd used 411, 1,227
+  and 2,369 MiB and BIRD was lowest.
+- **One peer: ironbgpd converges fastest.** 1.14 s, against RustyBGP's 1.32 s
+  and BIRD's 1.51 s.
+- **Four and eight peers: RustyBGP converges fastest**, 6.00 s and 12.47 s,
+  with 5.7 and 7.2 times ironbgpd's memory. At four peers ironbgpd and GoBGP
+  are level (8.07 and 8.09 s). At eight GoBGP is also ahead of ironbgpd
+  (17.64 s against 22.38 s), with 270 s of CPU against 30.3 s; OpenBGPD is
+  level with ironbgpd (22.86 s).
+- **ironbgpd uses the least CPU at one and four peers** (1.2 and 11.7 s). At
+  eight OpenBGPD uses less, 26.1 s against 30.3 s.
+- **Sending 1,000,000 originated routes:** ironbgpd takes 0.89 s and BIRD
+  0.96 s, which is within what the measurement can tell apart (see
+  [Outbound](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md#outbound-sending-a-table---mode-outbound)). RustyBGP takes
+  1.67 s, FRR 2.52 s and GoBGP 3.86 s.
+- **Holo could not be measured on full tables.** holod panicked in all nine
+  runs, in the code that answers state queries
+  (`holo-bgp/src/northbound/state.rs:582`), which the harness uses to see when
+  the table is complete. With 20,000 routes it finished.
+- **Compare daemons within one date, not across dates** (see Caveats).
+
+## Results
+
+2026-12-24. Medians of 3 runs (range in brackets). Every run started with the
+CPU cooled (see Method). "Converge" is from the first UPDATE written until a
+poll of the daemon's own table shows every peer's sentinel route. Memory is
+the BGP process's peak resident set (`VmHWM`), summed over OpenBGPD's four
+processes; CPU is user plus system time during the run.
+
+| Peers | Daemon | Converge | Peak RSS | CPU |
+|---|---|---|---|---|
+| 1 | **ironbgpd** `b25b0759` | **1.14 s** (1.10–1.15) | **258 MiB** | **1.2 s** |
+| 1 | RustyBGP 0.2.0 | 1.32 s (1.32–1.32) | 1,675 MiB | 1.4 s |
+| 1 | BIRD 3.4.1 | 1.51 s (1.36–1.51) | 404 MiB | 1.7 s |
+| 1 | GoBGP 4.12.0 | 3.01 s (2.97–3.08) | 972 MiB | 21.7 s |
+| 1 | OpenBGPD 9.3 | 3.20 s (3.19–3.26) | 710 MiB | 4.6 s |
+| 1 | FRR 10.7.1, input-queue-limit 1000000 | 6.54 s (6.49–6.57) | 1,035 MiB | 6.9 s |
+| 1 | FRR 10.7.1, defaults | 35.47 s (35.46–35.84) | 1,033 MiB | 7.5 s |
+| 4 | **RustyBGP 0.2.0** | **6.00 s** (5.59–6.26) | 3,634 MiB | 13.3 s |
+| 4 | ironbgpd `b25b0759` | 8.07 s (7.91–8.08) | **635 MiB** | **11.7 s** |
+| 4 | GoBGP 4.12.0 | 8.09 s (8.08–8.13) | 3,332 MiB | 120.5 s |
+| 4 | OpenBGPD 9.3 | 11.03 s (11.01–11.13) | 1,488 MiB | 13.3 s |
+| 4 | BIRD 3.4.1 | 13.07 s (12.74–13.17) | 850 MiB | 17.3 s |
+| 4 | FRR 10.7.1, input-queue-limit 1000000 | 17.91 s (17.81–17.97) | 2,314 MiB | 18.0 s |
+| 4 | FRR 10.7.1, defaults | 45.34 s (44.39–46.36) | 2,309 MiB | 21.2 s |
+| 8 | **RustyBGP 0.2.0** | **12.47 s** (12.23–12.52) | 8,290 MiB | 58.1 s |
+| 8 | GoBGP 4.12.0 | 17.64 s (17.43–17.66) | 6,454 MiB | 270.0 s |
+| 8 | ironbgpd `b25b0759` | 22.38 s (22.15–22.62) | **1,145 MiB** | 30.3 s |
+| 8 | OpenBGPD 9.3 | 22.86 s (22.86–23.00) | 2,538 MiB | **26.1 s** |
+| 8 | BIRD 3.4.1 | 33.47 s (29.09–34.76) | 1,457 MiB | 44.6 s |
+| 8 | FRR 10.7.1, input-queue-limit 1000000 | 36.64 s (36.64–36.77) | 4,003 MiB | 36.8 s |
+| 8 | FRR 10.7.1, defaults | 62.96 s (62.26–63.85) | 3,996 MiB | 42.9 s |
+
+All rows but FRR's raised limit are from one session. That one ran 31 minutes
+after the session ended, following the last outbound runs. FRR at its defaults is
+held up by its read flow control. The daemons had all 32 hardware threads.
+Holo's nine runs failed (see Findings).
+
+### Prefixes and best routes
+
+Peers send 1,097,777, 4,337,441 and 8,632,596 prefixes in total for 1, 4 and 8
+peers. The counts below are from 2026-12-02 and 2026-12-11, and were the same
+again on 2026-12-24 (BIRD's without the default route, see below). The
+daemons do not keep identical tables, because they apply different RFC rules
+to the same input. With one peer:
+
+| | Best routes, 1 peer | BLACKHOLE without agreement (4 routes) |
+|---|---|---|
+| ironbgpd | 1,097,774 | not accepted (RFC 7999 §3.3) |
+| BIRD 3.4.1 | 1,097,779 | accepted |
+| FRR 10.7.1 | 1,097,778 | accepted |
+| GoBGP 4.12.0 | 1,097,778 | accepted |
+
+Each count includes one sentinel per peer. BIRD's count above also includes
+the host's default route, which BIRD learns from the kernel to resolve next
+hops; its BGP routes number 1,097,778. The route does not change any timing,
+because a run converges when every sentinel is in the table, not at a count.
+It also cannot hide a missing route from the 99 % table check. Since
+2026-12-22, the harness counts only BIRD's best routes learned over BGP or
+configured (`show route primary where source ~ [ RTS_BGP, RTS_STATIC ]
+count`). The default route appears about a second after BIRD starts, so a
+run shorter than that used to see the count change during its stability
+check. This
+peer's table has no `AS_SET` routes (which ironbgpd, BIRD and FRR withdraw,
+RFC 9774 §3); other peers' tables have a few. The differences are under
+0.01 % of the table and do not affect the timings materially.
+
+## Earlier results (2026-12-22)
+
+Measured 2026-12-22 with ironbgpd at `5c71cc0`, on the same machine, before
+each peer began prepending its own AS to every path
+([workload change](#workload-change-2026-12-22)) and with the daemons on 16
+hardware threads. Kept for comparison; the [current results](#results)
+supersede them.
+
+### Findings (2026-12-22)
+
 - **ironbgpd takes routes in from several peers faster than on 2026-12-11.**
   In one session with the 2026-12-11 build (`c6866d0`, alternating, 3 runs
   each), `5c71cc0` used 8 % less CPU at four peers and 9 % less at eight, and
@@ -50,16 +130,8 @@ From the 2026-12-22 runs, ironbgpd at `5c71cc0`:
   re-run, so what remains of the difference has not been measured within one
   session (see
   [the 2026-12-22 report](../ironbgp-stress/results/2026-12-22-remeasure.md#inbound-head-to-head)).
-- **Compare daemons within one date, not across dates.** The host was quieter
-  on 2026-12-22 than on 2026-12-11, and the unchanged BIRD and GoBGP moved
-  between the dates too (see Caveats).
 
-The comparison covers taking routes in. It does not measure advertising them.
-The `capacity` harness measures sending originated routes
-([`tools/ironbgp-stress/results/`](../ironbgp-stress/results/README.md)), and
-compares ironbgpd with GoBGP there.
-
-## Results
+### Results (2026-12-22)
 
 2026-12-22, before the AS prepend (the last run without it; see "Workload
 change" under
@@ -99,35 +171,6 @@ the same day, and `5c71cc0`, alternating, 3 runs each, ironbgpd only:
 |---|---|---|---|---|---|---|
 | `c6866d0` (2026-12-11) | 1.14 s (1.07–1.15) | 8.48 s (8.47–8.53) | 11.9 s | 23.94 s (23.89–23.95) | 31.1 s | 2,363 MiB |
 | `5c71cc0` (2026-12-22) | 1.14 s (1.12–1.15) | 7.65 s (7.48–7.71) | 10.9 s (−8 %) | 21.12 s (20.95–21.22) | 28.2 s (−9 %) | 2,364 MiB |
-
-### Prefixes and best routes
-
-Peers send 1,097,777, 4,337,441 and 8,632,596 prefixes in total for 1, 4 and 8
-peers. The counts below were the same on 2026-12-02 and 2026-12-11, and
-ironbgpd's, BIRD's and GoBGP's were the same again on 2026-12-22. The
-daemons do not keep identical tables, because they apply different RFC rules
-to the same input. With one peer:
-
-| | Best routes, 1 peer | BLACKHOLE without agreement (4 routes) |
-|---|---|---|
-| ironbgpd | 1,097,774 | not accepted (RFC 7999 §3.3) |
-| BIRD 3.4.1 | 1,097,779 | accepted |
-| FRR 10.7.1 | 1,097,778 | accepted |
-| GoBGP 4.12.0 | 1,097,778 | accepted |
-
-Each count includes one sentinel per peer. BIRD's count above also includes
-the host's default route, which BIRD learns from the kernel to resolve next
-hops; its BGP routes number 1,097,778. The route does not change any timing,
-because a run converges when every sentinel is in the table, not at a count.
-It also cannot hide a missing route from the 99 % table check. Since
-2026-12-22, the harness counts only BIRD's best routes learned over BGP or
-configured (`show route primary where source ~ [ RTS_BGP, RTS_STATIC ]
-count`). The default route appears about a second after BIRD starts, so a
-run shorter than that used to see the count change during its stability
-check. This
-peer's table has no `AS_SET` routes (which ironbgpd, BIRD and FRR withdraw,
-RFC 9774 §3); other peers' tables have a few. The differences are under
-0.01 % of the table and do not affect the timings materially.
 
 ## Earlier results (2026-12-11)
 
@@ -319,8 +362,7 @@ peer's AS. Every daemon runs with its default first-AS check. Every path is
 one AS longer than before (4 more octets per UPDATE's `AS_PATH`, and one more
 AS in each best-path comparison), so **results before this change are not
 strictly comparable** with results after it. The 2026-12-22 runs were the
-last without the prepend; every figure on this page comes from them or
-earlier.
+last without the prepend; those of 2026-12-24 have it.
 
 **Input.** RIPE RIS rrc00 `latest-bview.gz` of 2026-07-12 16:00 UTC (SHA-256
 prefix `fccd1adb0aeff2a0`), 1,131,289 IPv4 prefixes. Peer `i` replays the
@@ -483,12 +525,46 @@ inbound comparison: it keeps no RIB to converge. It is in the outbound one
 
 ## Outbound: sending a table (`--mode outbound`)
 
-Added 2026-12-22, not yet measured. How long each daemon takes to send N
+How long each daemon takes to send N
 routes it originates to one eBGP receiver, and what that costs: ironbgpd,
 BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP. Holo is left out of this
 mode for now: its kernel installation of every route cannot be turned off,
 and its outbound path has not been checked against this harness. It may be
 added later.
+
+**Results, 2026-12-24.** Medians of 3 runs, ironbgpd at `b25b0759`. "Send" is
+from the session's establishment until the receiver holds every route.
+
+| Routes | Daemon | Send | Peak RSS | CPU (send) | Load |
+|---|---|---|---|---|---|
+| 1,000,000 | **ironbgpd** | **0.89 s** (0.86–0.91) | **216 MiB** | **0.63 s** | 1.80 s |
+| 1,000,000 | BIRD 3.4.1 | 0.96 s (0.94–0.97) | 554 MiB | 0.97 s | 4.18 s |
+| 1,000,000 | RustyBGP 0.2.0 | 1.67 s (1.64–1.69) | 1,404 MiB | 0.93 s | 3.15 s |
+| 1,000,000 | FRR 10.7.1 | 2.52 s (2.50–2.54) | 1,655 MiB | 1.09 s | 19.75 s |
+| 1,000,000 | GoBGP 4.12.0 | 3.86 s (3.78–3.90) | 1,304 MiB | 9.19 s | 3.36 s |
+| 1,000,000 | OpenBGPD 9.3 | not loaded in 15 minutes (2 runs) | | | |
+| 1,000,000 | ExaBGP 5.0.15 | 148,699 routes sent in 15 minutes (1 run) | | | |
+| 100,000 | ironbgpd | 0.15 s (0.09–0.18) | **40 MiB** | 0.06 s | 0.16 s |
+| 100,000 | RustyBGP 0.2.0 | 0.16 s (0.12–0.20) | 148 MiB | 0.06 s | 0.32 s |
+| 100,000 | BIRD 3.4.1 | 0.18 s (0.12–0.18) | 102 MiB | 0.05 s | 0.37 s |
+| 100,000 | OpenBGPD 9.3 | 0.25 s (0.16–0.26) | 164 MiB | 0.05 s | 36.04 s |
+| 100,000 | GoBGP 4.12.0 | 0.29 s (0.25–0.33) | 156 MiB | 0.33 s | 0.37 s |
+| 100,000 | FRR 10.7.1 | 1.36 s (1.35–1.36) | 176 MiB | 0.12 s | 2.37 s |
+| 100,000 | ExaBGP 5.0.15 | 45.76 s (39.92–46.57) | 216 MiB | 47.45 s | — |
+
+- **The clock is coarse: 0.1–0.2 s** (one poll and one `docker exec`, below).
+  ironbgpd and BIRD are level at 1,000,000 routes, and the first five are at
+  100,000. The memory differences are far larger than the measurement's error.
+- **Loads are not comparable** between daemons that take routes over an API and
+  those that read a configuration (below). OpenBGPD's is its parsing of one
+  `network` line per route, not its sending.
+- **ironbgpd's load includes listing every route back**, which is how the
+  harness checks that all of them are held. In a profile of 2,900,000 routes the
+  same day the routes were in after about 2.6 s and the listing took another
+  2.7 s. The CPU and time of its loads are overstated by about that share.
+- ExaBGP's time may include part of its load.
+- The set was run in parts: RustyBGP at 1,000,000 followed the others by some
+  minutes, and OpenBGPD's second run and ExaBGP at 1,000,000 came last.
 
 **Routes.** `capacity`'s base set (`tools/ironbgp-stress/src/shared/
 workload.rs`, shared, not copied): of every 32 routes one is a /24 from
@@ -693,30 +769,28 @@ disable reaction (RFC 7606 §7.11), the value of the next hop, and timing.
 
 - One machine, one dump, loopback transport. Absolute numbers will differ
   elsewhere; the comparison is the point.
-- The results are inbound only, with no kernel installation and no policy
-  beyond accept-all. Daemons that are slower to take routes in may be faster
-  at other work (outbound dumps, FIB programming, policy).
+- No kernel installation and no policy beyond accept-all. Daemons that are
+  slower here may be faster at other work (FIB programming, policy).
 - ironbgpd's event loop runs on one core; BIRD 3 and GoBGP spread work
   across threads (at eight peers GoBGP averaged more than 10 of the 16
   threads it was given on 2026-12-22, about 11 on 2026-12-11, and about 15 of
   32 on 2026-12-02). On a machine
   with fewer cores, GoBGP's lead at eight peers would shrink.
-- **Every figure on this page predates the AS prepend.** The 2026-12-22 runs
-  were the last without it (see "Workload change" under
-  [Method](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md#workload-change-2026-12-22)):
-  every path is one AS longer in runs after them, so those are not strictly
-  comparable with these.
-- **The three dates are not measured alike.**
+- **2026-12-24 is the first date with the AS prepend** (see
+  [the workload change](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md#workload-change-2026-12-22)): every path is one AS
+  longer than on the earlier dates.
+- **The dates are not measured alike.**
   - On 2026-12-11 and 2026-12-22 the daemons had 16 hardware threads, not 32.
   - On 2026-12-11 the host carried other work on its remaining cores
     (1-minute load average 2.8–16 during the runs). That other work shares
     the CPU's power budget, caches and memory bandwidth. On 2026-12-02 the
-    host was idle, and on 2026-12-22 it was quiet (load average 0.8–2.0).
+    host was idle, and on 2026-12-22 and 2026-12-24 it was quiet (a desktop
+    session and a browser; load average 0.7–2.5 when sampled).
   - BIRD and GoBGP did not change between the dates, yet their medians moved
     by up to a few seconds, most at eight peers.
   - ironbgpd's own comparisons are made within one session for this reason
     (above).
-- **2026-12-22 is one session of 3 runs** per daemon and peer count, not two
+- **2026-12-22 and 2026-12-24 are one session of 3 runs** per daemon and peer count, not two
   pooled sessions as on 2026-12-11; FRR ran in a session of its own. BIRD's
   range at four and eight peers is wide within that one session.
 - The CPU ran at its `performance` setting. Under a power-saving or balanced
