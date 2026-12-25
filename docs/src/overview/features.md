@@ -51,12 +51,14 @@ Two harnesses put ironbgpd beside BIRD, FRR and GoBGP. Both reports are on
 
 - **Behaviour.** The same scripted events go to each daemon, and what it sends
   on is compared with what the RFCs require, not with the other daemons.
-  On 2026-12-23 (ironbgpd `72cdd602`, 53 scenarios) ironbgpd matched 51
-  and could not run 2, which need export policy terms it does not have. BIRD 3.4.1 and FRR 10.7.1 matched all 53, and GoBGP 4.12.0 matched 46.
+  On 2026-12-24 (ironbgpd `b25b0759`, 56 scenarios) ironbgpd matched 54
+  and could not run 2, which need export policy terms it does not have. BIRD
+  3.4.1 and FRR 10.7.1 matched all 56, and GoBGP 4.12.0 matched 49.
   FRR and GoBGP needed settings to follow RFC 4271's tie-breakers.
   Graceful Restart and iBGP are not covered.
-- **Speed.** Time, CPU and memory to take in full tables from 1, 4 and 8 peers:
-  [Performance](../performance/index.md#inbound-against-bird-frr-and-gobgp).
+- **Speed.** Time, CPU and memory to take in full tables from 1, 4 and 8 peers,
+  and to send up to 1M routes:
+  [Performance](../performance/index.md#compared-with-other-open-source-daemons-2026-12-24).
 
 ## Foundations
 
