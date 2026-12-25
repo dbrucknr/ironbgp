@@ -16,9 +16,11 @@ use super::model::{Expected, Family, Net, refused};
 use super::router::{self, BmpListener, Router};
 use super::scenarios::{Ctx, Scenario};
 use super::wire;
+use crate::catalogue::{Suite, judge_category, router_name};
 use crate::evidence::{RunDir, first_line, output};
 use crate::exec::{now, run, run_ok};
 use crate::lab::Lab;
+use crate::record::{self, What};
 use crate::verdict::{AssertionResult, Outcome, Report, Verdict};
 
 /// The pinned netshoot image of the topology, which also runs tshark.
@@ -90,6 +92,10 @@ forwarding_state_after_crash = \"replay\"
 restart_marker               = \"/var/lib/ironbgpd/restart-marker\"
 planned_restart_record       = \"/var/lib/ironbgpd/planned-restart\"
 ";
+
+/// `--latency-limit` and `--withdraw-limit`, unless given.
+pub const LATENCY_LIMIT: f64 = 60.0;
+pub const WITHDRAW_LIMIT: f64 = 10.0;
 
 /// The Restart Time `GR_SPEAKER` sets.
 pub const GR_RESTART_TIME: u64 = 120;
@@ -519,6 +525,9 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         "tshark": first_line("docker", &["run", "--rm", "--network", "none", TSHARK_IMAGE, "tshark", "-v"]).await,
     });
     dir.write_json("run.json", &facts);
+    let what = what(opts, &name);
+    let identity = record::identify(&opts.repo, &opts.lab_dir, &opts.speaker_image, what).await?;
+    dir.write_json(record::IDENTITY, &identity);
     println!(
         "run {name}: scenario {}, mutant {:?}, evidence in {}",
         opts.scenario.name(),
@@ -529,59 +538,9 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     let mut rec = Recorder {
         verdict: Verdict::new(),
     };
-    for d in [
-        id::DEPLOY,
-        id::SESSION,
-        id::API,
-        id::DRIVER,
-        id::SETTLED,
-        id::ROUTER_READ,
-        id::CAPTURE,
-        id::STARTS,
-    ] {
-        rec.verdict.declare(d);
+    for d in declared(opts.scenario, opts.router, opts.graceful_restart) {
+        rec.verdict.declare(&d);
     }
-    let gr_declared = opts.graceful_restart.then_some(checks::GrDeclared {
-        outage_reads: reads_outage(opts),
-        reconcile: opts.scenario.reconciles(),
-        replay_margin: opts.scenario != Scenario::SlowReplay,
-    });
-    for d in checks::declared(
-        opts.scenario.refusal(),
-        opts.scenario.partition(),
-        gr_declared,
-    ) {
-        if limit.is_none_or(|m| m.keeps(&d)) {
-            rec.verdict.declare(&d);
-        }
-    }
-    for f in Family::ALL {
-        let d = super::coverage::id(f);
-        if limit.is_none_or(|m| m.keeps(&d)) {
-            rec.verdict.declare(&d);
-        }
-    }
-    for d in limit.map(limit::Mode::declared).unwrap_or_default() {
-        rec.verdict.declare(d);
-    }
-    if opts.scenario == Scenario::HostLoss {
-        rec.verdict.declare(HOST_LOSS);
-        rec.verdict.declare(RECOVERY);
-    }
-    if opts.scenario == Scenario::CorrectedPeer {
-        rec.verdict.declare(super::corrected::REFUSED);
-        rec.verdict.declare(super::corrected::RECOVERED);
-    }
-    for f in Family::ALL {
-        if opts.router != router::Kind::Frr {
-            rec.verdict.declare(&installed_id(f));
-        }
-        if opts.router == router::Kind::Vjunos {
-            rec.verdict.declare(&forwarding_id(f));
-        }
-    }
-    rec.verdict.declare(id::COLLECTION);
-    rec.verdict.declare(id::TEARDOWN);
 
     let mut lab = Lab::new(name.clone(), topology, env);
     let body = async {
@@ -589,6 +548,12 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
             Ok(text) => {
                 let ev = dir.write("clab-deploy.log", text);
                 rec.put(id::DEPLOY, "", Ok(()), vec![ev]);
+                match record::node_images(&lab).await {
+                    Ok(images) => {
+                        dir.write_json(record::IMAGES, &images);
+                    }
+                    Err(e) => dir.write_errors.push(format!("images: {e}")),
+                }
             }
             Err(e) => {
                 rec.put(id::DEPLOY, "", Err(e), vec![]);
@@ -646,8 +611,17 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         let e = dir.write_errors.join("; ");
         rec.put(id::COLLECTION, "", Err(e), vec![]);
     }
-    let report = rec.verdict.finish();
+    let mut report = rec.verdict.finish();
     dir.write_json("results.json", &report);
+    let made = if dir.write_errors.is_empty() {
+        record::finish(&dir.root, &opts.repo).await.map(|_| ())
+    } else {
+        Err(dir.write_errors.join("; "))
+    };
+    if let Err(why) = made {
+        report = crate::scenario::without_record(report, &why);
+        dir.write_json("results.json", &report);
+    }
     println!(
         "run {name}: {}",
         if report.passed { "PASS" } else { "FAIL" }
@@ -656,6 +630,90 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
         println!("  {}", serde_json::to_string(f).unwrap_or_default());
     }
     Ok((report, dir.root.clone()))
+}
+
+/// Every assertion a run of `scenario` against `router` has to make. A new one
+/// raises `Suite::Judge`'s catalogue version.
+#[must_use]
+pub fn declared(scenario: Scenario, router: router::Kind, graceful_restart: bool) -> Vec<String> {
+    let limit = scenario.limit();
+    let mut out: Vec<String> = [
+        id::DEPLOY,
+        id::SESSION,
+        id::API,
+        id::DRIVER,
+        id::SETTLED,
+        id::ROUTER_READ,
+        id::CAPTURE,
+        id::STARTS,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let gr = graceful_restart.then_some(checks::GrDeclared {
+        outage_reads: outage_is_read(graceful_restart, router, scenario),
+        reconcile: scenario.reconciles(),
+        replay_margin: scenario != Scenario::SlowReplay,
+    });
+    let judged = checks::declared(scenario.refusal(), scenario.partition(), gr)
+        .into_iter()
+        .chain(Family::ALL.into_iter().map(super::coverage::id))
+        .filter(|d| limit.is_none_or(|m| m.keeps(d)));
+    out.extend(judged);
+    let mut more = |ids: &[&str]| out.extend(ids.iter().map(|i| (*i).to_owned()));
+    more(limit.map(limit::Mode::declared).unwrap_or_default());
+    if scenario == Scenario::HostLoss {
+        more(&[HOST_LOSS, RECOVERY]);
+    }
+    if scenario == Scenario::CorrectedPeer {
+        more(&[super::corrected::REFUSED, super::corrected::RECOVERED]);
+    }
+    for f in Family::ALL {
+        if router != router::Kind::Frr {
+            out.push(installed_id(f));
+        }
+        if router == router::Kind::Vjunos {
+            out.push(forwarding_id(f));
+        }
+    }
+    out.extend([id::COLLECTION.to_owned(), id::TEARDOWN.to_owned()]);
+    out
+}
+
+/// The version of the judge's scenarios: raised when one asks for something
+/// else.
+const SCENARIO_VERSION: u32 = 1;
+
+/// What the run's evidence record says about it.
+fn what(opts: &Opts, run: &str) -> What {
+    let restarting = opts
+        .restart_routes
+        .map_or_else(String::new, |n| format!(", {n} restarting"));
+    let gr = if opts.graceful_restart {
+        ", graceful restart"
+    } else {
+        ""
+    };
+    let other_limits = [
+        ("latency_limit", opts.latency_limit, LATENCY_LIMIT),
+        ("withdraw_limit", opts.withdraw_limit, WITHDRAW_LIMIT),
+    ]
+    .into_iter()
+    .filter(|(_, is, usual)| is.total_cmp(usual).is_ne())
+    .map(|(name, is, usual)| format!("{name} {is} s, not {usual}"))
+    .collect();
+    What {
+        run: run.to_owned(),
+        category: judge_category(opts.scenario),
+        suite: Suite::Judge,
+        scenario: opts.scenario.name(),
+        scenario_version: SCENARIO_VERSION,
+        implementation: router_name(opts.router).into(),
+        workload: format!("--routes {}{restarting}{gr}", opts.routes),
+        seed: Some(opts.seed),
+        parameters: json!(opts),
+        control: opts.mutant.map(|m| format!("{m:?}")),
+        other_limits,
+    }
 }
 
 /// The id of the host-loss verdicts (`recovery`).
@@ -871,6 +929,12 @@ async fn drive_and_judge(opts: &Opts, lab: &Lab, dir: &mut RunDir, rec: &mut Rec
             return;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    match router.version().await {
+        Ok(v) => {
+            dir.write(record::ROUTER_VERSION, v);
+        }
+        Err(e) => dir.write_errors.push(format!("router version: {e}")),
     }
     // XRd can reset a session it has just established while it finishes
     // booting (seen in the lab: a TCP reset, no NOTIFICATION, about a

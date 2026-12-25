@@ -295,7 +295,8 @@ for IPv4 and IPv6 (2026-12-03,
 been observed. This shows what was stored, not forwarding, discard, recovery or
 behaviour under load, and closes no gate. This record, the dated measurements and the finished exit criteria
 are in [this page as it was on 2026-12-23](https://github.com/dbrucknr/ironbgp/blob/f21f055de22fb3974c3391b1f38f68c67d5af4b9/PRODUCTION_READINESS.md).
-New evidence goes in its issue ([#291](https://github.com/dbrucknr/ironbgp/issues/291)).
+New evidence is a [lab record](lab/README.md#keeping-records), attached to the release
+it is about.
 
 ## Maintaining this document
 
