@@ -86,6 +86,7 @@ mod gr_local;
 mod gr_rules;
 mod import;
 mod ingress;
+mod last_acts;
 mod listener_outage;
 mod max_prefix_cease;
 mod mrai;

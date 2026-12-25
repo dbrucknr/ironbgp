@@ -183,7 +183,7 @@ impl Heartbeat {
     }
 
     /// Time since the last beat, or `None` before the first.
-    fn age(&self) -> Option<Duration> {
+    pub(crate) fn age(&self) -> Option<Duration> {
         lock(&self.0).map(|at| at.elapsed())
     }
 }
@@ -208,6 +208,9 @@ struct Inner {
     /// Lets tests end any watched task of a running daemon.
     #[cfg(test)]
     watched: Vec<(Task, tokio::task::AbortHandle)>,
+    /// Lets tests hold the state lock of a running daemon.
+    #[cfg(test)]
+    state: Option<Arc<tokio::sync::RwLock<crate::DaemonState>>>,
 }
 
 /// The shared health record.
@@ -315,6 +318,16 @@ impl Health {
     #[cfg(test)]
     pub(super) fn record_watched(&self, task: Task, abort: tokio::task::AbortHandle) {
         lock(&self.inner).watched.push((task, abort));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_state(&self, state: &Arc<tokio::sync::RwLock<crate::DaemonState>>) {
+        lock(&self.inner).state = Some(Arc::clone(state));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> Arc<tokio::sync::RwLock<crate::DaemonState>> {
+        lock(&self.inner).state.clone().expect("a started daemon")
     }
 
     #[cfg(test)]

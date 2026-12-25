@@ -25,7 +25,14 @@ pub(crate) mod health;
 pub(crate) mod http;
 pub(crate) mod log_limit;
 
-use std::{any::Any, fmt};
+use std::{
+    any::Any,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use tokio::{
     task::{JoinError, JoinHandle, JoinSet},
@@ -62,6 +69,17 @@ pub(crate) enum FailurePolicy {
     Exit(&'static str),
     /// The daemon carries on, impaired.
     Degrade(Condition),
+}
+
+/// What the process still does when a required task was lost, before it exits
+/// with status 1 (ADR-120).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LastActs {
+    /// The task had no part in what closing the sessions needs: they are
+    /// closed as for a restart, under a short deadline.
+    CloseSessions,
+    /// It exits at once. The text says why, for the log.
+    Nothing(&'static str),
 }
 
 impl Task {
@@ -146,6 +164,43 @@ impl Task {
             // replaces it (ADR-032); degraded until the replacement is
             // Established.
             Self::PeerSession => Degrade(Condition::PeerSessionTaskDead),
+        }
+    }
+
+    /// Whether the shutdown sequence has this task return.
+    fn returns_when_asked(self) -> bool {
+        matches!(
+            self,
+            Self::EventLoop | Self::CommandProcessor | Self::FibWriter
+        )
+    }
+
+    /// What the process still does once this task's loss is ending it.
+    /// `ARCHITECTURE.md` documents the same table.
+    pub(crate) fn last_acts(self) -> LastActs {
+        use LastActs::{CloseSessions, Nothing};
+        match self {
+            Self::EventLoop => Nothing("the event loop may have left the routes half-changed"),
+            Self::CommandProcessor => {
+                Nothing("the command processor may have left a peer half-changed")
+            }
+            Self::ManagementHandler => {
+                Nothing("the management handler may have left the routes half-changed")
+            }
+            // It holds the state lock while it judges every route again.
+            Self::RpkiReevaluation => {
+                Nothing("the RPKI re-evaluation may have left the routes half-changed")
+            }
+            Self::FibWriter => Nothing("nothing can finish the kernel routes"),
+            // These accept, serve or read; none changes the routes, the
+            // peers or the kernel. The last two never end the process.
+            Self::ManagementApi
+            | Self::HealthListener
+            | Self::BgpListener(_)
+            | Self::RpkiClient
+            | Self::KernelFibTracking
+            | Self::MetricsExporter
+            | Self::PeerSession => CloseSessions,
         }
     }
 }
@@ -247,6 +302,17 @@ pub(crate) struct FatalFailure {
     pub(crate) detail: String,
 }
 
+impl FatalFailure {
+    /// See [`Task::last_acts`]. A startup failure has nothing to close: no
+    /// session has been started.
+    pub(crate) fn last_acts(&self) -> LastActs {
+        match self.cause {
+            Cause::Startup(_) => LastActs::Nothing("no session was started"),
+            Cause::TaskLost(task) => task.last_acts(),
+        }
+    }
+}
+
 impl fmt::Display for FatalFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.cause {
@@ -276,6 +342,8 @@ pub(crate) struct Supervisor {
     health: Health,
     /// One watcher per task, yielding the failure if its loss is fatal.
     watchers: JoinSet<Option<FatalFailure>>,
+    /// See [`expect_returns`](Self::expect_returns).
+    closing: Arc<AtomicBool>,
 }
 
 impl Supervisor {
@@ -283,7 +351,15 @@ impl Supervisor {
         Self {
             health,
             watchers: JoinSet::new(),
+            closing: Arc::default(),
         }
+    }
+
+    /// The sessions are about to be closed, which asks some tasks to return
+    /// ([`Task::returns_when_asked`]): from now on that is not a loss. A panic
+    /// still is, and so is the end of any other task.
+    pub(crate) fn expect_returns(&self) {
+        self.closing.store(true, Ordering::Release);
     }
 
     /// Watches `handle`, applying `task`'s policy when it ends.
@@ -294,8 +370,13 @@ impl Supervisor {
         #[cfg(test)]
         self.health.record_watched(task, handle.abort_handle());
         let health = self.health.clone();
+        let closing = Arc::clone(&self.closing);
         self.watchers.spawn(async move {
-            let detail = describe(handle.await);
+            let outcome = handle.await;
+            if outcome.is_ok() && task.returns_when_asked() && closing.load(Ordering::Acquire) {
+                return None;
+            }
+            let detail = describe(outcome);
             match task_failed(&health, task, &detail) {
                 FailurePolicy::Exit(_) => Some(FatalFailure {
                     cause: Cause::TaskLost(task),
@@ -307,8 +388,9 @@ impl Supervisor {
     }
 
     /// Waits for the loss of a required task, publishing the health gauges
-    /// while it does. The caller exits the process.
-    pub(crate) async fn run(mut self) -> FatalFailure {
+    /// while it does. The caller exits the process. Can be called again, for
+    /// what is lost meanwhile.
+    pub(crate) async fn run(&mut self) -> FatalFailure {
         let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut was_ready = false;
@@ -433,7 +515,38 @@ mod tests {
         (health.clone(), Supervisor::new(health))
     }
 
-    async fn lost(supervisor: Supervisor) -> FatalFailure {
+    /// While the sessions are being closed, the tasks the sequence stops may
+    /// return. Their panic is still a loss, and so is any other task's return.
+    #[tokio::test]
+    async fn while_closing_only_the_tasks_asked_to_may_return() {
+        fn panic_now() {
+            panic!("injected");
+        }
+        let asked = [Task::EventLoop, Task::CommandProcessor, Task::FibWriter];
+        let (health, mut supervisor) = supervised(OPTIONAL);
+        supervisor.expect_returns();
+        for task in asked {
+            supervisor.watch(task, tokio::spawn(async {}));
+        }
+        while let Some(watched) = supervisor.watchers.join_next().await {
+            assert_eq!(watched.unwrap(), None);
+        }
+        assert_eq!(health.report().failed, []);
+
+        for task in asked {
+            let (_health, mut supervisor) = supervised(OPTIONAL);
+            supervisor.expect_returns();
+            supervisor.watch(task, tokio::spawn(async { panic_now() }));
+            assert_eq!(lost(supervisor).await.cause, Cause::TaskLost(task));
+        }
+        let (_health, mut supervisor) = supervised(OPTIONAL);
+        supervisor.expect_returns();
+        supervisor.watch(Task::ManagementApi, tokio::spawn(async {}));
+        let failure = lost(supervisor).await;
+        assert_eq!(failure.cause, Cause::TaskLost(Task::ManagementApi));
+    }
+
+    async fn lost(mut supervisor: Supervisor) -> FatalFailure {
         tokio::time::timeout(Duration::from_secs(5), supervisor.run())
             .await
             .expect("no failure surfaced")

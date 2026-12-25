@@ -178,6 +178,11 @@ carried the capability. The `retain` middle cell skips RFC 4486's advised
 Cease on purpose: any NOTIFICATION would make that peer drop the routes
 `retain` exists to keep.
 
+When the daemon exits because it lost a task it cannot run without, neither
+mode's row applies: every peer is treated as in the `retain` row, with
+subcode 0, or as in a crash
+([ADR-120](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
+
 **A crash** (SIGKILL, a panic, power loss) sends nothing. The kernel closes
 the TCP connection, and the router retains our routes as it would for any
 TCP failure. If the host itself vanished, the router may only notice when its
