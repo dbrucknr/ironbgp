@@ -12,10 +12,10 @@ use crate::{
     error::ConvertError,
     proto,
     types::{
-        AddPeerParams, AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, LargeCommunity,
-        Md5Password, NextHopRequirement, Origin, OriginateRouteParams, OriginatedNextHop,
-        PeerEvent, PeerState, PeerType, PolicyDirection, Prefix, ReplayOutcome, RoaValidity, Route,
-        RouteEvent, RpkiStatus, SessionState, StoredPolicy,
+        AddPeerParams, AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, BgpRole,
+        LargeCommunity, Md5Password, NextHopRequirement, Origin, OriginateRouteParams,
+        OriginatedNextHop, PeerEvent, PeerState, PeerType, PolicyDirection, Prefix, ReplayOutcome,
+        RoaValidity, Route, RouteEvent, RpkiStatus, SessionState, StoredPolicy,
     },
 };
 
@@ -375,6 +375,19 @@ impl TryFrom<proto::PeerState> for PeerState {
 
 // ── OriginateRouteParams → proto ──────────────────────────────────────────────
 
+impl From<BgpRole> for proto::BgpRole {
+    /// By name: the numbers are not those of the capability.
+    fn from(role: BgpRole) -> Self {
+        match role {
+            BgpRole::Provider => Self::Provider,
+            BgpRole::Rs => Self::Rs,
+            BgpRole::RsClient => Self::RsClient,
+            BgpRole::Customer => Self::Customer,
+            BgpRole::Peer => Self::Peer,
+        }
+    }
+}
+
 impl From<AddPeerParams> for proto::AddPeerRequest {
     fn from(p: AddPeerParams) -> Self {
         // `None` leaves the field `Unspecified`: the daemon applies RFC 8212.
@@ -401,6 +414,23 @@ impl From<AddPeerParams> for proto::AddPeerRequest {
             max_prefixes_v4: p.max_prefixes_v4,
             max_prefixes_v6: p.max_prefixes_v6,
             max_prefixes_restart: p.max_prefixes_restart.map(u32::from),
+            hold_time: p.hold_time.map(u32::from),
+            connect_retry_time: p.connect_retry_time.map(u32::from),
+            stale_route_time: p.stale_route_time.map(u32::from),
+            role: p
+                .role
+                .map_or(proto::BgpRole::Unspecified, proto::BgpRole::from)
+                .into(),
+            confederation_member: p.confederation_member,
+            blackhole_authorized_prefixes: p.blackhole_authorized_prefixes,
+            ebgp_multihop: p.ebgp_multihop.map(u32::from),
+            ttl_security_hops: p.ttl_security_hops.map(u32::from),
+            import_default_v6: action(p.import_default_v6),
+            next_hop_self: p.next_hop_self,
+            shutdown_message: p.shutdown_message,
+            idle_hold_time: p.idle_hold_time.map(u32::from),
+            max_idle_hold_time: p.max_idle_hold_time.map(u32::from),
+            automatic_retry_limit: p.automatic_retry_limit.map(u32::from),
         }
     }
 }
@@ -1717,18 +1747,10 @@ mod tests {
 
     fn add_peer_params(md5_password: Option<Md5Password>) -> AddPeerParams {
         AddPeerParams {
-            address: "10.0.0.1".parse().unwrap(),
-            remote_as: 65001,
             port: Some(1179),
             import_default: Some(true),
-            export_default: None,
             md5_password,
-            originated_next_hop_v4: Default::default(),
-            originated_next_hop_v6: Default::default(),
-            advertisement_interval: None,
-            max_prefixes_v4: None,
-            max_prefixes_v6: None,
-            max_prefixes_restart: None,
+            ..AddPeerParams::new("10.0.0.1".parse().unwrap(), 65001)
         }
     }
 

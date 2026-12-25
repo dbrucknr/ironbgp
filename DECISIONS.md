@@ -7142,6 +7142,12 @@ second, and refused the rest.) A blocking write shows no progress until all
 of it is taken, so lines are written at most 4 KiB at a time: a reader of a pipe
 that takes less than that in 1 s counts as stalled.
 
+**Lines that wait fill at most half of their level's share** (amended
+2026-12-24). They refill the queue as soon as there is room, so while a batch
+logged they kept the INFO share full, and any other INFO line was dropped with
+the reader in good health: in one test run, all three lines of a stop. The other
+half is left for lines that do not wait.
+
 **The end of the process waits for the queue, for at most 2 s.** The daemon ends
 through `log_output::exit` or `log_output::refuse`, and a panic that unwinds
 `main` flushes as it passes. `process::exit` runs no destructors, so nothing
@@ -9361,3 +9367,120 @@ a fix in Debian 12.
 - The SBOM does not name C code compiled into a crate (jemalloc, AWS-LC) apart from the
   crate.
 - The provenance says which workflow and commit built a file, not that the commit is good.
+
+---
+
+## ADR-116 — Compatibility is promised between one release and the next, both ways; a file that cannot be honoured in full is refused
+
+**Date:** 2026-12-24
+**Status:** Proposed (#238)
+
+### Context
+
+The daemon reads five files it or an operator wrote earlier (configuration, sidecar, FIB journal,
+planned-restart record, restart marker), and serves an API to clients built from another version.
+Nothing said which versions may meet. What each did with another version's file, observed on
+2026-12-24 with the binary from before this change:
+
+| | Later version | Damaged | `check` |
+|---|---|---|---|
+| Configuration | unknown key refused (ADR-056) | refused | agrees |
+| Sidecar | refused as newer (ADR-056) | refused | agrees |
+| FIB journal | version 2 refused as "not a route journal"; **version 10 taken for another boot's, and replaced with an empty one**, because the header was compared as a prefix. The routes it named would have stayed in the kernel with no owner | a bad line refused | **said ok** |
+| Planned-restart record | **believed, and F set, whatever other lines it had** | F = 0 | not concerned |
+| Restart marker | a restart | a restart | not concerned |
+
+RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding State" bit for an address family in
+the capability can be set only if the forwarding state has indeed been preserved for that address
+family during the restart." RFC 8538 §4 asks both ends to set the bit when a session returns after a
+NOTIFICATION; it does not make a lost state count as preserved. A record this version does not
+fully understand is no evidence of it: a later version might add a line that limits its claim.
+
+Nothing is deployed, and the only release, v0.1.0, is from before the rename. It had other names
+for its files and settings, and it ignores stored policy.
+
+### Decision
+
+1. **The contract covers one release to the next, and back**, from the first release after v0.1.0.
+   Not v0.1.0, not skipped releases, not builds of `main`. Those may work; if a file does not fit,
+   it is refused like any other.
+2. **Refuse rather than read in part.** A start that meets a configuration, sidecar or journal it
+   cannot honour in full exits before binding anything and leaves the file as it was. A record is not
+   believed, which is F = 0, the RFC's default. The marker counts by existing, so its contents never
+   get a meaning.
+3. **`check` answers for every file that can stop a start**, the journal now included. Running the
+   other version's `check` first is the compatibility test an operator can do.
+4. **The journal's version is compared as a number; the record may hold only the line this version
+   writes**, comments aside. The record needs no version number: a line that is not known has the
+   same effect, and an older version then refuses what a newer one adds.
+5. **Kernel routes are never adopted**, by any version: the journal says which to remove.
+6. **The protobuf package only grows.** Rules in
+   [PERSISTENCE.md](crates/ironbgpd/PERSISTENCE.md#changing-the-management-api).
+7. **Files of each format are committed** in `crates/ironbgpd/tests/formats/`. Tests read them and
+   compare what is written now. The API is compared with a text rendering of its descriptor set.
+
+### Alternatives
+
+- **Support skipping releases**, or a fixed period. More combinations than anyone would test, for no
+  known deployment. It can be widened later; a promise cannot be narrowed.
+- **Migrate a newer file on rollback.** An older version cannot know what a newer key means. The
+  backup made before the upgrade is the way back.
+- **Ignore what is not known**, as proto3 does. It drops a setting the operator made, or a limit on a
+  claim, without a word (ADR-056).
+- **`buf breaking`** for the schema. One more tool to install and pin, and it would not cover the
+  list of served features. A test of ours needs only `prost-types`, already a dependency.
+- **Compare with the last tag's schema** instead of a committed file. CI's checkout has no tags, and
+  v0.1.0's schema is in another package.
+
+### Consequences
+
+- A journal in another format stops a start with `fib_install = true` even after a reboot, when its
+  routes are gone. An operator then deletes it.
+- An empty journal, or one cut short inside its header after the version, still counts as holding
+  nothing. No write of ours leaves either (the file is synced, then renamed), and the start warns of
+  BGP routes it has no record of.
+- A field added since the last release is protected only once the snapshot is updated, at the release.
+- **Not shown:** an upgrade or a rollback between two different versions. That needs a second release.
+
+---
+
+## ADR-117 — `AddPeer` takes the config file's peer settings, and answers with its warnings
+
+**Date:** 2026-12-24. **Issue:** #170.
+
+### Context
+
+`AddPeer` carried a part of what a `[[peers]]` entry can say. A peer added over the API had the
+defaults for the rest (hold time, reconnect timers, stale timer, role, TTL, confederation
+membership, blackhole agreement), and what `ironbgpd check` would have warned about was only in
+the daemon's log.
+
+### Decision
+
+- **Every peer key of the file is in the request, except `is_rr_client`.** A test reads the keys
+  from the parser and fails when one is missing. Which peers are route reflection clients, and
+  with it whether this speaker reflects at all, is fixed when the daemon starts.
+- **One meaning, one set of rules.** The request becomes the same `PeerConfig` as a file entry and
+  passes the same validation. Unset is kept apart from 0 wherever 0 means something; a value that
+  does not fit is refused, not cut.
+- **Nothing comes from the file's entry for the address.** A setting left out has its default, as
+  for the prefix limits (#712). A mixture would depend on a file the caller may not see. The file
+  applies again at the next start.
+- **The response has the warnings** of that peer's validation. They do not fail the call. Warnings
+  about `[daemon]` as a whole are not included.
+- **One feature flag**, `FEATURE_PEER_SETTINGS`. An older daemon ignores fields it does not know
+  and would report success, so the client asks first and sends nothing to one without it.
+- **Sidecar version 3**, for `ebgp_multihop`, `ttl_security_hops`, `idle_hold_time`,
+  `max_idle_hold_time` and `automatic_retry_limit`. Before, no caller could set these, and the
+  version 1 key list did not have them: a file holding one would have been refused at the next
+  start by the build that wrote it. A file is written in the oldest version that has its keys.
+
+### Consequences
+
+- A build that reads the sidecar's version but not version 3 refuses to start on a version 3 file.
+  Files without those five keys it loads, and applies.
+- A saved peer is validated against `[daemon]` at each start. Removing `confederation_id` while
+  the sidecar holds a member stops the start, with the sidecar named.
+- In proto3 an empty `blackhole_authorized_prefixes` cannot be told from an unset one. Both mean
+  no agreement.
+- `send_hold_time` is not a setting of the file (#205), so it is not one here.

@@ -576,46 +576,10 @@ type PeerEventStream =
 type RouteEventStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = Result<RouteEvent, Status>> + Send>>;
 
-/// The `originated_next_hop_*` of an `AddPeerRequest`. An unset field is the
-/// default; a value this daemon does not know is refused, not read as the
-/// default, so a newer client's setting is never silently dropped.
-fn originated_next_hop_from_proto(
-    value: i32,
-    field: &str,
-) -> Result<crate::config::OriginatedNextHop, Status> {
-    match proto::OriginatedNextHopMode::try_from(value) {
-        Ok(proto::OriginatedNextHopMode::Unspecified | proto::OriginatedNextHopMode::Rewrite) => {
-            Ok(crate::config::OriginatedNextHop::Rewrite)
-        }
-        Ok(proto::OriginatedNextHopMode::Preserve) => {
-            Ok(crate::config::OriginatedNextHop::Preserve)
-        }
-        Err(_) => Err(Status::invalid_argument(format!(
-            "{field}: {value} is not a known originated next-hop mode"
-        ))),
-    }
-}
-
 fn originated_next_hop_to_proto(mode: crate::config::OriginatedNextHop) -> i32 {
     match mode {
         crate::config::OriginatedNextHop::Rewrite => proto::OriginatedNextHopMode::Rewrite as i32,
         crate::config::OriginatedNextHop::Preserve => proto::OriginatedNextHopMode::Preserve as i32,
-    }
-}
-
-fn proto_policy_to_config_import(action: i32) -> Option<crate::config::ImportDefault> {
-    match PolicyAction::try_from(action).unwrap_or(PolicyAction::Unspecified) {
-        PolicyAction::Accept => Some(crate::config::ImportDefault::Accept),
-        PolicyAction::Reject => Some(crate::config::ImportDefault::Reject),
-        PolicyAction::Unspecified => None,
-    }
-}
-
-fn proto_policy_to_config_export(action: i32) -> Option<crate::config::ExportDefault> {
-    match PolicyAction::try_from(action).unwrap_or(PolicyAction::Unspecified) {
-        PolicyAction::Accept => Some(crate::config::ExportDefault::Accept),
-        PolicyAction::Reject => Some(crate::config::ExportDefault::Reject),
-        PolicyAction::Unspecified => None,
     }
 }
 
@@ -822,99 +786,8 @@ impl PeerService for PeerServiceImpl {
         &self,
         request: Request<AddPeerRequest>,
     ) -> Result<Response<AddPeerResponse>, Status> {
-        let req = request.into_inner();
-
-        let addr: std::net::IpAddr = req
-            .address
-            .parse()
-            .map_err(|_| Status::invalid_argument("address must be a valid IP address"))?;
-
-        let port: u16 = if req.port == 0 {
-            179
-        } else {
-            u16::try_from(req.port)
-                .map_err(|_| Status::invalid_argument("port must be in range 1–65535"))?
-        };
-
-        let import_default = proto_policy_to_config_import(req.import_default);
-        let export_default = proto_policy_to_config_export(req.export_default);
-        // proto3 cannot tell an unset string from an empty one, so "" means
-        // "no TCP MD5". Anything else must be a valid key (1–80 bytes).
-        let md5_password = if req.md5_password.is_empty() {
-            None
-        } else {
-            Some(
-                crate::config::Md5Password::try_from(req.md5_password)
-                    .map_err(|e| Status::invalid_argument(format!("md5_password: {e}")))?,
-            )
-        };
-
-        let originated_next_hop_v4 =
-            originated_next_hop_from_proto(req.originated_next_hop_v4, "originated_next_hop_v4")?;
-        let originated_next_hop_v6 =
-            originated_next_hop_from_proto(req.originated_next_hop_v6, "originated_next_hop_v6")?;
-
-        // RFC 4271 §9.2.1.1; the range (0–600) is checked with the other
-        // rules below.
-        let advertisement_interval = req
-            .advertisement_interval
-            .map(|secs| {
-                u16::try_from(secs).map_err(|_| {
-                    Status::invalid_argument(format!(
-                        "advertisement_interval: {secs} is over the 600 seconds allowed"
-                    ))
-                })
-            })
-            .transpose()?;
-
-        // RFC 4486 §4, as the config file's keys of the same names. The
-        // restart wait is 16 bits there, so a larger one is refused here
-        // rather than cut short.
-        let max_prefixes_restart = req
-            .max_prefixes_restart
-            .map(|secs| {
-                u16::try_from(secs).map_err(|_| {
-                    Status::invalid_argument(format!(
-                        "max_prefixes_restart: {secs} is over the {} seconds allowed",
-                        u16::MAX
-                    ))
-                })
-            })
-            .transpose()?;
-
-        let peer = crate::config::PeerConfig {
-            ebgp_multihop: None,
-            ttl_security_hops: None,
-            address: addr,
-            port,
-            remote_as: req.remote_as,
-            import_default,
-            export_default,
-            import_default_v6: None,
-            md5_password,
-            is_rr_client: false,
-            next_hop_self: false,
-            originated_next_hop_v4,
-            originated_next_hop_v6,
-            hold_time: None,
-            shutdown_message: None,
-            connect_retry_time: None,
-            advertisement_interval,
-            max_prefixes_v4: req.max_prefixes_v4,
-            max_prefixes_v6: req.max_prefixes_v6,
-            max_prefixes_restart,
-            idle_hold_time: None,
-            max_idle_hold_time: None,
-            automatic_retry_limit: None,
-            role: None,
-            // TODO(RFC 5065): the AddPeer RPC does not yet expose a
-            // confederation_member field; dynamically-added peers cannot be
-            // configured as confederation members until the proto surface
-            // is extended.
-            confederation_member: false,
-            stale_route_time: Default::default(),
-            blackhole_authorized_prefixes: None,
-        };
+        let peer = peer_settings::peer_from_request(request.into_inner())?;
+        let addr = peer.address;
 
         // The rules the configuration file's peers pass at startup, so that a
         // peer cannot be added here that the file would be refused for.
@@ -925,6 +798,7 @@ impl PeerService for PeerServiceImpl {
         for warning in report.warnings() {
             tracing::warn!(peer = %addr, "AddPeer: {warning}");
         }
+        let warnings = report.request_warnings();
         if let Some(refusal) = report.refusal() {
             return Err(Status::invalid_argument(refusal));
         }
@@ -960,6 +834,7 @@ impl PeerService for PeerServiceImpl {
 
         Ok(Response::new(AddPeerResponse {
             persistence: proto_persistence(persistence),
+            warnings,
         }))
     }
 
@@ -1628,6 +1503,7 @@ pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::ExpectDaemonInstance,
     proto::Feature::PeerMaxPrefixes,
     proto::Feature::PeerAddConfirmed,
+    proto::Feature::PeerSettings,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -2881,6 +2757,9 @@ pub(crate) async fn serve_on(
 #[path = "grpc_batch.rs"]
 pub(crate) mod batch;
 
+#[path = "grpc_peer_settings.rs"]
+mod peer_settings;
+
 // ── Unit tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -2930,7 +2809,7 @@ mod watch_tests;
 mod peer_watch_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::{Arc, Mutex};
@@ -3069,7 +2948,7 @@ mod tests {
         }
     }
 
-    fn arc_state(local_as: u32, peers: &[(Ipv4Addr, u32)]) -> Arc<RwLock<DaemonState>> {
+    pub(crate) fn arc_state(local_as: u32, peers: &[(Ipv4Addr, u32)]) -> Arc<RwLock<DaemonState>> {
         Arc::new(RwLock::new(make_state(local_as, peers)))
     }
 

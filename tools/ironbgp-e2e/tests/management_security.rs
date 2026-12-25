@@ -192,20 +192,7 @@ async fn every_mutation_fails(
 ) {
     let peer_ip = IpAddr::V4(peer);
     let peer = peer.to_string();
-    let add = AddPeerParams {
-        address: "10.255.255.1".parse().expect("address"),
-        remote_as: 65009,
-        port: None,
-        import_default: None,
-        export_default: None,
-        md5_password: None,
-        originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
-        originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
-        advertisement_interval: None,
-        max_prefixes_v4: None,
-        max_prefixes_v6: None,
-        max_prefixes_restart: None,
-    };
+    let add = AddPeerParams::new("10.255.255.1".parse().expect("address"), 65009);
     let outcomes = [
         (
             "OriginateRoute",

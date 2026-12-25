@@ -219,7 +219,7 @@ mod tests {
     fn restore_refuses_a_bad_backup() {
         let dir = Dir::new();
         dir.write("dynamic_peers.toml", ENTRY);
-        dir.write("newer.toml", "version = 3\npeers = []\n");
+        dir.write("newer.toml", "version = 4\npeers = []\n");
         dir.write("corrupt.toml", "peers = [");
 
         for backup in ["newer.toml", "corrupt.toml", "missing.toml"] {

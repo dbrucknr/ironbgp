@@ -17,6 +17,7 @@ its peers.
 - [Holding sessions until the controller has replayed](#holding-sessions-until-the-controller-has-replayed)
 - [The sidecar](#the-sidecar)
 - [Back up and restore](#back-up-and-restore)
+- [Compatibility between versions](#compatibility-between-versions)
 
 ## Persistence matrix
 
@@ -398,8 +399,8 @@ and what was done to the record. A record that a start could not remove is evide
 start, so that start taints it without needing the directory: it rewrites the file in place to
 `state = untrusted`, or failing that sets its modification time to the epoch. Reuse is
 prevented when either the removal or the taint succeeds. Only a record
-holding `state = planned` (written only by the stop) and no older than the advertised Restart Time
-is believed. Past that time the router has deleted the stale routes anyway (RFC 4724 §4.2).
+that says `state = planned` (written only by the stop) and nothing else, comments aside, and is no
+older than the advertised Restart Time is believed. Past that time the router has deleted the stale routes anyway (RFC 4724 §4.2).
 
 **Nothing at the record's path is followed, and its removal is flushed.** A symlink (or a
 directory, or anything that is not a regular file) at the record's path is not a record: it is
@@ -543,14 +544,17 @@ base_ipv6 = "accept"
   and the directory is flushed. After a crash or power loss the file holds the old state or the
   new. A write reported as failed is undone. A leftover `dynamic_peers.tmp` from an interrupted
   write is ignored and replaced.
-- **Format versions.** Version 2 is current: it adds the peer key `advertisement_interval`
-  (ADR-091). A file is written as version 2 only when a dynamic peer sets that key, and as
-  version 1 otherwise, so a rollback to a build that reads only version 1 is refused (as
-  newer) only when it would lose the setting. The unversioned format of earlier releases is
-  still read and becomes version 1 or 2 at the next write.
-- **Going back to an earlier release loses stored policy.** Earlier releases ignore the `version`
-  key and `[[policy]]`, so they run **without the stored restrictions**, and their next write
-  deletes them. Put restrictions you cannot lose into the config file before a rollback.
+- **Format versions.** Version 3 is current. Version 2 added the peer key
+  `advertisement_interval` (ADR-091); version 3 adds `ebgp_multihop`, `ttl_security_hops`,
+  `idle_hold_time`, `max_idle_hold_time` and `automatic_retry_limit` (ADR-117). A file is written
+  in the oldest version that has every key its peers set, so a rollback to a build that does not
+  read version 3 is refused (as newer) only when it would lose one of those settings. The other
+  settings `AddPeer` gained with ADR-117 have always been version 1 keys, and an older build that
+  reads the version applies them. The unversioned format of v0.1.0 is still read and gets a
+  version at the next write. What versions promise each other:
+  [Compatibility between versions](#compatibility-between-versions).
+- **Never go back to v0.1.0 with stored policy.** It ignores the `version` key and `[[policy]]`,
+  so it runs **without the stored restrictions**, and its next write deletes them.
 - **Startup fails** if the file exists but cannot be read, is not TOML, is empty or has no
   `peers` list, has a version newer than the daemon reads, has an unknown key, has an entry that
   is not a valid peer or policy, or has two entries for one thing. The file is left as it was, and
@@ -586,3 +590,77 @@ ironbgpd sidecar restore /etc/ironbgp/config.toml /var/backups/dynamic_peers.tom
 
 The commands read and write files only; there is no RPC for them, because the file holds
 passwords. Run them as the daemon's user, or `restore` leaves a sidecar the daemon cannot read.
+
+## Compatibility between versions
+
+The decision and its reasons: ADR-116 in [`DECISIONS.md`](../../DECISIONS.md). How to upgrade and go
+back with peers up:
+[the operator's guide](../../docs/src/operator-guide.md#upgrades-and-rollback).
+
+**The contract starts at the first release after v0.1.0**, and covers a move between one release and
+the next, in either direction. Nothing is promised to or from v0.1.0, across more than one release,
+or for a build that is not a release. Everywhere, a file this version cannot honour in full stops
+the start or is not believed; it is never half read.
+
+| | Upgrade | Rollback | Missing | Damaged |
+|---|---|---|---|---|
+| **Config file** | Every key and value the last release took is taken, or is refused by name with what to do instead, and the changelog says so. A default may change: read the changelog | **Refused** if it uses a key or value the older version lacks | Refused | Refused |
+| **Sidecar** | Read | Read, unless it holds a setting the older version lacks: then **refused** as newer | Nothing saved, and no warning | Refused |
+| **FIB journal** (`fib_install = true`) | Read: its routes are removed from the kernel | The same, or **refused** if its version number is another | Nothing recorded. BGP routes found in the table are warned about and left there | A bad line or header is refused. An empty file, or a header cut short after the version, counts as missing |
+| **Planned-restart record** | Believed if this version knows every line, else F = 0 | The same | F = 0 | F = 0 |
+| **Restart marker** | A restart, whatever it holds | The same | A first start | Not possible: only its existence counts |
+| **Management API** | An older client works unchanged | A newer client asks `GetFeatures` first, and refuses to send what the daemon lacks | | |
+| **Kernel routes** | Not adopted: removed at the start and installed again as they are learned | The same | | |
+
+"Refused" is exit status 1 before anything is bound, with the file left as it was, and
+`ironbgpd check` gives the same verdict. So the question "can this binary start on what is there
+now?" is answered by running **that** binary's `check`, before the running daemon is stopped.
+Metrics, log lines and the wording of messages are not covered.
+
+F = 0 is always allowed (RFC 4724 §4.1: the bit "can be set only if the forwarding state has indeed
+been preserved"). It costs the gap `forwarding_state_after_restart` exists to remove.
+`"replay"` reads no file, so it is unaffected by the version that ran before.
+
+### Changing a format
+
+The files in [`tests/formats/`](tests/formats) are what a release wrote or accepted. Tests read each
+one, and check that this version still writes the same.
+
+- **Never edit or delete a line there to make a test pass.** The failure means that a deployed
+  version's file is no longer read, or that it can no longer read ours.
+- **Config file:** add a new key to `config-every-key.toml` (a test asks for it). A renamed key
+  keeps its old spelling as an alias for at least one release; a removed one goes into
+  `REMOVED_KEYS` (`config.rs`), which says what to use instead, and its line in the fixture goes in
+  the same change.
+- **Sidecar:** a new key, or a new value of an old key, needs a new format version, written only
+  when it is used, and a new `dynamic_peers-v<N>.toml`.
+- **FIB journal:** any change to a line or the header needs a new version number. Go on reading the
+  last release's.
+- **Planned-restart record:** anything that limits what it claims must be a new line, not a comment.
+  Versions that do not know the line then clear F.
+- **Restart marker:** never give its contents a meaning.
+- **Until the next release is tagged** a format may still change without these rules, its file with
+  it: say so in the changelog.
+
+### Changing the management API
+
+- **Never remove, renumber, retype or rename** a field, an enum value or an RPC, and never reuse a
+  number. A field no longer wanted stays, documented as ignored. An incompatible API is a new package
+  (`ironbgp.v2`) served beside this one.
+- **Adding** a field, a message, an RPC or a `Feature` is always allowed.
+- **A new value of an enum that a response carries breaks older clients**: `ironbgp-client` fails the
+  whole call on a value it does not know, so that nothing is misreported. Add a field beside the old
+  one instead, or have the daemon send the value only for what a client asked for with a new field.
+- **A new scalar field in a request is `optional`** unless its zero value means exactly what its
+  absence does, so that the daemon can tell the two apart.
+- **A request field that asks for something needs a `Feature`.** proto3 lets an older daemon ignore
+  the field and answer `OK`. List it in `FEATURES` (`grpc.rs`), and have `ironbgp-client` ask before
+  sending. A listed feature is never taken out.
+- **An enum value a daemon does not know in a request is refused** with `INVALID_ARGUMENT`. One
+  place does not do so yet: the origination calls read an unknown `origin` as INCOMPLETE. Fix that
+  before adding a value to that enum.
+
+`the_api_still_has_everything_the_last_release_had` compares the compiled schema with
+`tests/formats/management-api.txt` on every CI run. It fails on a removal or a change and lets
+every addition pass, so the rules on additions are for the reviewer; additions become protected when the file is updated, which is a step of a release
+([RELEASING.md](../../RELEASING.md)).

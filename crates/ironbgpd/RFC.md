@@ -799,6 +799,7 @@ wire encoding live in `ironbgp-session`.
 | `add_peer` populates `peer_max_prefixes_v4/v6` + `peer_max_prefixes_restart` | `src/daemon/peer.rs` | ✅ | `add_peer_populates_max_prefix_maps` |
 | `remove_peer` clears all max-prefix maps | `src/daemon/peer.rs` | ✅ | `remove_peer_clears_max_prefix_maps` |
 | `AddPeer` sets the same three limits, per family, and a peer added with one is sent the Cease one prefix past it; a restart wait over 16 bits is refused with nothing added. **Added 2026-12-22 (issue #170)** | `src/grpc.rs` | ✅ | `add_peer_passes_the_maximum_prefix_limits_to_the_daemon` (fails with the limits written as unset, the code before), `add_peer_refuses_a_maximum_prefix_restart_past_16_bits`, `daemon::addpeer_max_prefix_tests` |
+| `AddPeer` takes the config file's other peer settings too, `automatic_retry_limit`, `idle_hold_time` and `max_idle_hold_time` among them, held to the same rules and in effect again after a restart. Hold time (RFC 4271 §4.2), role (RFC 9234 §4.1), TTL and GTSM (RFC 5082 §3), confederation member (RFC 5065 §4), stale timer (RFC 8538 §4.1), BLACKHOLE scope (RFC 7999 §3.3) and shutdown message (RFC 9003 §2) are each checked by effect. **Added 2026-12-24 (issue #170, ADR-117)** | `src/grpc_peer_settings.rs` | ✅ | `each_setting_means_what_the_config_files_key_does`, `what_the_config_file_is_refused_for_is_refused_here`, `daemon::addpeer_settings_tests`, `tests/addpeer_settings.rs` |
 | No limit enforced when `max_prefixes_v4`/`v6` is not configured | `src/daemon/route.rs` | ✅ | `no_limit_when_unconfigured` |
 | LocRib reverts correctly when over-limit peer displaces an existing best path | `src/daemon/peer.rs` | ✅ | `displaced_best_path_reverts_after_termination` |
 | §4: "An implementation SHOULD impose an upper bound on the number of consecutive automatic retries. Once this bound is reached, the implementation would stop re-trying any BGP connections until some administrative intervention". After `automatic_retry_limit` (default 10; `0` for none) consecutive `max_prefixes_restart` restarts, the next time over the limit latches the peer. A session that ends for any other reason starts the count again, and so does one that was Established for an hour (`RUN_ENDS_AFTER`), however it ends: §4 bounds *consecutive* retries and names no time, so that is local policy (ADR-023). Established alone does not, since a peer over its limit establishes every time. **Added 2026-12-03 (issue #225); the hour 2026-12-23 (issue #737)** | `src/daemon/prefix_restarts.rs`, `src/daemon/route.rs`, `src/daemon/event_loop/session_control.rs` | ✅ | `rfc4486_4_prefix_limit_restarts_stop_at_the_bound` (fails with the bound removed), `a_session_lost_for_another_reason_starts_the_count_again`, `overruns_months_apart_are_not_consecutive`, `a_peer_over_its_limit_after_every_restart_is_held_down`, `a_recovered_session_ends_the_run_however_it_ends`, `zero_restarts_without_bound`, `prefix_restarts::tests` |
@@ -1084,10 +1085,8 @@ directly.
 **Deferred:** RFC 5065 §4.1's "MAY include/prepend more than one
 instance... controlled via local configuration" (SHOULD-level
 repeat-prepend-count knob) — no existing precedent anywhere in this
-codebase for a "prepend N times" config field, and none is planned. Also
-deferred: the gRPC `AddPeer` RPC does not yet expose a
-`confederation_member` field, so dynamically-added peers cannot be
-configured as confederation members (static config only, for now).
+codebase for a "prepend N times" config field, and none is planned. `AddPeer` takes
+`confederation_member` like the config file (issue #170).
 
 ---
 

@@ -1062,7 +1062,7 @@ impl From<ExportDefault> for DefaultAction {
 /// [[peers]]
 /// address   = "10.0.0.1"
 /// remote_as = 65001
-/// role      = "customer"   # this peer is our customer — we are their provider
+/// role      = "customer"   # we are the customer: this peer is our provider
 /// ```
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -1070,10 +1070,10 @@ pub enum PeerRole {
     /// We provide transit to this peer.
     Provider,
     /// We operate a route server (typically at an IXP) and this peer is a
-    /// participant, not our route-server-client.
+    /// client of it.
     #[serde(rename = "rs")]
     RouteServer,
-    /// This peer is a route-server-client of ours.
+    /// We are a client of the route server this peer operates.
     #[serde(rename = "rs_client")]
     RsClient,
     /// This peer provides transit to us.
@@ -1231,7 +1231,7 @@ pub struct PeerConfig {
     /// default TTL, and this key is refused on them. Nothing is checked on
     /// receipt; for that, use `ttl_security_hops` instead (the two cannot be
     /// combined). Applied to outbound and accepted connections alike
-    /// (ADR-065). Peers added with `AddPeer` get the default.
+    /// (ADR-065).
     ///
     /// ```toml
     /// [[peers]]
@@ -1252,8 +1252,7 @@ pub struct PeerConfig {
     /// with `ebgp_multihop`. Needs Linux (`IP_MINTTL`, `IPV6_MINHOPCOUNT`):
     /// elsewhere the configuration is refused. On a connection the peer opens,
     /// the check starts when its session takes the connection, so the
-    /// handshake itself is not checked (ADR-065). Peers added with `AddPeer`
-    /// get no GTSM.
+    /// handshake itself is not checked (ADR-065).
     ///
     /// ```toml
     /// [[peers]]
@@ -1337,8 +1336,10 @@ pub struct PeerConfig {
     /// Per-peer BGP hold time in seconds, overriding `daemon.hold_time`.
     ///
     /// When omitted the peer inherits the daemon-level `hold_time` (default 90 s).
-    /// Setting `0` disables the hold timer for this peer (keepalives are still
-    /// sent but expiry is not checked). Must be ≥ 3 or exactly 0.
+    /// Setting `0` proposes no hold timer: the session then has none and no
+    /// KEEPALIVEs are sent on it (RFC 4271 §4.4: "If the negotiated Hold Time
+    /// interval is zero, then periodic KEEPALIVE messages MUST NOT be sent").
+    /// Must be ≥ 3 or exactly 0.
     ///
     /// ```toml
     /// [[peers]]
@@ -1504,8 +1505,8 @@ pub struct PeerConfig {
     ///   again (the held-down state is not persisted).
     ///
     /// Removing the peer and adding it again also clears it, but the re-added
-    /// peer has only the settings `AddPeer` carries until the daemon restarts:
-    /// the request must give `max_prefixes_v4` / `_v6` / `_restart` again,
+    /// peer has only the settings the request gives until the daemon restarts:
+    /// it must give `max_prefixes_v4` / `_v6` / `_restart` again,
     /// since nothing is taken from this file's entry. `SoftReset` does not
     /// clear it, nor does `AddPeer` on its own. When to restart is local policy (RFC
     /// 4271 §8.1.1); no RFC defines it.
@@ -1564,8 +1565,7 @@ pub struct PeerConfig {
     /// again before the peer has re-announced the route. A value shorter than
     /// the peer's Restart Time removes its routes before that time is up.
     ///
-    /// Has no effect unless the peer negotiates Graceful Restart. Dynamic peers
-    /// added over gRPC use the default.
+    /// Has no effect unless the peer negotiates Graceful Restart.
     ///
     /// ```toml
     /// [[peers]]
@@ -1604,8 +1604,7 @@ pub struct PeerConfig {
     /// are never advertised to other peers (RFC 7999 §3.2).
     ///
     /// Must be a non-empty list of IPv4/IPv6 prefixes in canonical (no host
-    /// bits) CIDR form. Dynamic peers added over gRPC have no blackhole
-    /// agreement.
+    /// bits) CIDR form.
     ///
     /// ```toml
     /// [[peers]]
