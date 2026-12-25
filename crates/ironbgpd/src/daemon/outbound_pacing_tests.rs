@@ -629,6 +629,68 @@ async fn route_refresh_during_the_dump_re_advertises_what_was_already_sent() {
     assert!(missing.is_empty(), "not re-advertised: {missing:?}");
 }
 
+/// RFC 2918 sets no limit on how often a peer may ask. A burst of requests in
+/// the middle of the dump is answered by one more pass over the table, not one
+/// for each, and another peer is served meanwhile (#355).
+#[tokio::test]
+async fn a_burst_of_route_refreshes_is_answered_once_and_other_peers_are_served() {
+    const BURST: u64 = 200;
+    let daemon = Daemon::start(&[FIRST_PEER, SECOND_PEER], |_| {}).await;
+    let mut expected = distinct_routes(LONG_DUMP);
+    daemon.originate_large(&expected).await;
+    let caps = || vec![Capability::FourByteAsn(PEER_AS), Capability::RouteRefresh];
+    let mut other = daemon.accept_with(1, 90, caps()).await;
+    // Both keep their session however long the tables take on a busy machine.
+    let _other_alive = other.keep_alive();
+    other.read_initial_update().await;
+
+    // From here until it reads, this peer's dump cannot finish: the rest is
+    // more than the connection holds.
+    let mut asking = daemon.accept_with(0, 90, caps()).await;
+    drop(daemon.while_owed(FIRST_PEER, prefix(LONG_DUMP - 1)).await);
+    for _ in 0..BURST {
+        asking
+            .send(BgpMessage::RouteRefresh(RouteRefreshMessage::new(
+                AfiSafi::IPV4_UNICAST,
+            )))
+            .await;
+    }
+    let _asking_alive = asking.keep_alive();
+    // Every request has been handled, and the dump is still under way: the
+    // initial pass and one for each request were asked for.
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let state = daemon.while_owed(FIRST_PEER, prefix(LONG_DUMP - 1)).await;
+        let seen = state.outbound[&FIRST_PEER].v4.passes_seen;
+        if seen == 1 + BURST {
+            break;
+        }
+        assert!(seen <= BURST, "{seen} passes asked for");
+        drop(state);
+        assert!(Instant::now() < deadline, "{seen} passes asked for");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The other peer gets a new route while all that is owed.
+    let new = prefix(LONG_DUMP);
+    daemon.originate(&Table::from([(new, 7)])).await;
+    expected.insert(new, 7);
+    other.read_until(&expected).await;
+    drop(daemon.while_owed(FIRST_PEER, prefix(LONG_DUMP - 1)).await);
+
+    asking.read_initial_update().await;
+    asking.read_until_quiet(Duration::from_secs(1)).await;
+    assert_eq!(asking.table, expected);
+    let mut times = BTreeMap::new();
+    for p in &asking.announced {
+        *times.entry(*p).or_insert(0) += 1;
+    }
+    // The new route is a change as well, and may go once more as that.
+    times.remove(&new);
+    let not_twice: Vec<_> = times.iter().filter(|(_, n)| **n != 2).collect();
+    assert!(not_twice.is_empty(), "not announced twice: {not_twice:?}");
+}
+
 // ── (e) A stuck peer, and a healthy one ──────────────────────────────────
 
 /// RFC 9687 §4: the SendHoldTimer closes a session whose peer reads nothing,
