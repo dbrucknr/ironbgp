@@ -1077,7 +1077,7 @@ async fn one_run(
     dir.write_json("run.json", &facts);
     let identity = record::identify(
         &settings.repo,
-        &settings.lab_dir,
+        &settings.lab_dir.join("topology.clab.yml"),
         &settings.speaker_image,
         scenario::what(&settings),
     )

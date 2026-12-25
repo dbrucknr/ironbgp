@@ -71,6 +71,41 @@ writes it. A run made before there were records can still be judged with
 `soak-judge`, but can have no record: the hash of its topology and the router's
 version were not kept.
 
+### With Juniper vJunos-router
+
+`--router vjunos` puts a virtual MX in FRR's place, with
+`topology.vjunos.clab.yml` and `router/vjunos.conf`. It needs KVM, an SSH client
+and the image, which you build yourself
+([vjunos-judge](../vjunos-judge/README.md#getting-and-building-the-image)). It
+is Juniper's software: never commit or push it, or use it in CI, and keep
+figures from runs against it out of this repository, its issues and its PRs.
+
+```sh
+just lab-soak --out $out --router vjunos \
+    --router-image vrnetlab/juniper_vjunos-router:<version> \
+    --routes 100000 --duration 900 --settle 30 --quiet 60
+```
+
+The verdicts and their limits are the same. What differs:
+
+- **The table** is Junos's own JSON over SSH, read and checked for
+  completeness by the route judge's reader
+  ([how](../vjunos-judge/README.md#how-it-reads-the-router)). A route that
+  Junos holds and does not discard by, refuses, does not select or marks stale
+  is a difference in `soak.routes`. So is a next hop other than the one sent.
+- **Every route goes to the forwarding table**, with a discard next hop. At FRR
+  only the probe addresses do.
+- **"The router has applied it"** means that Junos's kernel forwarding table
+  has the block. The forwarding plane is programmed from that table, and only
+  the probes see it.
+- **The probe addresses are routed** through the sink's own address, not on
+  the link itself.
+- **The run starts** once the session has been up for 20 s and a ping crosses
+  the router; Junos has 900 s to boot.
+- **At most 150,000 routes.** The JSON takes up to 10 kB a route on disk, and
+  the runner needs some 50 KB of memory a route while it compares: about
+  5 GB at 100,000. More is refused.
+
 ## What a run does
 
 After one block that stays for the whole run, cycles repeat until the time is
@@ -103,7 +138,7 @@ route is withdrawn, and ironbgpd is stopped.
 
 | Verdict | Decided from |
 |---|---|
-| `soak.routes` | The router's own dump of its table (MRT, RFC 6396), read with the lab's decoder, against the controller's list: every prefix, with every attribute. At the end of each cycle, at the end, and after the withdrawal |
+| `soak.routes` | The router's own dump of its table (FRR: MRT, RFC 6396, read with the lab's decoder; vJunos: JSON), against the controller's list: every prefix, with every attribute. At the end of each cycle, at the end, and after the withdrawal |
 | `soak.blocking` | Probes to an address blocked throughout, to one toggled, and to a control beside each, by the live probe judgement's rules (`src/live.rs`) |
 | `soak.latency` | The time a request is sent, against the capture of its UPDATE at the router's interface; p50, p99 and worst, over the run and over every interval |
 | `soak.sessions` | ironbgpd's counters, the router's record of the session, and the capture: any SYN, FIN, RST, OPEN or NOTIFICATION |
@@ -187,8 +222,11 @@ and a torn record are shown to fail on recorded data only
 ## What it cannot show
 
 - Any other router. FRR keeps the routes in BGP and installs only the probe
-  addresses, so nothing is said about a hardware table. `--router` refuses
-  the others until `src/soak/router.rs` can read their tables.
+  addresses, and vJunos-router's forwarding plane is virtual, so nothing is
+  said about a hardware table. `--router` refuses the others until
+  `src/soak/router.rs` can read their tables.
+- With vJunos, whether the forwarding table holds the whole list: only the
+  probe addresses are checked there. Its routing table is compared whole.
 - Where a delay arises beyond the router's interface: the latency ends there.
   The probes cover the rest for one address.
 - A fault that repairs itself between two looks: a route lost and sent again

@@ -181,6 +181,14 @@ pub struct Monitor {
     pub pause: Arc<AtomicBool>,
 }
 
+/// Writes one file of evidence.
+fn save(dir: &Path, name: &str, text: &str) {
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(dir.join(name), text))
+    {
+        eprintln!("soak: evidence {name}: {e}");
+    }
+}
+
 /// Asks the run to stop; the first reason stands.
 fn ask_to_stop(stop: &watch::Sender<Option<String>>, why: String) {
     stop.send_if_modified(|s| {
@@ -325,19 +333,22 @@ impl Monitor {
     pub async fn evidence(&self, n: usize, what: &str) {
         eprintln!("soak: {what}; saving evidence");
         let dir = self.dir.join(format!("evidence/{n:02}"));
-        let write = |name: &str, text: &str| {
-            if let Err(e) =
-                std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(name), text))
-            {
-                eprintln!("soak: evidence {name}: {e}");
-            }
-        };
+        let write = |name: &str, text: &str| save(&dir, name, text);
         write("what.txt", &format!("{:.6} {what}\n", now()));
         for (port, name) in [(METRICS, "metrics.txt"), (PROCMON, "procmon.txt")] {
             write(name, &scrape(&self.ip, port).await.unwrap_or_else(|e| e));
         }
-        for (name, text) in self.router.diagnostics().await {
-            write(name, &text);
+        let (router, to) = (self.router.clone(), dir.clone());
+        let diagnostics = async move {
+            for (name, text) in router.diagnostics().await {
+                save(&to, name, &text);
+            }
+        };
+        if self.router.answers_slowly() {
+            // Not waited for: the sampler calls this, and may not pause.
+            tokio::spawn(diagnostics);
+        } else {
+            diagnostics.await;
         }
         let mut args = vec!["inspect"];
         args.extend(self.containers.iter().map(String::as_str));

@@ -387,10 +387,10 @@ impl Shared {
             .await
             .ok()
             .and_then(|t| series(&t, "ironbgpd_bgp_originated_routes{afi=\"ipv4\"}"));
-        let name = format!("{}.mrt", label.replace(' ', "-"));
+        let files = self.router.files(label);
         let mut c = self
             .router
-            .compare(&self.dir, &name, list)
+            .compare(&self.dir, &files, list)
             .await
             .unwrap_or_else(|e| Checkpoint {
                 error: Some(e),
@@ -408,10 +408,16 @@ impl Shared {
         }
         if keep || (bad && out.kept < FAILED_TABLES_KEPT) {
             out.kept += u64::from(bad && !keep);
-            c.table = Some(format!("tables/{name}"));
+            c.table = Some(format!("tables/{}", files[0]));
         } else {
-            let path = self.dir.join("tables").join(&name);
-            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            for name in &files {
+                let path = self.dir.join("tables").join(name);
+                match std::fs::remove_file(&path) {
+                    // A read that failed may have left no file.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && c.error.is_some() => {}
+                    r => r.map_err(|e| format!("{}: {e}", path.display()))?,
+                }
+            }
         }
         out.file.put(&c)
     }

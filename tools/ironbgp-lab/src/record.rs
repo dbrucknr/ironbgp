@@ -59,7 +59,7 @@ pub struct Topology {
     /// one, whose record stays with whoever made it.
     #[serde(deserialize_with = "stated")]
     pub directory: Option<String>,
-    /// SHA-256 of `topology.clab.yml`.
+    /// SHA-256 of the topology file the lab was deployed from.
     pub topology_sha256: String,
     /// SHA-256 of the `sha256sum` listing of every file in the directory and
     /// in `lab/common` but the `.md` ones.
@@ -438,7 +438,7 @@ async fn containerlab_version() -> Result<String, String> {
 /// When any of it cannot be found out: such a run could not have a record.
 pub async fn identify(
     repo: &Path,
-    lab_dir: &Path,
+    topology_file: &Path,
     speaker_image: &str,
     mut what: What,
 ) -> Result<Identity, String> {
@@ -470,7 +470,7 @@ pub async fn identify(
             .await?,
             built_from: built_from(speaker_image),
         },
-        topology: topology(repo, lab_dir)?,
+        topology: topology(repo, topology_file)?,
         host: Host {
             architecture: ask("uname", &["-m"]).await?,
             kernel: ask("uname", &["-sr"]).await?,
@@ -492,7 +492,14 @@ pub async fn identify(
     }
 }
 
-fn topology(repo: &Path, lab_dir: &Path) -> Result<Topology, String> {
+/// What `file`, a topology, and the directory it is in were.
+fn topology(repo: &Path, file: &Path) -> Result<Topology, String> {
+    let missing = || format!("no topology at {}", file.display());
+    let lab_dir = file.parent().ok_or_else(missing)?;
+    let file_name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(missing)?;
     let mut listing = String::new();
     let mut topology_sha256 = None;
     let common = lab_dir.join("../common");
@@ -504,7 +511,7 @@ fn topology(repo: &Path, lab_dir: &Path) -> Result<Topology, String> {
             let markdown = Path::new(p).extension().is_some_and(|x| x == "md");
             !markdown && !p.contains("__pycache__")
         })? {
-            if name == "lab" && f.path == "topology.clab.yml" {
+            if name == "lab" && f.path == file_name {
                 topology_sha256 = Some(f.sha256.clone());
             }
             for part in [&f.sha256, "  ", name, "/", &f.path, "\n"] {
@@ -521,8 +528,7 @@ fn topology(repo: &Path, lab_dir: &Path) -> Result<Topology, String> {
             .strip_prefix(real(repo)?)
             .ok()
             .map(|p| p.display().to_string()),
-        topology_sha256: topology_sha256
-            .ok_or_else(|| format!("{}: no topology.clab.yml", lab_dir.display()))?,
+        topology_sha256: topology_sha256.ok_or_else(missing)?,
         configuration_sha256: sha256_of(&listing)?,
     })
 }

@@ -357,7 +357,10 @@ mod tests {
             text.contains("no record for 1 of 2:\n    ceos: block-unblock"),
             "{text}"
         );
-        assert!(text.contains("no record for 0 of 1:"), "{text}");
+        assert!(
+            text.contains("no record for 1 of 2:\n    vjunos: origination-soak"),
+            "{text}"
+        );
         assert!(text.contains("    xrd: "), "{text}");
     }
 
