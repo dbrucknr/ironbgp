@@ -19,7 +19,7 @@ use ironbgp_session::message::{
     encode_attributes, nlri_encoded_len, nlri_v6_encoded_len,
 };
 use ironbgp_types::{
-    AfiSafi, Aggregator, As4Path, Asn, IpAddress, LocalPref, NextHop, Nlri, PeerType,
+    AfiSafi, Aggregator, As4Path, Asn, IpAddress, LocalPref, NextHop, Nlri, PartialBits, PeerType,
     UnknownAttribute,
 };
 #[cfg(test)]
@@ -125,6 +125,7 @@ pub(crate) fn route_to_attributes(
     // AS path. Only emitted when downgrade actually substituted AS_TRANS above.
     //
     push_as4_side_channel(&mut attrs, peer_four_byte, as4_path, aggregator.as_ref());
+    push_partial_bits(&mut attrs, rare.partial, route.peer_type);
     attrs
 }
 
@@ -161,6 +162,35 @@ fn push_as4_side_channel(
             asn: agg.asn.as_u32(),
             bgp_id: agg.ip,
         });
+    }
+}
+
+/// Adds the Partial bits of `attrs`, the finished attributes of a route
+/// received from a `peer_type` peer (or `Local`: originated here), if any is
+/// to be sent with one. `stored` is what the route holds
+/// ([`RareAttrs::partial`](ironbgp_rib::RareAttrs::partial)).
+///
+/// `AS4_PATH` and `AS4_AGGREGATOR` are not stored: this speaker constructs
+/// them anew for each two-octet peer (RFC 6793 §4.2.2), so RFC 4271 §5 decides
+/// by who attaches them: "If they are not attached by the originator, the
+/// Partial bit in the Attribute Flags octet is set to 1." That also keeps the
+/// bit an earlier AS set on one received from a two-octet peer and merged into
+/// the path, with no state kept for it (ADR-119).
+fn push_partial_bits(attrs: &mut Vec<PathAttribute>, stored: PartialBits, peer_type: PeerType) {
+    let mut bits = stored;
+    if peer_type != PeerType::Local {
+        for attr in attrs.iter() {
+            match attr {
+                PathAttribute::As4Path(_) => bits.set(PartialBits::AS4_PATH, true),
+                PathAttribute::As4Aggregator { .. } => {
+                    bits.set(PartialBits::AS4_AGGREGATOR, true);
+                }
+                _ => {}
+            }
+        }
+    }
+    if !bits.is_empty() {
+        attrs.push(PathAttribute::PartialBits(bits));
     }
 }
 
@@ -1495,9 +1525,15 @@ pub(crate) fn pack_updates(
 
 /// Whether `route` can join the group whose template is `template` without
 /// building and encoding its attributes: it has the same path attributes, so
-/// it would encode to the same ones for this session.
+/// it would encode to the same ones for this session. An originated route and
+/// a received one can differ even so, in the Partial bit of the `AS4_*`
+/// attributes a two-octet peer is sent ([`push_partial_bits`]); those two are
+/// left to be told apart by their encodings.
 fn same_as_template<A: IpAddress>(template: &Route<A>, route: &Route<A>) -> bool {
-    !cost_mutant(CostMutant::EncodeEveryRoute) && template.same_path_attributes(route)
+    let originated = |r: &Route<A>| r.peer_type == PeerType::Local;
+    !cost_mutant(CostMutant::EncodeEveryRoute)
+        && originated(template) == originated(route)
+        && template.same_path_attributes(route)
 }
 
 /// How many routes a grouping built and encoded the attributes of, counted
@@ -2371,6 +2407,7 @@ pub(crate) fn route_v6_to_attributes(
     // v4 `route_to_attributes`'s comment on `unknown_attrs_to_path_attributes`.
     attrs.extend(unknown_attrs_to_path_attributes(&rare.unknown));
     push_as4_side_channel(&mut attrs, peer_four_byte, as4_path, aggregator.as_ref());
+    push_partial_bits(&mut attrs, rare.partial, route.peer_type);
     let next_hop = route.next_hop.unwrap_or(NextHop::V6(Ipv6Addr::UNSPECIFIED));
     let mp_reach = MpReachNlri {
         afi_safi: AfiSafi::IPV6_UNICAST,
@@ -4414,8 +4451,12 @@ mod route_to_attributes_tests {
     fn as4_path_is_last_attribute_for_two_byte_peer() {
         let route = route_with_asns(vec![Asn::new(131_072)]);
         let attrs = route_to_attributes(&route, PeerType::External, false);
+        // `PartialBits` stands for flags and writes no attribute.
+        let last = attrs
+            .iter()
+            .rfind(|a| !matches!(a, PathAttribute::PartialBits(_)));
         assert!(
-            matches!(attrs.last(), Some(PathAttribute::As4Path(_))),
+            matches!(last, Some(PathAttribute::As4Path(_))),
             "AS4_PATH must be the last attribute"
         );
     }

@@ -43,6 +43,7 @@ Decision-making on received routes lives in `ironbgp-rib`.
 | RFC 8092 §3: redundant large communities are silently removed on receipt, and a duplicate cannot be encoded | `src/message/update.rs` | ✅ | `tests/large_community_duplicates.rs` |
 | RFC 8092 §6: a malformed LARGE_COMMUNITY (length not a non-zero multiple of 12) is handled as treat-as-withdraw | `src/message/update.rs` | ✅ | `rfc7606_7_a_malformed_length_is_treat_as_withdraw` |
 | Unknown optional transitive attributes preserved in Partial flag | `src/message/` | ✅ | `test_unknown_attribute_preserved`, `test_unknown_optional_transitive_partial_bit_set_on_reencode` — codec round-trip only (decode a message, re-encode the *same* message object); the separate RIB-pipeline question of whether an unknown attribute survives being *relayed* through this router to a different peer is `ironbgp-rib`/`ironbgpd`'s concern, tracked in their own `RFC.md`s (fixed 2026-08-03, see `RFC_AUDIT.md` §5) |
+| §5: the Partial bit "set to 1 by some previous AS" on a *recognised* optional transitive attribute "MUST NOT be set back to 0": decoded into `PathAttribute::PartialBits` and encoded from it; that of an `AS4_AGGREGATOR` goes with its value into `AGGREGATOR`. A Partial bit on any other attribute is neither an error (RFC 7606 §3(c)) nor sent (§4.3) — **added 2026-12-24 (issue #511, ADR-119)** | `src/message/update.rs` | ✅ | `each_received_partial_bit_is_sent_as_it_came`, `a_partial_bit_where_none_belongs_is_not_passed_on`, `an_aggregator_taken_from_as4_aggregator_is_partial_if_either_was`, `the_partial_bit_of_a_discarded_repeat_does_not_count`, `prop_update_roundtrip`; fuzz: `update_rfc7606` |
 
 **§4.1 padding rejection — fixed 2026-08-03** (`fix/rfc4271-message-padding-rejection`).
 "Length field MUST have the smallest value required... padding of extra
@@ -376,13 +377,15 @@ this code.
 **Owns:** AS 0 in OPEN (both directions) and in received UPDATE attributes.  
 **Boundary:** Not advertising AS 0 and rejecting it in configuration are
 `ironbgpd`'s. The encoder writes what it is given: a caller of
-`SessionHandle::update_sender` is responsible for not originating AS 0.  
+`UpdateSender` is responsible for not originating AS 0, as its documentation says
+(decided in issue #228: the queue has no way to refuse an UPDATE, so a check here would
+lose the route silently).  
 **Datatracker:** https://datatracker.ietf.org/doc/html/rfc7607
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
 | §2: zero as the peer AS in an OPEN → NOTIFICATION OPEN Message Error / Bad Peer AS, whether or not a peer AS is expected; `my_as` or `FourByteAsn` | `src/fsm/mod.rs` `validate_open` | ✅ | `two_octet_open_claiming_as_zero_is_bad_peer_as`, `four_octet_capability_claiming_as_zero_is_bad_peer_as`, `expecting_as_zero_does_not_admit_it`, `prop_open_is_rejected_iff_it_claims_as_zero` |
-| Repeated `FourByteAsn` capabilities: a zero in any instance is refused (no RFC defines which instance counts) | `src/fsm/mod.rs` `peer_speaker_as` | ✅ | `any_zero_among_repeated_capabilities_is_bad_peer_as` |
+| Repeated `FourByteAsn` capabilities: a zero in any instance is refused; otherwise the first is the peer AS and a differing repeat is no error (RFC 5492 §4 leaves it to RFC 6793, which does not define it; decided in issue #228) | `src/fsm/mod.rs` `peer_speaker_as` | ✅ | `any_zero_among_repeated_capabilities_is_bad_peer_as`, `the_first_of_differing_repeated_capabilities_is_the_peer_as` |
 | RFC 6793 §4.1: a non-zero capability value supersedes `my_as = 0` | `src/fsm/mod.rs` | ✅ | `capability_value_supersedes_a_zero_my_as` |
 | §2: "A router MUST NOT initiate a connection claiming to be AS 0" — `local_as`, `public_as` or the capability | `src/fsm/mod.rs` `local_speaker_as` | ✅ | `no_connection_is_initiated_while_claiming_as_zero`, `no_open_is_sent_if_the_reconnect_capabilities_claim_as_zero` |
 | §2: AS 0 in `AS_PATH` → treat-as-withdraw (RFC 7606 §7.2) | `src/message/as_rules.rs` | ✅ | `as_zero_anywhere_in_as_path_is_treat_as_withdraw`, `prop_as_path_verdict` |

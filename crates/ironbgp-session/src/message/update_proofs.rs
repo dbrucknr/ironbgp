@@ -141,7 +141,7 @@ fn attribute_header_flags_and_length_rfc4271_4_3() {
     };
 
     let mut w = Writer::new();
-    encode_one_path_attr(&mut w, &attr, AsnWidth::Four);
+    encode_one_path_attr(&mut w, &attr, PartialBits::NONE, AsnWidth::Four);
     let wire = w.finish();
 
     let optional = flags & 0x80 != 0;

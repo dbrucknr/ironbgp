@@ -1269,6 +1269,7 @@ pub(super) fn process_update(
     let mut cluster_list: Vec<u32> = Vec::new();
     let mut otc: Option<Asn> = None;
     let mut unknown: Vec<UnknownAttribute> = Vec::new();
+    let mut partial = PartialBits::NONE;
     // (nlri, next_hop) pairs from MP_REACH_NLRI; next_hop is mandatory there.
     let mut mp_v4_announced: Vec<(Nlri<Ipv4Addr>, NextHop)> = Vec::new();
     let mut mp_v4_withdrawn: Vec<Nlri<Ipv4Addr>> = Vec::new();
@@ -1326,6 +1327,8 @@ pub(super) fn process_update(
                 cluster_list.clone_from(list);
             }
             PathAttribute::OnlyToCustomer(asn) => otc = Some(*asn),
+            // RFC 4271 §5: kept, to be passed on with the attributes it is of.
+            PathAttribute::PartialBits(bits) => partial = *bits,
             // RFC 4271 §5: "Paths with unrecognized transitive optional
             // attributes SHOULD be accepted [and] passed... to other BGP
             // peers with the Partial bit... set to 1. Unrecognized
@@ -1755,6 +1758,7 @@ pub(super) fn process_update(
         unknown,
         // Only a route this speaker originated can require its next hop.
         next_hop_required: false,
+        partial,
     }
     .into_shared();
     // Shared with every stored route that carries an equal value, from any

@@ -208,3 +208,4 @@ dependency edge between siblings.
 |---|---|---|---|
 | `unknown: Vec<UnknownAttribute>` on `RareAttrs`, lazily allocated like other rare attributes | `src/route.rs` | ✅ | See `ironbgpd`'s `handle_update`/`route_to_attributes` tests for the full ingest/egress round-trip |
 | `.unknown_attribute(attr)` builder method on `RouteBuilder` (appends, unlike single-value setters) | `src/route.rs` | ✅ | (exercised by `ironbgpd`'s tests) |
+| `RareAttrs::partial`, the Partial bit of each recognised optional transitive attribute (issue #511, ADR-119): one received is kept ("MUST NOT be set back to 0"), one attached by `BgpRoute`'s setters to a route from elsewhere is set ("If they are not attached by the originator, the Partial bit ... is set to 1"), and `Route::advertises_same` compares them | `src/route.rs` | ✅ | `a_policy_attaches_updates_and_removes_the_partial_bit_with_the_attribute`, `values_differing_in_any_one_field_are_never_merged` |

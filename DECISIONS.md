@@ -9484,3 +9484,69 @@ the daemon's log.
 - In proto3 an empty `blackhole_authorized_prefixes` cannot be told from an unset one. Both mean
   no agreement.
 - `send_hold_time` is not a setting of the file (#205), so it is not one here.
+
+---
+
+## ADR-119 — The Partial bit is kept as one octet beside the attributes a route shares
+
+**Date:** 2026-12-24  
+**Status:** Accepted (#511)
+
+### Context
+
+RFC 4271 §5: "If a path with a recognized, transitive optional attribute is accepted and
+passed along to other BGP peers and the Partial bit in the Attribute Flags octet is set to 1
+by some previous AS, it MUST NOT be set back to 0 by the current AS." The decoder read
+AGGREGATOR, COMMUNITIES, EXTENDED_COMMUNITIES, LARGE_COMMUNITY and ONLY_TO_CUSTOMER into
+types without flags, and the encoder wrote them all with the bit clear.
+
+No later RFC changes the clause. RFC 7606 §3(c) changes which flags make an attribute
+malformed, to "the Optional or Transitive bits", so a Partial bit is never an error. RFC
+1997, 4360, 5701, 8092, 6793 and 9234 say nothing about the bit of the attributes they
+define.
+
+The same section, of an attribute attached on the way: "If they are not attached by the
+originator, the Partial bit in the Attribute Flags octet is set to 1." And: "All optional
+attributes (both transitive and non-transitive), MAY be updated (if appropriate) by BGP
+speakers in the path", with nothing said of the bit then.
+
+### Decision
+
+| Attribute | Received and passed on | Attached or changed here |
+|---|---|---|
+| AGGREGATOR | the bit received; partial too if it was taken from a partial AS4_AGGREGATOR (RFC 6793 §4.2.3) | never attached to a received route |
+| COMMUNITIES, EXTENDED_COMMUNITIES, LARGE_COMMUNITY | the bit received | attached by policy to a received route that has none: 1. Values added, removed or replaced: the bit stays. Attribute removed: the bit goes with it |
+| ONLY_TO_CUSTOMER | the bit received | attached to a received route (RFC 9234 §5): 1 |
+| AS4_PATH, AS4_AGGREGATOR | constructed for each two-octet peer (RFC 6793 §4.2.2), so always attached here | received route: 1. Originated route: 0 |
+| Any of these on a route originated here | — | 0: we are the originator |
+| Not recognised (IPv6 extended communities, RFC 5701, among them) | always 1, as before | — |
+
+- **Where it is kept.** `PartialBits`, one octet with a bit for each attribute, is a field of
+  `RareAttrs`. That record exists for every route with one of these attributes, and the octet
+  fits in its padding: `RareAttrs` is 152 bytes with and without it, `RouteAttrs` 72, and a
+  stored IPv4 route 16. A route with none of them stores nothing.
+- **On the message.** `PathAttribute::PartialBits` stands beside the attributes in an UPDATE's
+  list, only when a bit is set. It is not an attribute, and is never written.
+- **A change of a bit alone is advertised.** `Route::advertises_same` compares the bits of the
+  attributes the peer is sent, and UPDATEs group by them.
+
+### Alternatives
+
+- **A flags field in each attribute's variant**, or one on `UpdateMessage`: the type would
+  force every reader to see it, but several hundred constructions would change for a bit that
+  is almost always clear.
+- **Always 1 for what a policy attaches, originated or not**, or always 0 as the encoder did:
+  each contradicts §5 for one of the two kinds. BIRD follows it (`bgp_export_attr`, "Set
+  partial bit if new opt-trans attribute is attached to non-local route", read 2026-12-24);
+  FRR keeps a received bit and leaves an attached attribute's clear.
+- **Storing the bits of a received AS4_PATH and AS4_AGGREGATOR.** The attributes themselves
+  are merged away, and the rule for constructed ones already gives a value that never clears
+  a bit.
+
+### Limits
+
+- A prefix whose best route changes between an originated and a received one, equal in all a
+  peer is sent, is not sent again. For a two-octet peer that leaves the Partial bit of
+  AS4_PATH and AS4_AGGREGATOR as it was first sent.
+- Two routes that differ only in a Partial bit no longer share a `RareAttrs`.
+- The bit is not shown by the management API.

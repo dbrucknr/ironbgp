@@ -472,6 +472,23 @@ pub struct SessionInfo {
 /// - [`TrySendError::Closed`](tokio::sync::mpsc::error::TrySendError::Closed):
 ///   the session has ended. Whatever was meant for it is moot.
 ///
+/// # What the caller must not send
+///
+/// The session writes each UPDATE as given. It does not check or change the
+/// attributes, and it has no way to refuse an UPDATE that the queue has
+/// taken, so these rules are the caller's to keep (`ironbgpd` does):
+///
+/// - RFC 7607 §2: "A BGP speaker MUST NOT originate or propagate a route with
+///   an AS number of zero in the `AS_PATH`, `AS4_PATH`, `AGGREGATOR`, or
+///   `AS4_AGGREGATOR` attributes."
+/// - RFC 9774 §3: no `AS_SET` or `AS_CONFED_SET` in an `AS_PATH` or
+///   `AS4_PATH`, unless the operator has explicitly configured it.
+/// - RFC 4271 §5: a Partial bit received with a route is sent on with it
+///   ([`PathAttribute::PartialBits`](crate::message::PathAttribute::PartialBits)).
+///
+/// A peer that keeps to those RFCs treats a route with a set, or with AS 0 in
+/// its `AS_PATH`, as withdrawn.
+///
 /// Compares equal to another sender of the same queue.
 #[derive(Debug, Clone)]
 pub struct UpdateSender(pub tokio::sync::mpsc::Sender<UpdateMessage>);
