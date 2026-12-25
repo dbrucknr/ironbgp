@@ -23,6 +23,7 @@ pub const ORIGINATOR_ID: u8 = 9;
 pub const CLUSTER_LIST: u8 = 10;
 pub const MP_REACH: u8 = 14;
 pub const MP_UNREACH: u8 = 15;
+pub const EXTENDED_COMMUNITIES: u8 = 16;
 pub const LARGE_COMMUNITIES: u8 = 32;
 
 /// Attribute flags: well-known (transitive), optional transitive, optional
@@ -30,6 +31,7 @@ pub const LARGE_COMMUNITIES: u8 = 32;
 pub const WELL_KNOWN: u8 = 0x40;
 pub const OPTIONAL_TRANSITIVE: u8 = 0xC0;
 pub const OPTIONAL: u8 = 0x80;
+pub const PARTIAL: u8 = 0x20;
 const EXTENDED: u8 = 0x10;
 
 pub const IGP: u8 = 0;
@@ -251,6 +253,9 @@ pub struct Attrs {
     /// Every other attribute except the next hop, `MP_REACH_NLRI` and
     /// `MP_UNREACH_NLRI`: type to value.
     pub others: BTreeMap<u8, Vec<u8>>,
+    /// The types received with the Partial bit set. `None` in an expectation
+    /// that says nothing about it.
+    pub partial: Option<BTreeSet<u8>>,
 }
 
 /// One received UPDATE.
@@ -339,6 +344,7 @@ pub fn decode(mut body: &[u8]) -> Result<Update, String> {
     let mut attrs = take(&mut body, len.into(), "Path Attributes")?;
     u.announced = prefixes(body, false)?;
     let mut seen = BTreeSet::new();
+    let mut partial = BTreeSet::new();
     while !attrs.is_empty() {
         let head = take(&mut attrs, 2, "attribute")?;
         let (flags, code) = (head[0], head[1]);
@@ -351,8 +357,12 @@ pub fn decode(mut body: &[u8]) -> Result<Update, String> {
         if !seen.insert(code) {
             return Err(format!("attribute {code} twice"));
         }
+        if flags & PARTIAL != 0 {
+            partial.insert(code);
+        }
         read_attribute(&mut u, code, value)?;
     }
+    u.attrs.partial = Some(partial);
     Ok(u)
 }
 
