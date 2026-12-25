@@ -4,6 +4,7 @@
 //! blocked probe address; and a topology and configuration in `lab/soak`.
 
 use std::io::BufReader;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -148,6 +149,19 @@ impl Router {
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+
+    /// Whether the router's kernel discards packets to `addr`: a block of a
+    /// probe address that has taken effect.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be asked.
+    pub async fn discards(&self, addr: Ipv4Addr) -> Result<bool, String> {
+        let net = format!("{addr}/32");
+        let args = ["ip", "-4", "route", "show", "type", "blackhole", &net];
+        let out = docker_exec(&self.container, &args, COMMAND).await?.stdout;
+        Ok(!out.trim().is_empty())
     }
 
     /// The router's view, for the evidence. Not its table: at millions of

@@ -188,9 +188,12 @@ fn run(name: &str, c: &Change) -> Run {
         for (t, m) in timed {
             send(&mut packets, t, &m);
         }
-        ask(t + 4.0, "toggle", true, 0, 1, 1);
-        ask(t + 6.0, "toggle", false, 0, 1, 0);
-        toggles.push((t + 4.0, t + 6.0));
+        // One behind the load, and one at rest.
+        for (block, unblock) in [(t + 1.9, t + 4.0), (t + 6.0, t + 8.0)] {
+            ask(block, "toggle", true, 0, 1, 1);
+            ask(unblock, "toggle", false, 0, 1, 0);
+            toggles.push((block, unblock));
+        }
     }
     for (label, n, settled) in [("final", 4, 5.0), ("withdrawn", 0, 5.0)] {
         checkpoints.push(json!({"label": label, "t": END + 1.0, "settled": settled,
@@ -800,7 +803,7 @@ fn a_workload_not_as_planned_is_not_complete() {
     fn bulk(v: &Value) -> bool {
         v["set"] == "bulk"
     }
-    let cases: [(&str, &str, Edit); 10] = [
+    let cases: [(&str, &str, Edit); 12] = [
         ("no-bursts", "no burst of 2 routes ran", |v| {
             !(bulk(v) && v["count"] == 2)
         }),
@@ -840,6 +843,14 @@ fn a_workload_not_as_planned_is_not_complete() {
         }),
         ("no-toggles", "0 probe blocks of 1", |v| {
             v["set"] != "toggle"
+        }),
+        (
+            "no-block-behind-the-load",
+            "no probe block at its end",
+            |v| !(v["set"] == "toggle" && at(v) < 1002.0),
+        ),
+        ("no-block-at-rest", "0 probe blocks of 1", |v| {
+            !(v["set"] == "toggle" && (at(v) - 1000.0) % 20.0 > 5.0)
         }),
         ("not-quiet", "1 request(s) in a quiet phase", |v| {
             if v["set"] == "pool" && (1055.8..1056.0).contains(&at(v)) {

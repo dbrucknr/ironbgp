@@ -89,13 +89,23 @@ pub fn check(p: &Params, phases: &[Phase], requests: &[Request]) -> Performed {
                         p.routes
                     ));
                 }
+                if !of(Set::Toggle).any(|a| a.announce) {
+                    say("no probe block at its end".into());
+                }
             }
             PhaseKind::Steady => {
                 if !bulk.is_empty() {
                     say(format!("{} bulk request(s)", bulk.len()));
                 }
-                // A pair of toggles starts while three more fit in the phase.
-                let pairs = ((p.steady - 3.0 * p.toggle) / (2.0 * p.toggle)).ceil();
+                // The unblock of what the load blocked, once the router has
+                // caught up; then a pair of toggles starts while three more
+                // fit in the phase. One at least, or no block was made at rest.
+                let caught_up = of(Set::Toggle)
+                    .find(|a| !a.announce)
+                    .map_or(p.toggle, |a| a.t - ph.start);
+                let pairs = ((p.steady - 3.0 * p.toggle - caught_up) / (2.0 * p.toggle))
+                    .ceil()
+                    .max(1.0);
                 for announce in [true, false] {
                     let n = of(Set::Toggle).filter(|a| a.announce == announce).count();
                     if (n as f64) < SHARE * pairs {
