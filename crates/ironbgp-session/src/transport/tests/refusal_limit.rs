@@ -18,7 +18,9 @@ use std::num::NonZeroU32;
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
-use super::collision_failures::{Bench, SECOND, expect_keepalive, open, open_confirm, say};
+use super::collision_failures::{
+    Bench, SECOND, expect_fsm_error_in_open_sent, expect_keepalive, open, open_confirm, say,
+};
 use super::*;
 use crate::fsm::State;
 
@@ -30,15 +32,16 @@ async fn bench() -> Bench {
     Bench::start(config).await
 }
 
+fn refusal() -> BgpMessage {
+    BgpMessage::Notification(NotificationMessage {
+        error: NotificationError::Cease(CeaseError::ConnectionRejected),
+        data: vec![],
+    })
+}
+
 /// The peer refuses the connection.
 fn refuse(peer: MockPeer) {
-    say(
-        &peer,
-        BgpMessage::Notification(NotificationMessage {
-            error: NotificationError::Cease(CeaseError::ConnectionRejected),
-            data: vec![],
-        }),
-    );
+    say(&peer, refusal());
     drop(peer);
 }
 
@@ -51,7 +54,8 @@ async fn refused_plainly(bench: &mut Bench) {
 /// waiting. It is the candidate that carries on.
 #[derive(Debug, Clone, Copy)]
 enum OursRefused {
-    /// In `OpenSent`, with the candidate's OPEN already in.
+    /// In `OpenSent`, with the candidate's OPEN already in, so that the
+    /// session has gone on over the candidate (#791).
     InOpenSent,
     /// In `OpenSent`, with the candidate's OPEN still to come.
     BeforeTheCandidatesOpen,
@@ -76,14 +80,16 @@ impl OursRefused {
             expect_keepalive(&mut ours).await;
         }
         let theirs = bench.candidate().await;
-        let sent = matches!(self, Self::InOpenSent);
-        if sent {
+        if matches!(self, Self::InOpenSent) {
             say(&theirs, open(90, &[]));
             assert_eq!(bench.validated().await, State::OpenSent);
+            say(&ours, refusal());
+            expect_fsm_error_in_open_sent(&mut ours).await;
+            return (theirs, true);
         }
         refuse(ours);
         bench.reaches(State::Idle).await;
-        (theirs, sent)
+        (theirs, false)
     }
 
     /// One attempt up to the adoption of the candidate, in `OpenConfirm`.
@@ -106,6 +112,9 @@ enum Attempt {
     OursThenSilentTheirs,
     /// Both, the candidate first.
     TheirsThenOurs,
+    /// The candidate, and the session's own connection is then lost in
+    /// `OpenConfirm` with no NOTIFICATION.
+    TheirsAndOursLost,
     /// The session's, and the candidate is lost in `OpenConfirm` with no
     /// NOTIFICATION. The peer did refuse the attempt, once.
     OursAndTheirsLost(OursRefused),
@@ -113,12 +122,13 @@ enum Attempt {
     OursAndSilentTheirsLost,
 }
 
-const EVERY_ATTEMPT: [Attempt; 9] = [
+const EVERY_ATTEMPT: [Attempt; 10] = [
     Attempt::OursThenTheirs(OursRefused::InOpenSent),
     Attempt::OursThenTheirs(OursRefused::BeforeTheCandidatesOpen),
     Attempt::OursThenTheirs(OursRefused::InOpenConfirm),
     Attempt::OursThenSilentTheirs,
     Attempt::TheirsThenOurs,
+    Attempt::TheirsAndOursLost,
     Attempt::OursAndTheirsLost(OursRefused::InOpenSent),
     Attempt::OursAndTheirsLost(OursRefused::BeforeTheCandidatesOpen),
     Attempt::OursAndTheirsLost(OursRefused::InOpenConfirm),
@@ -145,6 +155,16 @@ impl Attempt {
                 expect_keepalive(&mut ours).await;
                 refuse(bench.candidate().await);
                 refuse(ours);
+            }
+            Self::TheirsAndOursLost => {
+                let (dial, _) = bench.dial().await;
+                let mut ours = bench.connect(dial).await;
+                say(&ours, open(90, &[]));
+                expect_keepalive(&mut ours).await;
+                let mut theirs = bench.candidate().await;
+                say(&theirs, refusal());
+                expect_fsm_error_in_open_sent(&mut theirs).await;
+                drop(ours);
             }
         }
     }

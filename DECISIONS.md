@@ -3412,6 +3412,27 @@ longer refused for not pairing with the connection that is gone.
   `OpenConfirm`, so the retry waits for the damped `IdleHoldTimer`. This holds for an OPEN
   that fails too (RFC 4724 §5's override): §8.2.2 does not order events that are pending
   together, and the other order would wait in Active for the `ConnectRetryTimer`.
+- *2026-12-25 (#791):* the candidate no longer waits for the session's connection to reach
+  `OpenConfirm`. If its OPEN is valid and that connection is still in `OpenSent`, the two
+  change places: the session goes on over the candidate, which gets our KEEPALIVE (§8.2.2
+  `OpenSent`, Event 19), and the first connection becomes the candidate, under the
+  `HoldTimer` it had. Before, a peer silent on our dial could not complete its own
+  connection until that timer's 240 s were over. The one state machine can do this because
+  both connections are in `OpenSent` with our OPEN sent. §6.8 is decided when the first
+  connection's OPEN comes, with the same survivor as before if the session is still in
+  `OpenConfirm`. What this changes:
+  - If the session is Established by then, §6.8 closes the late connection whatever the
+    identifiers. A peer that at that moment closes the other one, because its identifiers
+    say so, leaves neither, and both sides retry. Separate state machines, as the RFC
+    describes them, have the same race.
+  - Two connections with different BGP Identifiers are no collision, and one has to go: the
+    one whose OPEN came first now stays, where the session's own used to.
+  - An OPEN refused on the connection set aside, for a missing required capability say,
+    does not hold the session down (point 2): it is an event of the other machine.
+  - A refusal on it that RFC 4486 §4 bounds counts for the attempt if the session's
+    connection then fails too (#647). This now holds for every candidate.
+  - Rejected: giving up the first connection sooner once a valid candidate waits. It needs
+    a timer the RFC does not have, and drops a slow but healthy connection.
 
 ## ADR-064 — A management batch is applied in bounded holds, in request order, and is not atomic
 

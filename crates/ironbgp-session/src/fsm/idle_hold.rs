@@ -204,6 +204,13 @@ impl Damping {
         Some(hold)
     }
 
+    /// The peer has refused the current attempt on the connection that is not
+    /// the session's own. The attempt goes on, and if it fails, whatever the
+    /// reason, it was refused.
+    pub(crate) fn refused_on_the_other_connection(&mut self) {
+        self.refused_already = true;
+    }
+
     /// The attempt whose failure [`Self::idle_hold`] counted last has not
     /// failed after all: the session carries on over the other connection of a
     /// collision. Takes that failure back, and nothing before it. If the peer

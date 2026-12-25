@@ -217,16 +217,16 @@ enum CollisionPurpose {
 /// it completes after an inbound connection was adopted (issue #364; see
 /// `handle_dial_result`). `identity.origin` says which.
 ///
+/// Or the session's own first connection, once the second one had the peer's
+/// OPEN before it (`swap_with_candidate`, #791).
+///
 /// `open` is `None` until the candidate has sent (and had validated) its
-/// own OPEN message. Once `Some`, the candidate is no longer read from —
-/// it's held pending a decision, which for an `OpenSent` existing
-/// connection may not be possible yet (see `try_resolve_pending_candidate`):
-/// RFC 4271 §6.8's tiebreak only applies once the existing connection's own
-/// peer BGP Identifier is known, and examining an `OpenSent` connection at
-/// all is only sanctioned "if [the implementation] knows the BGP Identifier
-/// of the peer by means outside of the protocol" — which this
-/// implementation doesn't have, so it must wait for the primary's own OPEN
-/// (or for the primary to fail) rather than guess.
+/// own OPEN message, and what becomes of it is then settled at once: it is
+/// adopted, closed, or changes places with a connection still in `OpenSent`.
+/// RFC 4271 §6.8 has nothing to decide against that one: it examines
+/// connections in `OpenConfirm`, and one in `OpenSent` only "if [the
+/// implementation] knows the BGP Identifier of the peer by means outside of
+/// the protocol", which this one does not.
 ///
 /// `sent_open` is the OPEN this session sent on the candidate when it was
 /// staged, for a `Collision`-purpose candidate (issues #364 review, #366).
@@ -894,29 +894,10 @@ impl Connection {
     }
 }
 
-/// Test-only variant of [`spawn`] that overrides
-/// `collision_candidate_open_timeout`, so collision-candidate-deadline tests
-/// can use a short, real (unpaused) wall-clock wait instead of
-/// `tokio::time::pause`, which races its own auto-advance-when-idle
-/// behavior against this module's real-TCP collision tests badly enough to
-/// deadlock outright (not just flake) rather than actually simulate elapsed
-/// time correctly alongside real socket I/O.
-/// Test-only variant of [`spawn`] that also returns a receiver told the FSM
-/// state each time a collision candidate's OPEN has been validated and the
-/// candidate kept pending.
-#[cfg(test)]
-fn spawn_observing_candidates(
-    config: SessionConfig,
-) -> (
-    SpawnedSessionHandle,
-    mpsc::UnboundedReceiver<crate::fsm::State>,
-) {
-    let (handle, validated, _states) = spawn_observing_candidates_and_states(config);
-    (handle, validated)
-}
-
-/// [`spawn_observing_candidates`], plus a receiver told the FSM state after
-/// each input the session processes (see `Session::test_fsm_states`).
+/// Test-only variant of [`spawn`] that also returns two receivers: one told the
+/// FSM state each time a collision candidate's OPEN has been validated, before
+/// anything is done about it, and one told the FSM state after each input the
+/// session processes (see `Session::test_fsm_states`).
 #[cfg(test)]
 fn spawn_observing_candidates_and_states(
     config: SessionConfig,
@@ -936,6 +917,13 @@ fn spawn_observing_candidates_and_states(
     (handle, validated_rx, states_rx)
 }
 
+/// Test-only variant of [`spawn`] that overrides
+/// `collision_candidate_open_timeout`, so collision-candidate-deadline tests
+/// can use a short, real (unpaused) wall-clock wait instead of
+/// `tokio::time::pause`, which races its own auto-advance-when-idle
+/// behavior against this module's real-TCP collision tests badly enough to
+/// deadlock outright (not just flake) rather than actually simulate elapsed
+/// time correctly alongside real socket I/O.
 #[cfg(test)]
 fn spawn_with_collision_timeout(
     config: SessionConfig,
@@ -1054,8 +1042,8 @@ struct Session<T: BgpTransport> {
     // ends relative to an inbound connection.
     #[cfg(test)]
     test_dials: Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<io::Result<TcpStream>>>>,
-    // Test-only: told each time a collision candidate's OPEN passes validation
-    // and the candidate is kept pending, so a test can wait for that instead
+    // Test-only: told each time a collision candidate's OPEN passes validation,
+    // before anything is done about it, so a test can wait for that instead
     // of sleeping.
     #[cfg(test)]
     test_candidate_validated: Option<mpsc::UnboundedSender<crate::fsm::State>>,
@@ -1079,8 +1067,7 @@ struct Session<T: BgpTransport> {
     transport_identity: Option<ConnectionIdentity>,
     // A second incoming connection staged while resolving a potential RFC
     // 4271 §6.8 collision or RFC 4724 §4.2 GR override. `None` unless a
-    // genuine second connection is currently being staged or held pending
-    // the primary's own identity; see `CollisionCandidate`,
+    // genuine second connection is waiting for its OPEN; see `CollisionCandidate`,
     // `handle_collision_candidate_message`, and
     // `try_resolve_pending_candidate`.
     pending_collision_candidate: Option<CollisionCandidate<T>>,
@@ -1293,12 +1280,10 @@ impl<T: BgpTransport> Session<T> {
             if let Some(states) = &self.test_fsm_states {
                 let _ = states.send(self.fsm.state());
             }
-            // Cheap no-op unless a collision candidate is both staged and
-            // already holding a validated OPEN (see `CollisionCandidate`).
-            // Whatever `input` just did to `self.fsm`'s state — reaching
-            // OpenConfirm from OpenSent (learning the primary's own peer
-            // BGP Identifier for the first time) or dying entirely — may be
-            // exactly what a deferred candidate decision was waiting on.
+            // A no-op unless a collision candidate holds a validated OPEN.
+            // That is settled as the OPEN is read (#791), so none should be
+            // waiting here; one that is gets its decision on the state
+            // `input` has led to.
             self.try_resolve_pending_candidate();
             if let Some(exit) = self.exit {
                 self.finish(exit).await;
@@ -1441,8 +1426,8 @@ impl<T: BgpTransport> Session<T> {
                 None => (None, None),
             };
             let closing = self.closing.as_mut();
-            // A staged candidate is read only until its OPEN has validated;
-            // after that it is held pending a decision (see
+            // A staged candidate is read only until its OPEN has validated,
+            // which settles what becomes of it (see
             // `try_resolve_pending_candidate`). Its writer carries our OPEN
             // (see `stage_collision_candidate`).
             let (candidate_reader, candidate_out) = match &mut self.pending_collision_candidate {
@@ -2362,6 +2347,16 @@ impl<T: BgpTransport> Session<T> {
         if let Some(sent) = &candidate.sent_open {
             self.fsm.note_candidate_refusal(sent, &n);
         }
+        // RFC 4486 §4 bounds the attempts the peer refuses (#647), and this
+        // one is under way. In Idle the attempt has been counted already.
+        if refuses_retry(&n)
+            && matches!(
+                self.fsm.state(),
+                crate::fsm::State::OpenSent | crate::fsm::State::OpenConfirm
+            )
+        {
+            self.damping.refused_on_the_other_connection();
+        }
         if crate::fsm::is_version_error(&n) {
             drop(candidate);
         } else {
@@ -2459,12 +2454,10 @@ impl<T: BgpTransport> Session<T> {
 
         // RFC 4271 §6.8's own collision definition only applies to a
         // genuine reversed pair. This check doesn't depend on any
-        // FSM-state-specific logic — it's already fully known — so it's
-        // resolved here immediately rather than deferred, unlike the
-        // BGP-Identifier tiebreak below (which needs `try_resolve_pending_candidate`
-        // for the `OpenSent` case). Skipped entirely for a GR-purpose
-        // candidate (not a simultaneous-dial scenario at all — see
-        // `try_resolve_pending_candidate`'s doc comment).
+        // FSM-state-specific logic, so it comes before
+        // `try_resolve_pending_candidate`. Skipped entirely for a GR-purpose
+        // candidate (not a simultaneous-dial scenario at all — see that
+        // function's doc comment).
         //
         // Gated on `candidate.purpose` (fixed at staging time), not on
         // `self.fsm.state()` right now — the primary may have already moved
@@ -2542,24 +2535,19 @@ impl<T: BgpTransport> Session<T> {
     /// Attempts to resolve a staged, already-validated collision candidate
     /// (`pending_collision_candidate.open.is_some()`) against the *current*
     /// primary-connection state. Called right after a candidate clears
-    /// validation, and unconditionally after every `FsmInput` `run()`
-    /// processes — covering both events that might newly permit a decision
-    /// that couldn't be made when the candidate first validated: the
-    /// primary reaching `OpenConfirm` from `OpenSent` (learning its peer's
-    /// real BGP Identifier for the first time) or dying entirely. A cheap
-    /// no-op whenever there's no candidate, or it hasn't validated an OPEN
-    /// yet, or the primary's own state still doesn't permit a decision.
+    /// validation, and after every `FsmInput` `run()` processes. A no-op
+    /// when there's no candidate or it hasn't validated an OPEN yet.
     ///
     /// RFC 4271 §6.8's collision-resolution procedure only triggers when an
     /// existing connection's peer BGP Identifier equals the *new*
-    /// connection's, as carried in its own OPEN message. The pre-fix
-    /// version of this code ignored that in `OpenSent` — it just always
-    /// adopted, since the existing connection's ID isn't known yet — but
-    /// RFC 4271 §6.8 doesn't sanction examining an `OpenSent` connection at
-    /// all except "if [the implementation] knows the BGP Identifier of the
-    /// peer by means outside of the protocol," which this implementation
-    /// has no way to do. So rather than guessing, an `OpenSent` primary
-    /// defers the decision until its own OPEN arrives (or it dies).
+    /// connection's, as carried in its own OPEN message. In `OpenSent` that
+    /// is not known, and §6.8 doesn't sanction examining such a connection
+    /// except "if [the implementation] knows the BGP Identifier of the peer
+    /// by means outside of the protocol", which this one has no way to do.
+    /// So neither connection is closed: the candidate goes on, as its own
+    /// state machine would (§8.2.2 `OpenSent`, Event 19), and the primary
+    /// becomes the candidate until its own OPEN arrives
+    /// (`swap_with_candidate`, #791).
     ///
     /// Also applies the identical identity gap fix to the RFC 4724 §4.2 GR
     /// override, which previously had no identity check at all — any second
@@ -2592,6 +2580,14 @@ impl<T: BgpTransport> Session<T> {
         let purpose = candidate.purpose;
         let origin = candidate.identity.origin;
 
+        if purpose == CollisionPurpose::Collision
+            && self.fsm.state() == State::OpenSent
+            && !crate::mutants::active(crate::mutants::Mutant::SecondConnectionWaitsInOpenSent)
+        {
+            self.swap_with_candidate();
+            return;
+        }
+
         // `None` defers the decision.
         let Some(decision) = self.candidate_decision(purpose, origin, &open) else {
             return;
@@ -2619,9 +2615,8 @@ impl<T: BgpTransport> Session<T> {
         }
 
         match self.fsm.state() {
-            // The decision is only ever `Ok` for `OpenSent` when `purpose` is
-            // `Collision`, and that arm `return`s early to defer — so
-            // adopting while still `OpenSent` is impossible.
+            // In `OpenSent` a `Collision` candidate has changed places above
+            // and any other is refused, so none is adopted.
             State::OpenSent => unreachable!(
                 "try_resolve_pending_candidate: adopting is unreachable while OpenSent"
             ),
@@ -2698,6 +2693,65 @@ impl<T: BgpTransport> Session<T> {
         self.adopt_candidate(candidate, open);
     }
 
+    /// The candidate's OPEN is valid and the session's own connection, in
+    /// `OpenSent`, has not had one: the two change places (#791).
+    ///
+    /// RFC 4271 §8.2.2 `OpenSent`, Event 19: the candidate's machine "sends a
+    /// KEEPALIVE message" and "changes its state to `OpenConfirm`". §6.8 has
+    /// "connections that are in the `OpenConfirm` state" to examine, and there
+    /// is none, so nothing is closed yet. Our OPEN has gone out on both
+    /// connections, so both are in `OpenSent`, and the one state machine can
+    /// stand for either: it follows the connection that moves on. The other
+    /// waits for its OPEN as the candidate, and if that comes, §6.8 is decided
+    /// then (see `candidate_decision`).
+    ///
+    /// Does nothing if there are no two such connections to exchange.
+    fn swap_with_candidate(&mut self) {
+        let (Some(link), Some(candidate), Some(identity)) = (
+            self.link.as_mut(),
+            self.pending_collision_candidate.as_mut(),
+            self.transport_identity,
+        ) else {
+            return;
+        };
+        let Some(open) = candidate.open.take() else {
+            return;
+        };
+        std::mem::swap(link, &mut candidate.link);
+        self.transport_identity = Some(candidate.identity);
+        self.local_addr = Some(candidate.identity.local);
+        candidate.identity = identity;
+        let sent_on_ours = self.fsm.current_open();
+        if let Some(sent) = std::mem::replace(&mut candidate.sent_open, sent_on_ours) {
+            self.fsm.current_open_was(&sent);
+        }
+        // As when a candidate is adopted: an earlier connection that failed
+        // while this one waited was the loss of a duplicate.
+        if std::mem::take(&mut candidate.failure_counted) {
+            self.damping.attempt_goes_on();
+        }
+        // The HoldTimer that connection has been running since our OPEN still
+        // ends the wait for the peer's (§8.2.2 `OpenSent`, Event 10). Read
+        // before the FSM restarts the timer for the other connection.
+        let limit = Instant::now() + self.collision_candidate_open_timeout;
+        let until = self
+            .deadlines
+            .get(Timer::Hold)
+            .map_or(limit, |hold| hold.min(limit));
+        self.deadlines.arm(Timer::CandidateOpen, until);
+        tracing::info!(
+            peer = %self.config.peer_addr,
+            peer_bgp_id = %open.bgp_id,
+            "the peer's OPEN came on a second connection first; carrying on over that one"
+        );
+        let outputs = self
+            .fsm
+            .process(FsmInput::MessageReceived(BgpMessage::Open(open)));
+        if !self.execute(outputs) {
+            self.write_failed();
+        }
+    }
+
     /// Makes `candidate`, whose OPEN is `open`, the session's connection. The
     /// FSM is in Active or Connect.
     fn adopt_candidate(&mut self, candidate: CollisionCandidate<T>, open: OpenMessage) {
@@ -2769,11 +2823,9 @@ impl<T: BgpTransport> Session<T> {
         let collision_lost = || cease(CeaseError::ConnectionCollisionResolution);
         let rejected = || cease(CeaseError::ConnectionRejected);
         let decision = match self.fsm.state() {
-            // Primary's own identity still unknown — wait for its own OPEN
-            // (or for it to die, landing in Idle/Connect/Active below) to
-            // resolve this later. The reversed-pair check already ran (see
-            // `handle_collision_candidate_message`); only identity remains
-            // pending. A GR-purpose candidate has no business seeing
+            // Not reached outside a negative control: such a candidate has
+            // changed places with the primary (`swap_with_candidate`).
+            // A GR-purpose candidate has no business seeing
             // OpenSent (GR candidates are only ever staged while
             // Established) — stale context from a primary that has since
             // cycled all the way back through a fresh reconnect; drop it.
@@ -2832,8 +2884,8 @@ impl<T: BgpTransport> Session<T> {
                 }
             }
 
-            // The connection this candidate was staged against (or was
-            // waiting on, if deferred from OpenSent) is already gone —
+            // The connection this candidate was staged against (or that
+            // overtook it, `swap_with_candidate`) is already gone —
             // nothing left to protect. Adopt it directly, same as a fresh
             // accepted connection. (A deliberate teardown is handled
             // earlier, in `run()`, by evicting the candidate outright
@@ -3651,6 +3703,7 @@ mod tests {
     mod recovery_damping;
     mod refusal_limit;
     mod refused_connection_log;
+    mod second_connection;
     mod session_log;
     mod timer_jitter;
     mod unread_notification;
@@ -3671,8 +3724,7 @@ mod tests {
         ConnectionOrigin, DEFAULT_CONNECT_RETRY_TIME, FramedBgpTransport, Link,
         MIN_CONNECT_RETRY_TIME, MessagesWritten, Session, SessionCommand, SessionConfig,
         SessionEvent, SessionHandle, SpawnedSessionHandle, TerminationReason, spawn,
-        spawn_observing_candidates, spawn_observing_candidates_and_states, spawn_with,
-        spawn_with_collision_timeout,
+        spawn_observing_candidates_and_states, spawn_with, spawn_with_collision_timeout,
     };
     use crate::framing::FramingError;
     use ironbgp_types::Nlri;
@@ -5835,20 +5887,16 @@ mod tests {
         );
     }
 
-    /// Codex's review of this PR's second version: RFC 4271 §6.8 doesn't
-    /// sanction resolving a collision against an `OpenSent` connection
-    /// unless the peer's BGP Identifier is already known "by means outside
-    /// of the protocol" — which this implementation doesn't have. A
-    /// candidate arriving while the primary is `OpenSent` must not be
-    /// decided on the spot; it must wait until the primary's own OPEN
-    /// supplies a real identity to compare against. Here, the candidate's
-    /// BGP ID (10.0.0.9) does *not* match what the primary's own peer turns
-    /// out to be (10.0.0.2, lower than local — would lose the tiebreak
-    /// anyway, but that's not even reachable since identity doesn't match):
-    /// the candidate must be rejected once the primary resolves, and the
-    /// primary itself must never have been disturbed in the meantime.
+    /// RFC 4271 §6.8 applies to a connection "whose BGP Identifier equals the
+    /// one in the OPEN message". The second connection has the peer's OPEN
+    /// first, with identifier 10.0.0.9, and goes on to `OpenConfirm` (§8.2.2
+    /// `OpenSent`, Event 19). The first one's OPEN then says 10.0.0.2: no
+    /// collision, so the identifiers are not compared and the connection that
+    /// is ahead is not disturbed. The other is refused with Cease /
+    /// Connection Rejected (RFC 4486 §4), not Connection Collision
+    /// Resolution.
     #[tokio::test]
-    async fn test_collision_candidate_deferred_in_open_sent_rejected_once_primary_id_known() {
+    async fn test_first_connection_with_another_id_is_rejected_once_the_second_is_ahead() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = test_config();
         config.peer_addr = listener.local_addr().unwrap();
@@ -5856,76 +5904,45 @@ mod tests {
         handle.start().await;
 
         let (stream, _) = listener.accept().await.unwrap();
-        let mut existing_peer = FramedBgpTransport::from_stream(stream);
+        let mut first_peer = FramedBgpTransport::from_stream(stream);
+        expect_our_open_on_candidate(&mut first_peer).await;
 
-        // Confirm the session is in OpenSent: it has sent its own OPEN, but
-        // we haven't replied yet.
-        let sent_open = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
-            .await
-            .expect("timed out waiting for OPEN")
-            .expect("closed before OPEN")
-            .expect("decode error");
-        assert!(matches!(sent_open, BgpMessage::Open(_)));
-
-        // Candidate arrives and validates while the primary is still
-        // OpenSent — its identity (10.0.0.9) is unrelated to what the
-        // primary will end up reporting.
-        let (incoming, mut candidate_peer) = candidate_pair().await;
+        let (incoming, mut second_peer) = candidate_pair().await;
         handle
             .incoming_sender()
             .send(SessionCommand::IncomingConnection(incoming))
             .await
             .unwrap();
-        let mismatched_candidate_id = Ipv4Addr::new(10, 0, 0, 9);
-        let mut candidate_open = peer_open();
-        if let BgpMessage::Open(ref mut o) = candidate_open {
-            o.bgp_id = mismatched_candidate_id;
+        expect_our_open_on_candidate(&mut second_peer).await;
+        let mut other_id = peer_open();
+        if let BgpMessage::Open(ref mut o) = other_id {
+            o.bgp_id = Ipv4Addr::new(10, 0, 0, 9);
         }
-        candidate_peer.send(candidate_open).await.unwrap();
-
-        // Give the deferred-resolution path a chance to (incorrectly, if
-        // the fix regressed) act before the primary's own OPEN arrives.
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-
-        // Now complete the primary's own handshake with its real identity
-        // (10.0.0.2) — unrelated to the candidate's remembered 10.0.0.9.
-        let primary_peer_id = Ipv4Addr::new(10, 0, 0, 2);
-        let mut primary_open = peer_open();
-        if let BgpMessage::Open(ref mut o) = primary_open {
-            o.bgp_id = primary_peer_id;
-        }
-        existing_peer.send(primary_open).await.unwrap();
-
-        let ka = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
+        second_peer.send(other_id).await.unwrap();
+        let ka = tokio::time::timeout(Duration::from_secs(1), second_peer.recv())
             .await
             .expect("timed out waiting for KEEPALIVE")
             .expect("closed before KEEPALIVE")
             .expect("decode error");
-        assert!(matches!(ka, BgpMessage::Keepalive));
-        existing_peer.send(BgpMessage::Keepalive).await.unwrap();
+        assert!(matches!(ka, BgpMessage::Keepalive), "{ka:?}");
 
+        first_peer.send(peer_open()).await.unwrap();
+        expect_candidate_closed_with(
+            &mut first_peer,
+            NotificationError::Cease(CeaseError::ConnectionRejected),
+        )
+        .await;
+
+        second_peer.send(BgpMessage::Keepalive).await.unwrap();
         let event = tokio::time::timeout(Duration::from_secs(1), handle.next_event())
             .await
             .expect("timed out waiting for Established")
             .expect("session channel closed");
         assert!(
-            matches!(event, SessionEvent::Established(_)),
-            "the primary connection must reach Established undisturbed — a \
-             deferred OpenSent candidate must never preempt it before the \
-             primary's own identity is known, got {event:?}"
+            matches!(event, SessionEvent::Established(ref info)
+                if info.peer_bgp_id == Ipv4Addr::new(10, 0, 0, 9)),
+            "{event:?}"
         );
-
-        // The candidate, now resolved against the primary's real (mismatched)
-        // identity, must be rejected: our OPEN, then Cease / Connection
-        // Rejected (RFC 4486 §4).
-        expect_our_open_on_candidate(&mut candidate_peer).await;
-        expect_candidate_closed_with(
-            &mut candidate_peer,
-            NotificationError::Cease(CeaseError::ConnectionRejected),
-        )
-        .await;
     }
 
     /// Which comes first for the session (#197): the staged candidate's OPEN,
@@ -5960,13 +5977,14 @@ mod tests {
     ///
     /// - `AfterCandidateOpen`: the candidate's OPEN is validated while the
     ///   primary is still `OpenSent` (the validation hook reports the state),
-    ///   and only then is the primary closed.
+    ///   and only then is the primary closed. The session has gone on over
+    ///   the candidate by then (#791), and does not change state for it.
     /// - `BeforeCandidateOpen`: the primary is closed and the session reports
     ///   `Active` (RFC 4271 §8.2.2, `OpenSent`, Event 18: "changes its state to
     ///   Active") before the candidate's OPEN is sent.
     ///
-    /// Returns once the candidate's OPEN is on its way and the session has
-    /// seen the primary fail. The candidate peer has already read our OPEN.
+    /// Returns once the candidate's OPEN is on its way and the primary is
+    /// closed. The candidate peer has already read our OPEN.
     /// Nothing here waits for a fixed time; each timeout only bounds a wait
     /// for something the test then asserts happened.
     async fn stage_candidate_and_fail_primary(
@@ -6021,7 +6039,6 @@ mod tests {
                     "the candidate's OPEN must be validated while the primary is alive"
                 );
                 drop(existing_peer);
-                wait_for_fsm_state(&mut states, State::Active).await;
             }
             PrimaryFails::BeforeCandidateOpen => {
                 drop(existing_peer);
@@ -6045,9 +6062,11 @@ mod tests {
     /// BGP Identifiers.
     ///
     /// So once the primary has failed, the staged candidate is the
-    /// connection Active accepts, whichever the session read first (#197).
-    /// It already has our OPEN, so its OPEN draws a KEEPALIVE (no second
-    /// OPEN) and the session reaches Established over it.
+    /// connection Active accepts. If its OPEN came first, it was answered
+    /// then (§8.2.2 `OpenSent`, Event 19), and the primary's failure is no
+    /// event of its machine (§8.2.1.2). Either way (#197) it already has our
+    /// OPEN, so its OPEN draws a KEEPALIVE (no second OPEN) and the session
+    /// reaches Established over it.
     async fn expect_candidate_adopted(order: PrimaryFails) {
         let (mut handle, mut candidate_peer, mut validated) =
             stage_candidate_and_fail_primary(order).await;
@@ -6080,10 +6099,10 @@ mod tests {
         );
     }
 
-    /// The candidate's OPEN is validated and deferred while the primary is
-    /// `OpenSent`; the primary then fails. See [`expect_candidate_adopted`].
+    /// The candidate's OPEN is validated while the primary is `OpenSent`; the
+    /// primary then fails. See [`expect_candidate_adopted`].
     #[tokio::test]
-    async fn test_collision_candidate_deferred_in_open_sent_adopted_when_primary_dies() {
+    async fn test_collision_candidate_ahead_of_its_primary_survives_the_primarys_failure() {
         expect_candidate_adopted(PrimaryFails::AfterCandidateOpen).await;
     }
 
@@ -6121,19 +6140,9 @@ mod tests {
         .await;
     }
 
-    /// The OPEN-first order passes the pairing check while the primary is
-    /// alive, so the defect above does not reach it. This control shows the
-    /// order test fails when the deferred candidate is not adopted.
-    #[tokio::test]
-    async fn test_negative_control_open_first_rejected_when_not_adopted() {
-        expect_candidate_rejected_under(
-            Mutant::CandidateNotAdoptedAfterPrimaryFails,
-            PrimaryFails::AfterCandidateOpen,
-        )
-        .await;
-    }
-
-    /// As above, for the failure-first order.
+    /// The check fails too when the candidate is not adopted. The OPEN-first
+    /// order adopts nothing; its control is
+    /// `second_connection::negative_control_a_waiting_second_connection_is_seen`.
     #[tokio::test]
     async fn test_negative_control_failure_first_rejected_when_not_adopted() {
         expect_candidate_rejected_under(
@@ -6143,103 +6152,51 @@ mod tests {
         .await;
     }
 
-    /// [Codex round 3] Counterpart to the "adopted when primary dies" test
-    /// above: a candidate validated and deferred while the primary is still
-    /// `OpenSent` must NOT be adopted if the primary's connection goes away
-    /// because the *operator* issued `ManualStop`, as opposed to a genuine
-    /// `TcpFailed`/`HoldTimerExpired` failure. RFC 4271 §6.8's collision
-    /// resolution exists to pick a winner between two live connection
-    /// attempts for the *same configured peer* — it has nothing to say
-    /// about a session the operator deliberately stopped, and `State::Idle`
-    /// alone can't distinguish the two causes (both `OpenConfirm`'s
-    /// `TcpFailed` and its `ManualStop` arms land there; see
-    /// `on_open_confirm`). `run()` evicts any pending candidate outright
-    /// the moment it processes `ManualStop`, closing that gap — pre-fix,
-    /// this deferred candidate would have been silently adopted once the
-    /// primary reached `Idle`, reopening a session the operator explicitly
-    /// asked to close.
+    /// The operator stops the session while it has two connections: the second
+    /// in `OpenConfirm`, the first still in `OpenSent`. RFC 4271 §8.2.2,
+    /// `OpenSent` and `OpenConfirm`, Event 2: each "sends the NOTIFICATION
+    /// with a Cease" and "drops the TCP connection". `State::Idle` alone does
+    /// not say why the session is there, so `run()` evicts the candidate as
+    /// it processes the stop: the first connection, whose OPEN could still
+    /// come, must not reopen a session the operator closed.
     #[tokio::test]
-    async fn test_collision_candidate_deferred_in_open_sent_closed_on_manual_stop() {
+    async fn test_both_connections_are_closed_on_manual_stop() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = test_config();
         config.peer_addr = listener.local_addr().unwrap();
-        let (mut handle, mut validated) = spawn_observing_candidates(config);
+        let mut handle = spawn(config);
         handle.start().await;
 
         let (stream, _) = listener.accept().await.unwrap();
-        let mut existing_peer = FramedBgpTransport::from_stream(stream);
+        let mut first_peer = FramedBgpTransport::from_stream(stream);
+        expect_our_open_on_candidate(&mut first_peer).await;
 
-        let sent_open = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
-            .await
-            .expect("timed out waiting for OPEN")
-            .expect("closed before OPEN")
-            .expect("decode error");
-        assert!(matches!(sent_open, BgpMessage::Open(_)));
-
-        // Candidate arrives and validates while the primary is still
-        // OpenSent — its identity is irrelevant here since the operator is
-        // about to stop the session before the primary's own identity is
-        // ever learned.
-        let (incoming, mut candidate_peer) = candidate_pair().await;
+        let (incoming, mut second_peer) = candidate_pair().await;
         handle
             .incoming_sender()
             .send(SessionCommand::IncomingConnection(incoming))
             .await
             .unwrap();
-        let candidate_id = Ipv4Addr::new(10, 0, 0, 9);
-        let mut candidate_open = peer_open();
-        if let BgpMessage::Open(ref mut o) = candidate_open {
-            o.bgp_id = candidate_id;
-        }
-        candidate_peer.send(candidate_open).await.unwrap();
-
-        // Wait until the session has read and validated it (#253: a fixed
-        // sleep let a slow run stop the session before that, and the test
-        // then covered an unvalidated candidate instead).
-        tokio::time::timeout(Duration::from_secs(5), validated.recv())
+        expect_our_open_on_candidate(&mut second_peer).await;
+        second_peer.send(peer_open()).await.unwrap();
+        let ka = tokio::time::timeout(Duration::from_secs(1), second_peer.recv())
             .await
-            .expect("timed out waiting for the candidate's OPEN to be validated")
-            .expect("session gone");
+            .expect("timed out waiting for KEEPALIVE");
+        assert!(matches!(ka, Some(Ok(BgpMessage::Keepalive))), "{ka:?}");
 
-        // The operator stops the session while the candidate is still
-        // deferred (validated, but held pending the primary's own identity).
         handle.stop().await;
+        for peer in [&mut first_peer, &mut second_peer] {
+            expect_candidate_closed_with(
+                peer,
+                NotificationError::Cease(CeaseError::AdministrativeShutdown),
+            )
+            .await;
+        }
 
-        // The primary receives the normal administrative-shutdown NOTIFICATION.
-        let notif = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
-            .await
-            .expect("timed out waiting for the Cease NOTIFICATION")
-            .expect("closed before NOTIFICATION")
-            .expect("decode error");
-        assert!(
-            matches!(
-                notif,
-                BgpMessage::Notification(NotificationMessage {
-                    error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
-                    ..
-                })
-            ),
-            "expected Cease/AdministrativeShutdown on ManualStop, got {notif:?}"
-        );
-
-        // The deferred candidate must be closed outright — not adopted. It
-        // had our OPEN, so it gets the stop's Cease too (RFC 4271 §8.2.2
-        // OpenSent, Event 2: "sends the NOTIFICATION with a Cease").
-        expect_our_open_on_candidate(&mut candidate_peer).await;
-        expect_candidate_closed_with(
-            &mut candidate_peer,
-            NotificationError::Cease(CeaseError::AdministrativeShutdown),
-        )
-        .await;
-
-        // No session was created over the candidate: nothing further should
-        // ever come through the session's event channel.
         let no_event = tokio::time::timeout(Duration::from_millis(200), handle.next_event()).await;
         assert!(
             no_event.is_err(),
-            "no further session event should fire once the operator has \
-             stopped the session and the deferred candidate was discarded, \
-             got {no_event:?}"
+            "no session was established, and none may be after the stop: {no_event:?}"
         );
     }
 

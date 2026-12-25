@@ -38,6 +38,16 @@ pub(super) enum OpenForm {
     WithoutCapabilities,
 }
 
+impl OpenForm {
+    fn of(sent: &OpenMessage) -> Self {
+        if sent.capabilities.is_empty() {
+            Self::WithoutCapabilities
+        } else {
+            Self::Full
+        }
+    }
+}
+
 /// What the next OPEN carries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum NextOpen {
@@ -71,11 +81,14 @@ impl Fsm {
     /// the OPEN of the next [`FsmInput::TcpConnected`](super::FsmInput) is that
     /// one, whatever a refusal on another connection has since asked for.
     pub(crate) fn next_open_was_sent(&mut self, sent: &OpenMessage) {
-        self.next_open = NextOpen::AsSent(if sent.capabilities.is_empty() {
-            OpenForm::WithoutCapabilities
-        } else {
-            OpenForm::Full
-        });
+        self.next_open = NextOpen::AsSent(OpenForm::of(sent));
+    }
+
+    /// In `OpenSent`: the FSM goes on over another connection, on which our
+    /// OPEN was `sent`. That may be of an earlier attempt, and have another
+    /// form than the current one. What the next OPEN carries is not changed.
+    pub(crate) fn current_open_was(&mut self, sent: &OpenMessage) {
+        self.open_form = OpenForm::of(sent);
     }
 
     /// Notes a NOTIFICATION that refuses the OPEN just sent for its
