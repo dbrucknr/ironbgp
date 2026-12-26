@@ -256,6 +256,22 @@ Closes when each decode failure a peer can cause has a tested outcome, with the
 NOTIFICATION checked on the wire, and it is documented which failed negotiations
 are retried.
 
+### PR-14: Send BMP to the operator's collector
+
+**Open:** [#335](https://github.com/dbrucknr/ironbgp/issues/335), designed in
+[ADR-121](DECISIONS.md) (proposed). Owner decision, 2026-12-26: required before
+production, not for lab work.
+
+Closes when, on a release build:
+
+- the operator's collector, or pmacct in its place, decodes every message type
+  sent, and shows the routes that an independent peer received;
+- a station that is slow, stopped or reconnecting does not delay a block to the
+  peer, measured at the deployment's route count with every view it uses;
+- the memory of a stopped station is measured at that count, and within the
+  documented bound;
+- a soak has run with a station connected.
+
 ## Accepted for the pilot: blocks can lapse while the session recovers
 
 Owner decision, 2026-12-15, for the single-peer pilot. Reconnect delays are not
@@ -269,7 +285,7 @@ acceptable restoration time is _not yet set_. Conditions and failure modes: the
 
 Treat one of these as a blocking gate if your deployment needs it: ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), dynamic
 neighbors and peer groups, AS-path regular expressions, sending BMP
-([#335](https://github.com/dbrucknr/ironbgp/issues/335)), full confederation
+(PR-14), full confederation
 membership, route flap damping. Two-byte-only peers (RFC 6793) are implemented
 but not tested against a real one.
 

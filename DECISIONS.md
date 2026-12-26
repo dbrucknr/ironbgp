@@ -9756,10 +9756,10 @@ a speaker that originates blocking routes, having them dropped is worse than an 
 
 ---
 
-## ADR-121 — ironbgpd sends BMP from its tables, by prefix owed, and a slow station never delays BGP
+## ADR-121 — ironbgpd sends BMP from its tables, by prefix owed, and no BGP path waits for a station
 
 **Date:** 2026-12-26  
-**Status:** Proposed (#335)
+**Status:** Proposed (#335), revised the same day after review of #796
 
 ### Context
 
@@ -9777,6 +9777,8 @@ and 9736):
   used".
 - RFC 8671 §5.1: "Post-policy Adj-RIB-Out MUST convey to the BMP receiver what is actually
   transmitted to the peer."
+- RFC 7854 §4.9: "A Peer Down message implicitly withdraws all routes that were associated with the
+  peer in question."
 - RFC 9069 §4.2: locally sourced routes "MUST be conveyed using the Loc-RIB Instance Peer Type".
 - RFC 7854 §3.2: "Retries MUST be subject to some variety of backoff"; 30 s at first and 720 s at
   most is suggested.
@@ -9784,34 +9786,112 @@ and 9736):
 ### Decision
 
 1. **A station is owed prefixes, not messages**, as a `WatchRoutes` client is (ADR-083). For each
-   station, view and family the daemon keeps the prefixes the station holds and those pending. A
-   change marks its prefix under the state lock; the message is built later, a chunk per read hold,
-   from the table as it then is. The first dump is a walk with a cursor, not a copy.
-2. **A slow station costs memory bounded by the tables, and nothing else.** Each station has its own
-   task and connection. No BGP path waits for it. Being slow never ends a connection; taking no
-   octet for a set time does. A new connection starts from a full dump, as BMP requires.
+   station, peer, view and family the daemon keeps the prefixes the station holds and those pending,
+   once each, in the order first marked. A change marks its prefix under the state lock; the message
+   is built later, a chunk per read hold, from the state as it then is. The first dump is a walk with
+   a cursor (decision 6), not a copy.
+2. **No BGP path waits for a station.** Each station has its own task and connection, and no lock is
+   held while one is written to. What a station does cost BGP is bounded work: a mark for each change
+   and station inside the write hold, chunks of at most `LIST_CHUNK` prefixes in read holds, and the
+   turns of decision 4. That cost grows with the number of stations, and is measured (below).
 3. **The Loc-RIB view** is marked where `WatchRoutes` is. Its peer has type 3, zero addresses,
    a fabricated OPEN and the table name "global" (RFC 9069 §5.1, §5.2). Its Peer Down has reason 6
    (§5.3).
-4. **The Adj-RIB-Out view is post-policy, and says what the peer holds.** A prefix is marked when the
-   session's queue accepts its UPDATE (`AdjRibOut::sent`), not when the table changes. While a newer
-   change waits, the route reported is the one the peer still has (`Aside`). Attributes come from the
-   function that builds the peer's UPDATE, so that those set on sending, such as the next hop, agree.
-   Accepted by the queue is not yet acknowledged by the peer: the documentation says so.
-5. **The Adj-RIB-In views**, pre- and post-policy, come last and are off by default.
-6. **Peer Up carries the OPENs as they were on the wire** (RFC 7854 §4.10: "The full OPEN message").
-   The session hands both over with `Established`; they are not rebuilt from the configuration.
-   Peer Down carries the reason, and the NOTIFICATION if there was one.
-7. **Timestamps.** A change carries the time it was marked. A route in a dump carries 0,
-   "unavailable": a time for every stored route would cost memory in every deployment.
-8. **Statistics Reports**, at an interval, 0 for none: routes per family in the Loc-RIB (types 8,
-   10), the Adj-RIB-In (7, 9) and the post-policy Adj-RIB-Out (15, 17). Only counts the daemon keeps
-   are sent. Types 11 and 12 need counters that do not exist yet.
-9. **Configuration** is one `[[bmp_station]]` for each station: address, port, views, statistics
-   interval, and the name to report. The daemon connects; it does not listen. Changing it takes a
-   restart, since the daemon has no reload.
-10. **Security.** BMP has neither authentication nor encryption. Stations belong on a trusted network,
+4. **The Adj-RIB-Out view is post-policy, and is what has been transmitted in the session.**
+   - *The boundary.* A route counts as transmitted when the session's writer has written the whole
+     UPDATE that carries it to the connection. The session's queue accepting it (`AdjRibOut::sent`)
+     is too early: what is queued when the session ends is never written. `AdjRibOut::sent` stays as
+     it is, for outbound scheduling.
+   - *The watermark.* The writer already reports complete messages, oldest first
+     (`MessagesWritten`). The session counts the UPDATEs among them, End-of-RIB included, and
+     publishes one number for its generation: how many have been written. It only grows, so a later
+     value replaces an earlier one and nothing queues. It wakes the daemon at most once until the
+     daemon has read it.
+   - *What is in flight.* The number alone does not say what was sent, and by then the table may hold
+     something newer. So for each UPDATE the queue accepts, the daemon keeps its ordinal, its prefixes
+     and the attribute set each was sent with (shared, not copied), and for each prefix in flight the
+     version transmitted before it. When the watermark passes an UPDATE, its versions become the
+     transmitted ones and its prefixes are marked for the stations. This holds at most what the
+     session itself does: 16 queued UPDATEs, and a write batch of 8 KiB plus one message. It does not
+     depend on any station. The table's owner applies it, in turns within a hold's budget.
+   - *Which route is reported*, for one prefix: the transmitted version if it is in flight; else the
+     route set aside (`Aside`); else the stored route if it is marked sent; else none. `sent == false`
+     alone does not mean that the peer has nothing: a ROUTE-REFRESH clears it and sets the route aside.
+   - *Attributes* come from the function that builds the peer's UPDATE, so that those set on sending,
+     such as the next hop, agree. Whatever that function reads besides the stored route must be fixed
+     for the session or be kept with the version. Step 3 lists its inputs and shows this for each.
+   - *Failures.* An UPDATE that can't be encoded ends the session, as today, and one written in part
+     does not count. Neither is reported as transmitted. A Peer Down follows.
+   - *What it does not show.* Written to the connection is not received, accepted or installed by the
+     peer, and bytes in the kernel's buffer are lost if the connection is reset. The documentation
+     says so.
+   - With the view off, none of this is kept.
+5. **Everything about a peer belongs to one session generation.** Walks, marks, versions in flight,
+   watermarks and lifecycle events carry it. A station's stream for a peer is: Peer Up, that
+   generation's routes, Peer Down. When the session ends, what is pending for its generation is
+   dropped, since Peer Down withdraws its routes (§4.9), and a late watermark for it is ignored.
+   Routes that a Graceful Restart helper keeps from an earlier session are not in the view until this
+   session has sent them.
+6. **The walk uses an ordered index of the transmitted prefixes**, one for each peer and family,
+   shared by the stations. The Loc-RIB's index does not do: it lacks prefixes whose withdrawal the peer
+   has not been sent.
+   - The table's owner keeps it where versions become transmitted: an announcement inserts the
+     prefix, and a withdrawal removes it. It holds prefixes only. It exists from the session's start
+     if a station is configured for the view.
+   - One hold subscribes the station, fixes the generation and sets each walk's end at the last
+     prefix. Later insertions beyond the end are marked, not walked, so they can't prolong the walk.
+   - The walk skips prefixes that are pending. A change behind the cursor is pending like any other.
+   - **End-of-RIB is a barrier.** It is sent for a view and family once the walk is over and every
+     prefix first marked before the walk ended has been sent. So each route transmitted when the
+     station subscribed has by then been reported, in that state or a later one, or is gone.
+     `WatchRoutes` does not promise this: its `END_INITIAL` comes before what changed meanwhile.
+     Marks made after the walk ended don't delay it.
+7. **Memory is bounded, by the sum of the following.** For one station, peer, view and family let T be
+   the table the view shows (for the Adj-RIB-Out, the transmitted routes, not the desired ones), H the
+   prefixes the station holds and P those pending.
+   - P ⊆ T ∪ H: a prefix in neither is dropped when it is marked.
+   - H is at most the largest T has been since the subscription, by ADR-083's argument. That needs
+     three things, which are kept: prefixes are sent in the order first marked; the walk sends only
+     prefixes that are not pending; and T changes and marks its prefix in the same hold.
+   - So P is at most twice the largest T, and an empty desired table may still owe a whole table of
+     withdrawals.
+   - The total is that for every station, peer, view and family enabled, plus for each peer and family
+     the index and what is in flight, plus for each station one chunk being written and the lifecycle
+     queue. Hash tables can take up to twice their contents while they grow.
+   ADR-083 measured about 80 B for each prefix held and pending. The real figure is measured in steps
+   2 and 3, before a bound is documented.
+8. **Lifecycle events have their own bound.** Peer Up and Peer Down are not state that can be
+   coalesced: leaving one out would hide a session that failed. Each station has one ordered queue of
+   them, up to 1 MiB with their OPENs and NOTIFICATIONs. An event that would pass the bound closes the
+   station's connection, is counted and logged, and the station reconnects with backoff to a full
+   dump of the state as it then is. Nothing is dropped silently. The Peer Ups of a new connection are
+   built from the state, not from this queue, so a reconnect always gets further.
+9. **When a station's connection ends.** Being slow to read routes never ends it. Three things do: the
+   lifecycle bound, taking no octet for a set time, and an error. A new connection starts from a full
+   dump, as BMP requires.
+10. **The Adj-RIB-In views**, pre- and post-policy, come last and are off by default.
+11. **Peer Up carries the OPENs as they were on the wire** (RFC 7854 §4.10: "The full OPEN message").
+    The session hands both over with `Established`; they are not rebuilt from the configuration.
+    Peer Down carries the reason, and the NOTIFICATION if there was one.
+12. **Timestamps.** A change carries the time it was marked. A route in a dump carries 0,
+    "unavailable": a time for every stored route would cost memory in every deployment.
+13. **Statistics Reports**, at an interval, 0 for none: routes per family in the Loc-RIB (types 8,
+    10), the Adj-RIB-In (7, 9) and the post-policy Adj-RIB-Out (15, 17). Only counts the daemon keeps
+    are sent. Types 11 and 12 need counters that do not exist yet.
+14. **Configuration** is one `[[bmp_station]]` for each station: address, port, views, statistics
+    interval, and the name to report. The daemon connects; it does not listen. Changing it takes a
+    restart, since the daemon has no reload.
+15. **Security.** BMP has neither authentication nor encryption. Stations belong on a trusted network,
     and each is sent only the views configured for it.
+
+### Differences from #335
+
+#335's criteria are changed to these when this record is accepted:
+
+- **Pre-policy Adj-RIB-Out (RFC 8671 §5.2) is deferred.** It is not redundant: it shows the routes that
+  were candidates for one peer, and next to the post-policy view it shows what the export policy
+  filtered or changed. The first deployment's need, what each peer was sent, is met without it.
+- **Configuration changes apply on restart**, not on reload.
 
 ### Order of work
 
@@ -9819,7 +9899,7 @@ One PR each. pmacct (`pmbmpd`) and the `ironbgp-bmp` station read the output fro
 
 1. Encoder, configuration, connection, Initiation, Peer Up, Peer Down, Termination.
 2. Loc-RIB, with the queue of decisions 1 and 2.
-3. Adj-RIB-Out.
+3. Adj-RIB-Out: the watermark, what is in flight, the index, and then the view.
 4. Statistics Reports, and metrics per station: connected, prefixes pending, messages, reconnects.
 5. Adj-RIB-In.
 
@@ -9832,25 +9912,44 @@ One PR each. pmacct (`pmbmpd`) and the `ironbgp-bmp` station read the output fro
   station would overflow, reconnect and ask for another dump.
 - **A separate program fed by `WatchRoutes`.** It would keep BMP out of the daemon, but the stream
   has only the Loc-RIB, and no OPENs, NOTIFICATIONs or Adj-RIB-Out.
+- **Mark the Adj-RIB-Out when the session's queue accepts the UPDATE.** The first version of this
+  record. It needs no feedback from the session, but reports up to 16 UPDATEs that may never be
+  written.
+- **Mark it when the peer's TCP has acknowledged the UPDATE.** The session can tell on Linux
+  (ADR-067). It is nearer to "received", but what is in flight would then grow with the connection's
+  window, and other systems can't tell.
+- **Copy the transmitted table for each peer.** Simple to read from, at the price of a second table.
 
 ### How it will be judged
 
-Expected messages are written from the RFC text. Each of these has a negative control:
+Expected messages are written from the RFC text. What was transmitted is taken from the test peer's own
+record of the messages it received, never from the daemon. Both what a station shows at the boundary
+and what it converges to are checked: convergence alone would miss a false route that a later Peer Down
+erases. Each of these has a negative control:
 
-- A station that stops reading does not raise the latency of a block to the peer (control: send in
-  the state lock's hold).
-- After any churn and any slowness, the station's table equals what the test peer holds (controls:
-  drop on overflow; mark on the table's change instead of on acceptance).
-- The flags and peer type of each view (control: each one wrong).
-- With 2.9M routes, the time and memory of a dump, and its effect on block latency, are measured
-  before the bound is documented.
+| Scenario | What must hold | Control |
+|---|---|---|
+| The peer stops reading with a replacement queued, then the session ends | the station is never told of the replacement | mark on the queue's acceptance |
+| An UPDATE can't be encoded; one is written in part; the connection fails | it is not reported, and Peer Down follows | count a message when its first octet is written |
+| A ROUTE-REFRESH while a replacement or a withdrawal is pending, also one that changes back | the station shows what the peer holds throughout | take `sent == false` for absence |
+| Several versions of a prefix in flight | each becomes the reported one only once written | report the newest |
+| A station connects while withdrawals are pending | it is told of those routes, and then of their withdrawal | walk the Loc-RIB's index |
+| A session ends and another starts during a slow dump | nothing of the old generation follows its Peer Down | remove the generation check |
+| Prefixes and sessions churn while a station takes a few octets at a time | the bounds of decisions 4, 7 and 8 hold after every hold; past the lifecycle bound the station reconnects and converges | keep every event; keep every version |
+| The table changes during a dump | End-of-RIB comes after every route the peer held at the subscription, and does come under endless churn | send End-of-RIB when the walk ends; wait for the queue to be empty |
+| A station stops reading | a block reaches the peer no later than without a station, within the runs' spread | write to the station in the state lock's hold |
+| Any churn and any slowness | the station's table ends equal to the test peer's | drop on overflow |
+| Each view | its flags and peer type | each one wrong |
+
+**Scale**, before a bound is documented: 2.9M routes, with one and several stations and with each view
+on. Recorded with it: the release build, the machine, the workload, memory, the dump's time, the time
+the state lock is held, and a block's latency to the peer. The qualification that production needs
+stays in `PRODUCTION_READINESS.md`.
 
 ### Open questions
 
-- **Pre-policy Adj-RIB-Out** (RFC 8671 §5.2) is an acceptance criterion of #335. For originated routes
-  it says little that the Loc-RIB does not. Proposed: leave it out until someone needs it.
-- **Memory.** A station holds one set of prefixes per view and family, so two views of a large table
-  cost two sets. To be measured in step 2 and, if it is too much, shared between stations.
-- **The walk over the Adj-RIB-Out** needs an order it can resume in. The Loc-RIB's index has one, but
-  lacks prefixes whose withdrawal the peer has not been sent. They must be reported too.
+- **Memory of several views and stations.** Each has its own set of prefixes for each family. If step 2
+  or 3 finds that too much, stations with the same view can share one change log.
 - **How long a station may take no octet** before its connection is closed.
+- **Whether 1 MiB is enough lifecycle** for a deployment with many peers. It affects how often a very
+  slow station reconnects, never what it ends up with.
