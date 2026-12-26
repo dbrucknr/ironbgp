@@ -9693,3 +9693,104 @@ a speaker that originates blocking routes, having them dropped is worse than an 
   and the deadline ends the process. A requested stop has the same weakness.
 - Tests: `daemon/lost_task_tests.rs`. Each task is lost in a child process with real sessions,
   and judged on what the peer read, the exit status and the log.
+
+---
+
+## ADR-121 — ironbgpd sends BMP from its tables, by prefix owed, and a slow station never delays BGP
+
+**Date:** 2026-12-26  
+**Status:** Proposed (#335)
+
+### Context
+
+`ironbgp-bmp` receives BMP; nothing sends it. Operators with a collector cannot see what
+`ironbgpd` holds or announces, or when and why a session ended. For a speaker that mostly
+originates routes, the view that matters is what each peer was sent.
+
+The clauses that decide the design, read on 2026-12-26 (RFC 7854 is updated by 8671, 9069, 9515
+and 9736):
+
+- RFC 7854 §3.3: the router "MUST begin by sending an Initiation message", then a Peer Up for each
+  Established peer, then the routes, then "an End-of-RIB message for that peer".
+- RFC 7854 §5: if a prefix changes before it is sent, "it is acceptable that the router generate
+  the final state of that prefix". RFC 9069 §5.4.2: "State compression and throttling SHOULD be
+  used".
+- RFC 8671 §5.1: "Post-policy Adj-RIB-Out MUST convey to the BMP receiver what is actually
+  transmitted to the peer."
+- RFC 9069 §4.2: locally sourced routes "MUST be conveyed using the Loc-RIB Instance Peer Type".
+- RFC 7854 §3.2: "Retries MUST be subject to some variety of backoff"; 30 s at first and 720 s at
+  most is suggested.
+
+### Decision
+
+1. **A station is owed prefixes, not messages**, as a `WatchRoutes` client is (ADR-083). For each
+   station, view and family the daemon keeps the prefixes the station holds and those pending. A
+   change marks its prefix under the state lock; the message is built later, a chunk per read hold,
+   from the table as it then is. The first dump is a walk with a cursor, not a copy.
+2. **A slow station costs memory bounded by the tables, and nothing else.** Each station has its own
+   task and connection. No BGP path waits for it. Being slow never ends a connection; taking no
+   octet for a set time does. A new connection starts from a full dump, as BMP requires.
+3. **The Loc-RIB view** is marked where `WatchRoutes` is. Its peer has type 3, zero addresses,
+   a fabricated OPEN and the table name "global" (RFC 9069 §5.1, §5.2). Its Peer Down has reason 6
+   (§5.3).
+4. **The Adj-RIB-Out view is post-policy, and says what the peer holds.** A prefix is marked when the
+   session's queue accepts its UPDATE (`AdjRibOut::sent`), not when the table changes. While a newer
+   change waits, the route reported is the one the peer still has (`Aside`). Attributes come from the
+   function that builds the peer's UPDATE, so that those set on sending, such as the next hop, agree.
+   Accepted by the queue is not yet acknowledged by the peer: the documentation says so.
+5. **The Adj-RIB-In views**, pre- and post-policy, come last and are off by default.
+6. **Peer Up carries the OPENs as they were on the wire** (RFC 7854 §4.10: "The full OPEN message").
+   The session hands both over with `Established`; they are not rebuilt from the configuration.
+   Peer Down carries the reason, and the NOTIFICATION if there was one.
+7. **Timestamps.** A change carries the time it was marked. A route in a dump carries 0,
+   "unavailable": a time for every stored route would cost memory in every deployment.
+8. **Statistics Reports**, at an interval, 0 for none: routes per family in the Loc-RIB (types 8,
+   10), the Adj-RIB-In (7, 9) and the post-policy Adj-RIB-Out (15, 17). Only counts the daemon keeps
+   are sent. Types 11 and 12 need counters that do not exist yet.
+9. **Configuration** is one `[[bmp_station]]` for each station: address, port, views, statistics
+   interval, and the name to report. The daemon connects; it does not listen. Changing it takes a
+   restart, since the daemon has no reload.
+10. **Security.** BMP has neither authentication nor encryption. Stations belong on a trusted network,
+    and each is sent only the views configured for it.
+
+### Order of work
+
+One PR each. pmacct (`pmbmpd`) and the `ironbgp-bmp` station read the output from the first on.
+
+1. Encoder, configuration, connection, Initiation, Peer Up, Peer Down, Termination.
+2. Loc-RIB, with the queue of decisions 1 and 2.
+3. Adj-RIB-Out.
+4. Statistics Reports, and metrics per station: connected, prefixes pending, messages, reconnects.
+5. Adj-RIB-In.
+
+### Options considered
+
+- **Copy each UPDATE to the station as it is sent.** Simple, and exactly what went out. But a station
+  that falls behind needs a buffer without a bound, or loses updates, and one that connects later
+  still needs the dump.
+- **A bounded queue of events, closing the station when it is full.** Under a large load every
+  station would overflow, reconnect and ask for another dump.
+- **A separate program fed by `WatchRoutes`.** It would keep BMP out of the daemon, but the stream
+  has only the Loc-RIB, and no OPENs, NOTIFICATIONs or Adj-RIB-Out.
+
+### How it will be judged
+
+Expected messages are written from the RFC text. Each of these has a negative control:
+
+- A station that stops reading does not raise the latency of a block to the peer (control: send in
+  the state lock's hold).
+- After any churn and any slowness, the station's table equals what the test peer holds (controls:
+  drop on overflow; mark on the table's change instead of on acceptance).
+- The flags and peer type of each view (control: each one wrong).
+- With 2.9M routes, the time and memory of a dump, and its effect on block latency, are measured
+  before the bound is documented.
+
+### Open questions
+
+- **Pre-policy Adj-RIB-Out** (RFC 8671 §5.2) is an acceptance criterion of #335. For originated routes
+  it says little that the Loc-RIB does not. Proposed: leave it out until someone needs it.
+- **Memory.** A station holds one set of prefixes per view and family, so two views of a large table
+  cost two sets. To be measured in step 2 and, if it is too much, shared between stations.
+- **The walk over the Adj-RIB-Out** needs an order it can resume in. The Loc-RIB's index has one, but
+  lacks prefixes whose withdrawal the peer has not been sent. They must be reported too.
+- **How long a station may take no octet** before its connection is closed.
