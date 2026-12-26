@@ -19,7 +19,7 @@ use crate::{
     ledger::{Difference, Found, Ledger, Outcome, Request, Set, Want},
     receiver::{self, Faults, Reading, Receiver, SessionChange, Target},
     report::{Blame, Check, Evidence, Watch, blame},
-    urgent::{Latency, Plan, Sample, Urgent, latency},
+    urgent::{self, Latency, Plan, Sample, Urgent, latency},
     wire,
     workload::cidr,
 };
@@ -210,8 +210,10 @@ impl<'a> Rig<'a> {
     pub async fn stop_urgent(&mut self) {
         if let Some(u) = self.urgent.take() {
             let (samples, next) = u.finish().await;
+            let (pass, detail) = urgent::answers(&samples);
             self.samples.extend(samples);
             self.urgent_next = next;
+            self.check("urgent-requests", "urgent blocks", pass, detail);
         }
     }
 
@@ -406,12 +408,14 @@ impl<'a> Rig<'a> {
     }
 
     fn compare(&mut self) -> Difference {
-        let receiver = Arc::clone(&self.receiver);
-        let state = receiver.state();
-        let variants = self.variant_of(&state);
-        let d = self
-            .ledger
-            .compare(&state.table, |a| variants[usize::from(a)]);
+        // Compared as a copy. The receiver needs the lock for its KEEPALIVEs,
+        // and comparing tens of millions of routes takes longer than the Hold
+        // Time: ironbgpd then ended the session, rightly (RFC 4271 §6.5).
+        let (table, variants) = {
+            let state = self.receiver.state();
+            (state.table.clone(), self.variant_of(&state))
+        };
+        let d = self.ledger.compare(&table, |a| variants[usize::from(a)]);
         self.held = d.held;
         d
     }
