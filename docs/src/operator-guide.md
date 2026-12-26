@@ -936,9 +936,9 @@ The rules a controller has to build on:
   the call was applied. Never parse the text.
 - **`ABORTED`: too many at once.** The daemon works on at most 64
   `OriginateRoute`, 64 `WithdrawOriginatedRoute` and 4 batches of each kind at a
-  time, over all connections. One more is refused with `ABORTED` before its
-  message is read: nothing of it was applied, so send the same call again after
-  a pause. Withdrawals have places of their own, so one is never refused
+  time, over all connections. One more is refused with `ABORTED` and its
+  message is thrown away: nothing of it was applied, so send the same call again
+  after a pause. Withdrawals have places of their own, so one is never refused
   because originations are at their limit. `RESOURCE_EXHAUSTED` is the limit on
   originated routes, which sending again does not cure.
 - **A connection that fails** tells you nothing about the calls on it: read
