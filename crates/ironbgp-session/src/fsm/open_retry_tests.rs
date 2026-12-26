@@ -411,3 +411,32 @@ fn an_adopted_connection_keeps_the_open_it_was_sent() {
     assert_eq!(next_open(&mut fsm), []);
     assert_eq!(fsm.current_open(), Some(sent));
 }
+
+/// RFC 5492 §3: "If either peer has not advertised it, the capability cannot
+/// be used." What we advertised is what the OPEN on that connection said. The
+/// set for later OPENs replaces the first once a session has been Established,
+/// and a connection from before that has had the first.
+///
+/// Both ways back to such a connection: a new `TcpConnected` for it, and
+/// taking it up in `OpenSent`.
+#[test]
+fn a_connection_keeps_the_capabilities_it_was_sent_after_they_change() {
+    let mut fsm = Fsm::new(config());
+    assert_eq!(next_open(&mut fsm), offered());
+    let first = fsm.current_open().expect("OpenSent");
+    let later = vec![Capability::FourByteAsn(65001)];
+    fsm.set_reconnect_capabilities(later.clone());
+    fsm.process(peer_open(vec![Capability::FourByteAsn(65002)]));
+    fsm.process(FsmInput::MessageReceived(BgpMessage::Keepalive));
+    assert_eq!(fsm.state(), State::Established);
+    fsm.process(FsmInput::TcpFailed);
+
+    fsm.next_open_was_sent(&first);
+    assert_eq!(next_open(&mut fsm), offered(), "adopted");
+    fsm.process(FsmInput::HoldTimerExpired);
+
+    assert_eq!(next_open(&mut fsm), later, "a new connection");
+    fsm.current_open_was(&first);
+    assert_eq!(fsm.local_capabilities(), offered(), "taken up in OpenSent");
+    assert_eq!(fsm.current_open(), Some(first));
+}

@@ -167,6 +167,28 @@ async fn arrival(seen: oneshot::Receiver<Seen>, by: Instant) -> Fate {
     }
 }
 
+/// Whether every block and unblock was applied, and what the daemon answered
+/// the first that was not. An unblock that failed leaves its route in place,
+/// which without this would show only as a stale route.
+pub fn answers(samples: &[Sample]) -> (bool, String) {
+    let failed = |block| {
+        let of_kind = samples.iter().filter(move |s| s.block == block);
+        of_kind.filter_map(|s| match &s.fate {
+            Fate::Failed(why) => Some(why),
+            _ => None,
+        })
+    };
+    let (blocks, unblocks) = (failed(true).count(), failed(false).count());
+    let detail = format!(
+        "{} requests, {blocks} blocks and {unblocks} unblocks failed",
+        samples.len()
+    );
+    match failed(true).chain(failed(false)).next() {
+        None => (true, detail),
+        Some(first) => (false, format!("{detail} (first: {first})")),
+    }
+}
+
 /// The blocks due in one span, judged.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Latency {
@@ -273,6 +295,28 @@ mod tests {
         s.push(block(t0, 100, None));
         // The 100th of 101 is now one of the two that never came.
         assert_eq!(latency(&s, true, (t0, at(t0, 500)), &[]).p99, f64::INFINITY);
+    }
+
+    #[test]
+    fn a_change_that_failed_is_reported_with_the_answer() {
+        let t0 = Instant::now();
+        let mut s = vec![block(t0, 0, Some(1)), block(t0, 1, None)];
+        assert!(
+            answers(&s).0,
+            "a block that did not arrive was still applied"
+        );
+        s.push(Sample {
+            block: false,
+            fate: Fate::Failed("Unavailable: gone".into()),
+            ..block(t0, 2, None)
+        });
+        assert_eq!(
+            answers(&s),
+            (
+                false,
+                "3 requests, 0 blocks and 1 unblocks failed (first: Unavailable: gone)".into()
+            )
+        );
     }
 
     /// Down from 100 ms to 300 ms.

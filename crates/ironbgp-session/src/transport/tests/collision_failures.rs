@@ -82,7 +82,7 @@ impl Bench {
     }
 
     /// A connection for the session, and the peer's end of it.
-    fn connection(&mut self) -> (TcpStream, MockPeer) {
+    pub(super) fn connection(&mut self) -> (TcpStream, MockPeer) {
         let (mock, peer) = MockTransport::pair();
         self.transports.lock().unwrap().push_back(mock);
         let (ours, theirs) = sockets();
@@ -196,6 +196,19 @@ pub(super) async fn expect_cease(peer: &mut MockPeer, subcode: CeaseError) {
     );
 }
 
+/// What a connection in `OpenSent` answers a NOTIFICATION with: RFC 4271
+/// §8.2.2 `OpenSent`, Event 25 among "any other event", "sends the NOTIFICATION
+/// with the Error Code Finite State Machine Error". Read, it shows that the
+/// session has handled the peer's.
+pub(super) async fn expect_fsm_error_in_open_sent(peer: &mut MockPeer) {
+    let got = next(peer).await;
+    assert!(
+        matches!(&got, Some(BgpMessage::Notification(n))
+            if n.error == NotificationError::FsmErrorOpenSent),
+        "{got:?}"
+    );
+}
+
 pub(super) fn say(peer: &MockPeer, msg: BgpMessage) {
     peer.recv_tx.send(Ok(msg)).unwrap();
 }
@@ -225,9 +238,13 @@ pub(super) async fn open_confirm(bench: &mut Bench, hold_time: u16) -> MockPeer 
 
 #[derive(Debug, Clone, Copy)]
 enum Adopted {
-    /// The session's connection failed in `OpenSent`, and the candidate with
-    /// its OPEN already in carries on.
+    /// The session's connection failed in `OpenSent`, and the candidate, whose
+    /// OPEN comes after that, carries on.
     InActive,
+    /// The candidate's OPEN comes while the session's connection is still in
+    /// `OpenSent`: the session goes on over the candidate (#791), and the
+    /// other connection is closed after that.
+    FromOpenSent,
     /// The candidate wins the collision in `OpenConfirm` (§6.8).
     FromOpenConfirm,
     /// RFC 4724 §5: the peer reconnects while the session is Established. Our
@@ -242,11 +259,20 @@ async fn adopt_a_dead_candidate(bench: &mut Bench, route: Adopted, hold_time: u1
             let (dial, _) = bench.dial().await;
             let primary = bench.connect(dial).await;
             let candidate = bench.candidate().await;
-            say(&candidate, open(hold_time, &[]));
-            assert_eq!(bench.validated().await, State::OpenSent);
-            candidate.fail_send.store(true, Ordering::SeqCst);
             drop(primary);
             bench.reaches(State::Active).await;
+            candidate.fail_send.store(true, Ordering::SeqCst);
+            say(&candidate, open(hold_time, &[]));
+            assert_eq!(bench.validated().await, State::Active);
+        }
+        Adopted::FromOpenSent => {
+            let (dial, _) = bench.dial().await;
+            let primary = bench.connect(dial).await;
+            let candidate = bench.candidate().await;
+            candidate.fail_send.store(true, Ordering::SeqCst);
+            say(&candidate, open(hold_time, &[]));
+            assert_eq!(bench.validated().await, State::OpenSent);
+            drop(primary);
         }
         Adopted::FromOpenConfirm => {
             let mut primary = open_confirm(bench, hold_time).await;
@@ -317,6 +343,16 @@ async fn a_keepalive_that_fails_after_the_connection_was_lost_is_a_failed_attemp
 #[tokio::test(start_paused = true)]
 async fn a_keepalive_that_fails_after_the_connection_was_lost_with_hold_time_0() {
     a_dead_candidate_is_one_failed_attempt(Adopted::InActive, 0).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_keepalive_that_fails_on_a_second_connection_is_a_failed_attempt() {
+    a_dead_candidate_is_one_failed_attempt(Adopted::FromOpenSent, 90).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_keepalive_that_fails_on_a_second_connection_with_hold_time_0() {
+    a_dead_candidate_is_one_failed_attempt(Adopted::FromOpenSent, 0).await;
 }
 
 #[tokio::test(start_paused = true)]

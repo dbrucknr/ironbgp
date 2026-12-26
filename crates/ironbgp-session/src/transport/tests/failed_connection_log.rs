@@ -20,6 +20,7 @@ use tracing::subscriber::Interest;
 use tracing::{Event, Instrument as _, Level, Metadata, Subscriber, span};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
+use super::collision_failures::Bench;
 use super::*;
 use crate::fsm::State;
 use crate::transport::{SESSION_LOG_TARGET, TimerJitter, session_span, spawn_with_jitter};
@@ -757,6 +758,16 @@ async fn a_connection_given_up_for_a_candidate_is_not_a_failure() {
             matches!(adopted, Some(Ok(BgpMessage::Keepalive))),
             "{adopted:?}"
         );
+        if order == PrimaryFails::AfterCandidateOpen {
+            // The session has seen the connection it set aside go.
+            loop {
+                let line = lines.next().await;
+                assert_ne!(line.message(), FAILED, "{line:?}");
+                if line.message().starts_with("collision candidate closed") {
+                    break;
+                }
+            }
+        }
         end(handle).await;
         assert!(lines.failures().is_empty());
     }
@@ -828,47 +839,27 @@ async fn a_stop_drops_a_failure_that_waits_for_a_candidate() {
 }
 
 /// The session goes over to a candidate that has died meanwhile, and our
-/// KEEPALIVE cannot be written. The attempt has failed as a whole, and is one
-/// line: §8.2.2 `OpenConfirm`, Event 18 leads to Idle, and the next attempt
-/// waits for the `IdleHoldTimer` (#643).
-#[tokio::test]
+/// KEEPALIVE cannot be written; the other connection goes too. The attempt has
+/// failed as a whole, and is one line: §8.2.2 `OpenConfirm`, Event 18 leads to
+/// Idle, and the next attempt waits for the `IdleHoldTimer` (#643). On a mock,
+/// so that it is the write that fails.
+#[tokio::test(start_paused = true)]
 async fn a_candidate_that_dies_before_our_keepalive_is_one_line() {
-    let mut lines = Lines::capture();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut config = config();
-    config.peer_addr = listener.local_addr().unwrap();
-    let (handle, mut validated, _states) = spawn_observing_candidates_and_states(config);
-    handle.start().await;
-    let mut primary = FramedBgpTransport::from_stream(listener.accept().await.unwrap().0);
-    expect_open(&mut primary).await;
-
-    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (ours, theirs) = tokio::join!(
-        TcpStream::connect(second.local_addr().unwrap()),
-        second.accept()
-    );
-    let theirs = theirs.unwrap().0;
-    // Dropping it resets the connection.
-    socket2::SockRef::from(&theirs)
-        .set_linger(Some(Duration::ZERO))
-        .unwrap();
-    let mut candidate = FramedBgpTransport::from_stream(theirs);
-    handle
-        .incoming_sender()
-        .send(SessionCommand::IncomingConnection(ours.unwrap()))
-        .await
-        .unwrap();
-    expect_open(&mut candidate).await;
-    candidate.send(peer_open()).await.unwrap();
-    assert_eq!(validated.recv().await, Some(State::OpenSent));
-    drop(candidate);
+    let mut lines = Lines::capture_paused();
+    let mut bench = Bench::start(config()).await;
+    let (dial, _) = bench.dial().await;
+    let primary = bench.connect(dial).await;
+    let candidate = bench.candidate().await;
+    candidate.fail_send.store(true, Ordering::SeqCst);
+    candidate.recv_tx.send(Ok(peer_open())).unwrap();
+    assert_eq!(bench.validated().await, State::OpenSent);
     drop(primary);
 
     let line = lines.next_failure().await;
     let cause = &line.fields["cause"];
     assert!(cause.starts_with("error writing to the peer: "), "{line:?}");
     line.assert_is(Level::INFO, State::OpenConfirm, cause, "in 1s", 1);
-    end(handle).await;
+    end(bench.handle).await;
     assert!(lines.failures().is_empty());
 }
 
