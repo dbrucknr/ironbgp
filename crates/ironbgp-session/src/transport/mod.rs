@@ -97,6 +97,9 @@ use shutdown_log::log_shutdown_communication;
 /// change some 0.5 s (p50) to 3.9 s (p99) from the wire, with the kernel's
 /// own unbounded buffer. At 30 ms round-trip time this depth did not slow the
 /// dump (ADR-022, amendment).
+///
+/// It bounds messages, not octets. To a peer with Extended Messages (RFC 8654)
+/// 16 UPDATEs may be up to 1 MiB, and are some 330 KB in a dump of /32s (#786).
 pub const UPDATE_CHANNEL: usize = 16;
 
 /// How long to wait for a staged, not-yet-validated second (collision

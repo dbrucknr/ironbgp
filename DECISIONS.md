@@ -1240,6 +1240,11 @@ cannot pass sat ahead of it:
 Most of what is still ahead of a change is the receiver's own socket buffer, which the
 sender cannot shrink.
 
+*Correction, 2026-12-26 (#786):* the queue is bounded in messages, not in octets. 16 UPDATEs are
+about 64 KiB only at 4,096 octets each. To a peer with Extended Messages (RFC 8654) an UPDATE may
+have 65,535 octets, so the queue may hold up to 1 MiB; during a dump of IPv4 /32s it holds about
+330 KB. The measurements below are with 4,096-octet messages.
+
 **Measurements.** 3M routes, 4,096-octet messages, one BIRD receiver, delay to the wire
 in tcpdump from the call's start. Added round-trip time was netem delay in the
 receiver container's own namespace, on a Docker bridge. Dump time is first UPDATE to
@@ -5742,8 +5747,8 @@ version of it.
   UPDATEs, so a later version of a prefix could overtake an earlier one there; that is
   why ADR-022's amendment did not add one. The daemon's pending set has no versions,
   so the lane goes there. What a change still waits for is bounded by the session's
-  queue (16 UPDATEs) and the kernel's unsent data (64 KiB), as before, and then by the
-  peer's own receive buffer.
+  queue (16 UPDATEs, which with Extended Messages can be far more than 64 KiB: #786) and
+  the kernel's unsent data (64 KiB), as before, and then by the peer's own receive buffer.
 - **Push back on the batch call until the peer has taken it.** It would bound the
   backlog, but a controller's batch would then take as long as the slowest peer, and
   single changes would still queue behind what is in flight.
