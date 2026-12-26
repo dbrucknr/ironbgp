@@ -1284,6 +1284,8 @@ impl Fsm {
                 Outcome::TreatAsWithdraw(update) | Outcome::AttributeDiscard(update) => {
                     self.accept_update(update)
                 }
+                // Still Event 27, so the HoldTimer restarts.
+                Outcome::NothingLeft => self.reset_hold_if_active(),
             },
             FsmInput::MessageReceived(BgpMessage::Notification(_)) | FsmInput::TcpFailed => {
                 self.end_without_notification()

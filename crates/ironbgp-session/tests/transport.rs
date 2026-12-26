@@ -1090,6 +1090,26 @@ fn raw_update_with_attr(flags: u8, type_code: u8, value: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// An ORIGIN, then an AGGREGATOR of `value`. With an attribute that survives,
+/// the UPDATE is still passed on once the AGGREGATOR is discarded; emptied, it
+/// would not be (RFC 4724 §2: it is no End-of-RIB).
+fn raw_update_with_origin_and_aggregator(value: &[u8]) -> Vec<u8> {
+    const ORIGIN_IGP: [u8; 4] = [FLAGS_WELL_KNOWN, 1, 1, 0];
+    let mut attrs = ORIGIN_IGP.to_vec();
+    attrs.extend_from_slice(&[
+        FLAGS_OPTIONAL_TRANSITIVE,
+        ATTR_TYPE_AGGREGATOR,
+        u8::try_from(value.len()).unwrap(),
+    ]);
+    attrs.extend_from_slice(value);
+    let mut frame = vec![0xFF; 16];
+    frame.extend_from_slice(&u16::try_from(23 + attrs.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&[2, 0, 0]);
+    frame.extend_from_slice(&u16::try_from(attrs.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&attrs);
+    frame
+}
+
 const FLAGS_OPTIONAL_TRANSITIVE: u8 = 0xC0;
 const ATTR_TYPE_AGGREGATOR: u8 = 7;
 // RFC 4271 §4.3: well-known attribute — Transitive bit set, Optional bit clear.
@@ -1128,21 +1148,13 @@ async fn test_aggregator_decoding_when_four_byte_asn_negotiated_bilaterally() {
 
         let value8 = aggregator_value_4byte_asn(0x1234_5678, [10, 0, 0, 1]);
         raw_writer
-            .write_all(&raw_update_with_attr(
-                FLAGS_OPTIONAL_TRANSITIVE,
-                ATTR_TYPE_AGGREGATOR,
-                &value8,
-            ))
+            .write_all(&raw_update_with_origin_and_aggregator(&value8))
             .await
             .unwrap();
 
         let value6 = aggregator_value_2byte_asn(0x1234, [10, 0, 0, 2]);
         raw_writer
-            .write_all(&raw_update_with_attr(
-                FLAGS_OPTIONAL_TRANSITIVE,
-                ATTR_TYPE_AGGREGATOR,
-                &value6,
-            ))
+            .write_all(&raw_update_with_origin_and_aggregator(&value6))
             .await
             .unwrap();
 
@@ -1184,6 +1196,7 @@ async fn test_aggregator_decoding_when_four_byte_asn_negotiated_bilaterally() {
         "a 6-byte AGGREGATOR must be discarded when FourByteAsn is negotiated \
          bilaterally, got {attrs:?}"
     );
+    assert_eq!(attrs.len(), 1, "the ORIGIN must be kept: {attrs:?}");
 
     peer.abort();
 }
@@ -1220,21 +1233,13 @@ async fn test_aggregator_decoding_when_four_byte_asn_not_negotiated() {
 
         let value6 = aggregator_value_2byte_asn(0x1234, [10, 0, 0, 1]);
         raw_writer
-            .write_all(&raw_update_with_attr(
-                FLAGS_OPTIONAL_TRANSITIVE,
-                ATTR_TYPE_AGGREGATOR,
-                &value6,
-            ))
+            .write_all(&raw_update_with_origin_and_aggregator(&value6))
             .await
             .unwrap();
 
         let value8 = aggregator_value_4byte_asn(0x1234_5678, [10, 0, 0, 2]);
         raw_writer
-            .write_all(&raw_update_with_attr(
-                FLAGS_OPTIONAL_TRANSITIVE,
-                ATTR_TYPE_AGGREGATOR,
-                &value8,
-            ))
+            .write_all(&raw_update_with_origin_and_aggregator(&value8))
             .await
             .unwrap();
 
@@ -1276,6 +1281,7 @@ async fn test_aggregator_decoding_when_four_byte_asn_not_negotiated() {
         "an 8-byte AGGREGATOR must be discarded when FourByteAsn is NOT \
          negotiated bilaterally, got {attrs:?}"
     );
+    assert_eq!(attrs.len(), 1, "the ORIGIN must be kept: {attrs:?}");
 
     peer.abort();
 }
