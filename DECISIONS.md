@@ -3431,10 +3431,14 @@ longer refused for not pairing with the connection that is gone.
   - **Local policy, not §6.8:** §6.8 applies to a connection "whose BGP Identifier equals the
     one in the OPEN message", so two connections with different identifiers are no collision
     and it does not say which to keep. This daemon keeps one session for each configured peer,
-    so one has to go. The one whose OPEN came first now stays, where the session's own used
-    to, and the other gets Cease / Connection Rejected (RFC 4486 §4).
+    so one has to go. The one whose OPEN is processed first now stays, where the session's own
+    used to, and the other gets Cease / Connection Rejected (RFC 4486 §4). An identifier is
+    not authentication, so neither choice says more about who the peer is.
   - An OPEN refused on the connection set aside, for a missing required capability say,
-    does not hold the session down (point 2): it is an event of the other machine.
+    does not hold the session down (point 2): it is an event of the other machine. RFC 5492
+    §3's "SHOULD NOT be re-established automatically" is read as being about dialling the
+    refused peering again, not about a connection that is already open and whose OPEN meets
+    the same requirements.
   - A refusal on it that RFC 4486 §4 bounds counts for the attempt if the session's own
     connection fails too, before the refusal or after it (#647). This now holds for every
     collision candidate. If the failure was counted first, damping changes that one count to a
