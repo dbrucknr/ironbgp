@@ -270,6 +270,9 @@ every stage:
 Why so small? So the backlog stays in the daemon, where an urgent change can
 **take turns** with a big table dump, instead of in a first-in-first-out
 queue it cannot pass. The comment on `UPDATE_CHANNEL` records the reasoning.
+The queue counts messages, not octets: with Extended Messages 16 UPDATEs can be
+far more than 64 KiB
+([#786](https://github.com/dbrucknr/ironbgp/issues/786)).
 
 A full queue never ends a session. A peer that stops reading altogether is
 closed by the session's `SendHoldTimer` (RFC 9687), in

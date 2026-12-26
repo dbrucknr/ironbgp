@@ -551,7 +551,8 @@ pub struct Fsm {
     has_been_established: bool,
     /// What the next OPEN carries (RFC 5492 §3, see `open_retry`).
     next_open: open_retry::NextOpen,
-    /// Whether the last OPEN sent carried the Capabilities parameter.
+    /// What the last OPEN sent carried in its Capabilities parameter, if it
+    /// had one. Before the first, the configured set.
     open_form: open_retry::OpenForm,
     /// Whether a session has been Established, since the last `ManualStart`,
     /// by an OPEN of ours that carried the Capabilities parameter.
@@ -579,6 +580,7 @@ impl Fsm {
     pub fn new(config: FsmConfig) -> Self {
         Self {
             state: State::Idle,
+            open_form: open_retry::OpenForm::Full(config.capabilities.clone()),
             config,
             peer_open: None,
             negotiated_hold_time: 0,
@@ -586,7 +588,6 @@ impl Fsm {
             reconnect_capabilities: None,
             has_been_established: false,
             next_open: open_retry::NextOpen::default(),
-            open_form: open_retry::OpenForm::default(),
             capabilities_accepted: false,
             last_established: Negotiated::default(),
         }
@@ -617,6 +618,9 @@ impl Fsm {
     pub(crate) fn set_first_capabilities(&mut self, caps: Vec<Capability>) -> bool {
         if self.state != State::Idle || self.has_been_established {
             return false;
+        }
+        if let open_retry::OpenForm::Full(current) = &mut self.open_form {
+            current.clone_from(&caps);
         }
         self.config.capabilities = caps;
         true
@@ -716,9 +720,8 @@ impl Fsm {
     ///
     /// The transport sends this same OPEN on a second connection it tracks
     /// for RFC 4271 §6.8 collision detection. If that connection is adopted,
-    /// [`FsmInput::TcpConnected`] builds the same message again: the capability
-    /// set was fixed when this OPEN was built, and
-    /// [`Self::next_open_was_sent`] says whether it was sent.
+    /// [`FsmInput::TcpConnected`] builds the same message again:
+    /// [`Self::next_open_was_sent`] gives it the capabilities that were sent.
     #[must_use]
     pub(crate) fn current_open(&self) -> Option<OpenMessage> {
         if !matches!(self.state, State::OpenSent | State::OpenConfirm) {
@@ -750,7 +753,7 @@ impl Fsm {
     /// capability cannot be used."
     #[must_use]
     pub fn peer_has_graceful_restart(&self) -> bool {
-        self.open_form == open_retry::OpenForm::Full
+        self.open_form != open_retry::OpenForm::WithoutCapabilities
             && self
                 .peer_open
                 .as_ref()
@@ -1721,7 +1724,7 @@ impl Fsm {
             // RFC 5492 §3: "a given capability can be used on a peering if
             // that capability has been advertised by both peers."
             peer_capabilities: match self.open_form {
-                open_retry::OpenForm::Full => peer.capabilities.clone(),
+                open_retry::OpenForm::Full(_) => peer.capabilities.clone(),
                 open_retry::OpenForm::WithoutCapabilities => Vec::new(),
             },
             without_capabilities: self.open_form == open_retry::OpenForm::WithoutCapabilities,

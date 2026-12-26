@@ -1133,7 +1133,8 @@ jitter issue, #206.
   whose own connection the peer refuses counts once, whether the peer refuses the candidate that
   carries on too or that one fails otherwise, and not at all if it establishes. So the attempt that
   reaches the bound waits for its candidate, at most the candidate's OPEN timeout, before the
-  session stops. As before, a refusal of the candidate alone does not count.
+  session stops. As before, a refusal of the candidate alone does not count. *2026-12-25
+  (#791):* it does count if the session's own connection fails as well, in either order (ADR-063).
 - *2026-12-23 (#737):* the count of `max_prefixes_restart` restarts is also cleared by a session
   that was Established for an hour. Before, only an operator, a new configuration or a session that
   ended for another reason cleared it, so overruns months apart added up to a hold-down. RFC 4486 §4
@@ -1239,6 +1240,11 @@ cannot pass sat ahead of it:
 
 Most of what is still ahead of a change is the receiver's own socket buffer, which the
 sender cannot shrink.
+
+*Correction, 2026-12-26 (#786):* the queue is bounded in messages, not in octets. 16 UPDATEs are
+about 64 KiB only at 4,096 octets each. To a peer with Extended Messages (RFC 8654) an UPDATE may
+have 65,535 octets, so the queue may hold up to 1 MiB; during a dump of IPv4 /32s it holds about
+330 KB. The measurements below are with 4,096-octet messages.
 
 **Measurements.** 3M routes, 4,096-octet messages, one BIRD receiver, delay to the wire
 in tcpdump from the call's start. Added round-trip time was netem delay in the
@@ -3412,6 +3418,43 @@ longer refused for not pairing with the connection that is gone.
   `OpenConfirm`, so the retry waits for the damped `IdleHoldTimer`. This holds for an OPEN
   that fails too (RFC 4724 §5's override): §8.2.2 does not order events that are pending
   together, and the other order would wait in Active for the `ConnectRetryTimer`.
+- *2026-12-25 (#791):* the candidate no longer waits for the session's connection to reach
+  `OpenConfirm`. If its OPEN is valid and that connection is still in `OpenSent`, the two
+  change places: the session goes on over the candidate, which gets our KEEPALIVE (§8.2.2
+  `OpenSent`, Event 19), and the first connection becomes the candidate, under the
+  `HoldTimer` it had. Before, a peer silent on our dial could not complete its own
+  connection until that timer's 240 s were over. The one state machine can do this because
+  both connections are in `OpenSent` with our OPEN sent. §6.8 is decided when the first
+  connection's OPEN comes, with the same survivor as before if the session is still in
+  `OpenConfirm`. What this changes:
+  - If the session is Established by then and the late OPEN has the same BGP Identifier, §6.8
+    closes the late connection, whichever side opened it: "Unless allowed via configuration, a
+    connection collision with an existing BGP connection that is in the Established state
+    causes closing of the newly created connection." A peer that at that moment closes the other one, because its identifiers
+    say so, leaves neither, and both sides retry. Separate state machines, as the RFC
+    describes them, have the same race.
+  - **Local policy, not §6.8:** §6.8 applies to a connection "whose BGP Identifier equals the
+    one in the OPEN message", so two connections with different identifiers are no collision
+    and it does not say which to keep. This daemon keeps one session for each configured peer,
+    so one has to go. The one whose OPEN is processed first now stays, where the session's own
+    used to, and the other gets Cease / Connection Rejected (RFC 4486 §4). An identifier is
+    not authentication, so neither choice says more about who the peer is.
+  - An OPEN refused on the connection set aside, for a missing required capability say,
+    does not hold the session down (point 2): it is an event of the other machine. RFC 5492
+    §3's "SHOULD NOT be re-established automatically" is read as being about dialling the
+    refused peering again, not about a connection that is already open and whose OPEN meets
+    the same requirements.
+  - A refusal on it that RFC 4486 §4 bounds counts for the attempt if the session's own
+    connection fails too, before the refusal or after it (#647). This now holds for every
+    collision candidate. If the failure was counted first, damping changes that one count to a
+    refusal (`Damping::failed_attempt_was_refused`). At the bound, a session in Idle stops
+    retrying; if the next attempt has started, that one is the last unless it establishes.
+  - Each connection keeps the capabilities its OPEN carried. The configured set changes after
+    the first Established session (the Restart State bit of RFC 4724 §3, for one), and a
+    connection from before that can still be taken up. RFC 5492 §3 lets a capability be used
+    only if both sides advertised it, so what counts is what was sent on that connection.
+  - Rejected: giving up the first connection sooner once a valid candidate waits. It needs
+    a timer the RFC does not have, and drops a slow but healthy connection.
 
 ## ADR-064 — A management batch is applied in bounded holds, in request order, and is not atomic
 
@@ -5742,8 +5785,8 @@ version of it.
   UPDATEs, so a later version of a prefix could overtake an earlier one there; that is
   why ADR-022's amendment did not add one. The daemon's pending set has no versions,
   so the lane goes there. What a change still waits for is bounded by the session's
-  queue (16 UPDATEs) and the kernel's unsent data (64 KiB), as before, and then by the
-  peer's own receive buffer.
+  queue (16 UPDATEs, which with Extended Messages can be far more than 64 KiB: #786) and
+  the kernel's unsent data (64 KiB), as before, and then by the peer's own receive buffer.
 - **Push back on the batch call until the peer has taken it.** It would bound the
   backlog, but a controller's batch would then take as long as the slowest peer, and
   single changes would still queue behind what is in flight.
@@ -7276,7 +7319,8 @@ arrive and, for a batch, about ten times that once decoded (an estimate from the
 5. **Requests are worked on in lanes**: 4 `OriginateRoutes`, 4 `WithdrawOriginatedRoutes`, 64 of
    each single change, 16 other changes, 48 reads, 16 `WatchPeers` and reflection, 8
    `WatchRoutes` (each holds its client's prefixes, so its memory grows with the table,
-   ADR-083). Past a lane's limit a request is refused before its message is read.
+   ADR-083). Past a lane's limit a request is refused, and its message is never
+   decoded.
 6. **The refusal is `ABORTED`**, and `ABORTED` from this API always means "nothing was applied;
    send it again". A controller needs no message to tell it from `RESOURCE_EXHAUSTED`, the limit
    on originated routes (ADR-093), or from `UNAVAILABLE`, which can be a batch stopped part way.
@@ -7317,6 +7361,22 @@ a kilobyte. Not benchmarked.
   because tonic does not say when a handshake ends. The client's names are read once for each
   connection, not for each request.
 - A client over the cap sees its connection close, like any transport failure, and no status.
+- *2026-12-26 (#793):* a refused request's message is read and thrown away before the refusal is
+  sent, for at most 1 s and 16 KiB. Until then it was left unread. When the refusal overtook the
+  message, the HTTP/2 library (h2, from 0.4.16) charged the message's small DATA frame to the
+  connection for good, and after some 2,300 of them closed it as a flood, failing every call on it
+  without a status. A controller that sends refused changes again, as point 6 tells it to, got there
+  within one burst. Nothing is kept of what is thrown away, so the bound on memory stands.
+  **Why 1 s:** a message whose segment was lost comes after a retransmission timeout, commonly 200 ms
+  and at least 1 s by RFC 6298 §2.4 ("SHOULD be rounded up to 1 second"). Such a wait delays nothing
+  else, since what was sent behind the message cannot arrive before it.
+  **The price:** a client that itself holds messages back, on every stream, delays a withdrawal on
+  that same connection by up to 1 s.
+  **What is left:** a message later than that is still charged. A client that is refused some 2,300
+  times on one connection, and is that late each time, loses the connection. It then has to connect
+  again and reconcile, as after any lost connection.
+  Rejected: raising the library's limit, which hyper and tonic do not expose and which would only
+  move the point; making requests wait for a place (above).
 - `/metrics` closes the connection after each scrape and answers only `GET` and `HEAD`.
 - **Not protected:** a controller that must reconnect while `max_connections` are held, by any
   certificate from `client_ca` or by anyone without TLS; or during a flood of more than 32

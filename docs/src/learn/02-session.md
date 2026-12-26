@@ -308,8 +308,10 @@ that equal identifiers are broken by the larger AS number. ironbgp's rule is
 Two details that are easy to get wrong, and that the code handles explicitly
 (`fn try_resolve_pending_candidate`):
 
-- In OpenSent we don't yet know the peer's identifier, so the decision is
-  deferred until its OPEN arrives, rather than guessed.
+- In OpenSent we don't yet know the peer's identifier on that connection, so
+  there is nothing to compare. If the second connection's OPEN comes first, the
+  session goes on over that one (`fn swap_with_candidate`). The first connection
+  waits for its own OPEN, and the rule is applied if it comes.
 - If the session is already Established and the peer negotiated Graceful
   Restart, a new incoming connection from the same identifier is taken as
   proof the old one died unseen, and replaces it with no NOTIFICATION
