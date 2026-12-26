@@ -7319,7 +7319,8 @@ arrive and, for a batch, about ten times that once decoded (an estimate from the
 5. **Requests are worked on in lanes**: 4 `OriginateRoutes`, 4 `WithdrawOriginatedRoutes`, 64 of
    each single change, 16 other changes, 48 reads, 16 `WatchPeers` and reflection, 8
    `WatchRoutes` (each holds its client's prefixes, so its memory grows with the table,
-   ADR-083). Past a lane's limit a request is refused before its message is read.
+   ADR-083). Past a lane's limit a request is refused, and its message is never
+   decoded.
 6. **The refusal is `ABORTED`**, and `ABORTED` from this API always means "nothing was applied;
    send it again". A controller needs no message to tell it from `RESOURCE_EXHAUSTED`, the limit
    on originated routes (ADR-093), or from `UNAVAILABLE`, which can be a batch stopped part way.
@@ -7360,6 +7361,22 @@ a kilobyte. Not benchmarked.
   because tonic does not say when a handshake ends. The client's names are read once for each
   connection, not for each request.
 - A client over the cap sees its connection close, like any transport failure, and no status.
+- *2026-12-26 (#793):* a refused request's message is read and thrown away before the refusal is
+  sent, for at most 1 s and 16 KiB. Until then it was left unread. When the refusal overtook the
+  message, the HTTP/2 library (h2, from 0.4.16) charged the message's small DATA frame to the
+  connection for good, and after some 2,300 of them closed it as a flood, failing every call on it
+  without a status. A controller that sends refused changes again, as point 6 tells it to, got there
+  within one burst. Nothing is kept of what is thrown away, so the bound on memory stands.
+  **Why 1 s:** a message whose segment was lost comes after a retransmission timeout, commonly 200 ms
+  and at least 1 s by RFC 6298 §2.4 ("SHOULD be rounded up to 1 second"). Such a wait delays nothing
+  else, since what was sent behind the message cannot arrive before it.
+  **The price:** a client that itself holds messages back, on every stream, delays a withdrawal on
+  that same connection by up to 1 s.
+  **What is left:** a message later than that is still charged. A client that is refused some 2,300
+  times on one connection, and is that late each time, loses the connection. It then has to connect
+  again and reconcile, as after any lost connection.
+  Rejected: raising the library's limit, which hyper and tonic do not expose and which would only
+  move the point; making requests wait for a place (above).
 - `/metrics` closes the connection after each scrape and answers only `GET` and `HEAD`.
 - **Not protected:** a controller that must reconnect while `max_connections` are held, by any
   certificate from `client_ca` or by anyone without TLS; or during a flood of more than 32
