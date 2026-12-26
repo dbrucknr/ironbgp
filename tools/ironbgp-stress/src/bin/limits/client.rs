@@ -58,7 +58,13 @@ fn outcome(answer: Result<Result<(), ClientError>, tokio::time::error::Elapsed>)
         Ok(Ok(())) => Outcome::Applied,
         Err(_) => Outcome::Unknown("no answer in time".into()),
         Ok(Err(ClientError::Rpc(s))) => {
-            let text = format!("{:?}: {}", s.code(), s.message());
+            // "transport error" alone does not say who ended the connection.
+            let mut text = format!("{:?}: {}", s.code(), s.message());
+            let mut cause = std::error::Error::source(&s);
+            while let Some(e) = cause {
+                text = format!("{text}: {e}");
+                cause = e.source();
+            }
             match s.code() {
                 Code::ResourceExhausted
                 | Code::InvalidArgument
@@ -72,12 +78,26 @@ fn outcome(answer: Result<Result<(), ClientError>, tokio::time::error::Elapsed>)
     }
 }
 
-/// Originates or withdraws one route.
+/// The pause before a change the daemon was too busy for is sent again.
+const AGAIN: Duration = Duration::from_millis(5);
+
+/// Originates or withdraws one route. While the daemon answers `ABORTED`, which
+/// from this API means "nothing was applied; send it again" (ADR-096), the
+/// request is sent again, as a controller must: a withdrawal given up would
+/// leave the route in place. The time that takes is part of the change's.
 pub async fn change(c: &mut IronbgpClient, p: Prefix, want: Want, limit: Duration) -> Outcome {
     let call = async {
-        match want {
-            Some(v) => c.originate_route(route(p, v)).await.map(|_| ()),
-            None => c.withdraw_originated_route(&cidr(p)).await,
+        loop {
+            let answer = match want {
+                Some(v) => c.originate_route(route(p, v)).await.map(|_| ()),
+                None => c.withdraw_originated_route(&cidr(p)).await,
+            };
+            match answer {
+                Err(ClientError::Rpc(s)) if s.code() == tonic::Code::Aborted => {
+                    tokio::time::sleep(AGAIN).await;
+                }
+                answer => return answer,
+            }
         }
     };
     outcome(tokio::time::timeout(limit, call).await)

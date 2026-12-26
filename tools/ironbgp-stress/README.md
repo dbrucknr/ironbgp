@@ -315,6 +315,7 @@ allowed; on one connection, only one is.
 | Check | Fails when |
 |---|---|
 | `requests` | a request got no clear answer |
+| `urgent-requests` | an urgent block or unblock failed. One refused with `ABORTED` is sent again, as the API asks, and the time counts as its delay |
 | `settled` | the receiver does not hold the last requested state within `--settle-secs` |
 | `missing-routes`, `stale-routes`, `wrong-attributes` | it then lacks a route, has one too many, or has one with any attribute that differs |
 | `session` | a session ended that the scenario did not end, or one did not end that had to |
@@ -322,7 +323,7 @@ allowed; on one connection, only one is.
 | `limit` | a request past `max_originated_routes_*` is accepted, or one that fits is refused (ADR-093). The route checks then show that a refused request changed nothing |
 | `refusals-reported` | the daemon counted other refusals than the client was told of |
 | `block-latency` | the p99 of urgent blocks, one every 20 ms, is over 500 ms during a load or burst, or 100 ms at rest, from when each was due to its arrival. Reported, not judged, while the receiver is slow or stopped |
-| `memory` | after a burst, RSS is not back within 5 % plus 16 MiB of its level before. Growth smaller than that goes unseen here, and is the soak's to find |
+| `memory` | after a burst, RSS is not back within 5 % plus 16 MiB of its level before. Growth smaller than that goes unseen here, and is the soak's to find. A burst that takes the table past a size at which its hash tables double (about 3.67 million routes, for one) fails this once, without a leak: start from a `--base` beyond it to tell the two apart |
 | `daemon-log` | ironbgpd logged an error or a panic |
 
 Each has a negative control, run by `limits controls`: a lost route, a stale
