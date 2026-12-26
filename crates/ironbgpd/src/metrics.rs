@@ -79,6 +79,12 @@
 //     ironbgpd_log_queue_bytes                                   — log lines waiting to be written to standard output, in
 //                                                                      bytes (ADR-094): stays up while nobody reads it.
 //                                                                      Refreshed each heartbeat
+//     ironbgpd_memory_allocated_bytes                            — memory the daemon has allocated and not freed. Growth
+//                                                                      at rest is a leak. Refreshed each heartbeat; no
+//                                                                      series in a heap-profiling build
+//     ironbgpd_memory_resident_bytes                             — physical memory the process holds (VmRSS): what is in
+//                                                                      use, freed memory the allocator has kept, code and
+//                                                                      stacks. Refreshed each heartbeat; Linux only
 //     ironbgpd_bgp_outbound_walk_prefixes_walked{peer, afi}       — prefixes the session's current pass over the table
 //                                                                      (initial update, refresh, re-evaluation) has visited
 //     ironbgpd_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
@@ -527,6 +533,18 @@ pub fn set_log_queue(usage: crate::log_queue::Usage) {
     ] {
         metrics::counter!("ironbgpd_log_lines_dropped_total", "reason" => reason).absolute(lines);
     }
+}
+
+/// Publishes how much memory the daemon has allocated and not freed.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_memory_allocated(bytes: usize) {
+    metrics::gauge!("ironbgpd_memory_allocated_bytes").set(bytes as f64);
+}
+
+/// Publishes how much physical memory the process holds.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_memory_resident(bytes: usize) {
+    metrics::gauge!("ironbgpd_memory_resident_bytes").set(bytes as f64);
 }
 
 /// Panics since the daemon started (ADR-098).
@@ -1388,6 +1406,24 @@ mod tests {
             snap.get(&("ironbgpd_rib_attribute_records".to_string(), vec![])),
             Some(&DebugValue::Gauge(3.0.into()))
         );
+    }
+
+    #[test]
+    fn memory_in_use_and_memory_held_are_published_apart() {
+        let snap = capture(|| {
+            set_memory_allocated(3);
+            set_memory_resident(5);
+        });
+        for (name, value) in [
+            ("ironbgpd_memory_allocated_bytes", 3.0),
+            ("ironbgpd_memory_resident_bytes", 5.0),
+        ] {
+            assert_eq!(
+                snap.get(&(name.to_string(), vec![])),
+                Some(&DebugValue::Gauge(value.into())),
+                "{name}"
+            );
+        }
     }
 
     #[test]

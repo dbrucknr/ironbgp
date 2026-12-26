@@ -53,6 +53,9 @@ metrics-exporter-prometheus = { workspace = true }
 # Background threads purge freed pages, so no allocation under the state lock
 # pays for purging them (ADR-071: up to 28 ms of system time in one hold).
 tikv-jemallocator  = { workspace = true, features = ["background_threads"] }
+# Reads the allocator's count for `ironbgpd_memory_allocated_bytes`.
+# `stats` builds jemalloc with it, as jemalloc does by default.
+tikv-jemalloc-ctl  = { workspace = true, features = ["stats"] }
 # Heap profiler, only with `--features dhat-heap` (see the feature below).
 dhat               = { version = "0.3", optional = true }
 

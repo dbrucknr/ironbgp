@@ -146,13 +146,14 @@ pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, gene
 /// The heartbeat: shows that the state lock can still be had, pumps any
 /// session with work owed, in case a wake-up was lost, and refreshes how long
 /// the daemon has waited for `CompleteReplay` and how large the RTR cache's
-/// answers have come. It also publishes how the log's queue stands, and logs
-/// the originated-route summary when one is due, how many routes were refused
-/// since the last line about them, and what has changed about the limit on
-/// originated routes.
+/// answers have come. It also publishes how the log's queue stands and how much
+/// memory is in use, and logs the originated-route summary when one is due, how
+/// many routes were refused since the last line about them, and what has changed
+/// about the limit on originated routes.
 pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     crate::log_output::publish_metrics();
     crate::panic_hook::publish_metrics();
+    crate::memory::publish_metrics();
     let (summary, refused, limit, work, settle) = {
         let s = state.read().await;
         crate::daemon::replay::publish_replay_wait(&s);
@@ -250,6 +251,38 @@ mod tests {
 
         let line = captured.one("originated routes changed");
         assert_eq!(line.field("originated_ipv4"), Some("7"));
+    }
+
+    /// Both memory gauges are refreshed, and without waiting for the state
+    /// lock, which is held here throughout.
+    #[cfg(all(target_os = "linux", not(feature = "dhat-heap")))]
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_heartbeat_publishes_the_memory_in_use_without_the_state_lock() {
+        let (state, _receivers) =
+            make_state(64497, &[(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 64496)]);
+        let state = Arc::new(RwLock::new(state));
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+
+        let _held = state.write().await;
+        let beat = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            super::on_heartbeat(&state).await;
+        });
+        assert!(beat.await.is_err(), "the lock was not held");
+
+        let published: Vec<_> = recorder
+            .snapshotter()
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .map(|(key, ..)| key.key().name().to_owned())
+            .collect();
+        for name in [
+            "ironbgpd_memory_allocated_bytes",
+            "ironbgpd_memory_resident_bytes",
+        ] {
+            assert!(published.iter().any(|n| n == name), "{name}: {published:?}");
+        }
     }
 
     /// The heartbeat pumps a session whose wake-up was lost: its queue was

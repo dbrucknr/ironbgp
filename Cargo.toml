@@ -49,6 +49,7 @@ hashbrown  = { version = "0.17", default-features = false }
 smallvec   = { version = "1", features = ["union"] }
 libc       = "0.2"
 tikv-jemallocator = "0.7"
+tikv-jemalloc-ctl = "0.7"
 # `tls-aws-lc`: the crypto provider rustls already uses in this workspace
 # (through `metrics-exporter-prometheus`).
 tonic            = { version = "0.14", features = ["transport", "tls-aws-lc"] }
