@@ -30,6 +30,7 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(20);
 const ORIGINATE: &str = "/ironbgp.v1.OriginationService/OriginateRoute";
+const WITHDRAW: &str = "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute";
 const ORIGINATE_BATCH: &str = "/ironbgp.v1.OriginationService/OriginateRoutes";
 
 fn plaintext(max_connections: usize) -> Daemon {
@@ -737,6 +738,136 @@ async fn a_client_at_the_limit_is_never_refused() {
     for caller in callers.collect::<Vec<_>>() {
         caller.await.unwrap();
     }
+}
+
+/// One HTTP/2 frame (RFC 9113 §4.1).
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(payload.len()).unwrap().to_be_bytes();
+    let mut out = vec![len[1], len[2], len[3], kind, flags];
+    out.extend(stream.to_be_bytes());
+    out.extend(payload);
+    out
+}
+
+/// The header block of a gRPC call to `path`: literals without indexing, with
+/// the names written out (RFC 7541 §6.2.2).
+fn header_block(path: &str) -> Vec<u8> {
+    let fields = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", path),
+        (":authority", "localhost"),
+        ("content-type", "application/grpc"),
+        ("te", "trailers"),
+    ];
+    let mut out = Vec::new();
+    for (name, value) in fields {
+        out.push(0);
+        for text in [name, value] {
+            out.push(u8::try_from(text.len()).unwrap());
+            out.extend(text.as_bytes());
+        }
+    }
+    out
+}
+
+/// Reads frames until the answer to a PING, and returns how many calls were
+/// answered before it. Panics if the daemon ends the connection.
+async fn answers_until_pong(stream: &mut TcpStream) -> usize {
+    const HEADERS: u8 = 1;
+    const PING: u8 = 6;
+    const GOAWAY: u8 = 7;
+    let mut answers = 0;
+    loop {
+        let mut head = [0; 9];
+        stream
+            .read_exact(&mut head)
+            .await
+            .expect("the daemon closed the connection");
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+        let mut payload = vec![0; len as usize];
+        stream.read_exact(&mut payload).await.unwrap();
+        match head[3] {
+            HEADERS => answers += 1,
+            PING if head[4] == 1 => return answers,
+            GOAWAY => panic!(
+                "the daemon closed the connection: {}",
+                String::from_utf8_lossy(&payload[8..])
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// A client whose changes are refused may send them again for as long as it
+/// takes: its connection, and every other call on it, stays. A refusal can
+/// overtake the message of the request it answers. The HTTP/2 library counts
+/// small DATA frames that nobody reads against the connection, and closes it
+/// after some 2,300.
+///
+/// The frames are written by hand, because a client library sends the message
+/// right behind the headers and which of the two the daemon acts on first is
+/// chance.
+async fn refusals_do_not_cost_the_connection() {
+    const CALLS: u32 = 100;
+    let metrics = metrics();
+    let daemon = plaintext(4);
+    let holder = channel(&daemon).await;
+    let held: Vec<_> = (0..Lane::Withdraw.places())
+        .map(|_| stalled(&holder, WITHDRAW))
+        .collect();
+    until_refused(&holder, WITHDRAW).await;
+
+    let mut stream = daemon.dial().await;
+    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    hello.extend(frame(4, 0, 0, &[]));
+    stream.write_all(&hello).await.unwrap();
+    let headers = header_block(WITHDRAW);
+    // A gRPC message (not compressed, 14 octets) with field 1, the prefix.
+    let mut message = vec![0, 0, 0, 0, 14, 0x0a, 12];
+    message.extend(b"192.0.2.0/24");
+
+    let mut answers = 0;
+    for wave in 0..40 {
+        let ids = (0..CALLS).map(|i| 1 + 2 * (wave * CALLS + i));
+        let first: Vec<u8> = ids
+            .clone()
+            .flat_map(|id| frame(1, 4, id, &headers))
+            .collect();
+        stream.write_all(&first).await.unwrap();
+        // The daemon has the headers and nothing else.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut then: Vec<u8> = ids
+            .flat_map(|id| [frame(0, 0, id, &message), frame(0, 1, id, &[])].concat())
+            .collect();
+        then.extend(frame(6, 0, 0, &[0; 8]));
+        stream.write_all(&then).await.unwrap();
+        answers += tokio::time::timeout(WAIT, answers_until_pong(&mut stream))
+            .await
+            .expect("the daemon answers");
+    }
+    // The answers to the last wave may come after its PING's.
+    let deadline = Instant::now() + WAIT;
+    while answers < 40 * CALLS as usize {
+        assert!(Instant::now() < deadline, "only {answers} answers");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        stream.write_all(&frame(6, 0, 0, &[0; 8])).await.unwrap();
+        answers += answers_until_pong(&mut stream).await;
+    }
+    // Setting up may have left a place or two free.
+    let refused = metrics.read(
+        "ironbgpd_management_requests_refused_total",
+        Some("withdraw"),
+    );
+    assert!(refused > Some(3_000.0), "only {refused:?} were refused");
+    for call in held {
+        call.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_client_refused_thousands_of_times_keeps_its_connection() {
+    refusals_do_not_cost_the_connection().await;
 }
 
 /// A batch of the largest size is refused with the same status: the answer

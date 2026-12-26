@@ -4,11 +4,13 @@
 //! it arrives, then what it is decoded into, about ten times that for a batch
 //! (an estimate from the code). [`Lane`]s bound how many do so at once.
 //!
-//! Past a lane's limit a request is **refused** with `ABORTED`, before its
-//! message is read, so nothing of it was applied and it can be sent again as
-//! it is. It is not made to wait: a waiting request's message would fill its
-//! connection's flow-control window, and a withdrawal sent on the same
-//! connection could then not arrive. `ABORTED` from this API always means
+//! Past a lane's limit a request is **refused** with `ABORTED`. Its message is
+//! thrown away as it arrives and never decoded, so nothing of it was applied
+//! and it can be sent again as it is. It is not made to wait for a place: a
+//! waiting request's message would fill its connection's flow-control window,
+//! and a withdrawal sent on the same connection could then not arrive. The
+//! message is not simply left unread either (see [`discard`]).
+//! `ABORTED` from this API always means
 //! "nothing was applied; send it again" (`GetExportStatus` uses it so too).
 //! `RESOURCE_EXHAUSTED` is the limit on originated routes (ADR-093), which
 //! sending again does not cure, and `UNAVAILABLE` can be a batch stopped part
@@ -20,9 +22,10 @@
 //!   their places.
 //! - All the other lanes together have fewer places than one connection has
 //!   streams ([`MAX_STREAMS`], checked when this is compiled), and a refused
-//!   request gives its stream back at once. So other requests can never hold
-//!   every stream of a connection, and a withdrawal sent on a connection busy
-//!   with originations has at least [`WITHDRAWAL_STREAMS`] to use.
+//!   request gives its stream back when its message has arrived, or after
+//!   [`DISCARD_TIMEOUT`]. So other requests can never hold every stream of a
+//!   connection for longer than that, and a withdrawal sent on a connection
+//!   busy with originations has at least [`WITHDRAWAL_STREAMS`] to use.
 //! - Once both are running, the state lock is what they share, and a
 //!   withdrawal waits for one hold of a batch (ADR-064).
 //!
@@ -41,7 +44,7 @@
 //! [`ARRIVAL_TIMEOUT`] to arrive.
 
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -72,6 +75,36 @@ const REFLECTION: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionI
 
 /// How long a request's message may take to arrive: 4 MiB at 70 kB/s.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a refusal waits for the message of the request it refuses. The
+/// message of a single change comes right behind its headers.
+const DISCARD_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// How much of a refused request's message is thrown away before the refusal
+/// is sent. More than a single change has; a larger message is a batch, which
+/// need not be received to be refused.
+const DISCARD_AT_MOST: usize = 16 << 10;
+
+/// Reads the message of a request that is refused, and drops it.
+///
+/// If the refusal went out first, the message would arrive on a stream that
+/// nobody reads any more. The HTTP/2 library (h2, from 0.4.16) charges each
+/// small DATA frame that does so to the connection, never gives that back, and
+/// closes the connection when the sum passes a limit: after some 2,300 refused
+/// changes, with every other call on it (`too_many_data_frames`). A frame that
+/// is read here is given back.
+async fn discard(mut body: Body) {
+    let mut seen = 0;
+    let all = async {
+        while seen < DISCARD_AT_MOST
+            && let Some(Ok(frame)) =
+                poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
+        {
+            seen += frame.data_ref().map_or(0, Bytes::len);
+        }
+    };
+    let _ = tokio::time::timeout(DISCARD_TIMEOUT, all).await;
+}
 
 /// A kind of request, with a limit of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,7 +315,10 @@ where
         let reflection = path == REFLECTION;
         let Some(place) = self.limits.enter(lane) else {
             let status = self.limits.refuse(lane, path);
-            return Box::pin(async move { Ok(status.into_http()) });
+            return Box::pin(async move {
+                discard(request.into_body()).await;
+                Ok(status.into_http())
+            });
         };
         request.extensions_mut().insert(place.clone());
         // A client of the reflection stream sends for as long as it likes.
