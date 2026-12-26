@@ -265,10 +265,9 @@ mod tests {
         let _recording = metrics::set_default_local_recorder(&recorder);
 
         let _held = state.write().await;
-        let beat = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            super::on_heartbeat(&state).await;
-        });
-        assert!(beat.await.is_err(), "the lock was not held");
+        let second = std::time::Duration::from_secs(1);
+        let beat = tokio::time::timeout(second, super::on_heartbeat(&state)).await;
+        assert!(beat.is_err(), "the lock was not held");
 
         let published: Vec<_> = recorder
             .snapshotter()

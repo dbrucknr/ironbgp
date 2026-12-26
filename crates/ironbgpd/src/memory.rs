@@ -37,21 +37,49 @@ fn resident_in(status: &str) -> Option<usize> {
     kib.checked_mul(1024)
 }
 
-/// Publishes both. What can't be read has no series, rather than a wrong one.
-/// Called by the heartbeat, without the state lock: the allocator's snapshot
-/// visits each of its arenas.
+/// Publishes both. Called by the heartbeat, without the state lock: the
+/// allocator's snapshot visits each of its arenas.
 pub(crate) fn publish_metrics() {
-    if let Some(bytes) = allocated() {
+    publish(allocated(), resident());
+}
+
+/// What can't be read has no series, rather than a wrong one.
+fn publish(allocated: Option<usize>, resident: Option<usize>) {
+    if let Some(bytes) = allocated {
         crate::metrics::set_memory_allocated(bytes);
     }
-    if let Some(bytes) = resident() {
+    if let Some(bytes) = resident {
         crate::metrics::set_memory_resident(bytes);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::resident_in;
+    use super::{publish, resident_in};
+
+    /// A size that can't be read is not published as 0, and does not keep the
+    /// other from being published.
+    #[test]
+    fn what_cannot_be_read_has_no_series() {
+        const ALLOCATED: &str = "ironbgpd_memory_allocated_bytes";
+        const RESIDENT: &str = "ironbgpd_memory_resident_bytes";
+        for (allocated, resident, expected) in [
+            (None, None, vec![]),
+            (Some(3), None, vec![ALLOCATED]),
+            (None, Some(5), vec![RESIDENT]),
+        ] {
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            metrics::with_local_recorder(&recorder, || publish(allocated, resident));
+            let published: Vec<_> = recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .map(|(key, ..)| key.key().name().to_owned())
+                .collect();
+            assert_eq!(published, expected);
+        }
+    }
 
     /// Memory that is reserved is allocated at once, and resident only when it
     /// has been written to. That tells the two counts apart.
