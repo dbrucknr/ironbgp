@@ -191,13 +191,9 @@ impl Damping {
         let refused_already = std::mem::take(&mut self.refused_already);
         if refused || refused_already {
             self.refused = self.refused.saturating_add(1);
-            if self
-                .policy
-                .cease_retry_limit
-                .is_some_and(|limit| self.refused > limit.get())
-            {
-                return None;
-            }
+        }
+        if self.bound_reached() {
+            return None;
         }
         let hold = self.next;
         self.next = self.next.saturating_mul(2).min(self.policy.max());
@@ -209,6 +205,30 @@ impl Damping {
     /// reason, it was refused.
     pub(crate) fn refused_on_the_other_connection(&mut self) {
         self.refused_already = true;
+    }
+
+    /// The peer has refused the attempt whose failure [`Self::idle_hold`]
+    /// counted last, on the connection that outlived it. The attempt then was
+    /// a refused one, whichever connection ended first, and still one attempt.
+    ///
+    /// `false` if RFC 4486 §4's bound is reached with that. An attempt that
+    /// has started since is the last, unless it reaches Established.
+    ///
+    /// A `ManualStart` or an Established session since then has reset more
+    /// than that, and stands.
+    pub(crate) fn failed_attempt_was_refused(&mut self) -> bool {
+        if let Some((_, refused)) = self.before_failure
+            && self.refused == refused
+        {
+            self.refused = self.refused.saturating_add(1);
+        }
+        !self.bound_reached()
+    }
+
+    fn bound_reached(&self) -> bool {
+        self.policy
+            .cease_retry_limit
+            .is_some_and(|limit| self.refused > limit.get())
     }
 
     /// The attempt whose failure [`Self::idle_hold`] counted last has not
@@ -426,6 +446,40 @@ mod tests {
                     "a plain failure is no refusal ({refused_again})"
                 );
             }
+        }
+    }
+
+    /// The connection that outlives a failed attempt is refused. With a limit
+    /// of 1, the attempt counts as refused once: not again if it was refused
+    /// already, and not at all after a `ManualStart` or a session.
+    #[test]
+    fn a_refusal_after_the_failure_counts_for_that_attempt_once() {
+        let now = Instant::now();
+        let new = || {
+            Damping::new(IdleHoldPolicy {
+                cease_retry_limit: NonZeroU32::new(1),
+                ..IdleHoldPolicy::default()
+            })
+        };
+        for refused in [true, false] {
+            let mut d = new();
+            assert!(d.idle_hold(now, refused).is_some());
+            assert!(d.failed_attempt_was_refused(), "one refusal ({refused})");
+            assert!(d.idle_hold(now, false).is_some(), "a plain failure");
+            assert!(!d.failed_attempt_was_refused(), "the second refusal");
+            // The attempt under way when it came was the last.
+            assert_eq!(d.idle_hold(now, false), None);
+        }
+        for reset in [
+            Damping::manual_start as fn(&mut Damping),
+            |d: &mut Damping| d.established(Instant::now()),
+        ] {
+            let mut d = new();
+            assert!(d.idle_hold(now, false).is_some());
+            reset(&mut d);
+            assert!(d.failed_attempt_was_refused());
+            assert!(d.idle_hold(now, true).is_some(), "the first since");
+            assert_eq!(d.idle_hold(now, true), None);
         }
     }
 

@@ -1133,7 +1133,8 @@ jitter issue, #206.
   whose own connection the peer refuses counts once, whether the peer refuses the candidate that
   carries on too or that one fails otherwise, and not at all if it establishes. So the attempt that
   reaches the bound waits for its candidate, at most the candidate's OPEN timeout, before the
-  session stops. As before, a refusal of the candidate alone does not count.
+  session stops. As before, a refusal of the candidate alone does not count. *2026-12-25
+  (#791):* it does count if the session's own connection fails as well, in either order (ADR-063).
 - *2026-12-23 (#737):* the count of `max_prefixes_restart` restarts is also cleared by a session
   that was Established for an hour. Before, only an operator, a new configuration or a session that
   ended for another reason cleared it, so overruns months apart added up to a hold-down. RFC 4486 §4
@@ -3421,16 +3422,28 @@ longer refused for not pairing with the connection that is gone.
   both connections are in `OpenSent` with our OPEN sent. §6.8 is decided when the first
   connection's OPEN comes, with the same survivor as before if the session is still in
   `OpenConfirm`. What this changes:
-  - If the session is Established by then, §6.8 closes the late connection whatever the
-    identifiers. A peer that at that moment closes the other one, because its identifiers
+  - If the session is Established by then and the late OPEN has the same BGP Identifier, §6.8
+    closes the late connection, whichever side opened it: "Unless allowed via configuration, a
+    connection collision with an existing BGP connection that is in the Established state
+    causes closing of the newly created connection." A peer that at that moment closes the other one, because its identifiers
     say so, leaves neither, and both sides retry. Separate state machines, as the RFC
     describes them, have the same race.
-  - Two connections with different BGP Identifiers are no collision, and one has to go: the
-    one whose OPEN came first now stays, where the session's own used to.
+  - **Local policy, not §6.8:** §6.8 applies to a connection "whose BGP Identifier equals the
+    one in the OPEN message", so two connections with different identifiers are no collision
+    and it does not say which to keep. This daemon keeps one session for each configured peer,
+    so one has to go. The one whose OPEN came first now stays, where the session's own used
+    to, and the other gets Cease / Connection Rejected (RFC 4486 §4).
   - An OPEN refused on the connection set aside, for a missing required capability say,
     does not hold the session down (point 2): it is an event of the other machine.
-  - A refusal on it that RFC 4486 §4 bounds counts for the attempt if the session's
-    connection then fails too (#647). This now holds for every candidate.
+  - A refusal on it that RFC 4486 §4 bounds counts for the attempt if the session's own
+    connection fails too, before the refusal or after it (#647). This now holds for every
+    collision candidate. If the failure was counted first, damping changes that one count to a
+    refusal (`Damping::failed_attempt_was_refused`). At the bound, a session in Idle stops
+    retrying; if the next attempt has started, that one is the last unless it establishes.
+  - Each connection keeps the capabilities its OPEN carried. The configured set changes after
+    the first Established session (the Restart State bit of RFC 4724 §3, for one), and a
+    connection from before that can still be taken up. RFC 5492 §3 lets a capability be used
+    only if both sides advertised it, so what counts is what was sent on that connection.
   - Rejected: giving up the first connection sooner once a valid candidate waits. It needs
     a timer the RFC does not have, and drops a slow but healthy connection.
 

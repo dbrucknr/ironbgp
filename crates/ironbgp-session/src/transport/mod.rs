@@ -2347,15 +2347,8 @@ impl<T: BgpTransport> Session<T> {
         if let Some(sent) = &candidate.sent_open {
             self.fsm.note_candidate_refusal(sent, &n);
         }
-        // RFC 4486 §4 bounds the attempts the peer refuses (#647), and this
-        // one is under way. In Idle the attempt has been counted already.
-        if refuses_retry(&n)
-            && matches!(
-                self.fsm.state(),
-                crate::fsm::State::OpenSent | crate::fsm::State::OpenConfirm
-            )
-        {
-            self.damping.refused_on_the_other_connection();
+        if refuses_retry(&n) && candidate.purpose == CollisionPurpose::Collision {
+            self.count_candidate_refusal(candidate.failure_counted);
         }
         if crate::fsm::is_version_error(&n) {
             drop(candidate);
@@ -2368,6 +2361,29 @@ impl<T: BgpTransport> Session<T> {
                 },
                 in_full,
             );
+        }
+    }
+
+    /// The peer has refused the attempt on a collision candidate. RFC 4486 §4
+    /// bounds the attempts it refuses (#647), and this one counts whether the
+    /// session's own connection fails before the refusal or after it.
+    /// `failure_counted` is the candidate's: damping has counted the attempt
+    /// it belongs to as a failure.
+    fn count_candidate_refusal(&mut self, failure_counted: bool) {
+        use crate::fsm::State;
+
+        if failure_counted {
+            if !self.damping.failed_attempt_was_refused() && self.fsm.state() == State::Idle {
+                self.deadlines.cancel(Timer::IdleHold);
+                self.retries_exhausted = true;
+            }
+        } else if matches!(
+            self.fsm.state(),
+            // In Connect and Active the attempt goes on: a connection that
+            // fails in OpenSent takes the session to Active, to dial again.
+            State::Connect | State::Active | State::OpenSent | State::OpenConfirm
+        ) {
+            self.damping.refused_on_the_other_connection();
         }
     }
 

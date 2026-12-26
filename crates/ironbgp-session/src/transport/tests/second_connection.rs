@@ -237,3 +237,33 @@ async fn the_session_follows_the_open_sent_on_the_second_connection() {
     assert!(!info.without_capabilities);
     assert_eq!(info.peer_capabilities, [Capability::FourByteAsn(65002)]);
 }
+
+/// The capabilities change once the session has been Established: the Restart
+/// State bit goes, for one (RFC 4724 §4.1). The first connection, still
+/// without the peer's OPEN, had ours with the earlier set. When the session
+/// over the second is lost and the first then gets its OPEN, the answer is a
+/// KEEPALIVE. Another OPEN of ours would be an "Unexpected Message in
+/// `OpenConfirm` State" to the peer (RFC 6608 §4).
+#[tokio::test(start_paused = true)]
+async fn no_second_open_follows_a_change_of_capabilities() {
+    let mut bench = Bench::start(test_config()).await;
+    bench
+        .handle
+        .set_reconnect_capabilities(vec![
+            Capability::FourByteAsn(65001),
+            Capability::RouteRefresh,
+        ])
+        .await;
+    let (mut first, mut second) = open_on_the_second(&mut bench, HIGHER).await;
+    expect_keepalive(&mut second).await;
+    say(&second, BgpMessage::Keepalive);
+    bench.expect_established().await;
+    drop(second);
+    let ended = bench.event().await;
+    assert!(matches!(ended, SessionEvent::Terminated(_)), "{ended:?}");
+
+    say(&first, open_from(HIGHER));
+    expect_keepalive(&mut first).await;
+    say(&first, BgpMessage::Keepalive);
+    bench.expect_established().await;
+}

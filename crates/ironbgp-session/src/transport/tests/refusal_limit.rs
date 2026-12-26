@@ -120,9 +120,17 @@ enum Attempt {
     OursAndTheirsLost(OursRefused),
     /// The session's, and the candidate closes before its OPEN.
     OursAndSilentTheirsLost,
+    /// The session's own connection is lost in `OpenSent` with no
+    /// NOTIFICATION, so the session dials again in the same attempt (RFC 4271
+    /// §8.2.2 `OpenSent`, Event 18: to Active). The candidate is refused
+    /// before or after that loss, and the new connection is lost too.
+    TheirsAroundALossInOpenSent { refused_first: bool },
+    /// The session's own connection is lost in `OpenConfirm` with no
+    /// NOTIFICATION, and then the candidate is refused.
+    OursLostThenTheirs,
 }
 
-const EVERY_ATTEMPT: [Attempt; 10] = [
+const EVERY_ATTEMPT: [Attempt; 13] = [
     Attempt::OursThenTheirs(OursRefused::InOpenSent),
     Attempt::OursThenTheirs(OursRefused::BeforeTheCandidatesOpen),
     Attempt::OursThenTheirs(OursRefused::InOpenConfirm),
@@ -133,6 +141,13 @@ const EVERY_ATTEMPT: [Attempt; 10] = [
     Attempt::OursAndTheirsLost(OursRefused::BeforeTheCandidatesOpen),
     Attempt::OursAndTheirsLost(OursRefused::InOpenConfirm),
     Attempt::OursAndSilentTheirsLost,
+    Attempt::TheirsAroundALossInOpenSent {
+        refused_first: true,
+    },
+    Attempt::TheirsAroundALossInOpenSent {
+        refused_first: false,
+    },
+    Attempt::OursLostThenTheirs,
 ];
 
 impl Attempt {
@@ -166,7 +181,38 @@ impl Attempt {
                 expect_fsm_error_in_open_sent(&mut theirs).await;
                 drop(ours);
             }
+            Self::TheirsAroundALossInOpenSent { refused_first } => {
+                lose_in_open_sent(bench, refused_first).await;
+                drop(open_confirm(bench, 90).await);
+            }
+            Self::OursLostThenTheirs => {
+                let ours = open_confirm(bench, 90).await;
+                let mut theirs = bench.candidate().await;
+                drop(ours);
+                bench.reaches(State::Idle).await;
+                say(&theirs, refusal());
+                expect_fsm_error_in_open_sent(&mut theirs).await;
+            }
         }
+    }
+}
+
+/// The session's connection is lost in `OpenSent`, and the candidate refused
+/// before or after it. The session is in Active, in the same attempt.
+async fn lose_in_open_sent(bench: &mut Bench, refused_first: bool) {
+    let (dial, _) = bench.dial().await;
+    let ours = bench.connect(dial).await;
+    let mut theirs = bench.candidate().await;
+    if refused_first {
+        say(&theirs, refusal());
+        expect_fsm_error_in_open_sent(&mut theirs).await;
+        drop(ours);
+        bench.reaches(State::Active).await;
+    } else {
+        drop(ours);
+        bench.reaches(State::Active).await;
+        say(&theirs, refusal());
+        expect_fsm_error_in_open_sent(&mut theirs).await;
     }
 }
 
@@ -221,6 +267,56 @@ async fn a_refused_duplicate_does_not_count_if_the_other_connection_establishes(
         }
         assert!(!bench.dials_again().await, "{how:?}: past the limit");
     }
+}
+
+/// The same with the candidate refused, and the session establishing over its
+/// next dial of that attempt.
+#[tokio::test(start_paused = true)]
+async fn a_refused_candidate_does_not_count_if_the_redial_establishes() {
+    for refused_first in [true, false] {
+        let mut bench = bench().await;
+        for _ in 0..LIMIT {
+            refused_plainly(&mut bench).await;
+        }
+        lose_in_open_sent(&mut bench, refused_first).await;
+        let peer = open_confirm(&mut bench, 90).await;
+        say(&peer, BgpMessage::Keepalive);
+        bench.expect_established().await;
+        drop(peer);
+        let ended = bench.event().await;
+        assert!(matches!(ended, SessionEvent::Terminated(_)), "{ended:?}");
+
+        for retry in 0..=LIMIT {
+            assert!(bench.dials_again().await, "{refused_first}: retry {retry}");
+            refused_plainly(&mut bench).await;
+        }
+        assert!(
+            !bench.dials_again().await,
+            "{refused_first}: past the limit"
+        );
+    }
+}
+
+/// The candidate outlives its attempt and is refused only once the next has
+/// dialled. That is the refusal that reaches the limit. The attempt under way
+/// is not cut short, and is the last.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_during_the_next_attempt_counts_for_its_own() {
+    let mut bench = bench().await;
+    for _ in 0..LIMIT {
+        refused_plainly(&mut bench).await;
+    }
+    let ours = open_confirm(&mut bench, 90).await;
+    let mut theirs = bench.candidate().await;
+    drop(ours);
+    let (dial, _) = bench.dial().await;
+    say(&theirs, refusal());
+    expect_fsm_error_in_open_sent(&mut theirs).await;
+    let mut last = bench.connect(dial).await;
+    say(&last, open(90, &[]));
+    expect_keepalive(&mut last).await;
+    drop(last);
+    assert!(!bench.dials_again().await);
 }
 
 /// `ironbgp_session_automatic_restarts_stopped_total` since the last call.

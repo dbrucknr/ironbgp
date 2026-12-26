@@ -28,12 +28,13 @@ use crate::message::{
     BgpMessage, Capability, NotificationError, NotificationMessage, OpenMessage, OpenMsgError,
 };
 
-/// Whether an OPEN carries the Capabilities parameter.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Whether an OPEN carries the Capabilities parameter, and with what.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum OpenForm {
-    /// With the configured capabilities.
-    #[default]
-    Full,
+    /// With these capabilities. They are kept, not looked up: the configured
+    /// set can change while a connection that had the earlier one is open
+    /// (`Fsm::set_reconnect_capabilities`).
+    Full(Vec<Capability>),
     /// Without the parameter.
     WithoutCapabilities,
 }
@@ -43,13 +44,13 @@ impl OpenForm {
         if sent.capabilities.is_empty() {
             Self::WithoutCapabilities
         } else {
-            Self::Full
+            Self::Full(sent.capabilities.clone())
         }
     }
 }
 
 /// What the next OPEN carries.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) enum NextOpen {
     /// The configured capabilities.
     #[default]
@@ -71,8 +72,8 @@ impl Fsm {
     /// [`SessionConfig::capabilities`](crate::transport::SessionConfig) is only
     /// where the set starts.
     pub(crate) fn local_capabilities(&self) -> &[Capability] {
-        match self.open_form {
-            OpenForm::Full => &self.config.capabilities,
+        match &self.open_form {
+            OpenForm::Full(sent) => sent,
             OpenForm::WithoutCapabilities => &[],
         }
     }
@@ -85,8 +86,9 @@ impl Fsm {
     }
 
     /// In `OpenSent`: the FSM goes on over another connection, on which our
-    /// OPEN was `sent`. That may be of an earlier attempt, and have another
-    /// form than the current one. What the next OPEN carries is not changed.
+    /// OPEN was `sent`. That may be of an earlier attempt, and have other
+    /// capabilities than the current one. What the next OPEN carries is not
+    /// changed.
     pub(crate) fn current_open_was(&mut self, sent: &OpenMessage) {
         self.open_form = OpenForm::of(sent);
     }
@@ -126,7 +128,7 @@ impl Fsm {
     /// parameter.
     pub(super) fn choose_open(&mut self) {
         self.open_form = match std::mem::take(&mut self.next_open) {
-            NextOpen::Advertise => OpenForm::Full,
+            NextOpen::Advertise => OpenForm::Full(self.config.capabilities.clone()),
             NextOpen::AsSent(form) => form,
             NextOpen::RetryWithout => match self.reason_to_keep_capabilities() {
                 None => {
@@ -146,7 +148,7 @@ impl Fsm {
                         "the peer refused the Capabilities parameter; still sending it, because a \
                          session without it would not be the one configured (RFC 5492 section 3)"
                     );
-                    OpenForm::Full
+                    OpenForm::Full(self.config.capabilities.clone())
                 }
             },
         };
