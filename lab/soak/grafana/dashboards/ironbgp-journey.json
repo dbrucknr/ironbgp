@@ -1,0 +1,649 @@
+{
+  "uid": "ironbgp-journey",
+  "title": "ironbgp: a block's journey",
+  "description": "The stages a block passes, from the controller's request to the session, and where it waits.",
+  "tags": [
+    "ironbgp"
+  ],
+  "timezone": "utc",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m"
+    ]
+  },
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [
+    {
+      "title": "Overview",
+      "type": "link",
+      "url": "/d/ironbgp-overview",
+      "keepTime": true,
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "type": "text",
+      "title": "",
+      "options": {
+        "mode": "markdown",
+        "content": "**A block passes these stages in order:** ① the request arrives → ② it waits for the routing table's lock and is applied → ③ it waits for its turn to be sent → ④ it is handed to the session as an UPDATE → ⑤ it leaves through the kernel.\n\nThe first stage whose graph is high is where the delay is. **Not shown:** the time until the router acts on it. ironbgpd cannot see that."
+      },
+      "id": 1,
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "type": "row",
+      "title": "① The request arrives",
+      "collapsed": false,
+      "panels": [],
+      "id": 2,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 5
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Requests refused",
+      "description": "Management requests refused with ABORTED because as many of that kind were already being worked on. Nothing was applied; the controller must send them again. Normal: 0. Some are expected in a large burst of single changes.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum by (kind) (rate(ironbgpd_management_requests_refused_total[$__rate_interval]))",
+          "legendFormat": "{{kind}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 3,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Management connections",
+      "description": "Connections open now, and connections closed unserved. Controllers and tools each use one or a few.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_management_connections",
+          "legendFormat": "open",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum by (reason) (increase(ironbgpd_management_connections_refused_total[$__rate_interval]))",
+          "legendFormat": "refused: {{reason}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 4,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      }
+    },
+    {
+      "type": "row",
+      "title": "② The table's lock",
+      "collapsed": false,
+      "panels": [],
+      "id": 5,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 14
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Waiting for the lock, p99",
+      "description": "99 of 100 waited less than this. `grpc_originate` and `grpc_withdraw` are the controller's changes. Normal: under a few milliseconds, higher during a large load. A gap means that there were none.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_wait_seconds_bucket{kind=~\"grpc_originate|grpc_withdraw|event_batch|outbound_pump\"}[$__rate_interval])))",
+          "legendFormat": "{{kind}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 6,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 15
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Holding the lock, p99",
+      "description": "How long each kind of work keeps the others waiting. A high wait on the left is explained by a long hold here.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_hold_seconds_bucket[$__rate_interval]))) > 0",
+          "legendFormat": "{{kind}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 7,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 15
+      }
+    },
+    {
+      "type": "row",
+      "title": "③ Waiting to be sent",
+      "collapsed": false,
+      "panels": [],
+      "id": 8,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 23
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Oldest change waiting",
+      "description": "How long the oldest change owed to each peer has waited. Single changes go ahead of bulk routes, so during a load this mostly shows the bulk, not the blocks. The dashed line is 0.5 s.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_outbound_oldest_pending_seconds",
+          "legendFormat": "{{peer}} {{afi}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0,
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.5
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 9,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Changes waiting, and table still to walk",
+      "description": "Waiting: prefixes owed to the peer. To walk: how much of a full send is left. Both return to 0.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_outbound_pending_prefixes",
+          "legendFormat": "waiting {{peer}} {{afi}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_outbound_walk_prefixes_remaining",
+          "legendFormat": "to walk {{peer}} {{afi}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 10,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      }
+    },
+    {
+      "type": "row",
+      "title": "④ Handed to the session",
+      "collapsed": false,
+      "panels": [],
+      "id": 11,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 32
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "UPDATEs per second",
+      "description": "BGP messages handed to each session. One UPDATE can carry hundreds of routes, so this is not routes per second.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum by (peer) (rate(ironbgpd_bgp_updates_sent_total[$__rate_interval]))",
+          "legendFormat": "{{peer}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 12,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 33
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "The session's queue was full",
+      "description": "How often sending had to pause because the session's queue had no room: the peer, or the path to it, reads more slowly than ironbgpd writes. Normal during a full load, 0 otherwise.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum by (peer) (rate(ironbgpd_bgp_outbound_queue_full_total[$__rate_interval]))",
+          "legendFormat": "{{peer}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 13,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 33
+      }
+    },
+    {
+      "type": "row",
+      "title": "⑤ Out through the kernel (lab only)",
+      "collapsed": false,
+      "panels": [],
+      "id": 14,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 41
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Bytes in the BGP socket",
+      "description": "Not sent: still in this machine's kernel, at most about 64 KiB. Not acknowledged includes what is on its way. If it stays high, the router is not reading. From the soak's own monitor.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgp_lab_tcp_notsent_bytes",
+          "legendFormat": "not sent {{node}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgp_lab_tcp_send_queue_bytes",
+          "legendFormat": "not acknowledged {{node}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 15,
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      }
+    }
+  ]
+}
