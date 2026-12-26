@@ -20,7 +20,8 @@ use proptest::prelude::*;
 use tokio::time::Instant;
 
 use super::collision_failures::{
-    Bench, SECOND, expect_cease, expect_keepalive, expect_open, open, open_confirm, say,
+    Bench, SECOND, expect_cease, expect_fsm_error_in_open_sent, expect_keepalive, expect_open,
+    open, open_confirm, say,
 };
 use super::*;
 use crate::fsm::State;
@@ -64,13 +65,21 @@ enum Duplicate {
     /// The same as `ClosedByPeerBeforeTheCandidatesOpen`, but the candidate's
     /// OPEN comes only after the next dial has started.
     SlowCandidate,
+    /// The same, but that next dial has connected when the candidate's OPEN
+    /// comes: the session goes on over the candidate (#791), and the peer
+    /// closes the new connection.
+    SlowCandidateAfterRedial,
     /// The peer ends the connection without a NOTIFICATION.
     EndedByPeer,
     /// The candidate goes before its OPEN.
     CandidateClosedByPeer,
+    /// The candidate has its OPEN in first, and the session goes on over it
+    /// (#791). The peer closes that one, and only then sends its OPEN on the
+    /// session's first connection.
+    CandidateAheadClosedByPeer,
 }
 
-const EVERY_DUPLICATE: [Duplicate; 9] = [
+const EVERY_DUPLICATE: [Duplicate; 11] = [
     Duplicate::OurDialLoses,
     Duplicate::OursClosedHere,
     Duplicate::ClosedByPeerInOpenSent,
@@ -78,13 +87,16 @@ const EVERY_DUPLICATE: [Duplicate; 9] = [
     Duplicate::ClosedByPeerInOpenConfirm,
     Duplicate::ClosedByPeerInEstablished,
     Duplicate::SlowCandidate,
+    Duplicate::SlowCandidateAfterRedial,
     Duplicate::EndedByPeer,
     Duplicate::CandidateClosedByPeer,
+    Duplicate::CandidateAheadClosedByPeer,
 ];
 
 impl Duplicate {
     /// From the session's next dial to the end of the duplicate: the retained
     /// connection, in `OpenConfirm`, and when that dial was made.
+    #[allow(clippy::too_many_lines)] // one short arm for each case
     async fn resolve(self, bench: &mut Bench) -> (MockPeer, Instant) {
         let (dial, dialled) = bench.dial().await;
         let mut retained = match self {
@@ -154,6 +166,18 @@ impl Duplicate {
                 say(&theirs, open(90, &[]));
                 theirs
             }
+            Self::SlowCandidateAfterRedial => {
+                let ours = bench.connect(dial).await;
+                let mut theirs = bench.candidate().await;
+                discard(ours);
+                let (dial, _) = bench.dial().await;
+                let mut again = bench.connect(dial).await;
+                say(&theirs, open(90, &[]));
+                expect_keepalive(&mut theirs).await;
+                say(&again, cease(CeaseError::ConnectionCollisionResolution));
+                expect_fsm_error_in_open_sent(&mut again).await;
+                return (theirs, dialled);
+            }
             Self::EndedByPeer => {
                 let ours = bench.connect(dial).await;
                 let theirs = bench.candidate().await;
@@ -166,6 +190,16 @@ impl Duplicate {
                 let ours = bench.connect(dial).await;
                 let theirs = bench.candidate().await;
                 discard(theirs);
+                say(&ours, open(90, &[]));
+                ours
+            }
+            Self::CandidateAheadClosedByPeer => {
+                let ours = bench.connect(dial).await;
+                let mut theirs = bench.candidate().await;
+                say(&theirs, open(90, &[]));
+                expect_keepalive(&mut theirs).await;
+                discard(theirs);
+                bench.reaches(State::Idle).await;
                 say(&ours, open(90, &[]));
                 ours
             }
@@ -280,7 +314,8 @@ enum Race {
     /// that connection while this side closes the peer's.
     PeerBehind,
     /// The peer closes both with neither decided here: the candidate has sent
-    /// its OPEN, the session's connection has not.
+    /// its OPEN, and the session has gone on over it; the session's first
+    /// connection has not.
     Undecided(First),
     /// The same, with the candidate silent.
     Silent(First),
@@ -329,12 +364,14 @@ impl Race {
                 assert_eq!(bench.validated().await, State::OpenSent);
                 match first {
                     First::Ours => {
-                        discard(ours);
-                        bench.reaches(State::Idle).await;
+                        say(&ours, cease(CeaseError::ConnectionCollisionResolution));
+                        expect_fsm_error_in_open_sent(&mut ours).await;
                         discard(theirs);
+                        bench.reaches(State::Idle).await;
                     }
                     First::Theirs => {
                         discard(theirs);
+                        bench.reaches(State::Idle).await;
                         discard(ours);
                     }
                 }

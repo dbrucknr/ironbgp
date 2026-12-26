@@ -305,6 +305,9 @@ enum Order {
 /// connection with `failure`, the candidate's OPEN `candidate_open` going in
 /// `order`. Returns the candidate's peer end, which has read our OPEN, once
 /// the session has handled both. Waits only on observations.
+///
+/// With the candidate's OPEN first the session goes on over the candidate
+/// (#791), so the failure does not take it to Idle.
 async fn fail_primary_with_candidate_staged(
     obs: &mut Observed,
     failure: Failure,
@@ -330,7 +333,6 @@ async fn fail_primary_with_candidate_staged(
                 .unwrap();
             assert_eq!(state, State::OpenSent, "validated while the primary lives");
             failure.inflict(&mut primary).await;
-            obs.wait_for_state(State::Idle).await;
         }
         Order::FailureFirst => {
             failure.inflict(&mut primary).await;
@@ -414,9 +416,8 @@ async fn expect_candidate_completes(failure: Failure, order: Order) {
     expect_session_held_over(&mut obs, &mut candidate).await;
 }
 
-/// The #397 path: a decode error on the session's connection while a
-/// candidate's validated OPEN waits for it. The candidate completes its
-/// handshake.
+/// The #397 path: a decode error on the first connection once the candidate's
+/// OPEN has been accepted. The candidate completes its handshake.
 #[tokio::test]
 async fn decode_error_after_the_candidates_open_lets_the_candidate_complete() {
     expect_candidate_completes(Failure::DecodeError, Order::CandidateOpenFirst).await;
@@ -483,11 +484,17 @@ async fn a_refusal_on_the_candidate_alone_gets_the_open_without_capabilities() {
 /// starts again by itself and is established normally over a new dial.
 #[tokio::test]
 async fn candidate_that_cannot_complete_is_closed_and_the_session_restarts() {
+    for order in [Order::CandidateOpenFirst, Order::FailureFirst] {
+        candidate_that_cannot_complete(order).await;
+    }
+}
+
+async fn candidate_that_cannot_complete(order: Order) {
     let mut obs = spawn_observed(config());
     let mut candidate = fail_primary_with_candidate_staged(
         &mut obs,
         Failure::DecodeError,
-        Order::CandidateOpenFirst,
+        order,
         open(HIGHER_PEER_ID),
     )
     .await;
@@ -535,9 +542,63 @@ async fn candidate_that_cannot_complete_is_closed_and_the_session_restarts() {
 /// The session's connection fails in a way that is not retried: the peer's
 /// OPEN lacks a required capability (RFC 5492 §3: "such peering SHOULD NOT be
 /// re-established automatically"). The session stays in Idle, which "refuses
-/// all incoming BGP connections for this peer", so the candidate gets Cease /
-/// Connection Rejected (RFC 4486 §4) and does not start the session.
+/// all incoming BGP connections for this peer", so the candidate, whose OPEN
+/// comes after that, gets Cease / Connection Rejected (RFC 4486 §4) and does
+/// not start the session.
 async fn expect_held_down_session_rejects_the_candidate() {
+    let mut cfg = config();
+    cfg.required_capabilities = vec![RequiredCapability::RouteRefresh];
+    let mut obs = spawn_observed(cfg);
+    obs.handle.start().await;
+    let dial = obs.next_dial().await;
+    let (ours, mut primary) = pair().await;
+    dial.send(Ok(ours)).unwrap();
+    expect_our_open(&mut primary).await;
+
+    let (incoming, mut candidate) = pair().await;
+    obs.hand_over(incoming).await;
+    expect_our_open(&mut candidate).await;
+
+    primary.send(open(HIGHER_PEER_ID)).await.unwrap();
+    expect_closed_with(
+        &mut primary,
+        &NotificationError::OpenMessage(crate::message::OpenMsgError::UnsupportedCapability),
+    )
+    .await;
+    obs.wait_for_state(State::Idle).await;
+
+    candidate
+        .send(open_with(
+            HIGHER_PEER_ID,
+            vec![Capability::FourByteAsn(65002), Capability::RouteRefresh],
+        ))
+        .await
+        .unwrap();
+    let state = tokio::time::timeout(STEP, obs.validated.recv())
+        .await
+        .expect("the candidate's OPEN was not validated")
+        .unwrap();
+    assert_eq!(state, State::Idle);
+    expect_closed_with(
+        &mut candidate,
+        &NotificationError::Cease(CeaseError::ConnectionRejected),
+    )
+    .await;
+    obs.no_event_yet("the held-down session must not be established");
+}
+
+#[tokio::test]
+async fn session_held_down_after_its_connection_fails_rejects_the_candidate() {
+    expect_held_down_session_rejects_the_candidate().await;
+}
+
+/// The same two OPENs, the acceptable one first. The candidate's machine is in
+/// `OpenConfirm` (§8.2.2 `OpenSent`, Event 19) when the other connection's OPEN
+/// is refused, which is an event of that connection's machine alone
+/// (§8.2.1.2: "There is one FSM per BGP connection"). So the session is not
+/// held down, and is Established over the candidate.
+#[tokio::test]
+async fn a_refused_open_on_the_connection_set_aside_does_not_hold_the_session_down() {
     let mut cfg = config();
     cfg.required_capabilities = vec![RequiredCapability::RouteRefresh];
     let mut obs = spawn_observed(cfg);
@@ -557,29 +618,20 @@ async fn expect_held_down_session_rejects_the_candidate() {
         ))
         .await
         .unwrap();
-    let state = tokio::time::timeout(STEP, obs.validated.recv())
-        .await
-        .expect("the candidate's OPEN was not validated")
-        .unwrap();
-    assert_eq!(state, State::OpenSent);
+    let ka = recv(&mut candidate).await;
+    assert!(matches!(ka, Some(BgpMessage::Keepalive)), "got {ka:?}");
 
     primary.send(open(HIGHER_PEER_ID)).await.unwrap();
     expect_closed_with(
         &mut primary,
-        &NotificationError::OpenMessage(crate::message::OpenMsgError::UnsupportedCapability),
+        &NotificationError::OpenMessage(OpenMsgError::UnsupportedCapability),
     )
     .await;
-    expect_closed_with(
-        &mut candidate,
-        &NotificationError::Cease(CeaseError::ConnectionRejected),
-    )
-    .await;
-    obs.no_event_yet("the held-down session must not be established");
-}
 
-#[tokio::test]
-async fn session_held_down_after_its_connection_fails_rejects_the_candidate() {
-    expect_held_down_session_rejects_the_candidate().await;
+    candidate.send(BgpMessage::Keepalive).await.unwrap();
+    let event = obs.next_event().await;
+    assert!(matches!(event, SessionEvent::Established(_)), "{event:?}");
+    expect_session_held_over(&mut obs, &mut candidate).await;
 }
 
 // ── Simultaneous dial on reconnect ──────────────────────────────────────────
@@ -595,11 +647,11 @@ async fn session_held_down_after_its_connection_fails_rejects_the_candidate() {
 // any OPEN on it (`SendNOTIFICATIONwithoutOPEN`). It keeps "the connection
 // initiated by the BGP speaker with the higher-valued BGP Identifier".
 //
-// The session sees its own connection fail to Idle while that survivor is its
-// staged candidate with a validated OPEN. The final state must be one
-// Established session over the survivor. (Two of this implementation's
-// sessions resolve on OPEN receipt and never reach this state; they are
-// covered by `late_dial_tests`.)
+// The session sees the closed connection fail either after it has gone on over
+// that survivor (its OPEN came first, #791) or before the survivor's OPEN, and
+// then from Idle. The final state must be one Established session over the
+// survivor. (Two of this implementation's sessions resolve on OPEN receipt
+// and never reach this state; they are covered by `late_dial_tests`.)
 
 /// Establishes the session, then has the peer restart: its connection
 /// closes, and the session's automatic restart dials again. Returns that
@@ -627,10 +679,41 @@ async fn established_then_peer_restarts(obs: &mut Observed, peer_id: Ipv4Addr) -
     dial
 }
 
+/// The peer closes `loser`, the session's connection, and sends its OPEN on
+/// `survivor`, the candidate, in `order`.
+async fn fail_and_open(
+    obs: &mut Observed,
+    order: Order,
+    loser: &mut TcpStream,
+    survivor: &mut FramedBgpTransport,
+    peer_id: Ipv4Addr,
+) {
+    let expected = match order {
+        Order::CandidateOpenFirst => State::OpenSent,
+        Order::FailureFirst => {
+            Failure::PeerResolvedCollision.inflict(loser).await;
+            obs.wait_for_state(State::Idle).await;
+            State::Idle
+        }
+    };
+    survivor.send(open(peer_id)).await.unwrap();
+    let state = tokio::time::timeout(STEP, obs.validated.recv())
+        .await
+        .expect("the candidate's OPEN was not validated")
+        .unwrap();
+    assert_eq!(state, expected);
+    if order == Order::CandidateOpenFirst {
+        Failure::PeerResolvedCollision.inflict(loser).await;
+    }
+}
+
 /// The peer has the higher identifier: its dial (inbound here) survives. The
 /// session's dial completes first and is its connection; the peer's arrives
 /// as a candidate.
-async fn reconnect_collision_peer_higher(obs: &mut Observed) -> (Answer, FramedBgpTransport) {
+async fn reconnect_collision_peer_higher(
+    obs: &mut Observed,
+    order: Order,
+) -> (Answer, FramedBgpTransport) {
     let dial = established_then_peer_restarts(obs, HIGHER_PEER_ID).await;
     let (ours, mut by_us) = raw_pair().await;
     dial.send(Ok(ours)).unwrap();
@@ -639,15 +722,7 @@ async fn reconnect_collision_peer_higher(obs: &mut Observed) -> (Answer, FramedB
     let (incoming, mut by_peer) = pair().await;
     obs.hand_over(incoming).await;
     expect_our_open(&mut by_peer).await;
-    by_peer.send(open(HIGHER_PEER_ID)).await.unwrap();
-    let state = tokio::time::timeout(STEP, obs.validated.recv())
-        .await
-        .expect("the candidate's OPEN was not validated")
-        .unwrap();
-    assert_eq!(state, State::OpenSent);
-
-    Failure::PeerResolvedCollision.inflict(&mut by_us).await;
-    obs.wait_for_state(State::Idle).await;
+    fail_and_open(obs, order, &mut by_us, &mut by_peer, HIGHER_PEER_ID).await;
     let mut by_us = FramedBgpTransport::from_stream(by_us);
     expect_our_open(&mut by_us).await;
     drain_to_close(&mut by_us).await;
@@ -659,7 +734,10 @@ async fn reconnect_collision_peer_higher(obs: &mut Observed) -> (Answer, FramedB
 /// arrives first and is adopted (Connect, Event 17); the session's own dial
 /// then completes as a candidate (§8.2.2 `OpenSent`, Event 16, "tracked per
 /// Connection Collision processing").
-async fn reconnect_collision_peer_lower(obs: &mut Observed) -> (Answer, FramedBgpTransport) {
+async fn reconnect_collision_peer_lower(
+    obs: &mut Observed,
+    order: Order,
+) -> (Answer, FramedBgpTransport) {
     let dial = established_then_peer_restarts(obs, LOWER_PEER_ID).await;
     let (incoming, mut by_peer) = raw_pair().await;
     obs.hand_over(incoming).await;
@@ -668,15 +746,7 @@ async fn reconnect_collision_peer_lower(obs: &mut Observed) -> (Answer, FramedBg
     let (ours, mut by_us) = pair().await;
     dial.send(Ok(ours)).unwrap();
     expect_our_open(&mut by_us).await;
-    by_us.send(open(LOWER_PEER_ID)).await.unwrap();
-    let state = tokio::time::timeout(STEP, obs.validated.recv())
-        .await
-        .expect("the candidate's OPEN was not validated")
-        .unwrap();
-    assert_eq!(state, State::OpenSent);
-
-    Failure::PeerResolvedCollision.inflict(&mut by_peer).await;
-    obs.wait_for_state(State::Idle).await;
+    fail_and_open(obs, order, &mut by_peer, &mut by_us, LOWER_PEER_ID).await;
     let mut by_peer = FramedBgpTransport::from_stream(by_peer);
     expect_our_open(&mut by_peer).await;
     drain_to_close(&mut by_peer).await;
@@ -688,33 +758,38 @@ async fn reconnect_collision_peer_lower(obs: &mut Observed) -> (Answer, FramedBg
 /// connection the peer initiated.
 #[tokio::test]
 async fn reconnect_collision_keeps_the_higher_peers_connection() {
-    let mut obs = spawn_observed(config());
-    let (got, mut survivor) = reconnect_collision_peer_higher(&mut obs).await;
-    assert!(
-        matches!(got, Answer::Message(BgpMessage::Keepalive)),
-        "§6.8's survivor must complete its handshake, got {got:?}"
-    );
-    expect_session_held_over(&mut obs, &mut survivor).await;
+    for order in [Order::CandidateOpenFirst, Order::FailureFirst] {
+        let mut obs = spawn_observed(config());
+        let (got, mut survivor) = reconnect_collision_peer_higher(&mut obs, order).await;
+        assert!(
+            matches!(got, Answer::Message(BgpMessage::Keepalive)),
+            "{order:?}: §6.8's survivor must complete its handshake, got {got:?}"
+        );
+        expect_session_held_over(&mut obs, &mut survivor).await;
+    }
 }
 
 /// Peer 10.0.0.0 < local 10.0.0.1: one Established session, over the
 /// connection the session initiated.
 #[tokio::test]
 async fn reconnect_collision_keeps_the_local_speakers_connection() {
-    let mut obs = spawn_observed(config());
-    let (got, mut survivor) = reconnect_collision_peer_lower(&mut obs).await;
-    assert!(
-        matches!(got, Answer::Message(BgpMessage::Keepalive)),
-        "§6.8's survivor must complete its handshake, got {got:?}"
-    );
-    expect_session_held_over(&mut obs, &mut survivor).await;
+    for order in [Order::CandidateOpenFirst, Order::FailureFirst] {
+        let mut obs = spawn_observed(config());
+        let (got, mut survivor) = reconnect_collision_peer_lower(&mut obs, order).await;
+        assert!(
+            matches!(got, Answer::Message(BgpMessage::Keepalive)),
+            "{order:?}: §6.8's survivor must complete its handshake, got {got:?}"
+        );
+        expect_session_held_over(&mut obs, &mut survivor).await;
+    }
 }
 
 // ── Negative controls ───────────────────────────────────────────────────────
 
 /// With the pre-#165 behaviour switched on (the candidate installed while the
 /// session stays Idle), the check above sees the half-open connection: open,
-/// and never answered.
+/// and never answered. Only a candidate whose OPEN comes after the failure is
+/// adopted from Idle.
 #[tokio::test]
 async fn negative_control_decode_error_path_catches_half_open_adoption() {
     let _on = activate(Mutant::HalfOpenAdoptionInIdle);
@@ -722,7 +797,7 @@ async fn negative_control_decode_error_path_catches_half_open_adoption() {
     let mut candidate = fail_primary_with_candidate_staged(
         &mut obs,
         Failure::DecodeError,
-        Order::CandidateOpenFirst,
+        Order::FailureFirst,
         open(HIGHER_PEER_ID),
     )
     .await;
@@ -735,11 +810,11 @@ async fn negative_control_decode_error_path_catches_half_open_adoption() {
 async fn negative_control_reconnect_collisions_catch_half_open_adoption() {
     let _on = activate(Mutant::HalfOpenAdoptionInIdle);
     let mut obs = spawn_observed(config());
-    let (got, _) = reconnect_collision_peer_higher(&mut obs).await;
+    let (got, _) = reconnect_collision_peer_higher(&mut obs, Order::FailureFirst).await;
     assert!(matches!(got, Answer::Silent), "peer higher: got {got:?}");
 
     let mut obs = spawn_observed(config());
-    let (got, _) = reconnect_collision_peer_lower(&mut obs).await;
+    let (got, _) = reconnect_collision_peer_lower(&mut obs, Order::FailureFirst).await;
     assert!(matches!(got, Answer::Silent), "peer lower: got {got:?}");
 }
 

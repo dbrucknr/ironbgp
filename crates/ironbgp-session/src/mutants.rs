@@ -19,6 +19,9 @@ pub(crate) enum Mutant {
     /// ignores the `TcpConnected` and OPEN that follow, so the candidate is
     /// never answered.
     HalfOpenAdoptionInIdle,
+    /// A second connection's valid OPEN waits, unanswered, for as long as the
+    /// session's own connection is in `OpenSent`, as before #791.
+    SecondConnectionWaitsInOpenSent,
     /// A validated candidate is adopted in Idle even when no automatic
     /// restart is pending, starting a session that was to stay down.
     HeldDownSessionRevived,
