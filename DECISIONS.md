@@ -7319,13 +7319,19 @@ a kilobyte. Not benchmarked.
   connection, not for each request.
 - A client over the cap sees its connection close, like any transport failure, and no status.
 - *2026-12-26 (#793):* a refused request's message is read and thrown away before the refusal is
-  sent, for at most 100 ms and 16 KiB. Until then it was left unread. When the refusal overtook the
+  sent, for at most 1 s and 16 KiB. Until then it was left unread. When the refusal overtook the
   message, the HTTP/2 library (h2, from 0.4.16) charged the message's small DATA frame to the
   connection for good, and after some 2,300 of them closed it as a flood, failing every call on it
   without a status. A controller that sends refused changes again, as point 6 tells it to, got there
-  within one burst. Nothing is kept of what is thrown away, so the bound on memory stands. The
-  price: a refused request whose message does not come holds its stream for up to 100 ms, so a
-  client that does this with every stream delays a withdrawal on that same connection by as much.
+  within one burst. Nothing is kept of what is thrown away, so the bound on memory stands.
+  **Why 1 s:** a message whose segment was lost comes after a retransmission timeout, commonly 200 ms
+  and at least 1 s by RFC 6298 §2.4 ("SHOULD be rounded up to 1 second"). Such a wait delays nothing
+  else, since what was sent behind the message cannot arrive before it.
+  **The price:** a client that itself holds messages back, on every stream, delays a withdrawal on
+  that same connection by up to 1 s.
+  **What is left:** a message later than that is still charged. A client that is refused some 2,300
+  times on one connection, and is that late each time, loses the connection. It then has to connect
+  again and reconcile, as after any lost connection.
   Rejected: raising the library's limit, which hyper and tonic do not expose and which would only
   move the point; making requests wait for a place (above).
 - `/metrics` closes the connection after each scrape and answers only `GET` and `HEAD`.

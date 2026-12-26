@@ -77,8 +77,33 @@ const REFLECTION: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionI
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a refusal waits for the message of the request it refuses. The
-/// message of a single change comes right behind its headers.
-const DISCARD_TIMEOUT: Duration = Duration::from_millis(100);
+/// message of a single change comes right behind its headers, unless the
+/// segment that carries it was lost: then after a retransmission timeout, which
+/// is commonly 200 ms and SHOULD be at least 1 s (RFC 6298 §2.4).
+///
+/// Nothing else on the connection pays for a wait that a loss causes: what was
+/// sent behind the message cannot arrive before it does. Only a client that
+/// itself holds messages back has streams that wait this long.
+pub(crate) const DISCARD_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for [`DISCARD_TIMEOUT`], so that how a busy machine schedules
+    /// a test does not decide its verdict.
+    pub(crate) static DISCARD_TIMEOUT_IN_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn discard_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        DISCARD_TIMEOUT_IN_TEST.get().unwrap_or(DISCARD_TIMEOUT)
+    }
+    #[cfg(not(test))]
+    {
+        DISCARD_TIMEOUT
+    }
+}
 
 /// How much of a refused request's message is thrown away before the refusal
 /// is sent. More than a single change has; a larger message is a batch, which
@@ -92,7 +117,9 @@ const DISCARD_AT_MOST: usize = 16 << 10;
 /// small DATA frame that does so to the connection, never gives that back, and
 /// closes the connection when the sum passes a limit: after some 2,300 refused
 /// changes, with every other call on it (`too_many_data_frames`). A frame that
-/// is read here is given back.
+/// is read here is given back. One that comes after [`DISCARD_TIMEOUT`] is not:
+/// a client that is refused thousands of times on one connection and is that
+/// late each time still loses it.
 async fn discard(mut body: Body) {
     let mut seen = 0;
     let all = async {
@@ -103,7 +130,7 @@ async fn discard(mut body: Body) {
             seen += frame.data_ref().map_or(0, Bytes::len);
         }
     };
-    let _ = tokio::time::timeout(DISCARD_TIMEOUT, all).await;
+    let _ = tokio::time::timeout(discard_timeout(), all).await;
 }
 
 /// A kind of request, with a limit of its own.

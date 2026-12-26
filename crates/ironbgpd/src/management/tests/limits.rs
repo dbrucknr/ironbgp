@@ -23,7 +23,8 @@ use crate::{
     daemon::mutants::{Mutant, activate},
     management::{
         CatchPanic, Connections, HandlerPanics, InProgress, RequestLimits,
-        connections::MAX_STARTING, request_limits::Lane,
+        connections::MAX_STARTING,
+        request_limits::{DISCARD_TIMEOUT, DISCARD_TIMEOUT_IN_TEST, Lane},
     },
     proto,
 };
@@ -487,8 +488,9 @@ async fn until_refused(channel: &Channel, path: &'static str) -> Status {
     let deadline = Instant::now() + WAIT;
     loop {
         let mut call = stalled(channel, path);
-        // One that is refused is answered at once; one that is not never is.
-        if let Ok(status) = tokio::time::timeout(Duration::from_millis(200), &mut call).await {
+        // One that is refused is answered once the daemon has stopped waiting
+        // for its message; one that is not never is.
+        if let Ok(status) = tokio::time::timeout(2 * DISCARD_TIMEOUT, &mut call).await {
             return status.unwrap();
         }
         call.abort();
@@ -807,9 +809,12 @@ async fn answers_until_pong(stream: &mut TcpStream) -> usize {
 ///
 /// The frames are written by hand, because a client library sends the message
 /// right behind the headers and which of the two the daemon acts on first is
-/// chance.
-async fn refusals_do_not_cost_the_connection() {
+/// chance. Here the messages are sent once the daemon has counted the refusals,
+/// which it does as soon as it has a request's headers.
+#[tokio::test]
+async fn a_client_refused_thousands_of_times_keeps_its_connection() {
     const CALLS: u32 = 100;
+    const REFUSALS: &str = "ironbgpd_management_requests_refused_total";
     let metrics = metrics();
     let daemon = plaintext(4);
     let holder = channel(&daemon).await;
@@ -817,6 +822,10 @@ async fn refusals_do_not_cost_the_connection() {
         .map(|_| stalled(&holder, WITHDRAW))
         .collect();
     until_refused(&holder, WITHDRAW).await;
+    // The messages always come, so only a busy machine could reach the limit.
+    DISCARD_TIMEOUT_IN_TEST.set(Some(WAIT));
+    // Every place is taken, and what was refused before is counted.
+    metrics.read(REFUSALS, Some("withdraw"));
 
     let mut stream = daemon.dial().await;
     let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
@@ -835,8 +844,14 @@ async fn refusals_do_not_cost_the_connection() {
             .flat_map(|id| frame(1, 4, id, &headers))
             .collect();
         stream.write_all(&first).await.unwrap();
-        // The daemon has the headers and nothing else.
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        // The daemon has acted on all the headers, and has nothing else.
+        let deadline = Instant::now() + WAIT;
+        let mut refused = 0.0;
+        while refused < f64::from(CALLS) {
+            assert!(Instant::now() < deadline, "only {refused} were refused");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            refused += metrics.read(REFUSALS, Some("withdraw")).unwrap_or(0.0);
+        }
         let mut then: Vec<u8> = ids
             .flat_map(|id| [frame(0, 0, id, &message), frame(0, 1, id, &[])].concat())
             .collect();
@@ -854,20 +869,38 @@ async fn refusals_do_not_cost_the_connection() {
         stream.write_all(&frame(6, 0, 0, &[0; 8])).await.unwrap();
         answers += answers_until_pong(&mut stream).await;
     }
-    // Setting up may have left a place or two free.
-    let refused = metrics.read(
-        "ironbgpd_management_requests_refused_total",
-        Some("withdraw"),
-    );
-    assert!(refused > Some(3_000.0), "only {refused:?} were refused");
     for call in held {
         call.abort();
     }
 }
 
-#[tokio::test]
-async fn a_client_refused_thousands_of_times_keeps_its_connection() {
-    refusals_do_not_cost_the_connection().await;
+/// A refusal waits for the message of its request, but not for ever: the
+/// client is told, and has its stream back, when the time is up.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_does_not_wait_for_ever_for_the_message() {
+    let limits = RequestLimits::new();
+    let mut service = limits.layer(Handler(|_| std::future::pending()));
+    let held: Vec<_> = (0..Lane::Withdraw.places())
+        .map(|_| service.call(request(WITHDRAW, Body::new(Never))))
+        .collect();
+    assert_eq!(limits.free(Lane::Withdraw), 0);
+
+    let began = Instant::now();
+    let call = service.call(request(WITHDRAW, Body::new(Never)));
+    let response = tokio::time::timeout(Duration::from_secs(3600), call)
+        .await
+        .expect("the refusal waits for ever")
+        .unwrap();
+    assert_eq!(began.elapsed(), Duration::from_secs(1));
+    let status = Status::from_header_map(response.headers()).unwrap();
+    assert_eq!(status.code(), Code::Aborted, "{status:?}");
+
+    // Nor does it wait when there is nothing to wait for.
+    let began = Instant::now();
+    let message = Body::new("message".to_owned());
+    service.call(request(WITHDRAW, message)).await.unwrap();
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    drop(held);
 }
 
 /// A batch of the largest size is refused with the same status: the answer
