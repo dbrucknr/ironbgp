@@ -349,6 +349,10 @@ including much lower ironbgpd memory use.
 
 ### Time to add routes
 
+The GoBGP times in this table stop when `AddPathStream` returns, which GoBGP
+does before it has applied the paths, and this harness never checks GoBGP's
+table; `capacity` waits for the table.
+
 | Phase | ironbgpd | GoBGP 4.5.0 | Ratio (ironbgpd/gobgp) |
 |---|---|---|---|
 | 10k  | 0.03 s | 0.05 s | 0.48× |
@@ -359,22 +363,21 @@ ironbgpd added routes ~2× faster than GoBGP in all three phases.
 
 ### Peak RSS
 
+**This no longer holds: ironbgpd now uses less memory than GoBGP.** The
+`capacity` harness (above) measured about 0.56 KB per originated route for
+ironbgpd and 0.87–0.92 KB for GoBGP 4.12 at 1–4M routes (Linux, 2026-12). The
+table and the explanation below it describe the 2026-06-17 versions only.
+
 | Phase | ironbgpd | GoBGP 4.5.0 |
 |---|---|---|
 | 10k  | 33.9 MB  | 50.7 MB  |
 | 100k | 265.1 MB | 121.3 MB |
 | 500k | 1.4 GB   | 451.8 MB |
 
-ironbgpd uses ~3× more memory than GoBGP at 500k routes (~2.6 KB/route vs
-~0.9 KB/route).  The gap is attributed to per-route attribute cloning rather
-than attribute interning — every route stores its own copy of next-hop, local-
-pref, and origin even when thousands of routes share the same values.
-
-This no longer holds. The `capacity` harness (above) measured about 0.56 KB
-per originated route for ironbgpd and 0.87–0.92 KB for GoBGP 4.12 at 1–4M
-routes (Linux, 2026-12). The GoBGP times in this table also stop when
-`AddPathStream` returns, which GoBGP does before it has applied the paths, and
-this harness never checks GoBGP's table; `capacity` waits for the table.
+ironbgpd used ~3× more memory than GoBGP at 500k routes (~2.6 KB/route vs
+~0.9 KB/route).  The gap was attributed to per-route attribute cloning rather
+than attribute interning — every route stored its own copy of next-hop, local-
+pref, and origin even when thousands of routes shared the same values.
 
 ---
 
