@@ -609,8 +609,9 @@ connection failure (the gRPC channel is lazy).
   nothing. An origination that fails with `RESOURCE_EXHAUSTED` was refused at the daemon's
   `max_originated_routes_v4`/`_v6`, and none of it was applied, if
   `ClientError::origination_limit_exceeded()` says so. A call that fails with
-  `ABORTED` was refused because too many of its kind were in progress, or because its
-  message stopped arriving: nothing was applied, so send it again after a pause. Each
+  `ABORTED` was refused because too many of its kind were in progress, because its
+  message stopped arriving, or, for `soft_reset`, because the session's command queue is
+  full: nothing was applied, so send it again after a pause. Each
   stream event is a separate message.
 - **Listings are whole or fail.** `list_routes` and `list_all_routes` are the same call: they
   read the table in pages of at most 5000 routes, which the daemon ends before 3 MiB, and

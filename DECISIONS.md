@@ -2317,6 +2317,10 @@ event loop. It would take a defect, and one session's defect must not stop the r
   taken and the peer's routes stay. Only the end of the task closes its connection, so a peer
   said to be gone sooner could still hold a session with us, and one added again would meet it.
 
+- **`SoftReset` is refused with `ABORTED` when the queue is full,** at once and with nothing
+  queued. It waited before, and 16 such calls held every place for other changes. A caller can
+  repeat a refresh, so it does not wait in line; calls that did would have no bound.
+
 Rejected: **a deadline after which `RemovePeer` treats the session as dead.** Nothing can end a
 task that does not yield, so the deadline would only change what is reported, to something untrue.
 Also rejected: **a watch over the forwarding tasks.** The reason above stands: they

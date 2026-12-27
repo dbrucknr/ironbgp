@@ -461,7 +461,9 @@ pub trait DaemonClient {
     ///
     /// Returns [`ClientError::Rpc`] with `NOT_FOUND` if the peer is not
     /// configured, `FAILED_PRECONDITION` if the session is not Established or
-    /// if the peer did not negotiate the Route Refresh capability.
+    /// if the peer did not negotiate the Route Refresh capability, and
+    /// `ABORTED` if the session's command queue is full: nothing was queued,
+    /// so call again after a pause.
     fn soft_reset(
         &mut self,
         address: IpAddr,

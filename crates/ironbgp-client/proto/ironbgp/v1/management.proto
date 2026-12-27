@@ -264,7 +264,14 @@ service PeerService {
   ///   INVALID_ARGUMENT — address is not a valid IP address, or afi_safi
   ///                      is not a recognised address family
   ///   NOT_FOUND        — address is not a configured peer
-  ///   FAILED_PRECONDITION — session is not currently established
+  ///   FAILED_PRECONDITION — session is not currently established, or the peer
+  ///                         did not negotiate Route Refresh
+  ///   ABORTED — the session's command queue is full; nothing was sent or
+  ///             queued, so send it again after a pause. A session for which
+  ///             this does not pass is stuck
+  ///
+  /// OK means that the request is queued for the session, not that the peer
+  /// has it or has answered.
   rpc SoftReset(SoftResetRequest) returns (SoftResetResponse);
 
   /// Starts a peer's BGP session that the daemon is holding down, keeping

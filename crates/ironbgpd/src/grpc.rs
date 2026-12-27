@@ -25,7 +25,7 @@ use ironbgp_rib::{PeerId, RouteRef};
 use ironbgp_types::{AsPathSegment, LocalPref, Med, NextHop, Origin, PeerType};
 
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, mpsc::error::TrySendError, oneshot};
 
 use ironbgp_session::{message::RouteRefreshMessage, transport::SessionCommand};
 use ironbgp_types::AfiSafi;
@@ -919,11 +919,17 @@ impl PeerService for PeerServiceImpl {
                 Status::failed_precondition(format!("peer {addr} session is not established"))
             })?;
 
-        tx.send(SessionCommand::RouteRefresh(RouteRefreshMessage::new(
-            afi_safi,
-        )))
-        .await
-        .map_err(|_| Status::internal("session command channel closed"))?;
+        // Without waiting for room: a session that takes no commands would
+        // hold this call's place among the management requests, and 16 such
+        // calls every other change (#532).
+        let refresh = SessionCommand::RouteRefresh(RouteRefreshMessage::new(afi_safi));
+        tx.try_send(refresh).map_err(|e| match e {
+            TrySendError::Full(_) => Status::aborted(format!(
+                "peer {addr}'s session is busy: its command queue is full, and no \
+                 ROUTE-REFRESH was queued; send it again after a pause"
+            )),
+            TrySendError::Closed(_) => Status::internal("session command channel closed"),
+        })?;
 
         Ok(Response::new(SoftResetResponse {
             persistence: proto_persistence(Persistence::NoState),

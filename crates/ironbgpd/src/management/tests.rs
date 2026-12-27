@@ -33,7 +33,7 @@ use tonic::Code;
 
 mod limits;
 
-use super::{ManagementError, ManagementListener};
+use super::{ManagementError, ManagementListener, request_limits::Lane};
 use crate::{DaemonState, config, daemon::DaemonCommand, grpc, persistence::DynamicPeerStore};
 
 const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
@@ -835,6 +835,54 @@ async fn plaintext_on_loopback_keeps_working() {
     assert_all_succeed(&every_read(&mut client).await);
     assert_all_succeed(&every_mutation(&mut client).await);
     assert_eq!(daemon.emitted().await.peer_commands, 2);
+}
+
+/// Issue #532: a session that takes no commands does not use up the places of
+/// other changes. With its queue full, more refreshes at once than those
+/// places are each refused, `ABORTED` (which, by the API's contract, means
+/// that nothing was applied and the call can be repeated), and a change to
+/// something else is served. None of the refused ones reaches the session
+/// later, and once it takes commands again a refresh is accepted.
+#[tokio::test]
+async fn refreshes_for_a_stuck_session_are_refused_and_hold_up_nothing() {
+    let mut daemon = Daemon::start("", Path::new("."));
+    let client = IronbgpClient::connect(daemon.url.clone()).unwrap();
+    let peer = IpAddr::V4(PEER);
+    let room = daemon.session_commands.capacity();
+    let mut filling = client.clone();
+    for _ in 0..room {
+        filling.soft_reset(peer, "ipv4").await.unwrap();
+    }
+
+    let calls: Vec<_> = (0..Lane::OtherWrite.places() * 2)
+        .map(|_| {
+            let mut client = client.clone();
+            tokio::spawn(async move { client.soft_reset(peer, "ipv4").await })
+        })
+        .collect();
+    // While they are all under way, or answered.
+    let mut other = client.clone();
+    let mut refused_for_the_queue = 0;
+    let served = async {
+        for call in calls {
+            let ClientError::Rpc(status) = call.await.unwrap().unwrap_err() else {
+                panic!("not refused by the daemon");
+            };
+            assert_eq!(status.code(), Code::Aborted, "{status:?}");
+            // The rest found every place taken for a moment.
+            refused_for_the_queue += usize::from(status.message().contains("queue is full"));
+        }
+        other.remove_peer(peer).await
+    };
+    tokio::time::timeout(Duration::from_secs(20), served)
+        .await
+        .expect("calls for the stuck session hold up others")
+        .expect("another change is served");
+    assert!(refused_for_the_queue > 0);
+
+    assert_eq!(daemon.emitted().await.session_commands, room);
+    filling.soft_reset(peer, "ipv4").await.unwrap();
+    assert_eq!(daemon.emitted().await.session_commands, 1);
 }
 
 /// The served daemon lists the features a client checks for, so a current
