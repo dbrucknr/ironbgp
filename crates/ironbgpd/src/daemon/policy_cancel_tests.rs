@@ -381,13 +381,19 @@ async fn a_listing_shows_a_change_the_sidecar_already_holds() {
 
 // ── A panic part way (#528, ADR-087) ──────────────────────────────────────
 
-/// What a policy change's panic is reported as, within a second.
+/// What a policy change's panic is reported as, once the change is over.
+///
+/// The change holds the sidecar's writer until it finishes or unwinds, and
+/// reports a panic in the same poll, so on a current-thread runtime whoever
+/// has the writer next finds the report. There is no time limit: the change
+/// first waits for the disk, which can take seconds on a busy machine.
 async fn reported(state: &RwLock<DaemonState>) -> String {
-    let panics = state.read().await.handler_panics.clone();
-    tokio::time::timeout(Duration::from_secs(1), panics.first())
-        .await
-        .expect("the panic was not reported")
-        .expect_err("`first` ends only with a report")
+    let (store, panics) = {
+        let s = state.read().await;
+        (s.sidecar.clone().unwrap(), s.handler_panics.clone())
+    };
+    let _change_is_over = store.writer().await;
+    panics.reported().expect("the panic was not reported")
 }
 
 /// A change that panics after the sidecar is written and the ledger changed,
