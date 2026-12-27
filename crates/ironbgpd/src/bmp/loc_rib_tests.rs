@@ -428,6 +428,37 @@ async fn a_change_has_the_time_of_its_last_change() {
     assert_eq!(seen, ["announced", "announced", "withdrawn", "withdrawn"]);
 }
 
+/// A prefix that changes again keeps its place among those a slow station is
+/// owed, so equal times need not be next to each other: here the four are owed
+/// with times 2, 1, 2, 2. Each is still sent with its own (RFC 9069 §5.1).
+#[tokio::test]
+async fn each_change_has_its_own_time_in_any_order() {
+    let daemon = Daemon::new(4, 4);
+    let mut feed = daemon.feed().await;
+    Reader::default().drain(&mut feed).await;
+    // One call is one change, with one time.
+    let change = async |changed: &[u32], version| {
+        let mut s = daemon.state.write().await;
+        s.originate_routes(changed.iter().map(|&i| route_v4(i, version)).collect());
+        s.originate_routes_v6(changed.iter().map(|&i| route_v6(i, version)).collect());
+    };
+    change(&[0, 1, 2, 3], 1).await;
+    std::thread::sleep(Duration::from_millis(2));
+    let between = SystemTime::now();
+    std::thread::sleep(Duration::from_millis(2));
+    change(&[0, 2, 3], 2).await;
+
+    let mut later = BTreeMap::new();
+    while let Some(message) = feed.next().await {
+        let time = monitored(&message).1.expect("a change has a time");
+        let mut reader = Reader::default();
+        reader.read(&message);
+        later.extend(reader.table.into_keys().map(|nlri| (nlri, time > between)));
+    }
+    let expected = (0..4).flat_map(|i| [(v4(i).to_string(), i != 1), (v6(i).to_string(), i != 1)]);
+    assert_eq!(later, expected.collect());
+}
+
 /// What `changed` waits for is not missed, and without a change it waits: a
 /// station that is owed nothing costs nothing.
 #[tokio::test]

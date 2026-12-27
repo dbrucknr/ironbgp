@@ -10,7 +10,6 @@
 //! state lock.
 
 use std::{
-    collections::VecDeque,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, Weak},
     time::{Duration, UNIX_EPOCH},
@@ -296,14 +295,18 @@ fn with_next_hop<A: IpAddress>(mut route: Route<A>, own: NextHop) -> Route<A> {
     route
 }
 
-/// `owed` in order, cut where the time changes: a BMP message has one.
-fn runs<A: IpAddress>(owed: Vec<Owed<A>>) -> impl Iterator<Item = (ChangedAt, VecDeque<Owed<A>>)> {
-    let mut rest = VecDeque::from(owed);
+/// `owed` in order, cut where the time changes: a BMP message has one. A time
+/// may come again later, since a prefix that changes twice keeps its place.
+fn runs<A: IpAddress>(owed: Vec<Owed<A>>) -> impl Iterator<Item = (ChangedAt, Vec<Owed<A>>)> {
+    let mut rest = owed.into_iter().peekable();
     std::iter::from_fn(move || {
-        let at = rest.front()?.at;
-        let len = rest.partition_point(|o| o.at == at);
-        let tail = rest.split_off(len);
-        Some((at, std::mem::replace(&mut rest, tail)))
+        let first = rest.next()?;
+        let at = first.at;
+        let mut run = vec![first];
+        while let Some(next) = rest.next_if(|o| o.at == at) {
+            run.push(next);
+        }
+        Some((at, run))
     })
 }
 
