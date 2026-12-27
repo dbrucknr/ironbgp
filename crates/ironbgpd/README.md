@@ -182,6 +182,7 @@ One table for each monitoring station the daemon reports to over BMP
 | `address` | yes | — | The station's IP address. The daemon connects to it |
 | `port` | yes | — | The station's TCP port. BMP has no assigned port |
 | `system_name` | no | the host's name | The name the station is given for this router (sysName): 1 to 255 printable ASCII characters |
+| `views` | no | `[]` | The tables the station is sent: `"loc-rib"`, the best route of every prefix (RFC 9069). None by default, so the station hears of sessions only |
 
 ### Checking a configuration
 
@@ -779,6 +780,8 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_memory_allocated_bytes` | Gauge | — | Memory the daemon has allocated and not freed. Growth at rest, with the same routes, is a leak. Refreshed each heartbeat; no series in a `dhat-heap` build |
 | `ironbgpd_memory_resident_bytes` | Gauge | — | Physical memory the process holds (`VmRSS`): the above, freed memory the allocator has not given back, code and thread stacks. Growth in this alone is not a leak. Refreshed each heartbeat; Linux only |
 | `ironbgpd_bmp_station_connected` | Gauge | `station` | 1 while connected to that [BMP station](#bmp-stations) (its address and port), else 0 |
+| `ironbgpd_bmp_station_dump_complete` | Gauge | `station` | 1 once the station has been sent everything there was when it connected, End-of-RIB included. 0 while that goes on, and while it is not connected |
+| `ironbgpd_bmp_station_pending_prefixes` | Gauge | `station` | Prefixes that changed and have not been sent to the station yet. At most twice the table, however fast it changes |
 | `ironbgpd_log_queue_bytes` | Gauge | — | Log lines waiting to be written, at most 4 MiB waiting and as much being written. Near 0 unless standard output is not being read |
 | `ironbgpd_sidecar_write_failures_total` | Counter | — | `RemovePeer` changes, and `AddPeer` for an address the config file names, that are in effect but could not be saved. Any other `AddPeer` fails instead. See [PERSISTENCE.md](PERSISTENCE.md) |
 | `ironbgpd_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
@@ -932,17 +935,35 @@ The daemon can report to monitoring stations such as pmacct's `pmbmpd`:
 [[bmp_station]]
 address = "192.0.2.10"
 port    = 1790
+views   = ["loc-rib"]
 ```
 
-**So far a station hears of sessions, not of routes**
-([#335](https://github.com/dbrucknr/ironbgp/issues/335)): the daemon's name and version when it
+**Sessions.** Every station is told of them: the daemon's name and version when it
 connects, every session that is Established with the OPEN each side sent, each session that starts
 or ends after that, with the reason and the NOTIFICATION if there was one, and the daemon's own
 orderly stop.
 
+**Routes.** With `views = ["loc-rib"]` it is also sent the Loc-RIB, the best route of every IPv4 and
+IPv6 unicast prefix, whether learned or originated (RFC 9069): the whole table, an End-of-RIB for
+each family, then each change. In the collector it is a peer of its own, of type 3, named `global`.
+
+- **A prefix that changes faster than the station reads** is sent once, as it is when its turn comes.
+  The station always ends with the table as it is, but does not see every state in between.
+- **Times.** A change has the time of the prefix's last change. A route in the first table has none:
+  the daemon does not keep when it was installed.
+- **A route originated without a next hop** shows `0.0.0.0` or `::`: each peer is sent the daemon's
+  own address toward it, and the Loc-RIB belongs to no peer.
+- **A route that needs more than 4,096 octets** is sent in a longer UPDATE (RFC 8654).
+
+What each peer was sent (Adj-RIB-Out), what it sent (Adj-RIB-In) and statistics are not reported yet
+([#335](https://github.com/dbrucknr/ironbgp/issues/335)).
+
+In operation:
+
 - **A station can't slow BGP.** Nothing in the daemon waits for one. If over 1 MiB of session starts
   and ends waits for a station, or it takes no data for 5 minutes, its connection is closed and
-  logged, and it gets the current state when it is connected again.
+  logged, and it gets the current state when it is connected again. Being slow to read routes never closes
+  it.
 - **Retries** come after 30 s, then twice as long each time, up to 12 minutes. They start over at
   30 s once a connection has lasted 12 minutes.
 - **A stop** ends the stream at once, and waits at most 1 s for the stations. The sessions that the
@@ -951,7 +972,9 @@ orderly stop.
 - **BMP has no authentication and no encryption.** Anyone on the path can read it, and the daemon
   can't tell who answers at the address. Keep stations on a trusted network.
 
-`ironbgpd_bmp_station_connected == 0` is worth an alert. A station that can't be reached does not
+Two alerts are worth having: `ironbgpd_bmp_station_connected == 0`, and
+`ironbgpd_bmp_station_dump_complete == 0` for longer than the station takes to read the table, which
+also finds one that keeps being disconnected before it has. A station that can't be reached does not
 change the daemon's health.
 
 ### Cardinality note for dynamic peers
