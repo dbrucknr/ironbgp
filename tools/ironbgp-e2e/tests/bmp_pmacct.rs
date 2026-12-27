@@ -150,11 +150,14 @@ async fn pmbmpd_reads_every_message_ironbgpd_sends() {
     assert_eq!(init["bmp_init_info_sysname"], "router-under-test");
     let description = init["bmp_init_info_sysdescr"].as_str().unwrap();
     assert!(description.starts_with("ironbgpd "), "{description}");
-    // RFC 9069: the Loc-RIB is a peer of its own, "global", there from the
-    // start. The session's may come before or after its End-of-RIBs.
+    // RFC 9069: the Loc-RIB is a peer of its own, "global". The session's Peer
+    // Up comes first if it was up before the daemon reached the collector, and
+    // otherwise before or after the Loc-RIB's End-of-RIBs.
     let ups = wait_for(&pmbmpd.0, &ironbgpd.0, "peer_up", 2).await;
-    let (table, up) = (&ups[0], &ups[1]);
-    assert_eq!(table["peer_type"], 3);
+    let (tables, sessions): (Vec<_>, Vec<_>) = ups.iter().partition(|up| up["peer_type"] == 3);
+    let ([table], [up]) = (&tables[..], &sessions[..]) else {
+        panic!("not one Loc-RIB and one session: {ups:?}");
+    };
     assert_eq!(table["is_filtered"], 0);
     assert_eq!(table["bmp_peer_up_info_vrf_table_name"], "global");
     assert_eq!(table["peer_asn"], 65002, "our own AS");
