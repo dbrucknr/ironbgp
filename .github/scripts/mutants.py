@@ -5,7 +5,8 @@
   mutants.py report OUT                   write the summary and annotations
 
 A missed mutant is reported and does not fail the job. Not being able to test
-does: a baseline that fails, a bad option, a report that can't be read.
+does: a baseline that fails or does not finish, a bad option, a report that
+can't be read.
 """
 
 import json
@@ -35,8 +36,21 @@ def run(diff, shard, out, minutes):
         process.send_signal(signal.SIGINT)
         process.wait(timeout=120)
         print(f"stopped after {minutes} minutes")
+        if not baseline_passed(out):
+            print("::error::The tests did not finish on the unmodified code: no mutant was tested")
+            return 1
         return 0
     return 0 if code in FINISHED else code or 1
+
+
+def baseline_passed(out):
+    outcomes = Path(out) / "mutants.out" / "outcomes.json"
+    if not outcomes.exists():
+        return False
+    return any(
+        outcome["scenario"] == "Baseline" and outcome["summary"] == "Success"
+        for outcome in json.loads(outcomes.read_text())["outcomes"]
+    )
 
 
 def report(out):
