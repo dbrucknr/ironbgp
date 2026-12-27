@@ -22,13 +22,13 @@ env:
 
 jobs:
   mutants:
-    name: Mutants (advisory, ${{ matrix.shard }} of 4)
+    name: Mutants (advisory, ${{ matrix.shard }} of 6)
     runs-on: ubuntu-latest
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
@@ -54,7 +54,7 @@ jobs:
       # Up to 75 minutes; what was not reached by then is reported as such.
       - name: Test the mutants
         if: steps.diff.outputs.rust
-        run: .github/scripts/mutants.py run "$RUNNER_TEMP/pr.diff" "$((${{ matrix.shard }} - 1))/4" "$RUNNER_TEMP" 75
+        run: .github/scripts/mutants.py run "$RUNNER_TEMP/pr.diff" "$((${{ matrix.shard }} - 1))/6" "$RUNNER_TEMP" 75
       - name: Report
         if: always() && steps.diff.outputs.rust
         run: .github/scripts/mutants.py report "$RUNNER_TEMP"
