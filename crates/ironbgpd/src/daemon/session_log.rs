@@ -67,7 +67,7 @@ pub(super) fn session_down(
             Some(restart_time),
         ),
     };
-    if *reason == TerminationReason::OperatorStop {
+    if matches!(reason, TerminationReason::OperatorStop(_)) {
         tracing::info!(
             target: SESSION_LOG_TARGET,
             %peer,

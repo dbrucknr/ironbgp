@@ -6,7 +6,7 @@
 
 use std::io;
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use ironbgp_types::PeerType;
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -94,6 +94,8 @@ pub struct BgpCodec {
     send_limit: MessageSizeLimit,
     asn_width: AsnWidth,
     peer_type: PeerType,
+    received_open: Option<Bytes>,
+    sent_open: Option<Bytes>,
 }
 
 impl BgpCodec {
@@ -112,7 +114,24 @@ impl BgpCodec {
             // Replaced once Established, before any UPDATE is acted on: the
             // FSM answers an UPDATE in any earlier state with an FSM Error.
             peer_type: PeerType::Internal,
+            received_open: None,
+            sent_open: None,
         }
+    }
+
+    /// The first OPEN decoded, as it was on the wire, header included. BMP
+    /// carries it (RFC 7854 §4.10: "The full OPEN message received by the
+    /// monitored router from its peer"), and encoding the decoded message
+    /// again could order or group its capabilities differently.
+    #[must_use]
+    pub fn received_open(&self) -> Option<Bytes> {
+        self.received_open.clone()
+    }
+
+    /// The first OPEN encoded, as it was put on the wire (RFC 7854 §4.10).
+    #[must_use]
+    pub fn sent_open(&self) -> Option<Bytes> {
+        self.sent_open.clone()
     }
 
     /// Set how long a received message may be: the limit this side
@@ -193,9 +212,18 @@ impl Decoder for BgpCodec {
         }
 
         let frame = src.split_to(msg_len);
-        BgpMessage::decode_with_limit_and_caps(&frame, max_msg_len, self.asn_width, self.peer_type)
-            .map(Some)
-            .map_err(|error| DecodeFailure::classify(&frame, error).into())
+        let decoded = BgpMessage::decode_with_limit_and_caps(
+            &frame,
+            max_msg_len,
+            self.asn_width,
+            self.peer_type,
+        )
+        .map_err(|error| DecodeFailure::classify(&frame, error))?;
+        if matches!(decoded, BgpMessage::Open(_)) && self.received_open.is_none() {
+            // Copied: a slice would keep the whole read buffer alive.
+            self.received_open = Some(Bytes::copy_from_slice(&frame));
+        }
+        Ok(Some(decoded))
     }
 }
 
@@ -209,6 +237,9 @@ impl Encoder<BgpMessage> for BgpCodec {
             .encode_within(self.asn_width, self.send_limit)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         dst.put_slice(&bytes);
+        if matches!(msg, BgpMessage::Open(_)) && self.sent_open.is_none() {
+            self.sent_open = Some(Bytes::from(bytes));
+        }
         Ok(())
     }
 }
@@ -241,6 +272,37 @@ mod tests {
             capabilities: vec![Capability::FourByteAsn(65001)],
         });
         BytesMut::from(msg.encode().as_slice())
+    }
+
+    /// RFC 7854 §4.10 reports "the full OPEN message" each way. That is the one
+    /// the session was opened with: not another message, nor a later OPEN,
+    /// which RFC 4271 §6.6 makes an error of the FSM.
+    #[test]
+    fn the_first_open_each_way_is_kept_and_nothing_else() {
+        let first = open_bytes();
+        // Another Hold Time (RFC 4271 §4.2: after the header, version and AS).
+        let mut later = first.clone();
+        later[22..24].copy_from_slice(&30_u16.to_be_bytes());
+
+        let mut codec = BgpCodec::new();
+        codec.decode(&mut keepalive_bytes()).unwrap().unwrap();
+        assert_eq!(codec.received_open(), None);
+        for mut open in [first.clone(), later.clone()] {
+            codec.decode(&mut open).unwrap().unwrap();
+            assert_eq!(codec.received_open().unwrap(), first);
+        }
+        assert_eq!(codec.sent_open(), None);
+
+        let mut codec = BgpCodec::new();
+        let mut out = BytesMut::new();
+        codec.encode(BgpMessage::Keepalive, &mut out).unwrap();
+        assert_eq!(codec.sent_open(), None);
+        for open in [&first, &later] {
+            let open = BgpMessage::decode(open).unwrap();
+            codec.encode(open, &mut out).unwrap();
+            assert_eq!(codec.sent_open().unwrap(), first);
+        }
+        assert_eq!(codec.received_open(), None);
     }
 
     // ── Decoder ───────────────────────────────────────────────────────────────

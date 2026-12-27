@@ -239,7 +239,11 @@ fn blackhole_route_removed_on_session_teardown() {
     state.on_route_update(IpAddr::V4(peer), blackhole_announce("192.0.2.0/24"));
     fib.blackhole_v4.lock().unwrap().clear();
 
-    state.on_terminated(IpAddr::V4(peer), TerminationReason::OperatorStop, false);
+    state.on_terminated(
+        IpAddr::V4(peer),
+        TerminationReason::OperatorStop(None),
+        false,
+    );
 
     let bh = fib.blackhole_v4.lock().unwrap().clone();
     let nlri: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();

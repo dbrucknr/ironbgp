@@ -3131,7 +3131,7 @@ pub(crate) mod tests {
         assert_eq!((accepted(&s, a1), accepted(&s, a2)), (2, 0));
 
         // Session teardown flushes the peer's routes from the Loc-RIB.
-        s.on_terminated(IpAddr::V4(a1), TerminationReason::OperatorStop, false);
+        s.on_terminated(IpAddr::V4(a1), TerminationReason::OperatorStop(None), false);
         assert_eq!((accepted(&s, a1), accepted(&s, a2)), (0, 0));
     }
 

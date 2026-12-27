@@ -59,6 +59,8 @@ pub(crate) enum Task {
     KernelFibTracking,
     MetricsExporter,
     PeerSession,
+    /// The task that keeps one BMP station connected.
+    BmpStation,
 }
 
 /// What losing a task does to the daemon.
@@ -84,7 +86,7 @@ pub(crate) enum LastActs {
 
 impl Task {
     /// Every task, so that each has a failure counter from the start.
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::EventLoop,
         Self::CommandProcessor,
         Self::ManagementApi,
@@ -98,6 +100,7 @@ impl Task {
         Self::KernelFibTracking,
         Self::MetricsExporter,
         Self::PeerSession,
+        Self::BmpStation,
     ];
 
     /// The `task` label of `ironbgpd_task_failures_total`.
@@ -116,6 +119,7 @@ impl Task {
             Self::KernelFibTracking => "kernel_fib_tracking",
             Self::MetricsExporter => "metrics_exporter",
             Self::PeerSession => "peer_session",
+            Self::BmpStation => "bmp_station",
         }
     }
 
@@ -164,6 +168,8 @@ impl Task {
             // replaces it (ADR-032); degraded until the replacement is
             // Established.
             Self::PeerSession => Degrade(Condition::PeerSessionTaskDead),
+            // Monitoring is no reason to stop routing.
+            Self::BmpStation => Degrade(Condition::BmpStationTaskDead),
         }
     }
 
@@ -193,14 +199,15 @@ impl Task {
             }
             Self::FibWriter => Nothing("nothing can finish the kernel routes"),
             // These accept, serve or read; none changes the routes, the
-            // peers or the kernel. The last two never end the process.
+            // peers or the kernel. The last three never end the process.
             Self::ManagementApi
             | Self::HealthListener
             | Self::BgpListener(_)
             | Self::RpkiClient
             | Self::KernelFibTracking
             | Self::MetricsExporter
-            | Self::PeerSession => CloseSessions,
+            | Self::PeerSession
+            | Self::BmpStation => CloseSessions,
         }
     }
 }
@@ -443,7 +450,7 @@ mod tests {
     /// than derived from `Task::policy`. `Ok` is a degradation, `Err` an
     /// exit. Both BGP listeners are up.
     type Expected = Result<&'static str, &'static str>;
-    const TABLE: [(Task, Expected, Expected); 12] = [
+    const TABLE: [(Task, Expected, Expected); 13] = [
         (
             Task::EventLoop,
             Err("event_loop_stopped"),
@@ -504,6 +511,11 @@ mod tests {
             Task::MetricsExporter,
             Ok("metrics_exporter_down"),
             Ok("metrics_exporter_down"),
+        ),
+        (
+            Task::BmpStation,
+            Ok("bmp_station_task_dead"),
+            Ok("bmp_station_task_dead"),
         ),
     ];
 

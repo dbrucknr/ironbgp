@@ -1302,7 +1302,7 @@ impl Daemon {
                 }
             }
             &Op::LoseUnclean { peer } => self.lose(peer, TerminationReason::Unclean),
-            &Op::LoseOperator { peer } => self.lose(peer, TerminationReason::OperatorStop),
+            &Op::LoseOperator { peer } => self.lose(peer, TerminationReason::OperatorStop(None)),
             &Op::RestartTimeEnds { peer } => {
                 if !self.up[peer] && self.state.gr.deadlines.remove(&ip(peer)).is_some() {
                     self.state.on_gr_deadline_expired(ip(peer));

@@ -236,7 +236,7 @@ async fn stop_and_expect_cease_on(
     assert!(
         matches!(
             event,
-            SessionEvent::Terminated(TerminationReason::OperatorStop)
+            SessionEvent::Terminated(TerminationReason::OperatorStop(_))
         ),
         "the session must have stayed up until the stop, got {event:?}"
     );

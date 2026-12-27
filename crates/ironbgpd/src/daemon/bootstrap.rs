@@ -303,6 +303,7 @@ where
         lifecycle,
         sessions,
         kernel,
+        bmp,
     } = booted;
 
     let signal = tokio::select! {
@@ -338,16 +339,21 @@ where
 
     // A second request is an operator who will not wait.
     let outcome = tokio::select! {
-        report = shutdown::coordinator::shut_down(
-            policy.deadline,
-            Ending::Stop {
-                mode: policy.mode,
-                message: policy.message.as_ref(),
-            },
-            &lifecycle,
-            &sessions,
-            &kernel,
-        ) => StopOutcome::Done(report),
+        (report, ()) = async { tokio::join!(
+            shutdown::coordinator::shut_down(
+                policy.deadline,
+                Ending::Stop {
+                    mode: policy.mode,
+                    message: policy.message.as_ref(),
+                },
+                &lifecycle,
+                &sessions,
+                &kernel,
+            ),
+            // At once: the events loop is about to stop, so a station would
+            // hear of no session's end anyway.
+            bmp.stop(BMP_FAREWELL.min(policy.deadline.total())),
+        ) } => StopOutcome::Done(report),
         again = stop.next() => {
             tracing::error!(%again, "second request to stop: exiting now");
             StopOutcome::Abandoned
@@ -435,7 +441,12 @@ struct Booted {
     lifecycle: crate::management::Lifecycle,
     sessions: DaemonSessions,
     kernel: KernelRoutes,
+    bmp: Arc<crate::bmp::Stations>,
 }
+
+/// How long a stop waits for the BMP stations to take the end of their stream,
+/// beside everything else it does.
+const BMP_FAREWELL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Starts everything, and the sessions last.
 async fn boot<H, F, W>(
@@ -616,6 +627,8 @@ where
         };
     }
 
+    let bmp = start_bmp(&cfg.bmp_stations, &state, &mut supervisor).await;
+
     // Channel for gRPC → event-loop command injection (AddPeer / RemovePeer).
     let (cmd_tx, cmd_rx) = mpsc::channel::<DaemonCommand>(32);
 
@@ -741,6 +754,7 @@ where
         lifecycle,
         sessions,
         kernel: KernelRoutes(fib_manager),
+        bmp,
     })
 }
 
@@ -1053,6 +1067,22 @@ fn start_metrics(
 }
 
 /// Spawns the RPKI RTR client when configured.
+/// Starts one task for each BMP station. Before any session exists, so that
+/// none of them goes unreported.
+async fn start_bmp(
+    configs: &[config::BmpStationConfig],
+    state: &Arc<RwLock<DaemonState>>,
+    supervisor: &mut Supervisor,
+) -> Arc<crate::bmp::Stations> {
+    let stations = Arc::new(crate::bmp::Stations::new(configs.len()));
+    state.write().await.bmp = Arc::clone(&stations);
+    for (index, station) in configs.iter().enumerate() {
+        let task = crate::bmp::station::run(station, index, &stations);
+        supervisor.watch(Task::BmpStation, tokio::spawn(task));
+    }
+    stations
+}
+
 async fn start_rpki(
     rpki: Option<config::RpkiConfig>,
     need: Need,

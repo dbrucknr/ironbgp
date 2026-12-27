@@ -1133,7 +1133,8 @@ jitter issue, #206.
   whose own connection the peer refuses counts once, whether the peer refuses the candidate that
   carries on too or that one fails otherwise, and not at all if it establishes. So the attempt that
   reaches the bound waits for its candidate, at most the candidate's OPEN timeout, before the
-  session stops. As before, a refusal of the candidate alone does not count.
+  session stops. As before, a refusal of the candidate alone does not count. *2026-12-25
+  (#791):* it does count if the session's own connection fails as well, in either order (ADR-063).
 - *2026-12-23 (#737):* the count of `max_prefixes_restart` restarts is also cleared by a session
   that was Established for an hour. Before, only an operator, a new configuration or a session that
   ended for another reason cleared it, so overruns months apart added up to a hold-down. RFC 4486 §4
@@ -1239,6 +1240,11 @@ cannot pass sat ahead of it:
 
 Most of what is still ahead of a change is the receiver's own socket buffer, which the
 sender cannot shrink.
+
+*Correction, 2026-12-26 (#786):* the queue is bounded in messages, not in octets. 16 UPDATEs are
+about 64 KiB only at 4,096 octets each. To a peer with Extended Messages (RFC 8654) an UPDATE may
+have 65,535 octets, so the queue may hold up to 1 MiB; during a dump of IPv4 /32s it holds about
+330 KB. The measurements below are with 4,096-octet messages.
 
 **Measurements.** 3M routes, 4,096-octet messages, one BIRD receiver, delay to the wire
 in tcpdump from the call's start. Added round-trip time was netem delay in the
@@ -3412,6 +3418,43 @@ longer refused for not pairing with the connection that is gone.
   `OpenConfirm`, so the retry waits for the damped `IdleHoldTimer`. This holds for an OPEN
   that fails too (RFC 4724 §5's override): §8.2.2 does not order events that are pending
   together, and the other order would wait in Active for the `ConnectRetryTimer`.
+- *2026-12-25 (#791):* the candidate no longer waits for the session's connection to reach
+  `OpenConfirm`. If its OPEN is valid and that connection is still in `OpenSent`, the two
+  change places: the session goes on over the candidate, which gets our KEEPALIVE (§8.2.2
+  `OpenSent`, Event 19), and the first connection becomes the candidate, under the
+  `HoldTimer` it had. Before, a peer silent on our dial could not complete its own
+  connection until that timer's 240 s were over. The one state machine can do this because
+  both connections are in `OpenSent` with our OPEN sent. §6.8 is decided when the first
+  connection's OPEN comes, with the same survivor as before if the session is still in
+  `OpenConfirm`. What this changes:
+  - If the session is Established by then and the late OPEN has the same BGP Identifier, §6.8
+    closes the late connection, whichever side opened it: "Unless allowed via configuration, a
+    connection collision with an existing BGP connection that is in the Established state
+    causes closing of the newly created connection." A peer that at that moment closes the other one, because its identifiers
+    say so, leaves neither, and both sides retry. Separate state machines, as the RFC
+    describes them, have the same race.
+  - **Local policy, not §6.8:** §6.8 applies to a connection "whose BGP Identifier equals the
+    one in the OPEN message", so two connections with different identifiers are no collision
+    and it does not say which to keep. This daemon keeps one session for each configured peer,
+    so one has to go. The one whose OPEN is processed first now stays, where the session's own
+    used to, and the other gets Cease / Connection Rejected (RFC 4486 §4). An identifier is
+    not authentication, so neither choice says more about who the peer is.
+  - An OPEN refused on the connection set aside, for a missing required capability say,
+    does not hold the session down (point 2): it is an event of the other machine. RFC 5492
+    §3's "SHOULD NOT be re-established automatically" is read as being about dialling the
+    refused peering again, not about a connection that is already open and whose OPEN meets
+    the same requirements.
+  - A refusal on it that RFC 4486 §4 bounds counts for the attempt if the session's own
+    connection fails too, before the refusal or after it (#647). This now holds for every
+    collision candidate. If the failure was counted first, damping changes that one count to a
+    refusal (`Damping::failed_attempt_was_refused`). At the bound, a session in Idle stops
+    retrying; if the next attempt has started, that one is the last unless it establishes.
+  - Each connection keeps the capabilities its OPEN carried. The configured set changes after
+    the first Established session (the Restart State bit of RFC 4724 §3, for one), and a
+    connection from before that can still be taken up. RFC 5492 §3 lets a capability be used
+    only if both sides advertised it, so what counts is what was sent on that connection.
+  - Rejected: giving up the first connection sooner once a valid candidate waits. It needs
+    a timer the RFC does not have, and drops a slow but healthy connection.
 
 ## ADR-064 — A management batch is applied in bounded holds, in request order, and is not atomic
 
@@ -5742,8 +5785,8 @@ version of it.
   UPDATEs, so a later version of a prefix could overtake an earlier one there; that is
   why ADR-022's amendment did not add one. The daemon's pending set has no versions,
   so the lane goes there. What a change still waits for is bounded by the session's
-  queue (16 UPDATEs) and the kernel's unsent data (64 KiB), as before, and then by the
-  peer's own receive buffer.
+  queue (16 UPDATEs, which with Extended Messages can be far more than 64 KiB: #786) and
+  the kernel's unsent data (64 KiB), as before, and then by the peer's own receive buffer.
 - **Push back on the batch call until the peer has taken it.** It would bound the
   backlog, but a controller's batch would then take as long as the slowest peer, and
   single changes would still queue behind what is in flight.
@@ -7276,7 +7319,8 @@ arrive and, for a batch, about ten times that once decoded (an estimate from the
 5. **Requests are worked on in lanes**: 4 `OriginateRoutes`, 4 `WithdrawOriginatedRoutes`, 64 of
    each single change, 16 other changes, 48 reads, 16 `WatchPeers` and reflection, 8
    `WatchRoutes` (each holds its client's prefixes, so its memory grows with the table,
-   ADR-083). Past a lane's limit a request is refused before its message is read.
+   ADR-083). Past a lane's limit a request is refused, and its message is never
+   decoded.
 6. **The refusal is `ABORTED`**, and `ABORTED` from this API always means "nothing was applied;
    send it again". A controller needs no message to tell it from `RESOURCE_EXHAUSTED`, the limit
    on originated routes (ADR-093), or from `UNAVAILABLE`, which can be a batch stopped part way.
@@ -7317,6 +7361,22 @@ a kilobyte. Not benchmarked.
   because tonic does not say when a handshake ends. The client's names are read once for each
   connection, not for each request.
 - A client over the cap sees its connection close, like any transport failure, and no status.
+- *2026-12-26 (#793):* a refused request's message is read and thrown away before the refusal is
+  sent, for at most 1 s and 16 KiB. Until then it was left unread. When the refusal overtook the
+  message, the HTTP/2 library (h2, from 0.4.16) charged the message's small DATA frame to the
+  connection for good, and after some 2,300 of them closed it as a flood, failing every call on it
+  without a status. A controller that sends refused changes again, as point 6 tells it to, got there
+  within one burst. Nothing is kept of what is thrown away, so the bound on memory stands.
+  **Why 1 s:** a message whose segment was lost comes after a retransmission timeout, commonly 200 ms
+  and at least 1 s by RFC 6298 §2.4 ("SHOULD be rounded up to 1 second"). Such a wait delays nothing
+  else, since what was sent behind the message cannot arrive before it.
+  **The price:** a client that itself holds messages back, on every stream, delays a withdrawal on
+  that same connection by up to 1 s.
+  **What is left:** a message later than that is still charged. A client that is refused some 2,300
+  times on one connection, and is that late each time, loses the connection. It then has to connect
+  again and reconcile, as after any lost connection.
+  Rejected: raising the library's limit, which hyper and tonic do not expose and which would only
+  move the point; making requests wait for a place (above).
 - `/metrics` closes the connection after each scrape and answers only `GET` and `HEAD`.
 - **Not protected:** a controller that must reconnect while `max_connections` are held, by any
   certificate from `client_ca` or by anyone without TLS; or during a flood of more than 32
@@ -9693,3 +9753,233 @@ a speaker that originates blocking routes, having them dropped is worse than an 
   and the deadline ends the process. A requested stop has the same weakness.
 - Tests: `daemon/lost_task_tests.rs`. Each task is lost in a child process with real sessions,
   and judged on what the peer read, the exit status and the log.
+
+---
+
+## ADR-121 — ironbgpd sends BMP from its tables, by prefix owed, and no BGP path waits for a station
+
+**Date:** 2026-12-26  
+**Status:** Accepted (#335, #796). Step 1 of the order of work is implemented
+
+### Context
+
+`ironbgp-bmp` receives BMP; nothing sends it. Operators with a collector cannot see what
+`ironbgpd` holds or announces, or when and why a session ended. For a speaker that mostly
+originates routes, the view that matters is what each peer was sent.
+
+The clauses that decide the design, read on 2026-12-26 (RFC 7854 is updated by 8671, 9069, 9515
+and 9736):
+
+- RFC 7854 §3.3: the router "MUST begin by sending an Initiation message", then a Peer Up for each
+  Established peer, then the routes, then "an End-of-RIB message for that peer".
+- RFC 7854 §5: if a prefix changes before it is sent, "it is acceptable that the router generate
+  the final state of that prefix". RFC 9069 §5.4.2: "State compression and throttling SHOULD be
+  used".
+- RFC 8671 §5.1: "Post-policy Adj-RIB-Out MUST convey to the BMP receiver what is actually
+  transmitted to the peer."
+- RFC 7854 §4.9: "A Peer Down message implicitly withdraws all routes that were associated with the
+  peer in question."
+- RFC 9069 §4.2: locally sourced routes "MUST be conveyed using the Loc-RIB Instance Peer Type".
+- RFC 7854 §3.2: "Retries MUST be subject to some variety of backoff"; 30 s at first and 720 s at
+  most is suggested.
+
+### Decision
+
+1. **A station is owed prefixes, not messages**, as a `WatchRoutes` client is (ADR-083). For each
+   station, peer, view and family the daemon keeps the prefixes the station holds and those pending,
+   once each, in the order first marked. A change marks its prefix under the state lock; the message
+   is built later, a chunk per read hold, from the state as it then is. The first dump is a walk with
+   a cursor (decision 6), not a copy.
+2. **No BGP path waits for a station.** Each station has its own task and connection, and no lock is
+   held while one is written to. What a station does cost BGP is bounded work: a mark for each change
+   and station inside the write hold, chunks of at most `LIST_CHUNK` prefixes in read holds, and the
+   turns of decision 4. That cost grows with the number of stations, and is measured (below).
+3. **The Loc-RIB view** is marked where `WatchRoutes` is. Its peer has type 3, zero addresses,
+   a fabricated OPEN and the table name "global" (RFC 9069 §5.1, §5.2). Its Peer Down has reason 6
+   (§5.3).
+4. **The Adj-RIB-Out view is post-policy, and is what has been transmitted in the session.**
+   - *The boundary.* A route counts as transmitted when the session's writer has written the whole
+     UPDATE that carries it to the connection. The session's queue accepting it (`AdjRibOut::sent`)
+     is too early: what is queued when the session ends is never written. `AdjRibOut::sent` stays as
+     it is, for outbound scheduling.
+   - *The watermark.* The writer already reports complete messages, oldest first
+     (`MessagesWritten`). The session counts the UPDATEs among them, End-of-RIB included, and
+     publishes one number for its generation: how many have been written. It only grows, so a later
+     value replaces an earlier one and nothing queues. It wakes the daemon at most once until the
+     daemon has read it.
+   - *What is in flight.* The number alone does not say what was sent, and by then the table may hold
+     something newer. So for each UPDATE the queue accepts, the daemon keeps its ordinal, its prefixes
+     and the attribute set each was sent with (shared, not copied), and for each prefix in flight the
+     version transmitted before it. When the watermark passes an UPDATE, that record is
+     *applied*: its versions become the transmitted ones, its prefixes are marked for the stations, and
+     it is freed. The table's owner does this, within a hold's budget.
+   - *Its bound is enforced, not assumed.* The session's own limits (16 queued UPDATEs, and a write
+     batch of 8 KiB plus one message) bound what is not yet written. They do not bound what is written
+     and not yet applied: a daemon that refilled the queue faster than it applied records would collect
+     them without end. So what is limited is UPDATEs accepted less records applied. Whatever hands
+     UPDATEs to the session first applies every record the watermark has passed, in the same hold, and
+     then hands over only while the outstanding records are within a budget, counted in UPDATEs and in
+     prefixes. At the budget the rest stays owed, as when the queue is full, and the next watermark
+     wakes it. One UPDATE is always allowed when none is outstanding.
+     The budget is no smaller than what the session can hold, so it is reached only by records that
+     could be applied, or by a peer that is not reading. It can't block for good: once everything
+     outstanding is written, everything can be applied. No station takes part in it.
+   - *Which route is reported*, for one prefix: the transmitted version if it is in flight; else the
+     route set aside (`Aside`); else the stored route if it is marked sent; else none. `sent == false`
+     alone does not mean that the peer has nothing: a ROUTE-REFRESH clears it and sets the route aside.
+   - *Attributes* come from the function that builds the peer's UPDATE, so that those set on sending,
+     such as the next hop, agree. Sharing the function is not enough: whatever it reads besides the
+     stored route must be fixed for the session or be kept with the version. Step 3 does not merge
+     until each input is listed with which of the two it is, and a test changes each one that can
+     change while the session is up.
+   - *Failures.* An UPDATE that can't be encoded ends the session, as today, and one written in part
+     does not count. Neither is reported as transmitted. A Peer Down follows.
+   - *What it does not show.* Written to the connection is not received, accepted or installed by the
+     peer, and bytes in the kernel's buffer are lost if the connection is reset. The documentation
+     says so.
+   - With the view off, none of this is kept.
+5. **Everything about a peer belongs to one session generation.** Walks, marks, versions in flight,
+   watermarks and lifecycle events carry it. A station's stream for a peer is: Peer Up, that
+   generation's routes, Peer Down. When the session ends, what is pending for its generation is
+   dropped, since Peer Down withdraws its routes (§4.9), and a late watermark for it is ignored.
+   Routes that a Graceful Restart helper keeps from an earlier session are not in the view until this
+   session has sent them.
+6. **The walk uses an ordered index of the transmitted prefixes**, one for each peer and family,
+   shared by the stations. The Loc-RIB's index does not do: it lacks prefixes whose withdrawal the peer
+   has not been sent.
+   - The table's owner keeps it where versions become transmitted: an announcement inserts the
+     prefix, and a withdrawal removes it. It holds prefixes only. It exists from the session's start
+     if a station is configured for the view.
+   - One hold subscribes the station, fixes the generation and sets each walk's end at the last
+     prefix. Later insertions beyond the end are marked, not walked, so they can't prolong the walk.
+   - The walk skips prefixes that are pending. A change behind the cursor is pending like any other.
+   - **End-of-RIB is a barrier.** It is sent for a view and family once the walk is over and every
+     prefix first marked before the walk ended has been sent. So each route transmitted when the
+     station subscribed has by then been reported, in that state or a later one, or is gone.
+     `WatchRoutes` does not promise this: its `END_INITIAL` comes before what changed meanwhile.
+     Marks made after the walk ended don't delay it.
+7. **Memory is bounded, by the sum of the following.** For one station, peer, view and family let T be
+   the table the view shows (for the Adj-RIB-Out, the transmitted routes, not the desired ones), H the
+   prefixes the station holds and P those pending.
+   - P ⊆ T ∪ H: a prefix in neither is dropped when it is marked.
+   - H is at most the largest T has been since the subscription, by ADR-083's argument. That needs
+     three things, which are kept: prefixes are sent in the order first marked; the walk sends only
+     prefixes that are not pending; and T changes and marks its prefix in the same hold.
+   - So P is at most twice the largest T, and an empty desired table may still owe a whole table of
+     withdrawals.
+   - The total is that for every station, peer, view and family enabled, plus for each peer and family
+     the index and what is in flight (decision 4's budget), plus for each station one chunk being
+     written and the lifecycle queue. Hash tables can take up to twice their contents while they grow.
+   ADR-083 measured about 80 B for each prefix held and pending. The real figure is measured in steps
+   2 and 3, before a bound is documented.
+8. **Lifecycle events have their own bound.** Peer Up and Peer Down are not state that can be
+   coalesced: leaving one out would hide a session that failed. Each station has one ordered queue of
+   them, up to 1 MiB with their OPENs and NOTIFICATIONs. An event that would pass the bound closes the
+   station's connection, is counted and logged, and the station reconnects with backoff to a full
+   dump of the state as it then is. Nothing is dropped silently. The Peer Ups of a new connection are
+   built from the state, not from this queue, so a reconnect does not replay an old backlog.
+   - *When a station converges:* once it can read a full dump, and what changed during it, before the
+     lifecycle bound is passed again. Prefix changes alone never prevent that: they are
+     coalesced, and End-of-RIB waits only for those marked before the walk ended. Sessions that keep
+     failing faster than the station reads can prevent it: it reconnects again and again.
+   - *That is visible.* Each station has metrics for the connections this bound ended, and for how long
+     it has been without a complete dump. The documentation gives an alert on the second.
+9. **When a station's connection ends.** Being slow to read routes never ends it. Three things do: the
+   lifecycle bound, taking no octet for a set time, and an error. A new connection starts from a full
+   dump, as BMP requires.
+10. **The Adj-RIB-In views**, pre- and post-policy, come last and are off by default.
+11. **Peer Up carries the OPENs as they were on the wire** (RFC 7854 §4.10: "The full OPEN message").
+    The session hands both over with `Established`; they are not rebuilt from the configuration.
+    Peer Down carries the reason, and the NOTIFICATION if there was one.
+12. **Timestamps.** A change carries the time it was marked. A route in a dump carries 0,
+    "unavailable": a time for every stored route would cost memory in every deployment.
+13. **Statistics Reports**, at an interval, 0 for none: routes per family in the Loc-RIB (types 8,
+    10), the Adj-RIB-In (7, 9) and the post-policy Adj-RIB-Out (15, 17). Only counts the daemon keeps
+    are sent. Types 11 and 12 need counters that do not exist yet.
+14. **Configuration** is one `[[bmp_station]]` for each station: address, port, views, statistics
+    interval, and the name to report. The daemon connects; it does not listen. Changing it takes a
+    restart, since the daemon has no reload.
+15. **Security.** BMP has neither authentication nor encryption. Stations belong on a trusted network,
+    and each is sent only the views configured for it.
+
+### Differences from #335
+
+#335's criteria are changed to these when this record is accepted:
+
+- **Pre-policy Adj-RIB-Out (RFC 8671 §5.2) is deferred.** It is not redundant: it shows the routes that
+  were candidates for one peer, and next to the post-policy view it shows what the export policy
+  filtered or changed. The first deployment's need, what each peer was sent, is met without it.
+- **Configuration changes apply on restart**, not on reload.
+
+### Order of work
+
+One PR each. pmacct (`pmbmpd`) and the `ironbgp-bmp` station read the output from the first on.
+
+1. Encoder, configuration, connection, Initiation, Peer Up, Peer Down, Termination.
+   The metric for how long a station has been without a complete dump (decision 8) comes with
+   step 2, which has the End-of-RIB that completes one.
+2. Loc-RIB, with the queue of decisions 1 and 2.
+3. Adj-RIB-Out: the watermark, what is in flight, the index, and then the view.
+4. Statistics Reports, and metrics per station: connected, prefixes pending, messages, reconnects.
+5. Adj-RIB-In.
+
+### Options considered
+
+- **Copy each UPDATE to the station as it is sent.** Simple, and exactly what went out. But a station
+  that falls behind needs a buffer without a bound, or loses updates, and one that connects later
+  still needs the dump.
+- **A bounded queue of events, closing the station when it is full.** Under a large load every
+  station would overflow, reconnect and ask for another dump.
+- **A separate program fed by `WatchRoutes`.** It would keep BMP out of the daemon, but the stream
+  has only the Loc-RIB, and no OPENs, NOTIFICATIONs or Adj-RIB-Out.
+- **Mark the Adj-RIB-Out when the session's queue accepts the UPDATE.** The first version of this
+  record. It needs no feedback from the session, but reports up to 16 UPDATEs that may never be
+  written.
+- **Mark it when the peer's TCP has acknowledged the UPDATE.** The session can tell on Linux
+  (ADR-067). It is nearer to "received", but what is in flight would then grow with the connection's
+  window, and other systems can't tell.
+- **Copy the transmitted table for each peer.** Simple to read from, at the price of a second table.
+
+### How it will be judged
+
+Expected messages are written from the RFC text. What was transmitted is never taken from the daemon.
+There are two oracles, because decision 4's boundary is the local write and not the peer's receipt:
+
+- **At the boundary and for failures: a controlled transport**, which stands in for the connection,
+  stops or fails at an exact octet, and keeps its own record of the octets it took. A real peer can't
+  decide these: when it stops reading, the kernel may still have taken the whole UPDATE.
+- **For interoperability and convergence: a real peer's record** of the messages it received.
+
+Both what a station shows at the boundary and what it converges to are checked: convergence alone would
+miss a false route that a later Peer Down erases. Each of these has a negative control:
+
+| Scenario | What must hold | Control |
+|---|---|---|
+| The transport takes all but the last octet of a replacement, and then the last | the station is told only after the last | mark on the queue's acceptance; count a message at its first octet |
+| The same, but the transport fails before the last octet; an UPDATE can't be encoded | the station is never told of the replacement, and Peer Down follows | the same two |
+| Applying records is held back while the transport goes on taking UPDATEs | the outstanding records stay within the budget after every hold, and all is sent once applying resumes | accept without applying first; no budget |
+| An input of the function that builds UPDATEs changes while the session is up | the station's attributes are those the transport took | rebuild from the input as it is now |
+| A ROUTE-REFRESH while a replacement or a withdrawal is pending, also one that changes back | the station shows what the peer holds throughout | take `sent == false` for absence |
+| Several versions of a prefix in flight | each becomes the reported one only once written | report the newest |
+| A station connects while withdrawals are pending | it is told of those routes, and then of their withdrawal | walk the Loc-RIB's index |
+| A session ends and another starts during a slow dump | nothing of the old generation follows its Peer Down | remove the generation check |
+| Prefixes and sessions churn while a station takes a few octets at a time | the bounds of decisions 4, 7 and 8 hold after every hold; past the lifecycle bound the station reconnects, the metrics say so, and it converges once the churn stops | keep every event; keep every version |
+| The table changes during a dump | End-of-RIB comes after every route the peer held at the subscription, and does come under endless churn | send End-of-RIB when the walk ends; wait for the queue to be empty |
+| A station stops reading | a block reaches the peer no later than without a station, within the runs' spread | write to the station in the state lock's hold |
+| Any churn and any slowness | the station's table ends equal to the test peer's | drop on overflow |
+| Each view | its flags and peer type | each one wrong |
+
+**Scale**, before a bound is documented: 2.9M routes, with one and several stations and with each view
+on. Recorded with it: the release build, the machine, the workload, memory, the dump's time, the time
+the state lock is held, and a block's latency to the peer. The qualification that production needs
+stays in `PRODUCTION_READINESS.md`.
+
+### Open questions
+
+- **Memory of several views and stations.** Each has its own set of prefixes for each family. If step 2
+  or 3 finds that too much, stations with the same view can share one change log.
+- **How long a station may take no octet** before its connection is closed. Step 1 uses 5 minutes:
+  longer than a collector's restart or a long pause, and short enough that a hung one is reported
+  while someone can still look. A closed connection costs the station a new dump and nothing else.
+- **Whether 1 MiB is enough lifecycle** for a deployment with many peers. It affects how often a very
+  slow station reconnects, never what it ends up with.

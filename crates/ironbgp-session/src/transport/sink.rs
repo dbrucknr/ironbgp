@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::io;
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::codec::Encoder;
 
@@ -105,6 +105,11 @@ impl<W: AsyncWrite + Unpin + Send> MessageSink<W> {
 
     pub(super) fn set_asn_width(&mut self, width: AsnWidth) {
         self.codec.set_asn_width(width);
+    }
+
+    /// See [`super::BgpWriter::sent_open`].
+    pub(super) fn sent_open(&self) -> Option<Bytes> {
+        self.codec.sent_open()
     }
 
     pub(super) fn set_send_limit(&mut self, limit: MessageSizeLimit) {

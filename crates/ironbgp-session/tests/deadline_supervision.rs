@@ -234,7 +234,7 @@ async fn stop_takes_effect_while_a_write_is_blocked() {
     assert!(
         matches!(
             event,
-            SessionEvent::Terminated(TerminationReason::OperatorStop)
+            SessionEvent::Terminated(TerminationReason::OperatorStop(_))
         ),
         "{event:?}"
     );
@@ -451,7 +451,7 @@ async fn retiring_behind_a_full_backlog_delivers_every_event() {
     }
     assert!(matches!(
         next_event(&mut handle).await,
-        SessionEvent::Terminated(TerminationReason::OperatorStop)
+        SessionEvent::Terminated(TerminationReason::OperatorStop(_))
     ));
     assert!(matches!(
         next_event(&mut handle).await,
@@ -526,7 +526,7 @@ async fn stop_takes_effect_while_the_event_channel_is_full() {
                 assert_eq!(u, update(n));
                 n += 1;
             }
-            SessionEvent::Terminated(TerminationReason::OperatorStop) => break,
+            SessionEvent::Terminated(TerminationReason::OperatorStop(_)) => break,
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -679,7 +679,7 @@ async fn retired_waits_for_the_notification_to_be_written() {
 
     assert!(matches!(
         next_event(&mut handle).await,
-        SessionEvent::Terminated(TerminationReason::OperatorStop)
+        SessionEvent::Terminated(TerminationReason::OperatorStop(_))
     ));
     assert_eq!(notifications(&mut peer), 0, "the peer is not reading");
     assert!(

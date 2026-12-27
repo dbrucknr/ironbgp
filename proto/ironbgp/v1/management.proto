@@ -23,7 +23,7 @@ package ironbgp.v1;
 //     WithdrawOriginatedRoutes, 64 OriginateRoute, 64
 //     WithdrawOriginatedRoute, 16 other changes, 48 reads, 8 WatchRoutes
 //     streams, and 16 streams of WatchPeers and reflection together. One more
-//     is refused with ABORTED before its message is read, and is counted in
+//     is refused with ABORTED, its message thrown away, and is counted in
 //     ironbgpd_management_requests_refused_total{kind}. Withdrawals have
 //     places that no other request can take.
 //   - A request whose message does not arrive within 60 s also fails with

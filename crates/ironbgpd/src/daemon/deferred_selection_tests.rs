@@ -547,7 +547,7 @@ fn a_peer_lost_before_end_of_rib_leaves_nothing_behind_at_the_timer() {
     let _ = sent(&mut state, &mut rx, PEER_B);
     state.on_route_update(ip(PEER_A), announce(AS_A, "198.51.100.0/24", 1));
     state.on_route_update(ip(PEER_C), eor_v4());
-    state.on_terminated(ip(PEER_A), TerminationReason::OperatorStop, false);
+    state.on_terminated(ip(PEER_A), TerminationReason::OperatorStop(None), false);
 
     assert_eq!(state.selection_deferral.v4_phase(), Phase::Deferred);
     state.force_release_selection_deferral();
@@ -799,7 +799,7 @@ fn check_pending_stays_within_what_is_held() -> Result<(), String> {
     // nothing is retained). The next UPDATE that adds a pending prefix finds
     // more pending than `2 × held + PENDING_SLACK`, and sweeps.
     in_chunks(&mut state, PEER_B, AS_B, &prefixes, false);
-    state.on_terminated(ip(PEER_B), TerminationReason::OperatorStop, false);
+    state.on_terminated(ip(PEER_B), TerminationReason::OperatorStop(None), false);
     state.on_route_update(ip(PEER_C), announce(AS_C, "198.51.100.0/24", 1));
     if pending_v4(&state) != 1 {
         return Err(format!("{} pending after B went", pending_v4(&state)));
@@ -1395,7 +1395,11 @@ fn check_model(events: &[Event], step: usize) -> Result<(), String> {
             }
             Event::Drop { peer } => {
                 if model.up[peer] {
-                    state.on_terminated(ip(peers[peer].0), TerminationReason::OperatorStop, false);
+                    state.on_terminated(
+                        ip(peers[peer].0),
+                        TerminationReason::OperatorStop(None),
+                        false,
+                    );
                     model.up[peer] = false;
                     model.eor[peer] = [false; 2];
                     model.adj.retain(|&(_, k, _), _| k != peer);

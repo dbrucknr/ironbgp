@@ -2011,10 +2011,12 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "async-stream",
+ "bytes",
  "dhat",
  "futures",
  "http",
  "http-body",
+ "ironbgp-bmp",
  "ironbgp-client",
  "ironbgp-credentials",
  "ironbgp-policy",
@@ -2037,6 +2039,7 @@ dependencies = [
  "serde_json",
  "socket2",
  "tempfile",
+ "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
  "tokio-rustls",
@@ -4235,6 +4238,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f60246a4944f24f6e018aa17cdeffb7818b76356965d03b07d6a9886e8962185"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tikv-jemalloc-ctl"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a184c43b8ab2f41df2733b55556e3f5f632f4aeaa205b1bb018f574b7f5f142"
+dependencies = [
+ "libc",
+ "paste",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]

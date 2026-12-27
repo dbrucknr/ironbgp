@@ -228,6 +228,7 @@ fn established() -> SessionEvent {
         )),
         without_capabilities: false,
         updates: None,
+        connection: None,
     })
 }
 

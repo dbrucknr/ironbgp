@@ -396,7 +396,7 @@ async fn retired_session_reports_its_termination_and_ends() {
         matches!(
             events[..],
             [
-                SessionEvent::Terminated(TerminationReason::OperatorStop),
+                SessionEvent::Terminated(TerminationReason::OperatorStop(_)),
                 SessionEvent::Retired(NotificationDelivery::NotOwed)
             ]
         ),

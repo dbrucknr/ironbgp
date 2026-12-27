@@ -1,6 +1,9 @@
 //! What validation found.
 
-use std::{fmt, net::IpAddr};
+use std::{
+    fmt,
+    net::{IpAddr, SocketAddr},
+};
 
 /// How much a finding matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,6 +25,11 @@ pub(crate) enum Subject {
         address: IpAddr,
         field: &'static str,
     },
+    /// A key of the `[[bmp_station]]` entry for `address`.
+    BmpStation {
+        address: SocketAddr,
+        field: &'static str,
+    },
     /// A file or the combination of several settings that no one key owns.
     Other(String),
 }
@@ -31,6 +39,9 @@ impl fmt::Display for Subject {
         match self {
             Self::Daemon(field) => write!(f, "[daemon] {field}"),
             Self::Peer { address, field } => write!(f, "[[peers]] {address} {field}"),
+            Self::BmpStation { address, field } => {
+                write!(f, "[[bmp_station]] {address} {field}")
+            }
             Self::Other(what) => f.write_str(what),
         }
     }

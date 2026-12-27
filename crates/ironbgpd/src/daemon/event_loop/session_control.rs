@@ -4,6 +4,7 @@
 use std::net::IpAddr;
 
 use ironbgp_session::{
+    fsm::SessionInfo,
     message::{CeaseError, NotificationError, NotificationMessage},
     transport::{SessionCommand, TerminationReason, UpdateSender},
 };
@@ -43,11 +44,12 @@ pub(super) fn handle_session_retired(
     let torn_down =
         s.removal_torn_down.remove(&peer_ip) && !s.rib.peer_types.contains_key(&peer_ip);
     if !torn_down {
+        s.bmp.lost(peer_ip);
         // For a session that had no `Terminated` to report, such as one that
         // was between sessions with routes retained.  Suppress the
         // intermediate Changed(None) broadcast — the explicit Removed event
         // below is the authoritative notification.
-        s.on_terminated(peer_ip, TerminationReason::OperatorStop, false);
+        s.on_terminated(peer_ip, TerminationReason::OperatorStop(None), false);
     }
     s.pending_removal.remove(&peer_ip);
     // Permanent removal: erase all per-peer state so the peer no longer
@@ -95,6 +97,8 @@ fn handle_session_task_death(s: &mut DaemonState, peer_ip: IpAddr, stop_senders:
     }
     let established = s.rib.peer_types.contains_key(&peer_ip);
     if established {
+        // The peer did not end it, which is what `Unclean` would say of it.
+        s.bmp.lost(peer_ip);
         handle_session_terminated(s, peer_ip, TerminationReason::Unclean);
     }
     let scheduled = s
@@ -107,6 +111,26 @@ fn handle_session_task_death(s: &mut DaemonState, peer_ip: IpAddr, stop_senders:
         restart_in_ms = u64::try_from(scheduled.delay.as_millis()).unwrap_or(u64::MAX),
         "session task died; torn down as a lost connection, replacement scheduled"
     );
+}
+
+/// Handles one [`SessionEvent::Established`](ironbgp_session::transport::SessionEvent::Established)
+/// of a peer that is not held down. Like [`handle_session_terminated`], the only
+/// handler: whether the event came first in its batch must not change what is
+/// recorded (GH #105).
+pub(super) fn handle_session_established(s: &mut DaemonState, peer_ip: IpAddr, info: SessionInfo) {
+    s.bmp.established(peer_ip, &info);
+    s.adopt_update_queue(peer_ip, info.updates);
+    s.record_open_form(peer_ip, info.without_capabilities);
+    s.on_session_established(
+        peer_ip,
+        info.peer_bgp_id,
+        info.peer_type,
+        info.peer_as,
+        info.hold_time,
+        &info.peer_capabilities,
+        info.local_addr,
+    );
+    crate::metrics::on_session_established(peer_ip);
 }
 
 /// Handles one [`SessionEvent::Terminated`](ironbgp_session::transport::SessionEvent::Terminated).
@@ -122,6 +146,8 @@ pub(in crate::daemon) fn handle_session_terminated(
     peer_ip: IpAddr,
     termination_reason: TerminationReason,
 ) {
+    // Whatever is decided below, that connection is gone.
+    s.bmp.terminated(peer_ip, &termination_reason);
     // RFC 4486 §4 bounds *consecutive* restarts after a max-prefix CEASE. A
     // session that stayed up long enough to have recovered breaks the run
     // (#737), and so does one that ended for another reason. The limit's own
@@ -129,7 +155,9 @@ pub(in crate::daemon) fn handle_session_terminated(
     // NOTIFICATION, reported as `OperatorStop`.
     s.prefix_restarts
         .session_over(peer_ip, tokio::time::Instant::now());
-    if termination_reason != TerminationReason::OperatorStop && !s.is_max_prefix_held(peer_ip) {
+    if !matches!(termination_reason, TerminationReason::OperatorStop(_))
+        && !s.is_max_prefix_held(peer_ip)
+    {
         s.prefix_restarts.clear(peer_ip);
     }
     // Issue #218. While a restart window is open, no session has been

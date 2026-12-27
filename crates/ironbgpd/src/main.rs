@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod blackhole;
+mod bmp;
 mod command_line;
 #[cfg(test)]
 mod compatibility_tests;
@@ -14,6 +15,7 @@ mod log_capture;
 mod log_output;
 mod log_queue;
 mod management;
+mod memory;
 mod metrics;
 mod metrics_endpoint;
 mod originated_next_hop;

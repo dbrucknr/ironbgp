@@ -87,8 +87,8 @@ per-peer maximum-prefix limits; RFC 9003 shutdown messages.
 
 Not supported, or not yet: ADD-PATH ([#330](https://github.com/dbrucknr/ironbgp/issues/330)),
 ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), route flap
-damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending BMP
-([#335](https://github.com/dbrucknr/ironbgp/issues/335)), jitter on
+damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending routes over
+BMP (sessions only so far, [#335](https://github.com/dbrucknr/ironbgp/issues/335)), jitter on
 `advertisement_interval` ([#206](https://github.com/dbrucknr/ironbgp/issues/206)), peer groups and
 dynamic neighbours ([#245](https://github.com/dbrucknr/ironbgp/issues/245)),
 configuration reload ([#244](https://github.com/dbrucknr/ironbgp/issues/244)),
@@ -936,9 +936,9 @@ The rules a controller has to build on:
   the call was applied. Never parse the text.
 - **`ABORTED`: too many at once.** The daemon works on at most 64
   `OriginateRoute`, 64 `WithdrawOriginatedRoute` and 4 batches of each kind at a
-  time, over all connections. One more is refused with `ABORTED` before its
-  message is read: nothing of it was applied, so send the same call again after
-  a pause. Withdrawals have places of their own, so one is never refused
+  time, over all connections. One more is refused with `ABORTED` and its
+  message is thrown away: nothing of it was applied, so send the same call again
+  after a pause. Withdrawals have places of their own, so one is never refused
   because originations are at their limit. `RESOURCE_EXHAUSTED` is the limit on
   originated routes, which sending again does not cure.
 - **A connection that fails** tells you nothing about the calls on it: read

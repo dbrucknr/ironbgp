@@ -316,8 +316,8 @@ fn each_lost_task_closes_the_sessions_or_exits_at_once() {
         ("rpki_reevaluation", false),
         ("kernel_fib_tracking", true),
     ];
-    // The other three never end the process: one listener is enough.
-    assert_eq!(tasks.len() + 3, Task::ALL.len());
+    // The other four never end the process: one listener is enough.
+    assert_eq!(tasks.len() + 4, Task::ALL.len());
     for (task, closes) in tasks {
         let (ended, seen) = lose(TEST, task, PeerKind::GracefulRestartWithN, true);
         assert_ended_by(&ended, task);

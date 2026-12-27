@@ -172,6 +172,17 @@ remote_as = 65001
 | `ttl_security_hops` | `1`–`254` | off | RFC 5082 GTSM: send at TTL 255 and drop, in the kernel, what arrives from the peer below `256 − ttl_security_hops` (`1`: only 255, a directly connected peer). The peer must be configured for it too. Linux only; elsewhere the configuration is refused. See [Session TTL](#session-ttl-ebgp-multihop-and-gtsm) |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
 
+### `[[bmp_station]]` fields
+
+One table for each monitoring station the daemon reports to over BMP
+([RFC 7854](https://www.rfc-editor.org/rfc/rfc7854)); see [BMP stations](#bmp-stations).
+
+| Field | Required | Default | Description |
+|---|---|---|---|
+| `address` | yes | — | The station's IP address. The daemon connects to it |
+| `port` | yes | — | The station's TCP port. BMP has no assigned port |
+| `system_name` | no | the host's name | The name the station is given for this router (sysName): 1 to 255 printable ASCII characters |
+
 ### Checking a configuration
 
 ```bash
@@ -758,12 +769,16 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_bgp_gr_stale_routes_removed_total` | Counter | `peer`, `family`, `reason` | Graceful Restart stale routes deleted because the peer did not refresh them: `end_of_rib` (still stale at the family's End-of-RIB, RFC 4724 §4.2) or `stale_timer` (RFC 8538 §4.1). `family`: `ipv4_unicast`, `ipv6_unicast`. No series until the first removal |
 | `ironbgpd_sessions_held` | Gauge | — | `1` while BGP sessions are held for a controller's replay (`replay_timeout`). No series when that is off |
 | `ironbgpd_gr_restart_detection` | Gauge | `state` (`available`, `unavailable`) | Whether this start could tell a restart from a first start from its restart marker (#531): `1` for the state that holds, `0` for the other. `unavailable` means the marker could not be read, created or flushed, and the first OPENs have the Restart State bit clear as a fallback |
+| `ironbgpd_bmp_station_connections_ended_total` | Counter | `station`, `reason` | Connections to a [BMP station](#bmp-stations) that ended or could not be made. `reason`: `connect_failed`, `closed_by_station`, `failed`, `stalled` (it took no data for 5 minutes), `behind` (over 1 MiB waited for it) |
 | `ironbgpd_replay_timeouts_total` | Counter | — | Held sessions were started because no `CompleteReplay` came in time. Their End-of-RIB still waits for it |
 | `ironbgpd_replay_incomplete` | Gauge | — | `1` from the start until the controller calls `CompleteReplay`: End-of-RIB is withheld while it is `1`, also after the timeout has started the sessions (ADR-062). No series when `replay_timeout` is off |
 | `ironbgpd_replay_incomplete_seconds` | Gauge | — | How long the daemon has waited for `CompleteReplay`, from the start of the hold; `0` once it came. Refreshed each heartbeat |
 | `ironbgpd_rpki_answer_records` | Gauge | — | The most records one answer from the RTR cache has staged since the daemon started: each completed answer, and an unfinished one when it reached three quarters of `max_answer_records` or was refused (the bound + 1). Never falls; refreshed each heartbeat. No series without `[daemon.rpki]` (ADR-077) |
 | `ironbgpd_rpki_answer_records_limit` | Gauge | — | `[daemon.rpki] max_answer_records`: past it an answer is refused |
 | `ironbgpd_log_lines_dropped_total` | Counter | `reason` | Log lines that never reached standard output: `queue_full` (it was not read, or too slowly) or `write_failed` (closed pipe, full disk). The log says so too once it can be written. See [Logging](../../docs/src/deploy/logging.md#when-the-log-is-not-read) |
+| `ironbgpd_memory_allocated_bytes` | Gauge | — | Memory the daemon has allocated and not freed. Growth at rest, with the same routes, is a leak. Refreshed each heartbeat; no series in a `dhat-heap` build |
+| `ironbgpd_memory_resident_bytes` | Gauge | — | Physical memory the process holds (`VmRSS`): the above, freed memory the allocator has not given back, code and thread stacks. Growth in this alone is not a leak. Refreshed each heartbeat; Linux only |
+| `ironbgpd_bmp_station_connected` | Gauge | `station` | 1 while connected to that [BMP station](#bmp-stations) (its address and port), else 0 |
 | `ironbgpd_log_queue_bytes` | Gauge | — | Log lines waiting to be written, at most 4 MiB waiting and as much being written. Near 0 unless standard output is not being read |
 | `ironbgpd_sidecar_write_failures_total` | Counter | — | `RemovePeer` changes, and `AddPeer` for an address the config file names, that are in effect but could not be saved. Any other `AddPeer` fails instead. See [PERSISTENCE.md](PERSISTENCE.md) |
 | `ironbgpd_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
@@ -908,6 +923,36 @@ container's own address, not its loopback, so a container that is scraped from o
 needs `metrics_address = "0.0.0.0"` (or the container's address), with the publish or
 network policy doing the restricting. Publish it on a host address you mean to scrape from,
 e.g. `--publish 127.0.0.1:9179:9179` for a collector on the host.
+
+### BMP stations
+
+The daemon can report to monitoring stations such as pmacct's `pmbmpd`:
+
+```toml
+[[bmp_station]]
+address = "192.0.2.10"
+port    = 1790
+```
+
+**So far a station hears of sessions, not of routes**
+([#335](https://github.com/dbrucknr/ironbgp/issues/335)): the daemon's name and version when it
+connects, every session that is Established with the OPEN each side sent, each session that starts
+or ends after that, with the reason and the NOTIFICATION if there was one, and the daemon's own
+orderly stop.
+
+- **A station can't slow BGP.** Nothing in the daemon waits for one. If over 1 MiB of session starts
+  and ends waits for a station, or it takes no data for 5 minutes, its connection is closed and
+  logged, and it gets the current state when it is connected again.
+- **Retries** come after 30 s, then twice as long each time, up to 12 minutes. They start over at
+  30 s once a connection has lasted 12 minutes.
+- **A stop** ends the stream at once, and waits at most 1 s for the stations. The sessions that the
+  stop itself closes are not reported one by one.
+- **Changes** to `[[bmp_station]]` apply when the daemon restarts.
+- **BMP has no authentication and no encryption.** Anyone on the path can read it, and the daemon
+  can't tell who answers at the address. Keep stations on a trusted network.
+
+`ironbgpd_bmp_station_connected == 0` is worth an alert. A station that can't be reached does not
+change the daemon's health.
 
 ### Cardinality note for dynamic peers
 

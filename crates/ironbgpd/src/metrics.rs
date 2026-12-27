@@ -76,9 +76,17 @@
 //                                                                      subscribers, summed over them (ADR-083): the backlog
 //                                                                      of slow watch clients. Each is bounded by twice the
 //                                                                      table, however fast it changes
+//     ironbgpd_bmp_station_connected{station}                    — 1 while the daemon is connected to that BMP station
+//                                                                      (ADR-121). No series without a `[[bmp_station]]`
 //     ironbgpd_log_queue_bytes                                   — log lines waiting to be written to standard output, in
 //                                                                      bytes (ADR-094): stays up while nobody reads it.
 //                                                                      Refreshed each heartbeat
+//     ironbgpd_memory_allocated_bytes                            — memory the daemon has allocated and not freed. Growth
+//                                                                      at rest is a leak. Refreshed each heartbeat; no
+//                                                                      series in a heap-profiling build
+//     ironbgpd_memory_resident_bytes                             — physical memory the process holds (VmRSS): what is in
+//                                                                      use, freed memory the allocator has kept, code and
+//                                                                      stacks. Refreshed each heartbeat; Linux only
 //     ironbgpd_bgp_outbound_walk_prefixes_walked{peer, afi}       — prefixes the session's current pass over the table
 //                                                                      (initial update, refresh, re-evaluation) has visited
 //     ironbgpd_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
@@ -199,6 +207,12 @@
 //                                                                      watch_routes
 //     ironbgpd_http_connections_refused_total{listener}          — connections over the 16 that /metrics or /livez and
 //                                                                      /readyz serve at once; listener: metrics|health
+//     ironbgpd_bmp_station_connections_ended_total{station, reason}
+//                                                                    — connections to a BMP station that ended, or could not
+//                                                                      be made (ADR-121); reason: connect_failed|
+//                                                                      closed_by_station|failed|stalled (it took nothing for
+//                                                                      5 minutes)|behind (over 1 MiB of Peer Up and Peer Down
+//                                                                      waited for it). station: its address and port
 //     ironbgpd_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
@@ -415,6 +429,32 @@ pub(crate) fn on_bgp_accept_error(family: ListenerFamily) {
     metrics::counter!(BGP_ACCEPT_ERRORS, "afi" => family.afi()).increment(1);
 }
 
+const BMP_CONNECTED: &str = "ironbgpd_bmp_station_connected";
+const BMP_ENDED: &str = "ironbgpd_bmp_station_connections_ended_total";
+
+/// Creates a BMP station's series: not connected, and nothing ended for any of
+/// `reasons` yet. `station` is its address and port.
+pub(crate) fn init_bmp_station(station: &str, reasons: &[&'static str]) {
+    set_bmp_station_connected(station, false);
+    for &reason in reasons {
+        metrics::counter!(BMP_ENDED, "station" => station.to_owned(), "reason" => reason)
+            .increment(0);
+    }
+}
+
+pub(crate) fn set_bmp_station_connected(station: &str, connected: bool) {
+    metrics::gauge!(BMP_CONNECTED, "station" => station.to_owned()).set(if connected {
+        1.0
+    } else {
+        0.0
+    });
+}
+
+/// Counts a connection to a BMP station that ended, or could not be made.
+pub(crate) fn on_bmp_station_ended(station: &str, reason: &'static str) {
+    metrics::counter!(BMP_ENDED, "station" => station.to_owned(), "reason" => reason).increment(1);
+}
+
 /// Counts the loss of a long-lived task.
 pub fn on_task_failure(task: Task) {
     metrics::counter!("ironbgpd_task_failures_total", "task" => task.label()).increment(1);
@@ -527,6 +567,18 @@ pub fn set_log_queue(usage: crate::log_queue::Usage) {
     ] {
         metrics::counter!("ironbgpd_log_lines_dropped_total", "reason" => reason).absolute(lines);
     }
+}
+
+/// Publishes how much memory the daemon has allocated and not freed.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_memory_allocated(bytes: usize) {
+    metrics::gauge!("ironbgpd_memory_allocated_bytes").set(bytes as f64);
+}
+
+/// Publishes how much physical memory the process holds.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_memory_resident(bytes: usize) {
+    metrics::gauge!("ironbgpd_memory_resident_bytes").set(bytes as f64);
 }
 
 /// Panics since the daemon started (ADR-098).
@@ -740,7 +792,7 @@ pub fn termination_reason_label(reason: &TerminationReason) -> &'static str {
         TerminationReason::Unclean => "unclean",
         TerminationReason::Notification(_) => "notification",
         TerminationReason::NotificationSent(_) => "notification_sent",
-        TerminationReason::OperatorStop => "operator_stop",
+        TerminationReason::OperatorStop(_) => "operator_stop",
         // RFC 9687 §7: report the reason in operational state.
         TerminationReason::SendHoldTimerExpired => "send_hold_timer_expired",
     }
@@ -1227,7 +1279,7 @@ mod tests {
 
         for (reason, expected_label) in [
             (TerminationReason::Unclean, "unclean"),
-            (TerminationReason::OperatorStop, "operator_stop"),
+            (TerminationReason::OperatorStop(None), "operator_stop"),
             (
                 TerminationReason::NotificationSent(NotificationMessage {
                     error: NotificationError::HoldTimerExpired,
@@ -1388,6 +1440,24 @@ mod tests {
             snap.get(&("ironbgpd_rib_attribute_records".to_string(), vec![])),
             Some(&DebugValue::Gauge(3.0.into()))
         );
+    }
+
+    #[test]
+    fn memory_in_use_and_memory_held_are_published_apart() {
+        let snap = capture(|| {
+            set_memory_allocated(3);
+            set_memory_resident(5);
+        });
+        for (name, value) in [
+            ("ironbgpd_memory_allocated_bytes", 3.0),
+            ("ironbgpd_memory_resident_bytes", 5.0),
+        ] {
+            assert_eq!(
+                snap.get(&(name.to_string(), vec![])),
+                Some(&DebugValue::Gauge(value.into())),
+                "{name}"
+            );
+        }
     }
 
     #[test]
