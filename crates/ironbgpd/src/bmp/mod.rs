@@ -2,15 +2,19 @@
 //! ([`Stations`], no I/O) and the task that keeps its connection
 //! ([`station`]). ADR-121 is the design.
 //!
-//! So far a station is told of the sessions: an Initiation, a Peer Up for each
-//! that is Established and a Peer Down when it ends. No routes yet.
+//! A station is told of the sessions: an Initiation, a Peer Up for each that is
+//! Established and a Peer Down when it ends. If it is configured for the
+//! Loc-RIB, it is sent that too ([`loc_rib`]).
 //!
-//! **No BGP path waits for a station.** The daemon records what happened under
-//! a lock of this module's own, held for a few pushes and never while anything
+//! **No BGP path waits for a station.** The daemon records what happened to a
+//! session under a lock of this module's own, held for a few pushes and never while anything
 //! is written, and goes on. A station that does not read loses its connection
 //! once [`LIFECYCLE_BOUND`] is reached, not the daemon its memory, and starts
 //! again from the state as it then is.
 
+pub(crate) mod loc_rib;
+#[cfg(test)]
+mod loc_rib_tests;
 pub(crate) mod station;
 #[cfg(test)]
 mod tests;

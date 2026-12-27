@@ -627,7 +627,7 @@ where
         };
     }
 
-    let bmp = start_bmp(&cfg.bmp_stations, &state, &mut supervisor).await;
+    let bmp = start_bmp(&cfg, &state, &mut supervisor).await;
 
     // Channel for gRPC → event-loop command injection (AddPeer / RemovePeer).
     let (cmd_tx, cmd_rx) = mpsc::channel::<DaemonCommand>(32);
@@ -1070,14 +1070,19 @@ fn start_metrics(
 /// Starts one task for each BMP station. Before any session exists, so that
 /// none of them goes unreported.
 async fn start_bmp(
-    configs: &[config::BmpStationConfig],
+    cfg: &config::Config,
     state: &Arc<RwLock<DaemonState>>,
     supervisor: &mut Supervisor,
 ) -> Arc<crate::bmp::Stations> {
-    let stations = Arc::new(crate::bmp::Stations::new(configs.len()));
+    let stations = Arc::new(crate::bmp::Stations::new(cfg.bmp_stations.len()));
+    let speaker = crate::bmp::loc_rib::Speaker {
+        state: Arc::downgrade(state),
+        local_as: cfg.daemon.local_as,
+        router_id: cfg.daemon.bgp_id,
+    };
     state.write().await.bmp = Arc::clone(&stations);
-    for (index, station) in configs.iter().enumerate() {
-        let task = crate::bmp::station::run(station, index, &stations);
+    for (index, station) in cfg.bmp_stations.iter().enumerate() {
+        let task = crate::bmp::station::run(station, index, &stations, &speaker);
         supervisor.watch(Task::BmpStation, tokio::spawn(task));
     }
     stations

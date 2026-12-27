@@ -121,3 +121,4 @@ confederation_member = true
 address = "192.0.2.10"
 port = 1790
 system_name = "router-1"
+views = ["loc-rib"]
