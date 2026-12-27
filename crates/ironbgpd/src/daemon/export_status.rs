@@ -430,7 +430,7 @@ fn status<A: IpAddress>(
                 if let WithheldBy::Export(NotSent::NextHopRequired { instead }) = why {
                     out.export_next_hop = opt_next_hop_text(*instead);
                 }
-                Some(suppression_to_proto(*why))
+                Some(suppression_to_proto(why))
             }
         },
     };
@@ -574,7 +574,7 @@ fn status<A: IpAddress>(
     out
 }
 
-fn suppression_to_proto(why: WithheldBy) -> proto::ExportSuppression {
+fn suppression_to_proto(why: &WithheldBy) -> proto::ExportSuppression {
     use proto::ExportSuppression as S;
     match why {
         // Not asked for: eligibility is judged as if the gate were open.
@@ -582,7 +582,9 @@ fn suppression_to_proto(why: WithheldBy) -> proto::ExportSuppression {
         WithheldBy::SourcePeer => S::SourcePeer,
         WithheldBy::Reflection => S::Reflection,
         WithheldBy::NoLocalIpv6 => S::NoLocalIpv6,
-        WithheldBy::Export(NotSent::Policy | NotSent::OtcMemberAs { .. }) => S::ExportPolicy,
+        WithheldBy::Export(
+            NotSent::Policy | NotSent::AsPath { .. } | NotSent::OtcMemberAs { .. },
+        ) => S::ExportPolicy,
         WithheldBy::Export(NotSent::PeersOwnAddress) => S::PeersOwnAddress,
         WithheldBy::Export(NotSent::NextHopRequired { .. }) => S::NextHopRequired,
         WithheldBy::Export(NotSent::NoNextHop) => S::NoNextHop,

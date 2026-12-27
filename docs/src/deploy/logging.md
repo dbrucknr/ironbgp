@@ -139,6 +139,45 @@ A line names up to 8 of the UPDATE's prefixes; `prefixes` is how many there were
 line for each UPDATE and each connection. A new session does not start the limits over. A
 connection from an address that is no configured peer is only ever logged at DEBUG.
 
+## Routes not sent or not installed
+
+A burst of originated routes, a policy change or a missing privilege can keep every route of a
+table from a peer or from the kernel. Each is counted, and its lines are bounded as above: the
+first at once and in full, then at most one summary a minute with how many routes, also when the
+burst is over. Each peer, address family and `reason` has its own first line. DEBUG has every
+route.
+
+| First line | Summary | Bounded for each | Counted in |
+|---|---|---|---|
+| `not advertising route: ...` (ERROR for `originator_unknown`, which is a defect) | `more routes not advertised since the last line: ...` | peer, `afi`, `reason` | `ironbgpd_bgp_routes_not_sent_total` |
+| `not installed, though selected and advertised: ...`, `FIB install failed; ...`, `next hop does not resolve ...`, `next hop is this host itself; ...`, `FIB blackhole install failed: ...`, `FIB withdraw failed: ...`, `FIB blackhole withdraw failed: ...`, `kernel route not removed at shutdown: ...`, `removing a route left by a previous run failed: ...` | `more kernel routes failed since the last line: ...`, also when the daemon stops | `afi`, `reason` | `ironbgpd_bgp_fib_failures_total` |
+
+```text
+WARN ironbgpd::unsent_routes: not advertising route: its NEXT_HOP is the peer's own address (RFC 4271 section 5.1.3) and there is no local address, other than the peer's, to use instead; further ones are summarised at most every 60s peer=192.0.2.1 afi="ipv4" reason="peers_own_address" routes=1 prefix=198.51.100.0/24
+WARN ironbgpd::unsent_routes: more routes not advertised since the last line: its NEXT_HOP is the peer's own address (RFC 4271 section 5.1.3) and there is no local address, other than the peer's, to use instead peer=192.0.2.1 afi="ipv4" reason="peers_own_address" routes=999
+```
+
+A summary does not repeat the kernel's error, so a second error within the minute is only at
+DEBUG: `RUST_LOG=warn,ironbgpd::fib::failure_log=debug`.
+
+## Messages a peer repeats
+
+At INFO, so not in the default log:
+
+| Message | When | Counted in |
+|---|---|---|
+| `re-advertising Adj-RIB-Out on ROUTE-REFRESH ...` | The first request (RFC 2918) from a peer for a family | `ironbgpd_bgp_route_refresh_requests_total` |
+| `more ROUTE-REFRESH requests answered since the last line` | At most once a minute, with `count` | |
+| `received IPv4 End-of-RIB marker ...`, `received IPv6 unicast End-of-RIB marker ...` | The first in each session | `ironbgpd_bgp_end_of_rib_received_total` |
+| `another End-of-RIB from the peer in the same session; ...`, then `more repeated End-of-RIB markers since the last line` | The first repeat, then at most once a minute with `count` | |
+
+## Management requests refused
+
+`management request denied` and `management request refused: larger than the daemon takes; ...` are
+WARN lines written at most every 10 seconds (for a denial, for each `reason`); `denied` or
+`refused` is how many there were since the last one. `ironbgpd_management_requests_denied_total`
+and `ironbgpd_grpc_requests_too_large_total` count every one. DEBUG has each.
+
 ## BGP listener errors
 
 | Message | When | Counted in |

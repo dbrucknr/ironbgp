@@ -43,6 +43,7 @@ fn unmet<A: ironbgp_types::IpAddress>(
         // required.
         Export::NotSent(
             NotSent::Policy
+            | NotSent::AsPath { .. }
             | NotSent::NoNextHop
             | NotSent::NoLocalIpv4
             | NotSent::OtcMemberAs { .. },

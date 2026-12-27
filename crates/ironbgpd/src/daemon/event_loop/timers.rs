@@ -148,13 +148,13 @@ pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, gene
 /// the daemon has waited for `CompleteReplay` and how large the RTR cache's
 /// answers have come. It also publishes how the log's queue stands and how much
 /// memory is in use, and logs the originated-route summary when one is due, how
-/// many routes were refused since the last line about them, and what has changed
-/// about the limit on originated routes.
+/// many routes were refused or not sent, and messages repeated, since the last
+/// line about them, and what has changed about the limit on originated routes.
 pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
     crate::log_output::publish_metrics();
     crate::panic_hook::publish_metrics();
     crate::memory::publish_metrics();
-    let (summary, refused, limit, work, settle) = {
+    let (summary, refused, messages, limit, work, settle) = {
         let s = state.read().await;
         crate::daemon::replay::publish_replay_wait(&s);
         let summary = s.route_activity.summarize(
@@ -190,6 +190,7 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
         (
             summary,
             s.take_refused_summaries(Instant::now()),
+            s.take_message_summaries(Instant::now()),
             Arc::clone(&s.originated_limit),
             s.has_outbound_work(),
             s.received_attrs.settle_due(),
@@ -201,6 +202,8 @@ pub(in crate::daemon) async fn on_heartbeat(state: &Arc<RwLock<DaemonState>>) {
         summary.log();
     }
     crate::daemon::refused_routes::log_summaries(refused);
+    crate::daemon::repeated_messages::log_summaries(messages);
+    crate::unsent_routes::log_due(Instant::now());
     limit.log_changes(Instant::now());
     // Once a quiet spell starts, the received-attribute sets every table has
     // let go of since the last sweep are freed (ADR-104).
