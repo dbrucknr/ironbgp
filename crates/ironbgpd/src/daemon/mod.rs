@@ -79,7 +79,7 @@ mod deferral;
 mod displaced;
 pub(in crate::daemon) mod event_loop;
 pub(crate) mod export_status;
-mod family_gate;
+pub(crate) mod family_gate;
 mod fib;
 mod gr;
 mod gr_local;
@@ -107,6 +107,7 @@ mod prefix_restart_tests;
 mod prefix_restarts;
 mod pump;
 mod refused_routes;
+mod repeated_messages;
 mod replay;
 mod rib_snapshot;
 mod route;
@@ -153,6 +154,8 @@ mod ingress_drop_tests;
 mod ipv4_afi_gate_tests;
 #[cfg(test)]
 mod refused_routes_tests;
+#[cfg(test)]
+mod repeated_messages_tests;
 // ADR-057: routes of a family the session did not negotiate are discarded.
 #[cfg(test)]
 mod last_feasible_tests;

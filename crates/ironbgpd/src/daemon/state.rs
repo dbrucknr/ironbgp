@@ -137,6 +137,10 @@ pub(crate) struct DaemonState {
     /// the heartbeat takes the summaries that are due under the read lock.
     pub(crate) refused_log:
         std::sync::Mutex<super::family_gate::DiscardLog<super::refused_routes::Reason>>,
+    /// The same rate limit for the messages a peer may repeat, ROUTE-REFRESH
+    /// among them (#651). Not reset by a new session either.
+    pub(crate) message_log:
+        std::sync::Mutex<super::family_gate::DiscardLog<super::repeated_messages::Message>>,
     /// Each configured peer's Adj-RIB gauges, made at its first count and
     /// dropped when it is removed (`sync_received`, #522).
     pub(crate) rib_gauges: PeerMap<crate::metrics::PeerRibGauges>,
@@ -615,6 +619,7 @@ impl DaemonState {
             unnegotiated_log: super::family_gate::DiscardLog::default(),
             ignored_nlri_log: super::family_gate::DiscardLog::default(),
             refused_log: std::sync::Mutex::default(),
+            message_log: std::sync::Mutex::default(),
             rib_gauges: Default::default(),
             four_byte_peers: Default::default(),
             route_refresh_peers: Default::default(),

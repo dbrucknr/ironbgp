@@ -11,6 +11,7 @@
 use std::{
     future::Future,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -18,22 +19,29 @@ use tonic::{Code, body::Body};
 use tower_layer::Layer;
 use tower_service::Service;
 
+use crate::supervision::log_limit::LogLimit;
+
 /// Counts `OUT_OF_RANGE` answers by method in
-/// `ironbgpd_grpc_requests_too_large_total`.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct CountTooLarge;
+/// `ironbgpd_grpc_requests_too_large_total`, and logs them within one
+/// [`LogLimit`]: a client can repeat them at will (#651).
+#[derive(Clone, Default)]
+pub(crate) struct CountTooLarge(Arc<LogLimit>);
 
 impl<S> Layer<S> for CountTooLarge {
     type Service = Counted<S>;
 
     fn layer(&self, inner: S) -> Counted<S> {
-        Counted { inner }
+        Counted {
+            inner,
+            log: Arc::clone(&self.0),
+        }
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct Counted<S> {
     inner: S,
+    log: Arc<LogLimit>,
 }
 
 /// Whether `response` is a refusal for size: a gRPC status of `OUT_OF_RANGE`
@@ -63,14 +71,22 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let method = request.uri().path().to_owned();
         let response = self.inner.call(request);
+        let log = Arc::clone(&self.log);
         Box::pin(async move {
             let response = response.await?;
             if is_too_large(&response) {
-                tracing::warn!(
-                    %method,
-                    limit = crate::grpc::MAX_REQUEST_BYTES,
-                    "management request refused: larger than the daemon takes; nothing was applied"
-                );
+                if let Some(refused) = log.event() {
+                    tracing::warn!(
+                        %method,
+                        limit = crate::grpc::MAX_REQUEST_BYTES,
+                        refused,
+                        "management request refused: larger than the daemon takes; nothing was \
+                         applied"
+                    );
+                } else {
+                    // As many as a client sends: DEBUG (ADR-079).
+                    tracing::debug!(%method, "management request refused: too large");
+                }
                 crate::metrics::on_grpc_request_too_large(&method);
             }
             Ok(response)
@@ -87,6 +103,7 @@ mod tests {
     use tonic::Status;
 
     use super::*;
+    use crate::daemon::mutants::{Mutant, activate};
 
     /// Answers every request with `status`, as tonic would before any message.
     #[derive(Clone)]
@@ -111,7 +128,7 @@ mod tests {
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         metrics::with_local_recorder(&recorder, || {
-            let mut service = CountTooLarge.layer(Answers(code));
+            let mut service = CountTooLarge::default().layer(Answers(code));
             let request = http::Request::builder().uri(method).body(()).unwrap();
             futures::executor::block_on(service.call(request)).unwrap();
         });
@@ -150,5 +167,36 @@ mod tests {
         ] {
             assert_eq!(counted(code, method), None, "{code:?}");
         }
+    }
+
+    /// Requests that keep being too large: every one counted, one line at
+    /// once, and one for each interval with how many there were (#651).
+    #[tokio::test(start_paused = true)]
+    async fn repeated_refusals_are_counted_and_their_lines_bounded() {
+        let method = "/ironbgp.v1.OriginationService/OriginateRoutes";
+        let flood = |layer: CountTooLarge, requests: usize| async move {
+            let mut service = layer.layer(Answers(Code::OutOfRange));
+            for _ in 0..requests {
+                let request = http::Request::builder().uri(method).body(()).unwrap();
+                service.call(request).await.unwrap();
+            }
+        };
+        let (captured, _guard) = crate::log_capture::capture_all();
+        // One for each connection, as the server clones it.
+        let layer = CountTooLarge::default();
+        flood(layer.clone(), 500).await;
+        flood(layer.clone(), 500).await;
+        tokio::time::advance(LogLimit::INTERVAL).await;
+        flood(layer, 1).await;
+        let message =
+            "management request refused: larger than the daemon takes; nothing was applied";
+        let lines = captured.with_message(message);
+        let refused: Vec<_> = lines.iter().map(|l| l.field("refused").unwrap()).collect();
+        assert_eq!(refused, ["1", "1000"]);
+        assert_eq!(lines[0].field("method"), Some(method));
+
+        let _mutant = activate(Mutant::LinesUnbounded);
+        flood(CountTooLarge::default(), 20).await;
+        assert_eq!(captured.with_message(message).len(), 22);
     }
 }

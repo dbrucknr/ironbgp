@@ -25,6 +25,7 @@
 //! requires.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -297,8 +298,8 @@ struct Pending {
 /// Discards that no line has told of, taken by [`DiscardLog::take_due`] or
 /// [`DiscardLog::take_peer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Summary<K> {
-    pub(crate) peer: IpAddr,
+pub(crate) struct Summary<K, S = IpAddr> {
+    pub(crate) source: S,
     pub(crate) key: K,
     pub(crate) parts: u64,
     pub(crate) prefixes: u64,
@@ -308,12 +309,15 @@ pub(crate) struct Summary<K> {
 /// one summary per [`SUMMARY_INTERVAL`]. The key comes from a small closed set,
 /// so that the peer cannot add entries: here the bounded [`FamilyLabel`], so a
 /// peer cycling through AFI/SAFI pairs adds at most five.
+///
+/// The source `S` is a peer, except for the kernel's failures (`fib::failure_log`),
+/// where it is an address family.
 #[derive(Debug)]
-pub(crate) struct DiscardLog<K = FamilyLabel> {
-    pending: HashMap<(IpAddr, K), Pending>,
+pub(crate) struct DiscardLog<K = FamilyLabel, S = IpAddr> {
+    pending: HashMap<(S, K), Pending>,
 }
 
-impl<K> Default for DiscardLog<K> {
+impl<K, S> Default for DiscardLog<K, S> {
     fn default() -> Self {
         Self {
             pending: HashMap::new(),
@@ -328,11 +332,14 @@ impl DiscardLog {
     }
 }
 
-impl<K: Copy + Eq + std::hash::Hash> DiscardLog<K> {
-    /// Records one discarded part from `peer`, naming `prefixes` prefixes, at
+impl<K: Copy + Eq + Hash, S: Copy + Eq + Hash> DiscardLog<K, S> {
+    /// Records one discarded part from `source`, naming `prefixes` prefixes, at
     /// `now` and says what to log.
-    pub(crate) fn count(&mut self, peer: IpAddr, key: K, prefixes: usize, now: Instant) -> LogLine {
-        let key = (peer, key);
+    pub(crate) fn count(&mut self, source: S, key: K, prefixes: usize, now: Instant) -> LogLine {
+        if mutant(Mutant::LinesUnbounded) {
+            return LogLine::First;
+        }
+        let key = (source, key);
         let prefixes = prefixes as u64;
         let Some(p) = self.pending.get_mut(&key) else {
             self.pending.insert(
@@ -363,9 +370,9 @@ impl<K: Copy + Eq + std::hash::Hash> DiscardLog<K> {
     /// The summaries due at `now` though nothing more was discarded, for the
     /// caller to log. A key that has been quiet for an interval is forgotten,
     /// so its next discard is a first one again.
-    pub(crate) fn take_due(&mut self, now: Instant) -> Vec<Summary<K>> {
+    pub(crate) fn take_due(&mut self, now: Instant) -> Vec<Summary<K, S>> {
         let mut due = vec![];
-        self.pending.retain(|&(peer, key), p| {
+        self.pending.retain(|&(source, key), p| {
             if now.saturating_duration_since(p.logged_at) < SUMMARY_INTERVAL {
                 return true;
             }
@@ -373,7 +380,7 @@ impl<K: Copy + Eq + std::hash::Hash> DiscardLog<K> {
                 return false;
             }
             due.push(Summary {
-                peer,
+                source,
                 key,
                 parts: std::mem::take(&mut p.parts),
                 prefixes: std::mem::take(&mut p.prefixes),
@@ -386,12 +393,21 @@ impl<K: Copy + Eq + std::hash::Hash> DiscardLog<K> {
 
     /// Forgets `peer`, and returns what no line has told of, for the caller to
     /// log.
-    pub(crate) fn take_peer(&mut self, peer: IpAddr) -> Vec<Summary<K>> {
+    pub(crate) fn take_peer(&mut self, peer: S) -> Vec<Summary<K, S>> {
+        self.take_if(|source| source == peer)
+    }
+
+    /// [`Self::take_peer`] for every source.
+    pub(crate) fn take_all(&mut self) -> Vec<Summary<K, S>> {
+        self.take_if(|_| true)
+    }
+
+    fn take_if(&mut self, taken: impl Fn(S) -> bool) -> Vec<Summary<K, S>> {
         self.pending
-            .extract_if(|(ip, _), _| *ip == peer)
+            .extract_if(|&(source, _), _| taken(source))
             .filter(|(_, p)| p.parts > 0)
-            .map(|((peer, key), p)| Summary {
-                peer,
+            .map(|((source, key), p)| Summary {
+                source,
                 key,
                 parts: p.parts,
                 prefixes: p.prefixes,
@@ -399,9 +415,9 @@ impl<K: Copy + Eq + std::hash::Hash> DiscardLog<K> {
             .collect()
     }
 
-    /// Forgets `peer`, so that its next session logs its first discard again.
-    pub(crate) fn forget(&mut self, peer: IpAddr) {
-        self.pending.retain(|(ip, _), _| *ip != peer);
+    /// Forgets `source`, so that its next session logs its first discard again.
+    pub(crate) fn forget(&mut self, source: S) {
+        self.pending.retain(|(from, _), _| *from != source);
     }
 
     #[cfg(test)]
@@ -460,6 +476,7 @@ enum Mutant {
     EndOfRibGateOff,
     MixedUpdateDropped,
     DiscardUncounted,
+    LinesUnbounded,
     MpIpv4EndOfRib,
 }
 

@@ -67,6 +67,9 @@ pub(crate) enum Mutant {
     Ipv4GateOff,
     /// Likewise IPv6 unicast.
     Ipv6GateOff,
+    /// Every event a `DiscardLog` or a `LogLimit` is given writes a line, as
+    /// before #651.
+    LinesUnbounded,
     /// An UPDATE with any part of a family that was not negotiated is dropped
     /// whole, its permitted parts included.
     MixedUpdateDropped,
@@ -395,6 +398,10 @@ pub(crate) enum Mutant {
     /// Refused routes are not counted in the metric.
     RefusedUncounted,
 
+    // daemon/repeated_messages.rs
+    /// ROUTE-REFRESH requests and End-of-RIBs are not counted in their metrics.
+    MessageUncounted,
+
     // daemon/replay.rs
     /// `CompleteReplay` queues the released sessions' first-OPEN capabilities
     /// after it has let the state lock go, as #572 first did: another start
@@ -505,6 +512,10 @@ pub(crate) enum Mutant {
     /// before #528: a panicking handler unwinds only its connection's task.
     PanicsUncaught,
 
+    // fib/failure_log.rs
+    /// A kernel route that failed is not counted in the metric.
+    FibFailureUncounted,
+
     // management/connections.rs
     /// Any number of management connections is served and may be starting,
     /// as before #624.
@@ -566,6 +577,10 @@ pub(crate) enum Mutant {
     /// the communities export policy leaves it, as before #695: a policy that
     /// removes one lets the route out, and one that adds one keeps it in.
     WellKnownJudgedAfterPolicy,
+
+    // unsent_routes.rs
+    /// A route kept from a peer is not counted in the metric.
+    UnsentUncounted,
 
     // restart_marker.rs
     /// A new restart marker's directory is not flushed, so a failure to

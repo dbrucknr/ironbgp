@@ -151,6 +151,11 @@
 //                                                                      §4.2) left to End-of-RIB: the session's family owed
 //                                                                      STALE_WITHDRAWALS_MOST already (#703, ADR-103)
 //     ironbgpd_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
+//     ironbgpd_bgp_fib_failures_total{afi, reason}               — routes that started to fail in the kernel, one for each
+//                                                                      event the log tells of (#651), where write_failures
+//                                                                      counts attempts; reason: blocked|refused|unresolved|
+//                                                                      this_host|blackhole|withdraw|withdraw_blackhole|
+//                                                                      shutdown|left_behind
 //     ironbgpd_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
 //     ironbgpd_bgp_unnegotiated_family_discarded_total{peer, family, kind}
 //                                                                    — parts of received UPDATEs discarded because their
@@ -169,6 +174,16 @@
 //                                                                      blackhole_denied. Import policy, RFC 4456 loops and
 //                                                                      ignored prefixes are not among them. No series until
 //                                                                      the first
+//     ironbgpd_bgp_routes_not_sent_total{peer, afi, reason}      — routes a rule of the send path kept from the peer, per
+//                                                                      applied decision (#651); reason: as_zero|as_set|
+//                                                                      peers_own_address|next_hop_required|
+//                                                                      originator_unknown|too_large. Export policy and split
+//                                                                      horizon are not among them. No series until the first
+//     ironbgpd_bgp_route_refresh_requests_total{peer, family}    — ROUTE-REFRESH requests answered (RFC 2918); requests
+//                                                                      that come during a pass share the next one. family:
+//                                                                      ipv4_unicast|ipv6_unicast
+//     ironbgpd_bgp_end_of_rib_received_total{peer, family}       — End-of-RIBs received for a negotiated family, repeats
+//                                                                      included
 //     ironbgpd_bgp_otc_leak_rejected_total{peer, afi}            — routes from the peer made ineligible as RFC 9234 §5 leaks
 //                                                                      (ingress 1 and 2), counted per decision (`otc_drops`)
 //     ironbgpd_bgp_otc_egress_blocked_total{peer, afi, reason}   — routes RFC 9234 §5 kept from the peer, per applied export
@@ -193,6 +208,9 @@
 //                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
 //                                                                      RPC's path, e.g. /ironbgp.v1.OriginationService/
 //                                                                      OriginateRoutes. No series until one is refused
+//     ironbgpd_management_requests_denied_total{reason}         — management requests refused for who sent them; reason:
+//                                                                      no_certificate|unknown_client|read_only. No series
+//                                                                      until the first
 //     ironbgpd_management_connections_refused_total{reason}     — management connections closed before they were served
 //                                                                      (ADR-096); reason: max_connections (that many are
 //                                                                      open)|displaced (by a newer one, while starting)|
@@ -1095,12 +1113,29 @@ pub fn set_fib_snapshot_counts(
     }
 }
 
+/// Counts a management request refused for who sent it. `reason` comes from a
+/// closed set (`management::gate`).
+pub fn on_management_request_denied(reason: &'static str) {
+    metrics::counter!("ironbgpd_management_requests_denied_total", "reason" => reason).increment(1);
+}
+
 /// Counts a kernel FIB write that failed.
 pub fn on_fib_write_failed(afi: &'static str, op: FibOp) {
     metrics::counter!(
         "ironbgpd_bgp_fib_write_failures_total",
         "afi" => afi,
         "op" => op.label()
+    )
+    .increment(1);
+}
+
+/// Counts a route the kernel could not be given, or could not be rid of, as it
+/// starts to fail. `reason` comes from a closed set (`fib::failure_log`).
+pub fn on_fib_failure(afi: &'static str, reason: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_fib_failures_total",
+        "afi" => afi,
+        "reason" => reason
     )
     .increment(1);
 }
@@ -1165,6 +1200,40 @@ pub fn on_routes_refused(peer: IpAddr, reason: &'static str, count: usize) {
         )
         .increment(count as u64);
     }
+}
+
+/// Increment `ironbgpd_bgp_routes_not_sent_total` for `count` routes kept from
+/// `peer`. `reason` comes from a closed set (`unsent_routes::Reason`).
+pub fn on_routes_not_sent(peer: IpAddr, afi: &'static str, reason: &'static str, count: usize) {
+    metrics::counter!(
+        "ironbgpd_bgp_routes_not_sent_total",
+        "peer" => peer.to_string(),
+        "afi" => afi,
+        "reason" => reason
+    )
+    .increment(count as u64);
+}
+
+/// Count one ROUTE-REFRESH from `peer` that is answered. `family` comes from a
+/// closed set (`family_gate::FamilyLabel`).
+pub fn on_route_refresh(peer: IpAddr, family: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_route_refresh_requests_total",
+        "peer" => peer.to_string(),
+        "family" => family
+    )
+    .increment(1);
+}
+
+/// Count one End-of-RIB from `peer` for a negotiated family (`family` as in
+/// [`on_route_refresh`]).
+pub fn on_end_of_rib_received(peer: IpAddr, family: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_end_of_rib_received_total",
+        "peer" => peer.to_string(),
+        "family" => family
+    )
+    .increment(1);
 }
 
 /// Increment `ironbgpd_bgp_otc_leak_rejected_total` for one route from `peer`
