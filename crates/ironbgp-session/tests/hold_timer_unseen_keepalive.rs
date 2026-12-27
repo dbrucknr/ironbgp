@@ -115,7 +115,7 @@ async fn first_notification_after_a_stall(peer_keepalive: bool) -> NotificationE
             .expect("no Established")
             .expect("the session ended")
         {
-            break info.updates.expect("an UPDATE queue");
+            break info.updates.expect("an UPDATE queue").sender;
         }
     };
 

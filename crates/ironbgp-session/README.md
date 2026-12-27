@@ -282,11 +282,15 @@ One task runs each session, and it waits in exactly one place. Writing, emitting
 | Consumer never resumes | While the peer keeps talking, each hold period admits one more message. At 64 held events the session is reset with Cease / Out of Resources. |
 | Stop or protocol error while the peer is not reading | The state changes at once; the connection gets up to 5 s to take the NOTIFICATION, then is reset. |
 
+### What has been written
+
+`SessionInfo::updates` holds the session's UPDATE queue (`sender`) and an `UpdatesWritten` (`written`): how many of the UPDATEs the queue accepted have been written to the connection in full, End-of-RIB included. The session writes them in the order they were accepted, so a count of `n` means the first `n`. Each Established session has its own count, from 0. `changed` waits for it to grow and `read` returns it; there is at most one wake-up between two reads, and the session never waits for a reader. Written is not received: the kernel may still hold the data when the connection is reset.
+
 ### Custom transports
 
 `spawn_with` takes any `BgpTransport`, which splits into a `BgpReader` and a `BgpWriter`. Both `recv` and `flush` must be cancel safe, and `queue` must not wait.
 
-`flush` resolves as soon as it has written at least one more message in full, with the number written (`MessagesWritten`), and must not stay pending after finishing one. That is how the session restarts the `SendHoldTimer` for each message sent (RFC 9687 §4.3) while others are still waiting. Part of a message does not count.
+`flush` resolves as soon as it has written at least one more message in full, with the number written (`MessagesWritten`), and must not stay pending after finishing one. That is how the session restarts the `SendHoldTimer` for each message sent (RFC 9687 §4.3) while others are still waiting, and how it counts the UPDATEs written. Part of a message does not count.
 
 ### Metrics
 

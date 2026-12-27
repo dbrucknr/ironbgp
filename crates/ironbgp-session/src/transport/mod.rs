@@ -56,7 +56,10 @@ use tokio::time::{Instant, Sleep};
 use tracing::Instrument as _;
 
 use crate::framing::FramingError;
-pub use crate::fsm::{ConnectionRecord, InvalidSendHoldTime, SendHoldTime, UpdateSender};
+pub use crate::fsm::{
+    ConnectionRecord, InvalidSendHoldTime, SendHoldTime, SessionUpdates, UpdateSender,
+    UpdatesWritten,
+};
 use crate::fsm::{
     Fsm, FsmConfig, FsmInput, FsmOutput, RequiredCapability, SessionInfo, UpdateRecovery,
 };
@@ -474,7 +477,7 @@ pub enum SessionCommand {
     /// `IdleHoldTimer` ([`SessionConfig::idle_hold`]).
     ///
     /// `session` names the session by its UPDATE queue, the
-    /// [`SessionInfo::updates`] of its [`SessionEvent::Established`]. The
+    /// [`SessionUpdates::sender`] of its [`SessionEvent::Established`]. The
     /// queue is closed when that session ends, and the command is then
     /// ignored: a caller acts on events it may have read late, and what it
     /// learned from one connection is no reason to drop the next (issue
@@ -3081,12 +3084,7 @@ impl<T: BgpTransport> Session<T> {
                     // Asked of the connection the session now runs on, so a
                     // collision can't leave the other one's OPENs here.
                     info.connection = self.link.as_ref().and_then(Link::record);
-                    // A queue of this session's own: nothing queued for an
-                    // earlier one can reach it, however far behind the
-                    // consumer is (#373).
-                    let (updates, update_rx) = mpsc::channel(UPDATE_CHANNEL);
-                    self.update_rx = Some(update_rx);
-                    info.updates = Some(UpdateSender(updates));
+                    info.updates = Some(self.open_updates());
                     self.events.push(SessionEvent::Established(info));
                 }
                 FsmOutput::SessionTerminated => {
@@ -3113,6 +3111,25 @@ impl<T: BgpTransport> Session<T> {
             ));
         }
         all_sent
+    }
+
+    /// Opens the UPDATE queue of the session that has just reached Established.
+    ///
+    /// The queue is this session's own: nothing queued for an earlier one can
+    /// reach it, however far behind the consumer is (#373). So is the count,
+    /// which is the connection's: whatever writes this session's UPDATEs, now
+    /// or while closing, adds to it and to no other session's.
+    fn open_updates(&mut self) -> SessionUpdates {
+        let (updates, update_rx) = mpsc::channel(UPDATE_CHANNEL);
+        self.update_rx = Some(update_rx);
+        SessionUpdates {
+            sender: UpdateSender(updates),
+            written: self
+                .link
+                .as_ref()
+                .map(|link| link.out.updates_written().clone())
+                .unwrap_or_default(),
+        }
     }
 
     /// Tells the FSM how a message of its own came to be unsent: the
@@ -3737,6 +3754,7 @@ mod tests {
     mod session_log;
     mod timer_jitter;
     mod unread_notification;
+    mod updates_written;
 
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
@@ -4166,7 +4184,10 @@ mod tests {
         let SessionEvent::Established(info) = event else {
             panic!("expected Established, got {event:?}");
         };
-        info.updates.expect("a spawned session has a queue").0
+        info.updates
+            .expect("a spawned session has a queue")
+            .sender
+            .0
     }
 
     // ── Collision-candidate test helpers ────────────────────────────────────
@@ -6886,7 +6907,7 @@ mod tests {
         handle
             .stop_sender()
             .send(SessionCommand::AutomaticStop {
-                session: info.updates.expect("the session's queue"),
+                session: info.updates.expect("the session's queue").sender,
                 notification: NotificationMessage {
                     error: NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
                     data: vec![],
