@@ -113,7 +113,9 @@ async fn a_station_follows_a_session_from_its_start_to_the_daemons_end() {
 /// sessions come up, it stops as fast as ever, and it says what is wrong.
 #[tokio::test]
 async fn a_station_that_can_not_be_reached_changes_nothing_else() {
-    let port = free_port();
+    // Held for the whole test, so that nothing else can answer there.
+    let closed = ClosedPort::bind();
+    let port = closed.port();
     let peer = FakePeer::bind().await;
     let mut site = Site::new(format!("{}{}", peer.table(""), station_table(port, "")));
     site.choose_metrics_port = true;
@@ -125,8 +127,14 @@ async fn a_station_that_can_not_be_reached_changes_nothing_else() {
          {{station=\"127.0.0.1:{port}\",reason=\"connect_failed\"}}"
     );
     let connected = format!("ironbgpd_bmp_station_connected{{station=\"127.0.0.1:{port}\"}}");
-    let value = metric_value(LOOPBACK, daemon.metrics_port, &failed).await;
-    assert_eq!(value, Some(1.0));
+    let refused = async {
+        while metric_value(LOOPBACK, daemon.metrics_port, &failed).await != Some(1.0) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(TIMEOUT, refused)
+        .await
+        .expect("the refused connection is counted");
     let value = metric_value(LOOPBACK, daemon.metrics_port, &connected).await;
     assert_eq!(value, Some(0.0));
     assert!(daemon.log_text().contains("no BMP to this station"));
