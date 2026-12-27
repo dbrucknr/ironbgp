@@ -6,10 +6,8 @@
 
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Wake, Waker};
-use std::time::Duration;
 
 use futures::FutureExt;
 
@@ -102,32 +100,50 @@ fn only_handles_on_one_count_are_equal() {
     assert_ne!(written, UpdatesWritten::default());
 }
 
-/// The writer adds while the reader reads, over and over: the reader always
-/// ends with everything. A lost wake-up would leave it waiting for good.
+/// The writer adds one at the moment the reader reads, over and over. Whenever
+/// the read missed it, a wake-up must be waiting: with none, the reader would
+/// not look again until something else is written, which may be never.
 #[test]
-fn a_reader_racing_the_writer_never_misses_the_last_growth() {
-    const ROUNDS: u64 = 50_000;
+fn a_read_that_misses_an_addition_is_followed_by_a_wake_up() {
+    const ROUNDS: u64 = 100_000;
     let written = UpdatesWritten::default();
-    let (round_over, rounds) = mpsc::channel();
-    let reader = written.clone();
-    std::thread::spawn(move || {
-        futures::executor::block_on(async {
+    let (started, added) = (AtomicU64::new(0), AtomicU64::new(0));
+    // Spins, since a thread that has to be woken comes too late to meet the
+    // other one. Yields, in case there is only one CPU.
+    let reach = |step: &AtomicU64, round| {
+        let mut spins = 0_u32;
+        while step.load(Ordering::Acquire) < round {
+            spins += 1;
+            if spins % 1000 == 0 {
+                std::thread::yield_now();
+            }
+            std::hint::spin_loop();
+        }
+    };
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
             for round in 1..=ROUNDS {
-                // Two a round, so that the second can meet the read of the
-                // first.
-                while reader.read() < 2 * round {
-                    reader.changed().await;
-                }
-                let _ = round_over.send(());
+                reach(&started, round);
+                written.add(1);
+                added.store(round, Ordering::Release);
             }
         });
+        let mut lost = 0;
+        for round in 1..=ROUNDS {
+            started.store(round, Ordering::Release);
+            // The other thread sees that a little later: read at different
+            // moments after it.
+            for _ in 0..round % 64 {
+                std::hint::spin_loop();
+            }
+            let seen = written.read();
+            reach(&added, round);
+            if seen < round && !is_ready(&written) {
+                lost += 1;
+            }
+            assert_eq!(written.read(), round);
+        }
+        // Judged at the end, so that the writer is never left waiting.
+        assert_eq!(lost, 0, "additions neither read nor announced");
     });
-    for round in 1..=ROUNDS {
-        written.add(1);
-        written.add(1);
-        rounds
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|e| panic!("round {round}: the reader was not woken: {e}"));
-    }
-    assert_eq!(written.read(), 2 * ROUNDS);
 }
