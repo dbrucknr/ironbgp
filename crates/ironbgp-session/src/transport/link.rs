@@ -79,15 +79,10 @@ pub trait BgpReader: Send + 'static {
     /// no-op.
     fn set_peer_type(&mut self, _peer_type: PeerType) {}
 
-    /// The peer's OPEN on this connection, as it was on the wire, once
-    /// [`Self::recv`] has returned it. Default: `None`, not kept.
-    fn received_open(&self) -> Option<Bytes> {
-        None
-    }
-
-    /// The two ends of the connection, this one first. Default: `None`, not
-    /// known.
-    fn endpoints(&self) -> Option<(SocketAddr, SocketAddr)> {
+    /// The two ends of the connection, this one first, and the peer's OPEN on
+    /// it as it was on the wire, once [`Self::recv`] has returned it. Default:
+    /// `None`, not kept.
+    fn opened(&self) -> Option<(SocketAddr, SocketAddr, Bytes)> {
         None
     }
 
@@ -321,13 +316,10 @@ impl BgpReader for SocketReader {
         self.0.decoder_mut().set_peer_type(peer_type);
     }
 
-    fn received_open(&self) -> Option<Bytes> {
-        self.0.decoder().received_open()
-    }
-
-    fn endpoints(&self) -> Option<(SocketAddr, SocketAddr)> {
+    fn opened(&self) -> Option<(SocketAddr, SocketAddr, Bytes)> {
         let stream: &TcpStream = self.0.get_ref().as_ref();
-        Some((stream.local_addr().ok()?, stream.peer_addr().ok()?))
+        let open = self.0.decoder().received_open()?;
+        Some((stream.local_addr().ok()?, stream.peer_addr().ok()?, open))
     }
 
     async fn discard_until_closed(&mut self) {
@@ -534,12 +526,13 @@ impl<T: BgpTransport> Link<T> {
     /// What identifies this connection to an observer, once both OPENs have
     /// been exchanged on it. `None` if the transport does not keep them.
     pub(super) fn record(&self) -> Option<ConnectionRecord> {
-        let (local, remote) = self.reader.endpoints()?;
+        let sent_open = self.out.sent_open()?;
+        let (local, remote, received_open) = self.reader.opened()?;
         Some(ConnectionRecord {
             local,
             remote,
-            sent_open: self.out.sent_open()?,
-            received_open: self.reader.received_open()?,
+            sent_open,
+            received_open,
         })
     }
 

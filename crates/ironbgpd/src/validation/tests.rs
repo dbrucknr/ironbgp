@@ -1313,3 +1313,21 @@ fn a_bmp_system_name_is_printable_ascii_of_at_most_255() {
         );
     }
 }
+
+/// RFC 7854 §4.3: "The sysDescr and sysName Information TLVs MUST be sent", so
+/// there is always a name that can be sent.
+#[test]
+fn a_bmp_station_is_always_told_a_name() {
+    let mut station = crate::config::BmpStationConfig {
+        address: "192.0.2.10".parse().unwrap(),
+        port: 1790,
+        system_name: Some("edge router 1".to_owned()),
+    };
+    assert_eq!(station.reported_name(), "edge router 1");
+    station.system_name = None;
+    let host = nix::unistd::gethostname().unwrap();
+    assert_eq!(station.reported_name(), host.to_str().unwrap());
+    // As from a host whose name can't be sent.
+    station.system_name = Some("caf\u{e9}".to_owned());
+    assert_eq!(station.reported_name(), "ironbgpd");
+}

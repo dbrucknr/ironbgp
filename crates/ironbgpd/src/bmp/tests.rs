@@ -314,7 +314,7 @@ fn config(address: SocketAddr) -> BmpStationConfig {
 fn connect(
     stations: &Arc<Stations>,
     capacity: usize,
-) -> (DuplexStream, tokio::task::JoinHandle<Ended>) {
+) -> (DuplexStream, tokio::task::JoinHandle<Option<Ended>>) {
     let (ours, theirs) = tokio::io::duplex(capacity);
     let station = Station::new(
         &config("192.0.2.9:1790".parse().unwrap()),
@@ -331,11 +331,12 @@ fn connect(
 }
 
 /// How the connection ends, well after every limit that could end it.
-async fn ends(task: tokio::task::JoinHandle<Ended>) -> Ended {
+async fn ends(task: tokio::task::JoinHandle<Option<Ended>>) -> Ended {
     tokio::time::timeout(TIMING.stall * 3, task)
         .await
         .expect("the connection ends")
         .unwrap()
+        .expect("not because the daemon stopped")
 }
 
 async fn message(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
@@ -462,7 +463,7 @@ async fn a_stop_ends_the_stream_with_a_termination_between_messages() {
     let mut rest = vec![];
     stream.read_to_end(&mut rest).await.unwrap();
     assert!(rest.is_empty(), "{rest:?}");
-    assert!(matches!(ends(task).await, Ended::Stopped));
+    assert!(task.await.unwrap().is_none());
     stop.await.unwrap();
 }
 
@@ -555,4 +556,141 @@ async fn nothing_is_kept_for_a_station_while_it_is_away() {
     tokio::time::timeout(Duration::from_secs(10), gone)
         .await
         .expect("its queue is given up");
+}
+
+// ── Connections that fail ────────────────────────────────────────────────────
+
+/// A transport injected by a test keeps no record of its connection, so there
+/// is nothing to put in a Peer Up, and then no Peer Down either.
+#[test]
+fn a_session_with_no_record_of_its_connection_is_not_reported() {
+    let stations = Stations::new(1);
+    stations.subscribe(0);
+    let mut info = session(A, 1);
+    info.connection = None;
+    stations.established(A, &info);
+    stations.terminated(A, &TerminationReason::Unclean);
+    assert_eq!(queued(&stations, 0), []);
+}
+
+/// A station whose host resets the connection, over TCP: a failure, told apart
+/// from a station that closes it.
+#[tokio::test]
+async fn a_reset_connection_ends_as_failed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let stations = Arc::new(Stations::new(1));
+    let station = Station::new(&config(address), 0, &stations, TIMING);
+    let ours = TcpStream::connect(address).await.unwrap();
+    let task = tokio::spawn(async move { station.serve(ours).await });
+    let mut theirs = accept(&listener).await;
+    assert_eq!(said(&mut theirs).await, Said::Initiation);
+    socket2::SockRef::from(&theirs)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(theirs);
+    let ended = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the reset is noticed")
+        .unwrap();
+    let Some(Ended::Failed(error)) = ended else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+/// Every write has this result.
+struct Writes(Result<usize, std::io::ErrorKind>);
+
+impl tokio::io::AsyncWrite for Writes {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(self.0.map_err(Into::into))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// Neither kind of failed write is taken for progress, which would leave the
+/// task writing the same octets for ever.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_fails_or_takes_nothing_ends_the_connection() {
+    use std::io::ErrorKind::{BrokenPipe, WriteZero};
+    for (result, expected) in [(Err(BrokenPipe), BrokenPipe), (Ok(0), WriteZero)] {
+        let stations = Arc::new(Stations::new(1));
+        let address = "192.0.2.9:1790".parse().unwrap();
+        let station = Station::new(&config(address), 0, &stations, TIMING);
+        let ended = tokio::time::timeout(TIMING.stall, station.send(Writes(result)))
+            .await
+            .expect("the connection ends");
+        let Some(Ended::Failed(error)) = ended else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(error.kind(), expected);
+    }
+}
+
+/// The queue can overflow after the watch for it was polled and before the
+/// writer asks for the next message: the writer then stops by itself.
+#[tokio::test(start_paused = true)]
+async fn the_writer_stops_when_it_finds_the_queue_given_up() {
+    let stations = Arc::new(Stations::with_bound(1, 1024));
+    let (ours, mut theirs) = tokio::io::duplex(1);
+    let address = "192.0.2.9:1790".parse().unwrap();
+    let station = Station::new(&config(address), 0, &stations, TIMING);
+    // The writer alone, without the watch.
+    let task = tokio::spawn(async move { station.send(ours).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for port in 1..=100 {
+        stations.established(A, &session(A, port));
+    }
+    assert_eq!(said(&mut theirs).await, Said::Initiation);
+    let ended = ends(task).await;
+    assert!(matches!(ended, Ended::Behind), "{ended:?}");
+}
+
+/// A station that takes nothing while the daemon says goodbye: the stop does
+/// not wait for it, and it is not reported as told.
+#[tokio::test(start_paused = true)]
+async fn a_termination_that_can_not_be_written_is_not_a_clean_end() {
+    let stations = Arc::new(Stations::new(1));
+    let (mut stream, task) = connect(&stations, 1);
+    assert_eq!(said(&mut stream).await, Said::Initiation);
+    stations.stop(Duration::from_secs(1)).await;
+    let ended = ends(task).await;
+    assert!(matches!(ended, Ended::Stalled), "{ended:?}");
+}
+
+/// The labels are the metric's, as documented in the README, and a dashboard's
+/// queries depend on them. The text is what the operator reads in the log.
+#[test]
+fn each_end_has_its_label_and_says_what_happened() {
+    let refused = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+    let ends = [
+        (Ended::ConnectFailed(refused()), "connect_failed", "refused"),
+        (Ended::ClosedByStation, "closed_by_station", "closed"),
+        (Ended::Failed(refused()), "failed", "refused"),
+        (Ended::Stalled, "stalled", "stopped reading"),
+        (Ended::Behind, "behind", "too slowly"),
+    ];
+    assert_eq!(ends.each_ref().map(|(end, ..)| end.label()), Ended::LABELS);
+    for (end, label, says) in ends {
+        assert_eq!(end.label(), label);
+        assert!(end.to_string().contains(says), "{end}");
+    }
 }

@@ -97,7 +97,7 @@ exclude_re = [
     # above), and the `#[cfg(not(target_os = "linux"))]` variant of
     # `restore_default`, which no test runs (CI only type-checks macOS).
     'ironbgp-session/src/transport/mod\.rs:2882:12: delete ! in Session<T>::start_idle_hold_timer$',
-    'ironbgp-session/src/transport/sink\.rs:125:57: replace - with (\+|/) in MessageSink<W>::queue$',
+    'ironbgp-session/src/transport/sink\.rs:130:57: replace - with (\+|/) in MessageSink<W>::queue$',
     'ironbgp-session/src/transport/ttl\.rs:157:5: replace restore_default -> io::Result<\(\)> with Ok\(\(\)\)$',
     # Only the `reserve` capacity hint changes, never the decoded result.
     'ironbgp-session/src/framing/mod\.rs:(167:36|183:33): replace - with \+ in <impl Decoder for BgpCodec>::decode$',

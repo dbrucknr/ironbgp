@@ -60,8 +60,6 @@ pub(super) enum Ended {
     Stalled,
     /// Its queue passed the bound ([`super::LIFECYCLE_BOUND`]).
     Behind,
-    /// The daemon is stopping, and the station has been told.
-    Stopped,
 }
 
 impl Ended {
@@ -81,7 +79,6 @@ impl Ended {
             Self::Failed(_) => "failed",
             Self::Stalled => "stalled",
             Self::Behind => "behind",
-            Self::Stopped => "stopped",
         }
     }
 }
@@ -97,7 +94,6 @@ impl std::fmt::Display for Ended {
                 "the station read too slowly for the sessions that came and went; it is sent \
                  the whole state again when it reconnects",
             ),
-            Self::Stopped => f.write_str("ironbgpd is stopping"),
         }
     }
 }
@@ -205,13 +201,13 @@ impl Station {
                         crate::metrics::set_bmp_station_connected(&label, false);
                         (ended, since.elapsed())
                     }
-                    Err(e) => (Ended::ConnectFailed(e), Duration::ZERO),
+                    Err(e) => (Some(Ended::ConnectFailed(e)), Duration::ZERO),
                 },
                 () = self.stations.stop_requested() => return,
             };
-            if matches!(ended, Ended::Stopped) {
+            let Some(ended) = ended else {
                 return;
-            }
+            };
             crate::metrics::on_bmp_station_ended(&label, ended.label());
             let wait = backoff.after(up);
             tracing::warn!(
@@ -238,15 +234,16 @@ impl Station {
         Ok(stream)
     }
 
-    /// Runs one connection to its end.
-    pub(super) async fn serve(&self, stream: impl AsyncRead + AsyncWrite + Send) -> Ended {
+    /// Runs one connection to its end. `None` if the daemon is stopping and the
+    /// station has been told.
+    pub(super) async fn serve(&self, stream: impl AsyncRead + AsyncWrite + Send) -> Option<Ended> {
         let (reader, writer) = tokio::io::split(stream);
         tokio::select! {
             // First what ends the connection without the writer noticing: it
             // may be waiting for a station that reads nothing.
             biased;
-            () = self.fell_behind() => Ended::Behind,
-            ended = until_closed(reader) => ended,
+            () = self.fell_behind() => Some(Ended::Behind),
+            ended = until_closed(reader) => Some(ended),
             ended = self.send(writer) => ended,
         }
     }
@@ -262,7 +259,7 @@ impl Station {
     /// Initiation message. It subsequently sends a Peer Up message over the
     /// BMP session for each of its monitored BGP peers that is in the
     /// Established state", and then what happens.
-    async fn send(&self, mut writer: impl AsyncWrite + Unpin) -> Ended {
+    pub(super) async fn send(&self, mut writer: impl AsyncWrite + Unpin) -> Option<Ended> {
         let mut dump =
             std::iter::once(self.initiation.clone()).chain(self.stations.subscribe(self.index));
         loop {
@@ -275,7 +272,7 @@ impl Station {
                 .map_or_else(|| self.stations.next(self.index), Next::Send)
             {
                 Next::Send(message) => message,
-                Next::Behind => return Ended::Behind,
+                Next::Behind => return Some(Ended::Behind),
                 Next::Wait => {
                     tokio::select! {
                         () = self.stations.woken(self.index) => {}
@@ -285,23 +282,23 @@ impl Station {
                 }
             };
             if let Err(ended) = self.write(&mut writer, message).await {
-                return ended;
+                return Some(ended);
             }
         }
     }
 
     /// RFC 7854 §4.5: "Once the router has sent a termination message, it MUST
     /// close the TCP session without sending any further messages."
-    async fn say_goodbye(&self, mut writer: impl AsyncWrite + Unpin) -> Ended {
+    async fn say_goodbye(&self, mut writer: impl AsyncWrite + Unpin) -> Option<Ended> {
         let farewell = encode::termination(
             TerminationReason::AdministrativelyClosed,
             Some("ironbgpd is stopping"),
         );
         if let Err(ended) = self.write(&mut writer, farewell).await {
-            return ended;
+            return Some(ended);
         }
         let _ = writer.shutdown().await;
-        Ended::Stopped
+        None
     }
 
     async fn write(

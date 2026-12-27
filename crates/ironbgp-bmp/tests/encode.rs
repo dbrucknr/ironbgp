@@ -6,7 +6,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, SystemTime};
 
 use ironbgp_bmp::encode::{self, PeerConnection, PeerDown};
-use ironbgp_bmp::message::{BmpMessage, PeerDownReason, PerPeerHeader, TerminationReason};
+use ironbgp_bmp::message::{
+    BmpMessage, MessageType, PeerDownReason, PeerType, PerPeerHeader, TerminationReason,
+};
 
 /// An OPEN of AS 65001, 10.0.0.1, with no Optional Parameters (RFC 4271 §4.2).
 const SENT_OPEN: [u8; 29] = open([0xfd, 0xe9], [10, 0, 0, 1]);
@@ -231,5 +233,54 @@ fn a_message_holds_no_more_memory_than_its_length() {
         let length = message.len();
         let buffer = message.try_into_mut().expect("the only handle");
         assert_eq!(buffer.capacity(), length);
+    }
+}
+
+/// Every code is written as it is read, those this crate has no name for
+/// included. That each name has the right code: RFC 7854 §4.1, §4.2 with RFC
+/// 9069 §4.1, and §4.5.
+#[test]
+fn every_type_and_reason_is_written_as_its_code() {
+    use MessageType as M;
+    use PeerType as P;
+    use TerminationReason as T;
+    let messages = [
+        (M::RouteMonitoring, 0),
+        (M::StatisticsReport, 1),
+        (M::PeerDownNotification, 2),
+        (M::PeerUpNotification, 3),
+        (M::Initiation, 4),
+        (M::Termination, 5),
+        (M::RouteMirroring, 6),
+        (M::Unknown(200), 200),
+    ];
+    for (message, code) in messages {
+        assert_eq!(u8::from(message), code);
+    }
+    let peers = [
+        (P::Global, 0),
+        (P::RouteDistinguisher, 1),
+        (P::LocalInstance, 2),
+        (P::LocRib, 3),
+        (P::Unknown(200), 200),
+    ];
+    for (peer, code) in peers {
+        assert_eq!(u8::from(peer), code);
+    }
+    let reasons = [
+        (T::AdministrativelyClosed, 0),
+        (T::Unspecified, 1),
+        (T::OutOfResources, 2),
+        (T::RedundantConnection, 3),
+        (T::PermanentlyAdministrativelyClosed, 4),
+        (T::Unknown(40_000), 40_000),
+    ];
+    for (reason, code) in reasons {
+        assert_eq!(u16::from(reason), code);
+    }
+    for code in 0..=u8::MAX {
+        assert_eq!(u8::from(M::from(code)), code);
+        assert_eq!(u8::from(P::from(code)), code);
+        assert_eq!(u16::from(T::from(u16::from(code))), u16::from(code));
     }
 }
