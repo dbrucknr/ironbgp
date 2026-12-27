@@ -656,7 +656,8 @@ fn control_an_urgent_batch_overtakes_end_of_rib() {
 }
 
 /// The session ends while urgent and ordinary changes are pending, in the
-/// urgent share (`sent` below 3) or in the turn of the rest (3): the queue is
+/// urgent share or in the turn of the rest, which comes after 3 urgent UPDATEs
+/// (`sent` were read, and the next is in the session's queue): the queue is
 /// over at once (RFC 4271 §3.1: the session's routes go with it), and a later
 /// urgent change is not marked for it. The next session is sent everything.
 fn a_session_ends_after(sent: usize) {
@@ -668,6 +669,8 @@ fn a_session_ends_after(sent: usize) {
     let read = net.read(1 + sent);
     assert_eq!(kinds(&read), format!(".{}", "U".repeat(sent)));
 
+    let run = net.state.outbound[&PEER].urgent_run;
+    assert_eq!(run, sent + 1, "precondition: whose turn it is");
     // The session takes the UPDATE left in its queue, and is gone.
     let (_, gone) = mpsc::channel(1);
     while net.rx.try_recv().is_ok() {}
@@ -702,7 +705,7 @@ fn a_session_that_ends_in_the_urgent_share_leaves_nothing_owed() {
 
 #[test]
 fn a_session_that_ends_in_the_turn_of_the_rest_leaves_nothing_owed() {
-    a_session_ends_after(3);
+    a_session_ends_after(2);
 }
 
 /// Choosing which urgent prefixes go next is work under the state lock like
