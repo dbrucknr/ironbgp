@@ -96,7 +96,8 @@
             "lineInterpolation": "linear",
             "showPoints": "never",
             "spanNulls": false,
-            "fillOpacity": 0
+            "fillOpacity": 0,
+            "axisSoftMax": 1
           }
         },
         "overrides": []
@@ -200,7 +201,7 @@
     {
       "type": "timeseries",
       "title": "Waiting for the lock, p99",
-      "description": "99 of 100 waited less than this. `grpc_originate` and `grpc_withdraw` are the controller's changes. Normal: under a few milliseconds, higher during a large load. A gap means that there were none.",
+      "description": "99 of 100 waited less than this. `grpc_originate` and `grpc_withdraw` are the controller's single changes; with `_batch`, its bulk changes. Normal: under a few milliseconds, higher during a large load. A gap means that there were none.",
       "datasource": {
         "type": "prometheus",
         "uid": "ironbgp-soak-prometheus"
@@ -211,7 +212,7 @@
             "type": "prometheus",
             "uid": "ironbgp-soak-prometheus"
           },
-          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_wait_seconds_bucket{kind=~\"grpc_originate|grpc_withdraw|event_batch|outbound_pump\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_wait_seconds_bucket{kind=~\"grpc_originate|grpc_withdraw|grpc_originate_batch|grpc_withdraw_batch|event_batch|outbound_pump\"}[$__rate_interval])))",
           "legendFormat": "{{kind}}",
           "refId": "A",
           "range": true,
@@ -348,7 +349,8 @@
             "fillOpacity": 0,
             "thresholdsStyle": {
               "mode": "dashed"
-            }
+            },
+            "axisSoftMax": 1
           },
           "thresholds": {
             "mode": "absolute",
@@ -425,7 +427,8 @@
             "lineInterpolation": "linear",
             "showPoints": "never",
             "spanNulls": false,
-            "fillOpacity": 0
+            "fillOpacity": 0,
+            "axisSoftMax": 10
           }
         },
         "overrides": []
@@ -492,7 +495,8 @@
             "showPoints": "never",
             "spanNulls": false,
             "fillOpacity": 0
-          }
+          },
+          "noValue": "none sent"
         },
         "overrides": []
       },
@@ -544,8 +548,10 @@
             "lineInterpolation": "linear",
             "showPoints": "never",
             "spanNulls": false,
-            "fillOpacity": 0
-          }
+            "fillOpacity": 0,
+            "axisSoftMax": 1
+          },
+          "noValue": "never full"
         },
         "overrides": []
       },
