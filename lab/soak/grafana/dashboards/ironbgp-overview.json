@@ -931,6 +931,142 @@
         "x": 6,
         "y": 35
       }
+    },
+    {
+      "type": "stat",
+      "title": "Stations up to date",
+      "description": "Whether the station has been sent everything there was when it connected. `not yet` while that goes on, and while it is not connected. Normal: `yes`, after the time the station takes to read the table. Later changes are in the graph beside this.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bmp_station_dump_complete",
+          "legendFormat": "{{station}}",
+          "refId": "A",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#5a5f66",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "not yet",
+                  "color": "orange"
+                },
+                "1": {
+                  "text": "yes",
+                  "color": "green"
+                }
+              }
+            }
+          ],
+          "noValue": "none configured"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "auto",
+        "justifyMode": "auto"
+      },
+      "id": 18,
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 41
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Changes not yet sent to each station",
+      "description": "Prefixes that changed and have not been sent to the station yet. Normal: 0, with a peak during a load. If it stays up, the station reads more slowly than routes change. That delays only what the station sees, not the sessions. A prefix counts once however often it changes, so this has a limit: twice the table.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bmp_station_pending_prefixes",
+          "legendFormat": "{{station}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0,
+            "axisSoftMax": 10
+          },
+          "noValue": "none configured"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 19,
+      "gridPos": {
+        "h": 6,
+        "w": 18,
+        "x": 6,
+        "y": 41
+      }
     }
   ]
 }
