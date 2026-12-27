@@ -9759,7 +9759,7 @@ a speaker that originates blocking routes, having them dropped is worse than an 
 ## ADR-121 — ironbgpd sends BMP from its tables, by prefix owed, and no BGP path waits for a station
 
 **Date:** 2026-12-26  
-**Status:** Proposed (#335), revised the same day after review of #796
+**Status:** Proposed (#335), revised the same day after two reviews of #796
 
 ### Context
 
@@ -9810,16 +9810,28 @@ and 9736):
    - *What is in flight.* The number alone does not say what was sent, and by then the table may hold
      something newer. So for each UPDATE the queue accepts, the daemon keeps its ordinal, its prefixes
      and the attribute set each was sent with (shared, not copied), and for each prefix in flight the
-     version transmitted before it. When the watermark passes an UPDATE, its versions become the
-     transmitted ones and its prefixes are marked for the stations. This holds at most what the
-     session itself does: 16 queued UPDATEs, and a write batch of 8 KiB plus one message. It does not
-     depend on any station. The table's owner applies it, in turns within a hold's budget.
+     version transmitted before it. When the watermark passes an UPDATE, that record is
+     *applied*: its versions become the transmitted ones, its prefixes are marked for the stations, and
+     it is freed. The table's owner does this, within a hold's budget.
+   - *Its bound is enforced, not assumed.* The session's own limits (16 queued UPDATEs, and a write
+     batch of 8 KiB plus one message) bound what is not yet written. They do not bound what is written
+     and not yet applied: a daemon that refilled the queue faster than it applied records would collect
+     them without end. So what is limited is UPDATEs accepted less records applied. Whatever hands
+     UPDATEs to the session first applies every record the watermark has passed, in the same hold, and
+     then hands over only while the outstanding records are within a budget, counted in UPDATEs and in
+     prefixes. At the budget the rest stays owed, as when the queue is full, and the next watermark
+     wakes it. One UPDATE is always allowed when none is outstanding.
+     The budget is no smaller than what the session can hold, so it is reached only by records that
+     could be applied, or by a peer that is not reading. It can't block for good: once everything
+     outstanding is written, everything can be applied. No station takes part in it.
    - *Which route is reported*, for one prefix: the transmitted version if it is in flight; else the
      route set aside (`Aside`); else the stored route if it is marked sent; else none. `sent == false`
      alone does not mean that the peer has nothing: a ROUTE-REFRESH clears it and sets the route aside.
    - *Attributes* come from the function that builds the peer's UPDATE, so that those set on sending,
-     such as the next hop, agree. Whatever that function reads besides the stored route must be fixed
-     for the session or be kept with the version. Step 3 lists its inputs and shows this for each.
+     such as the next hop, agree. Sharing the function is not enough: whatever it reads besides the
+     stored route must be fixed for the session or be kept with the version. Step 3 does not merge
+     until each input is listed with which of the two it is, and a test changes each one that can
+     change while the session is up.
    - *Failures.* An UPDATE that can't be encoded ends the session, as today, and one written in part
      does not count. Neither is reported as transmitted. A Peer Down follows.
    - *What it does not show.* Written to the connection is not received, accepted or installed by the
@@ -9856,8 +9868,8 @@ and 9736):
    - So P is at most twice the largest T, and an empty desired table may still owe a whole table of
      withdrawals.
    - The total is that for every station, peer, view and family enabled, plus for each peer and family
-     the index and what is in flight, plus for each station one chunk being written and the lifecycle
-     queue. Hash tables can take up to twice their contents while they grow.
+     the index and what is in flight (decision 4's budget), plus for each station one chunk being
+     written and the lifecycle queue. Hash tables can take up to twice their contents while they grow.
    ADR-083 measured about 80 B for each prefix held and pending. The real figure is measured in steps
    2 and 3, before a bound is documented.
 8. **Lifecycle events have their own bound.** Peer Up and Peer Down are not state that can be
@@ -9865,7 +9877,13 @@ and 9736):
    them, up to 1 MiB with their OPENs and NOTIFICATIONs. An event that would pass the bound closes the
    station's connection, is counted and logged, and the station reconnects with backoff to a full
    dump of the state as it then is. Nothing is dropped silently. The Peer Ups of a new connection are
-   built from the state, not from this queue, so a reconnect always gets further.
+   built from the state, not from this queue, so a reconnect does not replay an old backlog.
+   - *When a station converges:* once it can read a full dump, and what changed during it, before the
+     lifecycle bound is passed again. Prefix changes alone never prevent that: they are
+     coalesced, and End-of-RIB waits only for those marked before the walk ended. Sessions that keep
+     failing faster than the station reads can prevent it: it reconnects again and again.
+   - *That is visible.* Each station has metrics for the connections this bound ended, and for how long
+     it has been without a complete dump. The documentation gives an alert on the second.
 9. **When a station's connection ends.** Being slow to read routes never ends it. Three things do: the
    lifecycle bound, taking no octet for a set time, and an error. A new connection starts from a full
    dump, as BMP requires.
@@ -9922,20 +9940,28 @@ One PR each. pmacct (`pmbmpd`) and the `ironbgp-bmp` station read the output fro
 
 ### How it will be judged
 
-Expected messages are written from the RFC text. What was transmitted is taken from the test peer's own
-record of the messages it received, never from the daemon. Both what a station shows at the boundary
-and what it converges to are checked: convergence alone would miss a false route that a later Peer Down
-erases. Each of these has a negative control:
+Expected messages are written from the RFC text. What was transmitted is never taken from the daemon.
+There are two oracles, because decision 4's boundary is the local write and not the peer's receipt:
+
+- **At the boundary and for failures: a controlled transport**, which stands in for the connection,
+  stops or fails at an exact octet, and keeps its own record of the octets it took. A real peer can't
+  decide these: when it stops reading, the kernel may still have taken the whole UPDATE.
+- **For interoperability and convergence: a real peer's record** of the messages it received.
+
+Both what a station shows at the boundary and what it converges to are checked: convergence alone would
+miss a false route that a later Peer Down erases. Each of these has a negative control:
 
 | Scenario | What must hold | Control |
 |---|---|---|
-| The peer stops reading with a replacement queued, then the session ends | the station is never told of the replacement | mark on the queue's acceptance |
-| An UPDATE can't be encoded; one is written in part; the connection fails | it is not reported, and Peer Down follows | count a message when its first octet is written |
+| The transport takes all but the last octet of a replacement, and then the last | the station is told only after the last | mark on the queue's acceptance; count a message at its first octet |
+| The same, but the transport fails before the last octet; an UPDATE can't be encoded | the station is never told of the replacement, and Peer Down follows | the same two |
+| Applying records is held back while the transport goes on taking UPDATEs | the outstanding records stay within the budget after every hold, and all is sent once applying resumes | accept without applying first; no budget |
+| An input of the function that builds UPDATEs changes while the session is up | the station's attributes are those the transport took | rebuild from the input as it is now |
 | A ROUTE-REFRESH while a replacement or a withdrawal is pending, also one that changes back | the station shows what the peer holds throughout | take `sent == false` for absence |
 | Several versions of a prefix in flight | each becomes the reported one only once written | report the newest |
 | A station connects while withdrawals are pending | it is told of those routes, and then of their withdrawal | walk the Loc-RIB's index |
 | A session ends and another starts during a slow dump | nothing of the old generation follows its Peer Down | remove the generation check |
-| Prefixes and sessions churn while a station takes a few octets at a time | the bounds of decisions 4, 7 and 8 hold after every hold; past the lifecycle bound the station reconnects and converges | keep every event; keep every version |
+| Prefixes and sessions churn while a station takes a few octets at a time | the bounds of decisions 4, 7 and 8 hold after every hold; past the lifecycle bound the station reconnects, the metrics say so, and it converges once the churn stops | keep every event; keep every version |
 | The table changes during a dump | End-of-RIB comes after every route the peer held at the subscription, and does come under endless churn | send End-of-RIB when the walk ends; wait for the queue to be empty |
 | A station stops reading | a block reaches the peer no later than without a station, within the runs' spread | write to the station in the state lock's hold |
 | Any churn and any slowness | the station's table ends equal to the test peer's | drop on overflow |
