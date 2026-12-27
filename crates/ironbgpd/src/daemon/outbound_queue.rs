@@ -380,6 +380,7 @@ pub(crate) mod hold_trace {
     thread_local! {
         static SINCE_READ: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
         static MOST: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+        static TOTAL: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
         static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
         static FROZEN: Cell<Option<Instant>> = const { Cell::new(None) };
         static HELD_BACK: Cell<usize> = const { Cell::new(0) };
@@ -403,6 +404,15 @@ pub(crate) mod hold_trace {
         let mut most = MOST.get();
         most[unit as usize] = most[unit as usize].max(since[unit as usize]);
         MOST.set(most);
+        let mut total = TOTAL.get();
+        total[unit as usize] += n;
+        TOTAL.set(total);
+    }
+
+    /// All units of each kind ([`HoldUnit`] as index) done since the last
+    /// call; starts counting again.
+    pub(crate) fn take_total() -> [usize; 4] {
+        TOTAL.replace([0; 4])
     }
 
     /// The clock, plus however far [`advance`] has moved it; while
@@ -1401,6 +1411,10 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// only: a window that is too large leaves an open UPDATE to hold back,
     /// one too small sends fewer prefixes per hold.
     pub(crate) prefixes_per_update: usize,
+    /// The same guess for later changes, lowered only by a pump that built more
+    /// of them than it could send. While it was the walk's, changes that each
+    /// had their own attributes were built by the hundred for each one sent.
+    pub(crate) changes_per_update: usize,
     /// An UPDATE other than End-of-RIB went while End-of-RIB was ready
     /// (tests' oracle for RFC 4724 §4's "once it completes").
     #[cfg(test)]
@@ -1426,6 +1440,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             awaiting_replay: false,
             replay_barrier: None,
             prefixes_per_update: 0,
+            changes_per_update: 0,
             #[cfg(test)]
             end_of_rib_overtaken: false,
         }
@@ -1433,6 +1448,14 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
 }
 
 impl<A: IpAddress> FamilyQueue<A> {
+    /// How many prefixes of `work` an UPDATE is guessed to carry.
+    pub(crate) fn per_update(&mut self, work: Work) -> &mut usize {
+        match work {
+            Work::Walk => &mut self.prefixes_per_update,
+            _ => &mut self.changes_per_update,
+        }
+    }
+
     /// Starts the initial walk over a table whose last prefix is `end`, if
     /// this session has had none. Only the first call per session counts.
     pub(crate) fn start_initial_walk(&mut self, end: Option<Nlri<A>>) {

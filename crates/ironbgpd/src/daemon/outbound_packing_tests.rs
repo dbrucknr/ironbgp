@@ -884,3 +884,95 @@ fn the_single_change_count_fails_with_a_withdrawal_first_or_a_resend() {
         assert_eq!(names, failing, "{mutant:?}: {wrong:?}");
     }
 }
+
+// ── Counted cost: decisions built per change ─────────────────────────────
+
+/// Decisions built to send `k` changes that each have their own attributes,
+/// so that each takes an UPDATE of its own, made at once after a table whose
+/// routes share theirs. Checks that all of them arrive.
+fn decisions_for_distinct_changes(k: u32) -> usize {
+    let (mut state, mut rx, mut peer) = idle_session(&base_table(20_000));
+    // The table's own later changes, which share theirs too.
+    let shared = (0..20_000).map(|i| route(base_prefix(i), 1)).collect();
+    state.originate_routes(shared);
+    per_pump(&mut state, &mut rx, &mut peer);
+    hold_trace::take_total();
+    let distinct = (0..k).map(|i| route(base_prefix(i), 1_000 + i)).collect();
+    state.originate_routes(distinct);
+    let pumps = per_pump(&mut state, &mut rx, &mut peer);
+    let sent: usize = pumps.iter().map(Vec::len).sum();
+    assert_eq!(sent, k as usize, "one UPDATE for each");
+    for i in 0..k {
+        assert_eq!(peer.table[&base_prefix(i)], 1_000 + i);
+    }
+    hold_trace::take_total()[HoldUnit::Decided as usize]
+}
+
+/// The work of a hold is proportional to what it sends: a window's prefixes
+/// left unsent are at most what was sent (`pump_family`), so there are at most
+/// two decisions for each change, and one hold's worth more in the first pump,
+/// which still has the table's guess.
+///
+/// Found by pausing a router (#286): with the table's guess kept, a release
+/// build took 21 s to send 160,000 such changes, and takes 0.5 s without.
+const fn most_decisions(k: usize) -> usize {
+    2 * k + super::outbound_queue::HOLD_PREFIXES
+}
+
+#[test]
+fn changes_that_share_nothing_are_built_about_once_each() {
+    let built = decisions_for_distinct_changes(20_000);
+    assert!(
+        built <= most_decisions(20_000),
+        "{built} decisions built to send 20,000 changes"
+    );
+}
+
+/// Negative control: with the guess kept as it was, the check above fails.
+#[test]
+fn the_decision_count_fails_when_the_estimate_is_kept() {
+    let _on = mutants::activate(Mutant::ChangeEstimateKept);
+    let built = decisions_for_distinct_changes(20_000);
+    assert!(
+        built > most_decisions(20_000),
+        "only {built} decisions with the estimate kept"
+    );
+}
+
+/// UPDATEs that 20,000 changes with shared attributes take, right after a
+/// single change that went alone; and the fewest they can take.
+fn updates_for_a_batch_after_a_single_change() -> (usize, usize) {
+    let (mut state, mut rx, mut peer) = idle_session(&BTreeMap::new());
+    state.originate_route(route(change_prefix(50_000), 9));
+    per_pump(&mut state, &mut rx, &mut peer);
+    let batch: Vec<_> = (0..20_000).map(change_prefix).collect();
+    let mut updates = 0;
+    for run in batch.chunks(super::outbound_queue::HOLD_PREFIXES) {
+        state.originate_routes(run.iter().map(|&p| route(p, 100)).collect());
+        let pumps = per_pump(&mut state, &mut rx, &mut peer);
+        updates += pumps.iter().map(Vec::len).sum::<usize>();
+        state.originate_route(route(change_prefix(50_000), 10));
+        per_pump(&mut state, &mut rx, &mut peer);
+    }
+    let fewest = batch
+        .chunks(super::outbound_queue::HOLD_PREFIXES)
+        .map(|run| fewest_updates(run, peer.attributes_len.unwrap(), MAX_LEN))
+        .sum();
+    (updates, fewest)
+}
+
+/// A single change goes alone because it is alone. It says nothing of how
+/// many prefixes fit, so the batch after it is packed as full as ever.
+#[test]
+fn a_single_change_does_not_loosen_the_packing_of_the_next_batch() {
+    let (updates, fewest) = updates_for_a_batch_after_a_single_change();
+    assert_eq!(updates, fewest);
+}
+
+/// Negative control: with the guess lowered by every change, it isn't.
+#[test]
+fn the_packing_check_fails_when_a_single_change_lowers_the_estimate() {
+    let _on = mutants::activate(Mutant::ChangeEstimateFollowsAll);
+    let (updates, fewest) = updates_for_a_batch_after_a_single_change();
+    assert!(updates > fewest, "{updates} UPDATEs, the fewest");
+}
