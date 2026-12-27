@@ -306,6 +306,9 @@ installed. Excluding one that covers its own next hop protected nothing: with `f
 a block such as 192.0.2.0/24 with next hop 192.0.2.1 was accepted, logged once and never
 advertised. An originated route's next hop must still resolve.
 
+This is an **interpretation**: §9.1.2 says "if the route was installed", and does not say what to do
+with a route the speaker will never install.
+
 ---
 
 ## ADR-008 — Routes the kernel does not hold are still advertised
