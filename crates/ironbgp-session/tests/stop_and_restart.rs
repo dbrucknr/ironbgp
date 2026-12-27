@@ -111,7 +111,11 @@ async fn establish(
     let Some(SessionEvent::Established(info)) = handle.next_event().await else {
         panic!("expected Established");
     };
-    (reader, writer, info.updates.expect("the session's queue"))
+    (
+        reader,
+        writer,
+        info.updates.expect("the session's queue").sender,
+    )
 }
 
 async fn assert_terminated(handle: &mut SpawnedSessionHandle) {

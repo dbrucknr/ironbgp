@@ -251,7 +251,7 @@ async fn shut_down_behind_unread_updates(mode: ShutdownMode) -> (Read, Closed) {
             .expect("no Established")
             .expect("the session ended")
         {
-            break info.updates.expect("an UPDATE queue");
+            break info.updates.expect("an UPDATE queue").sender;
         }
     };
     let mut n = 0;

@@ -69,6 +69,9 @@ mod required_capability_tests;
 mod role_correctness_tests;
 mod route_refresh;
 mod send_hold;
+mod updates_written;
+#[cfg(test)]
+mod updates_written_tests;
 
 pub(crate) use idle_hold::Damping;
 pub use idle_hold::{DAMPING_RESET_AFTER, IdleHoldPolicy, MIN_IDLE_HOLD_TIME, refuses_retry};
@@ -78,6 +81,7 @@ pub use recovery::UpdateRecovery;
 pub(crate) use recovery::make_treat_as_withdraw;
 pub use required_capability::RequiredCapability;
 pub use send_hold::{InvalidSendHoldTime, SendHoldTime};
+pub use updates_written::UpdatesWritten;
 
 use crate::message::{
     BgpMessage, Capability, CeaseError, DecodeFailure, DecodeFailureClass, MessageType,
@@ -450,11 +454,12 @@ pub struct SessionInfo {
     /// Carries the full address family (v4 or v6, matching the session's own
     /// transport) — the daemon decides how to use it per address family.
     pub local_addr: Option<IpAddr>,
-    /// Where to queue the UPDATEs to send on this session, and only this one.
+    /// Where to queue the UPDATEs to send on this session, and only this one,
+    /// and how many of them have been written.
     ///
     /// Set by the transport layer, like `local_addr`; `None` from the FSM
     /// itself and from test doubles that have no queue. See [`UpdateSender`].
-    pub updates: Option<UpdateSender>,
+    pub updates: Option<SessionUpdates>,
     /// The connection the session runs on, for an observer such as a BMP
     /// station. Set by the transport layer, like `local_addr`; `None` from
     /// the FSM itself and from a transport that does not keep it.
@@ -474,6 +479,16 @@ pub struct ConnectionRecord {
     pub sent_open: Bytes,
     /// "The full OPEN message received by the monitored router from its peer."
     pub received_open: Bytes,
+}
+
+/// One Established session's outbound UPDATEs: the queue that takes them, and
+/// how many of those it took have been written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionUpdates {
+    /// Where to queue them.
+    pub sender: UpdateSender,
+    /// How many have been written to the connection in full.
+    pub written: UpdatesWritten,
 }
 
 /// The sending end of one session's outbound UPDATE queue.

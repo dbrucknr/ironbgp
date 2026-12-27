@@ -110,7 +110,7 @@ async fn ends_with(
         tx.send(msg).unwrap();
     }
     *switch.lock().unwrap() = Some(fails);
-    let updates = info.updates.unwrap().0;
+    let updates = info.updates.unwrap().sender.0;
     match fails {
         Fails::Queuing | Fails::Writing | Fails::Later => {
             updates.send(announcement()).await.unwrap();
@@ -246,7 +246,7 @@ async fn a_notification_followed_by_a_tcp_reset_is_not_lost() {
     drop(socket);
     drop(peer);
 
-    let updates = info.updates.unwrap().0;
+    let updates = info.updates.unwrap().sender.0;
     updates.send(announcement()).await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), updates.closed())
         .await

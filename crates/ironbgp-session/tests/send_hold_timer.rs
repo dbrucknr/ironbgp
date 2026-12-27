@@ -282,7 +282,11 @@ mod zero_window {
             panic!("not Established");
         };
 
-        let updates = info.updates.expect("a spawned session has a queue").0;
+        let updates = info
+            .updates
+            .expect("a spawned session has a queue")
+            .sender
+            .0;
         let feeder = tokio::spawn(async move {
             // Far more than the socket buffers hold.
             for _ in 0..4_000 {
