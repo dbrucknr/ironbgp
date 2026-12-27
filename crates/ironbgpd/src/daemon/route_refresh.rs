@@ -81,11 +81,7 @@ impl DaemonState {
         }
         self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);
-        tracing::info!(
-            peer = %peer_ip,
-            %afi_safi,
-            "re-advertising Adj-RIB-Out on ROUTE-REFRESH (RFC 2918 §4)"
-        );
+        self.report_route_refresh(peer_ip, afi_safi);
     }
 }
 

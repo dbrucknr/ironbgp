@@ -2736,7 +2736,7 @@ pub(crate) async fn serve_on(
         // Outermost, so that a panic anywhere in a request is caught
         // (ADR-087).
         .layer(CatchPanic::new(panics))
-        .layer(CountTooLarge)
+        .layer(CountTooLarge::default())
         .layer(AccessGate::new(policy, listener.lifecycle.clone()))
         // After the gate, so that a call that is not allowed takes no place.
         .layer(RequestLimits::new())

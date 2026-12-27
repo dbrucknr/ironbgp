@@ -126,7 +126,10 @@ use crate::{
     supervision::fib::{FibFailures, ObservedFibWriter},
 };
 
+mod failure_log;
 pub(crate) mod journal;
+
+use failure_log::{Failed, Failure, FailureLog};
 
 /// The first wait before a blocked route is tried again, and the longest.
 const BLOCKED_RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
@@ -163,17 +166,24 @@ pub(crate) async fn adopt_record(
     let journal = Arc::new(journal);
     let writer = writer.with_ledger(Arc::clone(&journal) as Arc<dyn RouteLedger>);
     let mut removed = 0usize;
+    let mut failures = FailureLog::default();
     for route in &left_behind {
         match writer.remove_left_behind(route).await {
             Ok(there) => removed += usize::from(there),
             Err(e) if is_unrecorded(&e) => return Err(unusable(&e.to_string())),
-            Err(e) => tracing::warn!(
-                destination = %route.destination,
-                prefix_len = route.prefix_len,
-                "removing a route left by a previous run failed: {e}"
+            Err(e) => failures.report(
+                afi_of(route.destination),
+                &Failed {
+                    failure: Failure::LeftBehind,
+                    prefix: &format_args!("{}/{}", route.destination, route.prefix_len),
+                    next_hop: None,
+                    gateway: None,
+                    error: Some(&e),
+                },
             ),
         }
     }
+    failures.log_rest();
     if removed > 0 {
         tracing::info!(removed, "removed the routes a previous run left behind");
     }
@@ -192,6 +202,14 @@ pub(crate) async fn adopt_record(
         Err(e) => tracing::warn!("failed to list BGP routes: {e}"),
     }
     Ok((writer, journal))
+}
+
+/// The metrics' `afi`.
+fn afi_of(address: IpAddr) -> &'static str {
+    match address {
+        IpAddr::V4(_) => Ipv4Addr::AFI,
+        IpAddr::V6(_) => Ipv6Addr::AFI,
+    }
 }
 
 // ── DaemonOracle ─────────────────────────────────────────────────────────────
@@ -486,9 +504,6 @@ pub(crate) trait ApplyFibChange: Send + Sync {
 }
 
 // ── Resolving the immediate next hop ─────────────────────────────────────────
-
-/// How many next hops that lead to this host are remembered as logged.
-const LOGGED_NEXT_HOPS: usize = 1024;
 
 /// Resolves a `NEXT_HOP` for the writer (RFC 4271 §5.1.3).
 pub(crate) trait ResolveImmediate: Send + Sync + 'static {
@@ -886,10 +901,8 @@ struct Unicasts<A: Family> {
     blocked: usize,
     /// Null routes (RFC 7999) another route stands in the way of.
     blocked_null: HashSet<Nlri<A>>,
-    /// The next hops logged as leading to this host: one line each, however
-    /// many routes have them. At [`LOGGED_NEXT_HOPS`] it is started over, which
-    /// costs repeated lines and nothing else.
-    this_host: HashSet<A::NextHop>,
+    /// The failures, as logged so far.
+    log: FailureLog,
 }
 
 impl<A: Family> Default for Unicasts<A> {
@@ -899,7 +912,7 @@ impl<A: Family> Default for Unicasts<A> {
             uninstalled: 0,
             blocked: 0,
             blocked_null: HashSet::new(),
-            this_host: HashSet::new(),
+            log: FailureLog::default(),
         }
     }
 }
@@ -947,6 +960,27 @@ impl<A: Family> Unicasts<A> {
         let null = self.blocked_null.len();
         crate::metrics::set_fib_routes_uninstalled(A::AFI, self.uninstalled + null);
         crate::metrics::set_fib_routes_blocked(A::AFI, self.blocked + null);
+    }
+
+    /// Counts and logs that `nlri` failed.
+    fn failed(
+        &mut self,
+        nlri: Nlri<A>,
+        failure: Failure,
+        next_hop: Option<A::NextHop>,
+        gateway: Option<IpAddr>,
+        error: Option<&io::Error>,
+    ) {
+        self.log.report(
+            A::AFI,
+            &Failed {
+                failure,
+                prefix: &format_args!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()),
+                next_hop: next_hop.as_ref().map(|n| n as &dyn fmt::Display),
+                gateway,
+                error,
+            },
+        );
     }
 
     fn any_blocked(&self) -> bool {
@@ -1112,21 +1146,15 @@ where
     // A unicast route supersedes whatever null route was waiting.
     book.set_null_blocked(nlri, false);
     let previous = book.written(&nlri);
-    let prefix = format_args!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()).to_string();
     let resolved = A::resolve(resolver, next_hop);
     let written = if let Some(via) = usable(resolver, nlri, next_hop, resolved) {
-        book.this_host.remove(&next_hop);
         match A::install(writer, nlri, via).await {
             Ok(()) => Written::Via(via),
             Err(e) if is_unrecorded(&e) => return Err(Unrecorded(e)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // The writer holds nothing here now.
                 if previous != Some(Written::Blocked) {
-                    tracing::warn!(
-                        %prefix,
-                        %next_hop,
-                        "not installed, though selected and advertised: {e}"
-                    );
+                    book.failed(nlri, Failure::Blocked, Some(next_hop), None, Some(&e));
                     crate::metrics::on_fib_write_failed(A::AFI, FibOp::Install);
                 }
                 book.insert(
@@ -1139,40 +1167,26 @@ where
                 return Ok(());
             }
             Err(e) => {
-                // Said once; retries after a routing change are quieter.
+                // Told of once; retries after a routing change are quieter.
+                let gateway = via.gateway;
                 if previous == Some(Written::Refused) {
-                    tracing::debug!(%prefix, %next_hop, gateway = %via.gateway, "FIB install still failing: {e}");
+                    tracing::debug!(prefix = %nlri, %next_hop, %gateway, "FIB install still failing: {e}");
                 } else {
-                    tracing::warn!(
-                        %prefix,
-                        %next_hop,
-                        gateway = %via.gateway,
-                        "FIB install failed; the route is selected and advertised but not installed: {e}"
-                    );
+                    let next_hop = Some(next_hop);
+                    book.failed(nlri, Failure::Refused, next_hop, Some(gateway), Some(&e));
                 }
                 crate::metrics::on_fib_write_failed(A::AFI, FibOp::Install);
                 Written::Refused
             }
         }
     } else {
-        if resolver.is_this_host(A::address(next_hop)) {
-            if book.this_host.len() >= LOGGED_NEXT_HOPS {
-                book.this_host.clear();
-            }
-            if book.this_host.insert(next_hop) {
-                tracing::warn!(
-                    %prefix,
-                    %next_hop,
-                    "next hop is this host itself; no route with it is installed \
-                     (RFC 4271 §5.1.3)"
-                );
-            }
-        } else if previous != Some(Written::Unresolved) {
-            tracing::warn!(
-                %prefix,
-                %next_hop,
-                "next hop does not resolve apart from this route; not installed"
-            );
+        if previous != Some(Written::Unresolved) {
+            let failure = if resolver.is_this_host(A::address(next_hop)) {
+                Failure::ThisHost
+            } else {
+                Failure::Unresolved
+            };
+            book.failed(nlri, failure, Some(next_hop), None, None);
         }
         Written::Unresolved
     };
@@ -1180,7 +1194,7 @@ where
         // Nothing was asked of the kernel, so what this route supersedes
         // (a unicast or a null route) has to be removed here.
         if let Err(e) = recorded(A::withdraw(writer, nlri).await)? {
-            tracing::warn!(%prefix, "FIB withdraw failed: {e}");
+            book.failed(nlri, Failure::Withdraw, None, None, Some(&e));
             crate::metrics::on_fib_write_failed(A::AFI, FibOp::Withdraw);
         }
     }
@@ -1206,10 +1220,7 @@ where
     let blocked = matches!(&result, Err(e) if e.kind() == io::ErrorKind::AlreadyExists);
     if let Err(e) = &result {
         if !waiting {
-            tracing::warn!(
-                prefix = %format!("{}/{}", nlri.prefix().ip(), nlri.prefix_len()),
-                "FIB blackhole install failed: {e}"
-            );
+            book.failed(nlri, Failure::Null, None, None, Some(e));
         }
         if !(waiting && blocked) {
             crate::metrics::on_fib_write_failed(A::AFI, crate::metrics::FibOp::Blackhole);
@@ -1272,6 +1283,18 @@ where
 impl RouteBook {
     fn any_blocked(&self) -> bool {
         self.v4.any_blocked() || self.v6.any_blocked()
+    }
+
+    /// Logs the summaries of failures that are due.
+    fn log_due(&mut self) {
+        self.v4.log.log_due();
+        self.v6.log.log_due();
+    }
+
+    /// Logs every failure no line has told of.
+    fn log_rest(&mut self) {
+        self.v4.log.log_rest();
+        self.v6.log.log_rest();
     }
 }
 
@@ -1462,10 +1485,7 @@ where
             book.v4.set_null_blocked(nlri, false);
             let result = recorded(writer.withdraw_v4(dst, prefix_len).await)?;
             if let Err(e) = &result {
-                tracing::warn!(
-                    prefix = %format!("{dst}/{prefix_len}"),
-                    "FIB withdraw failed: {e}"
-                );
+                book.v4.failed(nlri, Failure::Withdraw, None, None, Some(e));
                 crate::metrics::on_fib_write_failed("ipv4", crate::metrics::FibOp::Withdraw);
             }
         }
@@ -1474,10 +1494,8 @@ where
             book.v4.set_null_blocked(nlri, false);
             let result = recorded(writer.withdraw_blackhole_v4(dst, prefix_len).await)?;
             if let Err(e) = &result {
-                tracing::warn!(
-                    prefix = %format!("{dst}/{prefix_len}"),
-                    "FIB blackhole withdraw failed: {e}"
-                );
+                book.v4
+                    .failed(nlri, Failure::WithdrawNull, None, None, Some(e));
                 crate::metrics::on_fib_write_failed(
                     "ipv4",
                     crate::metrics::FibOp::WithdrawBlackhole,
@@ -1512,10 +1530,7 @@ where
             book.v6.set_null_blocked(nlri, false);
             let result = recorded(writer.withdraw_v6(dst, prefix_len).await)?;
             if let Err(e) = &result {
-                tracing::warn!(
-                    prefix = %format!("{dst}/{prefix_len}"),
-                    "FIB withdraw (v6) failed: {e}"
-                );
+                book.v6.failed(nlri, Failure::Withdraw, None, None, Some(e));
                 crate::metrics::on_fib_write_failed("ipv6", crate::metrics::FibOp::Withdraw);
             }
         }
@@ -1524,10 +1539,8 @@ where
             book.v6.set_null_blocked(nlri, false);
             let result = recorded(writer.withdraw_blackhole_v6(dst, prefix_len).await)?;
             if let Err(e) = &result {
-                tracing::warn!(
-                    prefix = %format!("{dst}/{prefix_len}"),
-                    "FIB blackhole withdraw (v6) failed: {e}"
-                );
+                book.v6
+                    .failed(nlri, Failure::WithdrawNull, None, None, Some(e));
                 crate::metrics::on_fib_write_failed(
                     "ipv6",
                     crate::metrics::FibOp::WithdrawBlackhole,
@@ -1565,6 +1578,8 @@ where
         let mut retry_at = tokio::time::Instant::now() + wait;
         let mut check_at = tokio::time::Instant::now() + RECORD_CHECK;
         loop {
+            // The timers below wake the task at least every `RECOVERY_BACKOFF.1`.
+            task.book.log_due();
             let frozen = task.frozen;
             let waiting = frozen.is_none() && (task.book.any_blocked() || task.writer.unfinished());
             // Each `async` block is there so that a timer is made only when
@@ -1574,6 +1589,7 @@ where
                 biased;
                 Some(request) = finish.recv() => {
                     let outcome = task.finish(request.mode).await;
+                    task.book.log_rest();
                     let _ = request.done.send(outcome);
                     return;
                 }
@@ -1746,6 +1762,7 @@ where
             };
         }
         let (mut removed, mut failed) = (0, 0);
+        let mut failures = FailureLog::default();
         for (destination, prefix_len) in routes {
             let result = match destination {
                 IpAddr::V4(dst) => self.writer.withdraw_v4(dst, prefix_len).await,
@@ -1755,13 +1772,21 @@ where
                 Ok(()) => removed += 1,
                 Err(e) => {
                     failed += 1;
-                    tracing::warn!(
-                        prefix = %format!("{destination}/{prefix_len}"),
-                        "kernel route not removed at shutdown: {e}"
+                    failures.report(
+                        afi_of(destination),
+                        &Failed {
+                            failure: Failure::AtShutdown,
+                            prefix: &format_args!("{destination}/{prefix_len}"),
+                            next_hop: None,
+                            gateway: None,
+                            error: Some(&e),
+                        },
                     );
                 }
             }
         }
+        failures.log_rest();
+        self.book.log_rest();
         self.book = RouteBook::default();
         KernelOutcome::Withdrawn { removed, failed }
     }
@@ -2011,6 +2036,8 @@ mod kernel_tests;
 
 #[cfg(test)]
 mod error_path_tests;
+#[cfg(test)]
+mod failure_log_tests;
 
 #[cfg(test)]
 mod tests {

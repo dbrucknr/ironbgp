@@ -253,7 +253,7 @@ fn log_summary(peer: IpAddr, reason: Reason, updates: u64, prefixes: u64) {
 /// Logs summaries that were taken from the log before anything else came.
 pub(crate) fn log_summaries(summaries: Vec<Summary<Reason>>) {
     for s in summaries {
-        log_summary(s.peer, s.key, s.parts, s.prefixes);
+        log_summary(s.source, s.key, s.parts, s.prefixes);
     }
 }
 

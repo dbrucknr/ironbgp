@@ -31,6 +31,7 @@ mod restart_marker;
 mod route_log;
 mod shutdown;
 mod supervision;
+mod unsent_routes;
 mod validation;
 
 #[cfg(not(feature = "dhat-heap"))]
