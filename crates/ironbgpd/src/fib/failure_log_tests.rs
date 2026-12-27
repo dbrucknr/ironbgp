@@ -422,3 +422,110 @@ fn negative_controls_fail_their_checks() {
     assert_eq!(run(Mutant::LinesUnbounded), (1000, all));
     assert_eq!(run(Mutant::FibFailureUncounted), (1, Counts::new()));
 }
+
+/// A flood that goes on past a minute is told of while it lasts: the failure
+/// that finds the minute over writes the summary, itself included, and
+/// nothing waits for a quiet moment.
+#[test]
+fn a_flood_that_goes_on_is_summarised_while_it_lasts() {
+    let (captured, _guard) = capture(EnvFilter::new("warn"));
+    let mut log = FailureLog::default();
+    let refused = Failed {
+        failure: Failure::Refused,
+        prefix: &"192.0.2.0/24",
+        next_hop: None,
+        gateway: None,
+        error: None,
+    };
+    counting(async {
+        for _ in 0..10 {
+            log.report("ipv4", &refused);
+        }
+        tokio::time::advance(SUMMARY_INTERVAL).await;
+        log.report("ipv4", &refused);
+        log.report("ipv4", &refused);
+    });
+    assert_eq!(
+        told(&warnings(&captured)),
+        [("ipv4", "refused", None), ("ipv4", "refused", Some("10"))]
+    );
+}
+
+/// Routes a previous run left behind that the kernel does not let us remove,
+/// here for want of `CAP_NET_ADMIN`: start-up goes on, each is counted, and
+/// each family has its first in full and the rest in one summary at once,
+/// since no later line will come. Judged through `adopt_record`.
+#[cfg(target_os = "linux")]
+#[test]
+fn routes_left_behind_that_cannot_be_removed_are_counted_and_bounded() {
+    use ironbgp_sys::fib::{Forwarding, OwnedRoute, RouteLedger};
+
+    let may_change_routes = ironbgp_sys::capabilities::current()
+        .expect("capget")
+        .is_effective(ironbgp_sys::Capability::NetAdmin);
+    if may_change_routes {
+        // The kernel would take the removals: nothing to test.
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fib.journal");
+    let left: Vec<OwnedRoute> = (0..3)
+        .flat_map(|i| {
+            [
+                (IpAddr::from(prefix(i).prefix().ip()), 24),
+                (IpAddr::from(prefix_v6(i).prefix().ip()), 48),
+            ]
+        })
+        .map(|(destination, prefix_len)| OwnedRoute {
+            destination,
+            prefix_len,
+            table: 254,
+            metric: 20,
+            forwarding: Forwarding::Blackhole,
+        })
+        .collect();
+    let scope = super::journal::kernel_scope();
+    let (previous, _) = super::journal::FibJournal::open(&path, &scope).unwrap();
+    previous.record(&left, &[]).unwrap();
+    drop(previous);
+
+    let (captured, _guard) = capture(EnvFilter::new("ironbgpd::fib::failure_log=warn"));
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let writer = ironbgp_sys::FibWriter::new(254, 20).expect("netlink socket");
+            assert!(super::adopt_record(writer, Some(&path)).await.is_ok());
+        });
+    });
+
+    let mut lines = told(&warnings(&captured))
+        .into_iter()
+        .map(|(afi, reason, routes)| format!("{afi} {reason} {routes:?}"))
+        .collect::<Vec<_>>();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "ipv4 left_behind None",
+            "ipv4 left_behind Some(\"2\")",
+            "ipv6 left_behind None",
+            "ipv6 left_behind Some(\"2\")",
+        ]
+    );
+    let failures: u64 = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "ironbgpd_bgp_fib_failures_total")
+        .map(|(.., value)| match value {
+            DebugValue::Counter(n) => n,
+            other => panic!("not a counter: {other:?}"),
+        })
+        .sum();
+    assert_eq!(failures, 6);
+}

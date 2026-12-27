@@ -17,9 +17,9 @@ use tokio::sync::RwLock;
 use tracing_subscriber::EnvFilter;
 
 use super::DaemonState;
-use super::family_gate::SUMMARY_INTERVAL;
+use super::family_gate::{FamilyLabel, SUMMARY_INTERVAL};
 use super::mutants::{Mutant, activate};
-use super::repeated_messages::log_summaries;
+use super::repeated_messages::{Message, log_summaries};
 use super::tests::make_state;
 use crate::log_capture::{Captured, Line, capture, capture_lock_state};
 use crate::unsent_routes::{Detail, Reason, Unsent};
@@ -151,6 +151,26 @@ fn a_flood_of_route_refreshes_is_one_line_and_one_summary() {
     let all = lines(&captured);
     assert_eq!(told(&all)[3..], [("10.0.0.2", "ipv4_unicast", Some("999"))]);
     assert!(all[3].message.contains("ROUTE-REFRESH"));
+}
+
+/// Requests that go on past a minute are told of while they last: the one that
+/// finds the minute over writes the summary, itself included.
+#[test]
+fn requests_that_go_on_are_summarised_while_they_last() {
+    let (captured, _guard) = logged();
+    let (state, _receivers) = state();
+    let refresh = Message::RouteRefresh(FamilyLabel::of(V4));
+    let start = Instant::now();
+    for _ in 0..10 {
+        state.report_message(A.into(), refresh, start);
+    }
+    state.report_message(A.into(), refresh, start + SUMMARY_INTERVAL);
+    state.report_message(A.into(), refresh, start + SUMMARY_INTERVAL);
+    let expected = [
+        ("10.0.0.2", "ipv4_unicast", None),
+        ("10.0.0.2", "ipv4_unicast", Some("10")),
+    ];
+    assert_eq!(told(&lines(&captured)), expected);
 }
 
 /// A request that is not answered is neither counted nor logged: the peer has
