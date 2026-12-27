@@ -380,6 +380,7 @@ pub(crate) mod hold_trace {
     thread_local! {
         static SINCE_READ: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
         static MOST: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+        static TOTAL: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
         static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
         static FROZEN: Cell<Option<Instant>> = const { Cell::new(None) };
         static HELD_BACK: Cell<usize> = const { Cell::new(0) };
@@ -403,6 +404,15 @@ pub(crate) mod hold_trace {
         let mut most = MOST.get();
         most[unit as usize] = most[unit as usize].max(since[unit as usize]);
         MOST.set(most);
+        let mut total = TOTAL.get();
+        total[unit as usize] += n;
+        TOTAL.set(total);
+    }
+
+    /// All units of each kind ([`HoldUnit`] as index) done since the last
+    /// call; starts counting again.
+    pub(crate) fn take_total() -> [usize; 4] {
+        TOTAL.replace([0; 4])
     }
 
     /// The clock, plus however far [`advance`] has moved it; while
@@ -1401,6 +1411,14 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// only: a window that is too large leaves an open UPDATE to hold back,
     /// one too small sends fewer prefixes per hold.
     pub(crate) prefixes_per_update: usize,
+    /// The same guess for later changes. Lowered by a pump that built more of
+    /// them than it could send, doubled by one that sent all it built with more
+    /// waiting. While it was the walk's, changes that each had their own
+    /// attributes were built by the hundred for each one sent (#286).
+    pub(crate) changes_per_update: usize,
+    /// And for the withdrawals that wait and what they wait for, whose turns
+    /// alternate with the later changes' and may pack quite differently.
+    pub(crate) waiting_per_update: usize,
     /// An UPDATE other than End-of-RIB went while End-of-RIB was ready
     /// (tests' oracle for RFC 4724 §4's "once it completes").
     #[cfg(test)]
@@ -1426,6 +1444,8 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             awaiting_replay: false,
             replay_barrier: None,
             prefixes_per_update: 0,
+            changes_per_update: 0,
+            waiting_per_update: 0,
             #[cfg(test)]
             end_of_rib_overtaken: false,
         }
@@ -1433,6 +1453,55 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
 }
 
 impl<A: IpAddress> FamilyQueue<A> {
+    /// How many prefixes of `work` an UPDATE is guessed to carry.
+    pub(crate) fn per_update(&mut self, work: Work) -> &mut usize {
+        match work {
+            Work::Walk => &mut self.prefixes_per_update,
+            Work::Later => &mut self.changes_per_update,
+            Work::Waiting => &mut self.waiting_per_update,
+        }
+    }
+
+    /// Corrects the guess for `work` by a pump that sent `prefixes` in
+    /// `updates` UPDATEs, `most_full` being the most in a full one (0: none
+    /// was) and `left_unsent` whether it had built more than it sent.
+    pub(crate) fn learn_packing(
+        &mut self,
+        work: Work,
+        most_full: usize,
+        prefixes: usize,
+        updates: usize,
+        left_unsent: bool,
+    ) {
+        #[cfg(test)]
+        let left_unsent = (left_unsent
+            || super::mutants::active(super::mutants::Mutant::ChangeEstimateFollowsAll))
+            && !super::mutants::active(super::mutants::Mutant::ChangeEstimateKept);
+        // Nothing sent, for want of room or time, says nothing.
+        let Some(density) = prefixes.checked_div(updates) else {
+            return;
+        };
+        let more = self.has(work);
+        #[cfg(test)]
+        let more =
+            more && !super::mutants::active(super::mutants::Mutant::ChangeEstimateNeverRaised);
+        let guess = self.per_update(work);
+        if most_full > 0 {
+            *guess = most_full;
+        } else if work == Work::Walk || left_unsent {
+            // No full UPDATE (every route its own attributes): what was sent
+            // is the best guess there is.
+            *guess = density.max(1);
+        } else if more {
+            // All that was built went, so the guess may be too low, never too
+            // high. It rises while more waits, or a peer with room for one
+            // UPDATE at a time would be sent as few in each for good. With
+            // nothing left, a few changes went alone, and say nothing of how
+            // many fit.
+            *guess = guess.saturating_mul(2).min(HOLD_PREFIXES);
+        }
+    }
+
     /// Starts the initial walk over a table whose last prefix is `end`, if
     /// this session has had none. Only the first call per session counts.
     pub(crate) fn start_initial_walk(&mut self, end: Option<Nlri<A>>) {

@@ -1454,7 +1454,7 @@ fn issue_700_a_prefix_is_not_pushed_twice_in_one_batch() {
 /// comes back before the withdrawal has gone: the peer must be sent it.
 #[test]
 fn issue_702_a_route_back_after_a_refresh_is_sent_again() {
-    use Step::{Announce, FlipExport, Refresh, Room, SingleAnnounce, Withdraw};
+    use Step::{Announce, FlipExport, Refresh, Room, SingleAnnounce, SingleWithdraw, Withdraw};
     let initial: Table = [(prefix(0), 2), (prefix(2), 997), (prefix(3), 1)].into();
     let steps = [
         Announce(0, 1),
@@ -1472,6 +1472,32 @@ fn issue_702_a_route_back_after_a_refresh_is_sent_again() {
         FlipExport,
     ];
     converges(&initial, 4096, &steps).unwrap();
+    // Those steps depend on how many changes a pump takes at once, and stopped
+    // reaching the defect when that changed (#286). These reach it now.
+    let initial: Table = [(prefix(0), 1), (prefix(2), 2)].into();
+    let steps = [
+        Announce(5, 1),
+        Announce(4, 2),
+        Announce(2, 1),
+        Announce(2, 3),
+        Room(0),
+        Announce(2, 3),
+        Withdraw(0),
+        Withdraw(5),
+        Announce(2, 3),
+        Room(3),
+        SingleAnnounce(6, 1),
+        FlipExport,
+        FlipExport,
+        SingleAnnounce(0, 1),
+        FlipExport,
+        SingleWithdraw(5),
+        Room(3),
+        Refresh,
+        Announce(2, 1),
+        FlipExport,
+    ];
+    converges(&initial, 4, &steps).unwrap();
 }
 
 /// The two sequences #702 was reported with, found with a generator over four
