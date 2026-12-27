@@ -240,9 +240,8 @@ fn taken_ports() -> (Option<TcpListener>, Vec<Ports>) {
     if std::env::var_os(PORT_TAKEN).is_none() {
         return (None, vec![]);
     }
-    let ports = ports();
-    let held = TcpListener::bind(("0.0.0.0", ports.bgp)).unwrap();
-    (Some(held), vec![ports])
+    let (held, bgp) = taken_port();
+    (Some(held), vec![Ports { bgp, ..ports() }])
 }
 
 /// [`start_with`], with the daemon's own sessions in place of mock ones.
