@@ -80,10 +80,10 @@ it once with `cargo install cargo-mutants --version 27.1.0 --locked`; it also
 needs `cargo-nextest`. Nothing in any `Cargo.toml` depends on it.
 
 Every pull request that changes Rust code gets a run on the lines it changed
-(`.github/workflows/mutants.yml`, four "Mutants (advisory)" jobs). **A missed
+(`.github/workflows/mutants.yml`, six "Mutants (advisory)" jobs). **A missed
 mutant does not fail the job**: it is a warning on the line and an entry in the
 job's summary, to be triaged as below. The job fails only when it could not
-test, for example because the tests fail without any mutant. Each of the four
+test, for example because the tests fail without any mutant. Each of the six
 stops after 75 minutes and then says how many mutants it did not reach; run
 those locally. It uses the tests of the crate a mutant is in, so one that only
 another crate's tests catch is reported as missed.
