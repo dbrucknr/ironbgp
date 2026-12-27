@@ -615,6 +615,7 @@ impl DaemonState {
             return Turn::Stop;
         }
 
+        self.visit_recent(peer_ip, *room, budget);
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return Turn::Stop;
         };
@@ -691,6 +692,54 @@ impl DaemonState {
             Turn::More
         } else {
             Turn::Stop
+        }
+    }
+
+    /// In a session's initial update, visits the prefixes last originated as
+    /// urgent, enough of each family for the next urgent run in the `room`
+    /// there is ([`FamilyQueue::visit_recent`]).
+    fn visit_recent(&mut self, peer_ip: IpAddr, room: usize, budget: &mut HoldBudget) {
+        let Some(&peer_type) = self.rib.peer_types.get(&peer_ip) else {
+            return;
+        };
+        let interval = self.mrai_interval(peer_ip);
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return;
+        };
+        let run = room.min(URGENT_RUN);
+        if !queue.v4.recent.is_empty()
+            && let (Some(adj), Some(policy)) = (
+                self.adj_ribs_out.get_mut(&peer_ip),
+                self.export_policies.get(&peer_ip),
+            )
+        {
+            let want = run.saturating_mul(queue.v4.urgent_per_update.max(1));
+            let mut evaluate = evaluator_v4(&self.rib, policy, peer_ip, peer_type, interval);
+            let mut table = Table {
+                loc_rib: &self.rib.loc_rib,
+                evaluate: &mut evaluate,
+                mrai: &mut self.mrai,
+            };
+            queue
+                .v4
+                .visit_recent(&self.recent_urgent, adj, &mut table, want, budget);
+        }
+        if !queue.v6.recent.is_empty()
+            && let (Some(adj), Some(policy)) = (
+                self.adj_ribs_out_v6.get_mut(&peer_ip),
+                self.export_policies_v6.get(&peer_ip),
+            )
+        {
+            let want = run.saturating_mul(queue.v6.urgent_per_update.max(1));
+            let mut evaluate = evaluator_v6(&self.rib, policy, peer_ip, peer_type, interval);
+            let mut table = Table {
+                loc_rib: &self.rib.loc_rib_v6,
+                evaluate: &mut evaluate,
+                mrai: &mut self.mrai_v6,
+            };
+            queue
+                .v6
+                .visit_recent(&self.recent_urgent_v6, adj, &mut table, want, budget);
         }
     }
 

@@ -264,6 +264,10 @@ struct World {
     originated: Table,
     /// Every prefix ever originated.
     known: BTreeSet<Nlri<Ipv4Addr>>,
+    /// Those originated as urgent and not withdrawn since; and what they were
+    /// when the session began, which it is sent ahead of the initial walk.
+    urgent: BTreeSet<Nlri<Ipv4Addr>>,
+    sent_early: BTreeSet<Nlri<Ipv4Addr>>,
     /// The prefixes the last ROUTE-REFRESH has been counted as a change to.
     /// Prefixes whose send by the refresh pass now under way (or about to
     /// start) is already counted as a change, and the same for the follow-up
@@ -315,6 +319,8 @@ impl World {
             queue,
             originated: initial.clone(),
             known: initial.keys().copied().collect(),
+            urgent: BTreeSet::new(),
+            sent_early: BTreeSet::new(),
             refresh_counted: BTreeSet::new(),
             follow_up_counted: BTreeSet::new(),
             follow_up_seen: false,
@@ -376,8 +382,13 @@ impl World {
         // A change ahead of the initial walk is a change like any other: it
         // must not wait for the walk, nor be sent again by it. A prefix
         // withdrawn before the walk reached it, and not sent, is not part
-        // of the initial update.
-        if self.ahead_of_initial_walk(p) && !exported && !self.peer.sends.contains_key(&p) {
+        // of the initial update. One that goes ahead of the walk may have been
+        // sent, and not read yet.
+        if self.ahead_of_initial_walk(p)
+            && !exported
+            && !self.peer.sends.contains_key(&p)
+            && !self.sent_early.contains(&p)
+        {
             self.peer.initial.remove(&p);
         }
         self.peer.changed(p);
@@ -448,6 +459,7 @@ impl World {
                 self.change(prefix(i), false);
                 self.state.withdraw_originated_routes(&[prefix(i)]);
                 self.originated.remove(&prefix(i));
+                self.urgent.remove(&prefix(i));
             }
             Step::SingleAnnounce(i, med) => {
                 self.change(prefix(i), self.exporting);
@@ -459,12 +471,14 @@ impl World {
                 self.change(prefix(i), false);
                 self.state.withdraw_originated_route(prefix(i));
                 self.originated.remove(&prefix(i));
+                self.urgent.remove(&prefix(i));
             }
             Step::UrgentAnnounce(i, med) => {
                 self.change(prefix(i), self.exporting);
                 self.known.insert(prefix(i));
                 self.state
                     .originate_routes_as(Class::Urgent, vec![route(i, med)]);
+                self.urgent.insert(prefix(i));
                 self.originated.insert(prefix(i), med);
             }
             Step::UrgentWithdraw(i) => {
@@ -472,6 +486,7 @@ impl World {
                 self.state
                     .withdraw_originated_routes_as(Class::Urgent, &[prefix(i)]);
                 self.originated.remove(&prefix(i));
+                self.urgent.remove(&prefix(i));
             }
             Step::Room(n) => {
                 self.peer.read(n);
@@ -504,6 +519,7 @@ impl World {
                 let (tx, rx) = mpsc::channel(self.queue);
                 self.state.update_senders.insert(PEER, tx);
                 self.peer = ModelPeer::new(rx, &self.expected());
+                self.sent_early = self.urgent.clone();
                 self.refresh_counted.clear();
                 self.follow_up_counted.clear();
                 self.follow_up_seen = false;

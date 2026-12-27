@@ -285,6 +285,11 @@ pub(crate) const HOLD_TIME: Duration = Duration::from_millis(2);
 /// all, in one hold. See the module documentation.
 pub(crate) const HOLD_PREFIXES: usize = 4_096;
 
+/// The first ticket of the prefixes that a new session is sent early because
+/// they were last originated as urgent (#789): after any ticket of a change made
+/// urgent during the session, which so never waits behind them.
+const RECENT: u64 = 1 << 63;
+
 /// How many units of work (prefixes visited by a walk, decisions built and
 /// grouped, prefixes put in UPDATEs) pass between readings of the clock.
 ///
@@ -972,13 +977,21 @@ impl<A: IpAddress> DirtySet<A> {
 
     /// `nlri`, if it is pending, is urgent from now until it is taken out: it
     /// is offered with the urgent prefixes, in the order of their tickets, and
-    /// not with the rest. A prefix urgent already keeps its ticket. Its `seq`
-    /// does not change, as in [`put_ahead`](Self::put_ahead).
+    /// not with the rest. A prefix urgent already keeps its ticket, unless
+    /// `ticket` is an earlier one ([`RECENT`]). Its `seq` does not change, as
+    /// in [`put_ahead`](Self::put_ahead).
     pub(crate) fn make_urgent(&mut self, nlri: &Nlri<A>, ticket: u64) {
         let Some(entry) = self.entries.get_mut(nlri) else {
             return;
         };
         if entry.urgent {
+            if ticket < entry.ticket {
+                if !entry.is_waiting() {
+                    self.urgent.remove(&entry.ticket);
+                    self.urgent.insert(ticket, *nlri);
+                }
+                entry.ticket = ticket;
+            }
             return;
         }
         if entry.in_order() {
@@ -1508,6 +1521,10 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// pending, as nothing may be sent yet, and urgent again once the change
     /// is released ([`make_urgent`](Self::make_urgent)).
     urgent_held: ironbgp_rib::growing::GrowingMap<Nlri<A>, ()>,
+    /// What the initial walk has yet to visit of the prefixes last originated
+    /// as urgent ([`recent_urgent`](super::recent_urgent)), which it visits
+    /// before their place in the table. Empty once the walk has ended.
+    pub(crate) recent: super::recent_urgent::Unvisited,
     /// Changes whenever a pass begins or takes an earlier time: what there is
     /// to visit for a withdrawal that waits is then to be looked at afresh.
     pub(crate) passes_seen: u64,
@@ -1567,6 +1584,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             urgent_waiting: Waiting::default(),
             next_urgent: 0,
             urgent_held: ironbgp_rib::growing::GrowingMap::new(),
+            recent: 0..0,
             passes_seen: 0,
             changed_ahead: ironbgp_rib::growing::GrowingMap::new(),
             end_of_rib: EndOfRib::NotDue,
@@ -1636,8 +1654,9 @@ impl<A: IpAddress> FamilyQueue<A> {
     }
 
     /// Starts the initial walk over a table whose last prefix is `end`, if
-    /// this session has had none. Only the first call per session counts.
-    pub(crate) fn start_initial_walk(&mut self, end: Option<Nlri<A>>) {
+    /// this session has had none. Only the first call per session counts:
+    /// `false` for any other.
+    pub(crate) fn start_initial_walk(&mut self, end: Option<Nlri<A>>) -> bool {
         if self.end_of_rib == EndOfRib::NotDue
             && self.walk.is_none_or(|w| w.mode != WalkMode::Initial)
         {
@@ -1650,7 +1669,9 @@ impl<A: IpAddress> FamilyQueue<A> {
             }
             self.walk = Some(TableWalk::new(WalkMode::Initial, end, now));
             self.end_of_rib_at = now;
+            return true;
         }
+        false
     }
 
     /// Asks for a pass over the whole table: at once if none is under way,
@@ -1748,9 +1769,9 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// The class belongs to what is owed, not to one version of it: the prefix
     /// stays urgent until its UPDATE has gone or nothing is owed, whatever
     /// changes it meanwhile, and while MRAI holds a change to it back. It
-    /// lasts no longer than the session: the next one's initial update sends
-    /// the prefix where its walk comes to it. Nor does a prefix that nothing
-    /// is owed for now become urgent later.
+    /// lasts no longer than the session: what the next one is sent early is
+    /// decided by [`recent_urgent`](super::recent_urgent). Nor does a prefix
+    /// that nothing is owed for now become urgent later.
     pub(crate) fn make_urgent(&mut self, nlri: Nlri<A>, held: bool) {
         let nlri = nlri.masked();
         #[cfg(test)]
@@ -1762,6 +1783,27 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
         let ticket = self.next_urgent;
         self.next_urgent += 1;
+        self.put_urgent(nlri, ticket);
+    }
+
+    /// `nlri`, which a new session is sent early because it was last originated
+    /// as urgent, takes its place among the urgent changes: behind every change
+    /// made urgent in this session, now or later.
+    pub(crate) fn make_recent_urgent(&mut self, nlri: Nlri<A>) {
+        #[cfg(test)]
+        let first = if super::mutants::active(super::mutants::Mutant::RecentBeforeNew) {
+            0
+        } else {
+            RECENT
+        };
+        #[cfg(not(test))]
+        let first = RECENT;
+        let ticket = first + self.next_urgent;
+        self.next_urgent += 1;
+        self.put_urgent(nlri.masked(), ticket);
+    }
+
+    fn put_urgent(&mut self, nlri: Nlri<A>, ticket: u64) {
         self.walked.make_urgent(&nlri, ticket);
         self.changes.make_urgent(&nlri, ticket);
         if self.waiting.contains(&nlri) {
@@ -1785,6 +1827,11 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// the peer has the route already.
     pub(crate) fn hold_came_to_nothing(&mut self, nlri: Nlri<A>) {
         self.urgent_held.remove(&nlri.masked());
+    }
+
+    /// How many urgent prefixes are pending that do not wait (ADR-101).
+    pub(crate) fn urgent_offered(&self) -> usize {
+        self.walked.urgent.len() + self.changes.urgent.len()
     }
 
     /// Whether MRAI may hold an urgent change back.
@@ -1857,6 +1904,8 @@ impl<A: IpAddress> FamilyQueue<A> {
             && walk.mode == WalkMode::Initial
             && self.end_of_rib == EndOfRib::NotDue
         {
+            // The walk has been everywhere.
+            self.recent = 0..0;
             // Withdrawn from the Loc-RIB before the walk reached them.
             self.changed_ahead.clear();
             self.end_of_rib = EndOfRib::Due {

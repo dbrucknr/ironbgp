@@ -1616,8 +1616,9 @@ service OriginationService {
   /// changes it meanwhile. The last change applied decides what is sent,
   /// whichever call made it, so an older OriginateRoutes still being applied
   /// can replace a newer urgent route for the same prefix: do not send both at
-  /// once. The class is not kept for a peer whose session is down: what it is
-  /// sent when the session starts is in the order of the table.
+  /// once. A peer whose session starts later is sent the routes last originated
+  /// with this call first: up to 10,000 for each family that were not withdrawn
+  /// since. The daemon forgets which they are when it restarts.
   ///
   /// Send it on a connection of its own. On one that is also carrying a large
   /// batch, the bytes of the batch already sent arrive first.

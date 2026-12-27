@@ -165,6 +165,33 @@ impl Net {
         net
     }
 
+    /// The session ends, and the next is Established, with room for `queue`
+    /// UPDATEs. The peer holds nothing then (RFC 4271 §3.1).
+    fn reconnect(&mut self, queue: usize) {
+        self.state.on_terminated(
+            PEER,
+            ironbgp_session::transport::TerminationReason::Unclean,
+            false,
+        );
+        let (tx, rx) = mpsc::channel(queue);
+        self.state.update_senders.insert(PEER, tx);
+        self.rx = rx;
+        self.table.clear();
+        self.end_of_ribs = 0;
+        self.state.on_established(
+            PEER,
+            PEER_ID,
+            PeerType::Internal,
+            LOCAL_AS,
+            90,
+            &[
+                Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+                Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+            ],
+            None,
+        );
+    }
+
     /// One batch, as the management API applies it: a hold for each family.
     fn originate(&mut self, class: Class, routes: &[(&str, u32)]) {
         let (v6, v4): (Vec<_>, Vec<_>) = routes.iter().partition(|(p, _)| p.contains(':'));
@@ -725,4 +752,250 @@ fn urgent_changes_go_in_holds_that_have_run_out_of_time() {
         "precondition: no hold had the time for them all"
     );
     assert_eq!(net.table, blocks.into_iter().map(|b| (b, 7)).collect());
+}
+
+// ── After a reconnect ───────────────────────────────────────────────────────
+
+/// `table` ordinary routes and then `count` urgent ones, all of which the peer
+/// has; the urgent ones sort last in the table.
+fn before_a_reconnect(table: u32, count: u32) -> Net {
+    let (list, blocks) = (names(table, bulk), names(count, urgent));
+    let mut net = Net::idle(1, &routes(&list, 10_000));
+    net.originate(Class::Urgent, &routes(&blocks, 1));
+    net.read_all();
+    net
+}
+
+/// A new session is sent what was last originated as urgent first, in the
+/// urgent share, and then the rest: every route once, then End-of-RIB.
+///
+/// Three urgent UPDATEs to one of the rest, except that the end of a pass over
+/// a family's table takes a turn of the rest: two passes, so two turns.
+fn check_reconnect() {
+    let mut net = before_a_reconnect(300, 20);
+    let before = net.table.clone();
+    net.reconnect(1);
+    let sent = net.read_all();
+    let order = kinds(&sent);
+    let last = order.rfind('U').expect("the urgent routes");
+    assert!(order.starts_with("UUU"), "{order}");
+    assert!(last < shared(20).len(), "{order}");
+    let rest = order[..last].matches('.').count();
+    assert!(rest + 2 >= shared(20).matches('.').count(), "{order}");
+    let blocks: Vec<Name> = sent
+        .iter()
+        .filter(|u| is_urgent(u))
+        .map(|u| u.prefix().to_owned())
+        .collect();
+    assert_eq!(blocks, names(20, urgent), "in the order they were made");
+    assert_eq!(net.table, before, "every route");
+    assert_eq!(sent.len(), 320, "and each of them once");
+    assert_eq!(net.end_of_ribs, 2);
+}
+
+/// Routes with the same attributes, as the blocks of an attack have, fill one
+/// UPDATE: the first of the session.
+#[test]
+fn the_last_urgent_routes_share_updates() {
+    let blocks = names(500, urgent);
+    let same: Vec<(&str, u32)> = blocks.iter().map(|n| (n.as_str(), 7)).collect();
+    let mut net = Net::idle(1, &routes(&names(300, bulk), 10_000));
+    net.originate(Class::Urgent, &same);
+    net.read_all();
+    net.reconnect(1);
+    assert_eq!(net.read(1)[0].announced.len(), 500);
+}
+
+#[test]
+fn a_new_session_is_sent_the_last_urgent_routes_first() {
+    check_reconnect();
+}
+
+#[test]
+fn control_the_last_urgent_routes_are_not_evaluated_or_move_the_walk() {
+    for mutant in [Mutant::RecentNotEvaluated, Mutant::RecentMovesTheWalk] {
+        assert!(fails_under(mutant, check_reconnect), "{mutant:?}");
+    }
+}
+
+/// A prefix withdrawn, urgently or not, is not remembered: originated again as
+/// an ordinary route, it goes in its place in the table. An ordinary change to
+/// one that is still originated leaves it remembered.
+fn check_what_is_remembered() {
+    let mut net = before_a_reconnect(100, 4);
+    net.withdraw(Class::Ordinary, &urgent(0));
+    net.withdraw(Class::Urgent, &urgent(1));
+    net.originate(
+        Class::Ordinary,
+        &[(&urgent(0), 50), (&urgent(1), 51), (&urgent(2), 52)],
+    );
+    net.read_all();
+    assert_eq!(net.state.recent_urgent.len(), 2);
+    net.reconnect(1);
+    let first: Vec<Name> = net.read(2).iter().map(|u| u.prefix().to_owned()).collect();
+    assert_eq!(first, [urgent(2), urgent(3)]);
+    let rest: Vec<Name> = net
+        .read_all()
+        .iter()
+        .map(|u| u.prefix().to_owned())
+        .collect();
+    assert_eq!(rest[100..], [urgent(0), urgent(1)], "last in the table");
+}
+
+#[test]
+fn a_withdrawn_prefix_is_not_remembered_as_urgent() {
+    check_what_is_remembered();
+}
+
+#[test]
+fn control_a_withdrawal_leaves_its_prefix_remembered() {
+    assert!(fails_under(
+        Mutant::RecentKeepsWithdrawn,
+        check_what_is_remembered
+    ));
+}
+
+/// Past the most that are remembered, the oldest go in their place in the
+/// table. One made urgent again is the latest again.
+#[test]
+fn the_oldest_urgent_routes_are_forgotten_first() {
+    let mut net = Net::idle(1, &routes(&names(50, bulk), 10_000));
+    net.state.recent_urgent.remember_at_most(3);
+    net.originate(Class::Urgent, &routes(&names(4, urgent), 1));
+    net.originate(Class::Urgent, &[(&urgent(1), 9)]);
+    net.originate(Class::Urgent, &[(&urgent(9), 10)]);
+    net.read_all();
+    assert_eq!(net.state.recent_urgent.len(), 3);
+    let before = net.table.clone();
+    net.reconnect(1);
+    let first: Vec<Name> = net.read(3).iter().map(|u| u.prefix().to_owned()).collect();
+    assert_eq!(first, [urgent(3), urgent(1), urgent(9)]);
+    net.read_all();
+    assert_eq!(net.table, before);
+}
+
+/// A change made urgent while the list is being sent goes before what is left
+/// of the list: it waits only for the UPDATE in the session's queue and a turn of
+/// the rest. So does a change to a prefix of the list itself.
+fn check_new_before_the_list() {
+    for changed in [urgent(999), urgent(150)] {
+        let mut net = before_a_reconnect(300, 200);
+        net.reconnect(1);
+        net.read(8);
+        net.originate(Class::Urgent, &[(&changed, 5)]);
+        let next = net.read(3);
+        assert!(
+            next.iter().any(|u| u.announced == [(changed.clone(), 5)]),
+            "{next:?}"
+        );
+        net.read_all();
+        assert_eq!(
+            net.table.len(),
+            if changed == urgent(999) { 501 } else { 500 }
+        );
+    }
+}
+
+#[test]
+fn a_new_urgent_change_goes_before_the_list() {
+    check_new_before_the_list();
+}
+
+#[test]
+fn control_the_list_goes_before_a_new_urgent_change() {
+    assert!(fails_under(
+        Mutant::RecentBeforeNew,
+        check_new_before_the_list
+    ));
+}
+
+/// A session that ends part way through the list leaves nothing to the next,
+/// which is sent all of it; and so for IPv6.
+#[test]
+fn each_session_is_sent_the_whole_list() {
+    let blocks = names(12, |i| format!("2001:db8:ffff::{:x}/128", i + 1));
+    let mut list = names(60, bulk);
+    list.extend(names(60, |i| format!("2001:db8::{i:x}/128")));
+    let mut net = Net::idle(1, &routes(&list, 10_000));
+    net.originate(Class::Urgent, &routes(&blocks, 1));
+    net.originate(Class::Urgent, &routes(&names(12, urgent), 100));
+    net.read_all();
+    let before = net.table.clone();
+    for _ in 0..3 {
+        net.reconnect(1);
+        // 24 in the urgent share, and the turns of the rest between them.
+        let first = net.read(shared(24).len());
+        let urgent_ones = first
+            .iter()
+            .filter(|u| is_urgent(u) || blocks.iter().any(|b| b == u.prefix()))
+            .count();
+        assert_eq!(urgent_ones, 24);
+        // The next session begins here, but for the last.
+    }
+    net.read_all();
+    assert_eq!(net.table, before);
+    assert_eq!(net.end_of_ribs, 2);
+}
+
+/// RFC 2918 §4: a ROUTE-REFRESH while the list is being sent still has every
+/// route sent again, those of the list too.
+#[test]
+fn a_refresh_during_the_list_sends_every_route_again() {
+    let mut net = before_a_reconnect(40, 20);
+    let before = net.table.clone();
+    net.reconnect(1);
+    net.read(10);
+    net.state.on_route_refresh(PEER, AfiSafi::IPV4_UNICAST);
+    let after = net.read_all();
+    let sent: std::collections::BTreeSet<Name> =
+        after.iter().map(|u| u.prefix().to_owned()).collect();
+    assert_eq!(sent.len(), before.len(), "every route after the request");
+    assert_eq!(net.table, before);
+}
+
+/// The later changes' turn during a table (ADR-022, ADR-101): the /24 that the
+/// peer holds is withdrawn, and waits for the routes inside it, which are the
+/// table still being sent; `changes` follow it. Each hold handles at most `hold`
+/// prefixes. Returns where each change comes in what the peer is sent then, which
+/// may begin with one UPDATE that was in the session's queue.
+fn changes_behind_a_waiting_withdrawal(hold: usize, changes: &[Name]) -> Vec<usize> {
+    use super::outbound_queue::{HoldLimits, WALK_RUN};
+    let mut list = vec!["10.0.0.0/24".to_owned()];
+    list.extend(names(200, |i| format!("10.0.0.{i}/32")));
+    let mut net = Net::new(1, &routes(&list, 10_000));
+    assert_eq!(net.read(1)[0].prefix(), "10.0.0.0/24");
+    net.state.hold_limits = HoldLimits {
+        prefixes: hold,
+        time: std::time::Duration::from_secs(3600),
+    };
+    net.withdraw(Class::Ordinary, "10.0.0.0/24");
+    net.originate(Class::Ordinary, &routes(changes, 1));
+    assert!(net.state.outbound[&PEER].walk_run >= WALK_RUN, "their turn");
+    let sent = net.read_all();
+    changes
+        .iter()
+        .map(|c| sent.iter().position(|u| u.prefix() == c).expect("sent"))
+        .collect()
+}
+
+/// A hold that ends when the turn has only set the withdrawal aside has not used
+/// the turn up. The next hold has it, for a route the withdrawal waits for; and
+/// after a run of the table at the most, the change.
+#[test]
+fn a_turn_that_only_sets_a_withdrawal_aside_is_not_used_up() {
+    use super::outbound_queue::WALK_RUN;
+    let at = changes_behind_a_waiting_withdrawal(1, &["203.0.113.1/32".to_owned()]);
+    assert!(at[0] <= 1 + 1 + WALK_RUN, "{at:?}");
+}
+
+/// A turn that sets the withdrawal aside and sends a change is used up. Before
+/// the next change come a run of the table, the withdrawal's turn, which
+/// alternates with the changes' (ADR-101), and another run.
+#[test]
+fn a_turn_that_also_sends_is_used_up() {
+    use super::outbound_queue::WALK_RUN;
+    let changes = names(4, |i| format!("203.0.113.{i}/32"));
+    let at = changes_behind_a_waiting_withdrawal(4_096, &changes);
+    assert!(at[0] <= 1, "at once: {at:?}");
+    assert_eq!(at[1] - at[0], WALK_RUN + 1 + WALK_RUN + 1, "{at:?}");
 }

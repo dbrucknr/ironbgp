@@ -1075,6 +1075,51 @@ impl<A: IpAddress> FamilyQueue<A> {
         look.done
     }
 
+    /// Visits the prefixes last originated as urgent, before the initial walk
+    /// comes to their place in the table (#789), until `want` urgent prefixes
+    /// are pending, the list ends, or `budget` is spent. A change made urgent
+    /// meanwhile goes before them all ([`FamilyQueue::make_recent_urgent`]).
+    ///
+    /// The walk itself does not move. Coming to a prefix visited here, it finds
+    /// that the peer holds the route, or that it is pending, and does not send
+    /// it again; and End-of-RIB waits for it as for any prefix of the walk.
+    pub(super) fn visit_recent(
+        &mut self,
+        recent: &super::recent_urgent::RecentUrgent<A>,
+        adj: &mut AdjRibOut<A>,
+        table: &mut Table<'_, A>,
+        want: usize,
+        budget: &mut HoldBudget,
+    ) {
+        while !self.recent.is_empty() && self.urgent_offered() < want && !budget.spent() {
+            let Some(walk) = self
+                .walk
+                .filter(|walk| walk.mode == super::outbound_queue::WalkMode::Initial)
+            else {
+                return;
+            };
+            let Some(nlri) = recent.visit(&mut self.recent) else {
+                return;
+            };
+            #[cfg(test)]
+            let evaluated = !super::mutants::active(super::mutants::Mutant::RecentNotEvaluated);
+            #[cfg(not(test))]
+            let evaluated = true;
+            // A change made in this session has dealt with it already.
+            if walk.is_ahead(nlri) && !self.changed_ahead.contains_key(&nlri) && evaluated {
+                self.visit_early(adj, table, nlri, walk.since, budget);
+            }
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::RecentMovesTheWalk)
+                && let Some(walk) = self.walk.as_mut()
+            {
+                walk.cursor = walk.cursor.max(Some(nlri));
+            }
+            self.make_recent_urgent(nlri);
+            budget.pace(1);
+        }
+    }
+
     /// Visits `nlri`, which is in the table, ahead of a pass asked for at `come`
     /// that has yet to reach it, unless the peer holds a route for it or is
     /// owed one already. Returns how many announcements that found owed.

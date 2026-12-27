@@ -923,8 +923,10 @@ The rules a controller has to build on:
   - Don't have the same prefix in an ordinary batch at the same time. The last
     change the daemon applies decides what is announced, so an older list still
     being applied can overwrite a newer urgent change.
-  - After a session comes back, what was urgent before is part of the whole table
-    being sent. It has no precedence there yet.
+  - A session that comes back is sent the routes last originated with the urgent
+    call first: up to 10,000 for each family, less those withdrawn since. The
+    daemon doesn't keep that list over its own restart, so replay those routes
+    with the urgent call too, in batches it takes.
 
   In `ironbgp-client`: `originate_urgent_routes` and `withdraw_urgent_routes`,
   which return `ClientError::Unsupported` on an older daemon (gRPC's

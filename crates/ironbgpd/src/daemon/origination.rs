@@ -84,6 +84,11 @@ impl DaemonState {
         // wins best-path (issue #120).
         self.emit_route_events(&nlris);
         self.propagate_to_all_peers(&nlris);
+        if class == Class::Urgent {
+            for &nlri in &nlris {
+                self.recent_urgent.originated(nlri);
+            }
+        }
         self.flush_as(class, &nlris, &[]);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
@@ -153,6 +158,7 @@ impl DaemonState {
 
     /// Removes the local-origin candidate for `nlri`, if there is one.
     fn remove_originated_v4(&mut self, nlri: &Nlri<Ipv4Addr>) -> BestPathChange<Ipv4Addr> {
+        self.recent_urgent.withdrawn(nlri);
         let oracle = Arc::clone(&self.oracle_v4);
         let (change, removed) = self.rib_mut().loc_rib.withdraw_removing(
             &PeerId::from(LOCAL_ORIGIN_PEER),
@@ -180,6 +186,7 @@ impl DaemonState {
 
     /// Removes the local-origin candidate for `nlri`, if there is one.
     fn remove_originated_v6(&mut self, nlri: &Nlri<Ipv6Addr>) -> BestPathChange<Ipv6Addr> {
+        self.recent_urgent_v6.withdrawn(nlri);
         let oracle = Arc::clone(&self.oracle_v6);
         let (change, removed) = self.rib_mut().loc_rib_v6.withdraw_removing(
             &PeerId::from(LOCAL_ORIGIN_PEER),
@@ -222,6 +229,11 @@ impl DaemonState {
         // wins best-path (issue #120).
         self.emit_route_events_v6(&nlris);
         self.propagate_to_all_peers_v6(&nlris);
+        if class == Class::Urgent {
+            for &nlri in &nlris {
+                self.recent_urgent_v6.originated(nlri);
+            }
+        }
         self.flush_as(class, &[], &nlris);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();

@@ -281,6 +281,15 @@ pub(crate) enum Mutant {
     /// An urgent change is given its class after the sessions were pumped, not
     /// before: older ordinary changes take the room there was.
     UrgentAfterThePump,
+    /// The prefixes last originated as urgent are put ahead in a new session
+    /// without being evaluated: nothing is owed for them yet.
+    RecentNotEvaluated,
+    /// Visiting them moves the initial walk, which then misses what it passed.
+    RecentMovesTheWalk,
+    /// They go before a change made urgent since the session began.
+    RecentBeforeNew,
+    /// A withdrawal leaves its prefix among them.
+    RecentKeepsWithdrawn,
     /// A window of urgent changes is sent to its end, though one of its
     /// UPDATEs was the last that End-of-RIB waited for.
     UrgentOvertakesEndOfRib,

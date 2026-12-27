@@ -92,6 +92,10 @@ pub(crate) struct DaemonState {
     /// How many routes the API may originate, and what requests in flight
     /// have claimed of it (ADR-093).
     pub(crate) originated_limit: Arc<super::originated_limit::OriginatedLimit>,
+    /// The prefixes last originated as urgent: what a new session is sent
+    /// first (#789).
+    pub(crate) recent_urgent: super::recent_urgent::RecentUrgent<Ipv4Addr>,
+    pub(crate) recent_urgent_v6: super::recent_urgent::RecentUrgent<Ipv6Addr>,
     /// The BMP stations, told of each session as it comes and goes (ADR-121).
     pub(crate) bmp: Arc<crate::bmp::Stations>,
     pub(crate) import_policies: PeerMap<Policy<Route<Ipv4Addr>>>,
@@ -601,6 +605,8 @@ impl DaemonState {
             received_attrs: RareAttrsInterner::new(),
             route_activity: crate::route_log::RouteActivity::default(),
             originated_limit: super::originated_limit::OriginatedLimit::unlimited(),
+            recent_urgent: super::recent_urgent::RecentUrgent::default(),
+            recent_urgent_v6: super::recent_urgent::RecentUrgent::default(),
             bmp: Arc::new(crate::bmp::Stations::new(0)),
             import_policies,
             import_policies_v6,
