@@ -130,25 +130,38 @@ fn play(mut stream: TcpStream, kind: PeerKind) -> (Option<Seen>, TcpStream) {
 /// `ends_its_side`: whether the peer closes its connection once it has read the
 /// daemon's close, as a speaker does.
 fn lose(test: &str, scenario: &str, kind: PeerKind, ends_its_side: bool) -> (Ended, Seen) {
+    lose_with(test, scenario, kind, ends_its_side, &[])
+}
+
+/// [`lose`], with `env` set to 1 in the child.
+fn lose_with(
+    test: &str,
+    scenario: &str,
+    kind: PeerKind,
+    ends_its_side: bool,
+    env: &[&str],
+) -> (Ended, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    // Each connection has a thread, as a router serves all of its sessions. A
+    // daemon given up on for a port is aborted, not stopped, and its session
+    // lives on in the child; played one at a time, the next was never answered.
     let playing = std::thread::spawn(move || {
-        let mut last = None;
-        let mut held = vec![];
+        let mut players = vec![];
         loop {
-            let (mut stream, _) = listener.accept().unwrap();
+            let (stream, _) = listener.accept().unwrap();
             // The parent's word that the child has ended.
             let mut first = [0];
             if stream.peek(&mut first).is_ok_and(|n| n == 1) && first == [0] {
-                stream.read_exact(&mut first).unwrap();
-                return last;
+                break;
             }
-            let (seen, stream) = play(stream, kind);
-            last = seen.or(last);
-            if !ends_its_side {
-                held.push(stream);
-            }
+            players.push(std::thread::spawn(move || {
+                let (seen, stream) = play(stream, kind);
+                (seen, (!ends_its_side).then_some(stream))
+            }));
         }
+        let played = players.into_iter().map(|p| p.join().unwrap());
+        played.filter_map(|(seen, _)| seen).last()
     });
     let mut command = child(
         &format!("daemon::supervision_tests::lost_task::{test}"),
@@ -156,7 +169,8 @@ fn lose(test: &str, scenario: &str, kind: PeerKind, ends_its_side: bool) -> (End
     );
     command
         .env("RUST_LOG", "info")
-        .env(PEER_PORT, port.to_string());
+        .env(PEER_PORT, port.to_string())
+        .envs(env.iter().map(|name| (name, "1")));
     let ended = run(command);
     TcpStream::connect(("127.0.0.1", port))
         .unwrap()
@@ -170,6 +184,8 @@ fn lose(test: &str, scenario: &str, kind: PeerKind, ends_its_side: bool) -> (End
 // ── The daemon, run by the child ─────────────────────────────────────────
 
 const PEER_PORT: &str = "IRONBGPD_TEST_PEER_PORT";
+/// Set in a child whose first start finds a port taken.
+const PORT_TAKEN: &str = "IRONBGPD_TEST_PORT_TAKEN";
 /// What the child says on standard error; its log is on standard output.
 const ROUTES_LEFT: &str = "kernel routes left: ";
 
@@ -197,8 +213,9 @@ fn run_child(mode: &str, lose_a_task: impl AsyncFnOnce(&Daemon)) -> ! {
         .build()
         .unwrap();
     let exit = runtime.block_on(async {
+        let (_held, first) = taken_ports();
         let (daemon, _) = start_free_by(
-            Vec::new(),
+            first,
             |p| everything_required(p, mode),
             |mut cfg| {
                 cfg.peers[0].address = "127.0.0.1".parse().unwrap();
@@ -215,6 +232,16 @@ fn run_child(mode: &str, lose_a_task: impl AsyncFnOnce(&Daemon)) -> ! {
         exit
     });
     crate::log_output::exit(crate::exit_status(exit));
+}
+
+/// In a child whose first start is to fail: ports for it, and what holds one of
+/// them. Its IPv6 listener and its session come up all the same.
+fn taken_ports() -> (Option<TcpListener>, Vec<Ports>) {
+    if std::env::var_os(PORT_TAKEN).is_none() {
+        return (None, vec![]);
+    }
+    let (held, bgp) = taken_port();
+    (Some(held), vec![Ports { bgp, ..ports() }])
 }
 
 /// [`start_with`], with the daemon's own sessions in place of mock ones.
@@ -366,6 +393,27 @@ fn a_graceful_restart_peer_is_left_retaining_in_either_mode() {
             assert!(ended.stderr.contains(&format!("{ROUTES_LEFT}1")), "{mode}");
         }
     }
+}
+
+/// Regression: with a port of the first start taken, about one run in a
+/// hundred beside others, the child hung.
+#[test]
+fn a_port_taken_at_the_first_start_does_not_hang_the_next() {
+    const TEST: &str = "a_port_taken_at_the_first_start_does_not_hang_the_next";
+    if scenario().is_some() {
+        run_child("withdraw", async |daemon| {
+            daemon.lose(Task::HealthListener).await;
+        });
+    }
+    let kind = PeerKind::GracefulRestartWithN;
+    let (ended, seen) = lose_with(TEST, "taken", kind, true, &[PORT_TAKEN]);
+    assert!(
+        ended.stderr.contains("start 1: bgp_listener_ipv4_down"),
+        "precondition: {}",
+        ended.stderr
+    );
+    assert_ended_by(&ended, "health_listener");
+    assert_eq!(seen.notifications, [CEASE_UNSPECIFIC]);
 }
 
 // ── What can go wrong while they are closed ──────────────────────────────
