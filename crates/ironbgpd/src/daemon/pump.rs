@@ -1170,35 +1170,7 @@ where
         }
         window = window.saturating_mul(2);
     }
-    // With no full UPDATE (every route its own attributes), what was sent is
-    // the best guess there is. Of changes, only if more were built than could
-    // be sent: if all went, the guess may be too low, never too high. It then
-    // doubles while more wait, or a peer with room for one UPDATE at a time
-    // would be sent as few in each for good.
-    let left_unsent = decided > prefixes;
-    #[cfg(test)]
-    let left_unsent = (left_unsent
-        || super::mutants::active(super::mutants::Mutant::ChangeEstimateFollowsAll))
-        && !super::mutants::active(super::mutants::Mutant::ChangeEstimateKept);
-    let raise = work != Work::Walk
-        && prefixes > 0
-        && !left_unsent
-        && queue.pending_of(work).next().is_some();
-    #[cfg(test)]
-    let raise = raise && !super::mutants::active(super::mutants::Mutant::ChangeEstimateNeverRaised);
-    let guess = queue.per_update(work);
-    if most_full > 0 {
-        *guess = most_full;
-    } else if work == Work::Walk || left_unsent {
-        if let Some(density) = prefixes.checked_div(pumped.sent) {
-            *guess = density.max(1);
-        }
-    } else if raise {
-        *guess = guess
-            .saturating_mul(2)
-            .min(super::outbound_queue::HOLD_PREFIXES);
-    }
-
+    queue.learn_packing(work, most_full, prefixes, pumped.sent, decided > prefixes);
     Ok(pumped)
 }
 

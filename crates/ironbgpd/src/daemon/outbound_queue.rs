@@ -1462,6 +1462,46 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
     }
 
+    /// Corrects the guess for `work` by a pump that sent `prefixes` in
+    /// `updates` UPDATEs, `most_full` being the most in a full one (0: none
+    /// was) and `left_unsent` whether it had built more than it sent.
+    pub(crate) fn learn_packing(
+        &mut self,
+        work: Work,
+        most_full: usize,
+        prefixes: usize,
+        updates: usize,
+        left_unsent: bool,
+    ) {
+        #[cfg(test)]
+        let left_unsent = (left_unsent
+            || super::mutants::active(super::mutants::Mutant::ChangeEstimateFollowsAll))
+            && !super::mutants::active(super::mutants::Mutant::ChangeEstimateKept);
+        // Nothing sent, for want of room or time, says nothing.
+        let Some(density) = prefixes.checked_div(updates) else {
+            return;
+        };
+        let more = self.has(work);
+        #[cfg(test)]
+        let more =
+            more && !super::mutants::active(super::mutants::Mutant::ChangeEstimateNeverRaised);
+        let guess = self.per_update(work);
+        if most_full > 0 {
+            *guess = most_full;
+        } else if work == Work::Walk || left_unsent {
+            // No full UPDATE (every route its own attributes): what was sent
+            // is the best guess there is.
+            *guess = density.max(1);
+        } else if more {
+            // All that was built went, so the guess may be too low, never too
+            // high. It rises while more waits, or a peer with room for one
+            // UPDATE at a time would be sent as few in each for good. With
+            // nothing left, a few changes went alone, and say nothing of how
+            // many fit.
+            *guess = guess.saturating_mul(2).min(HOLD_PREFIXES);
+        }
+    }
+
     /// Starts the initial walk over a table whose last prefix is `end`, if
     /// this session has had none. Only the first call per session counts.
     pub(crate) fn start_initial_walk(&mut self, end: Option<Nlri<A>>) {
