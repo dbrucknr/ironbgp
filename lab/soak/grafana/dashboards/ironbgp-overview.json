@@ -1,0 +1,1072 @@
+{
+  "uid": "ironbgp-overview",
+  "title": "ironbgp: overview",
+  "description": "Is it healthy, are the sessions up, is anything waiting, is memory steady?",
+  "tags": [
+    "ironbgp"
+  ],
+  "timezone": "utc",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m"
+    ]
+  },
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [
+    {
+      "title": "A block's journey",
+      "type": "link",
+      "url": "/d/ironbgp-journey",
+      "keepTime": true,
+      "targetBlank": false
+    }
+  ],
+  "panels": [
+    {
+      "type": "text",
+      "title": "",
+      "options": {
+        "mode": "markdown",
+        "content": "**Read the top row first.** Green means nothing to do. If a box is orange or red, the graph below it shows since when. Hover over a panel's ⓘ for what it measures and what is normal. To see where a change is waiting, open [A block's journey](/d/ironbgp-journey)."
+      },
+      "id": 1,
+      "gridPos": {
+        "h": 3,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Ready",
+      "description": "1 while the daemon says it is doing its job (`/readyz`). It does not mean that a session is up (see the next box), nor that the controller has replayed its routes.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_health_ready",
+          "legendFormat": "ready",
+          "refId": "A",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "NOT READY",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "ready",
+                  "color": "green"
+                }
+              }
+            }
+          ],
+          "noValue": "no data"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto",
+        "orientation": "auto",
+        "justifyMode": "auto"
+      },
+      "id": 2,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 3
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Sessions",
+      "description": "One box for each configured peer. Down means that this peer gets no changes.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_session_up",
+          "legendFormat": "{{peer}}",
+          "refId": "A",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "DOWN",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "up",
+                  "color": "green"
+                }
+              }
+            }
+          ],
+          "noValue": "no peers"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "auto",
+        "justifyMode": "auto"
+      },
+      "id": 3,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 3
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Oldest change waiting",
+      "description": "How long the oldest route change still owed to a peer has waited inside ironbgpd. Normal: 0, or well under a second. It rises during a full load. If it keeps rising, the peer reads more slowly than changes come in.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "max(ironbgpd_bgp_outbound_oldest_pending_seconds)",
+          "legendFormat": "oldest",
+          "refId": "A",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.5
+              },
+              {
+                "color": "red",
+                "value": 5
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "noValue": "none"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto",
+        "orientation": "auto",
+        "justifyMode": "auto"
+      },
+      "id": 4,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 3
+      }
+    },
+    {
+      "type": "stat",
+      "title": "New routes refused (5 min)",
+      "description": "New routes refused because the limit on originated routes was reached. Normal: 0. Anything else means that addresses that should be blocked are not.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum(increase(ironbgpd_originated_routes_refused_total[5m]))",
+          "legendFormat": "refused",
+          "refId": "A",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [],
+          "noValue": "0",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto",
+        "orientation": "auto",
+        "justifyMode": "auto"
+      },
+      "id": 5,
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 3
+      }
+    },
+    {
+      "type": "row",
+      "title": "What needs attention",
+      "collapsed": false,
+      "panels": [],
+      "id": 6,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 7
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Why it is not ready, or impaired",
+      "description": "One line for each reason that holds now, by its code in `/readyz`. Normal: empty. The health page of the documentation explains every code.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_health_unmet_requirement == 1",
+          "legendFormat": "not ready: {{reason}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_health_degraded == 1",
+          "legendFormat": "impaired: {{reason}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          },
+          "noValue": "nothing"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 7,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Sessions ended since the start",
+      "description": "Counted since ironbgpd started, by reason. Each step up is a session that ended. Normal: none. `unclean`: the connection broke. `notification`: the peer closed it, with a reason in the log. `notification_sent`: ironbgpd closed it, also with a reason in the log. `operator_stop`: somebody asked for it. `send_hold_timer_expired`: the peer stopped reading.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_sessions_terminated_total",
+          "legendFormat": "{{peer}} {{reason}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          },
+          "noValue": "none ended",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 8,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      }
+    },
+    {
+      "type": "row",
+      "title": "Routes",
+      "collapsed": false,
+      "panels": [],
+      "id": 9,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 16
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Routes held, and routes meant for each peer",
+      "description": "Originated: routes the controller has asked for. For a peer: routes it should have, including those still on their way. For a daemon that only originates, the lines should meet, unless export policy keeps some back.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_originated_routes",
+          "legendFormat": "originated {{afi}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_adj_rib_out_prefixes",
+          "legendFormat": "for {{peer}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_originated_route_limit",
+          "legendFormat": "limit {{afi}}",
+          "refId": "C",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 10,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 17
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Changes still owed to each peer",
+      "description": "Prefixes whose latest state ironbgpd has not handed to the session yet. Normal: 0, with a peak during a load or a burst. It should always come back to 0.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_outbound_pending_prefixes",
+          "legendFormat": "{{peer}} {{afi}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0,
+            "axisSoftMax": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 11,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 17
+      }
+    },
+    {
+      "type": "row",
+      "title": "The process",
+      "collapsed": false,
+      "panels": [],
+      "id": 12,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 25
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Memory",
+      "description": "Allocated: what ironbgpd is using. Resident: what it holds of the machine's memory, which includes freed memory that it keeps for later. Both follow the number of routes, and step up when a table doubles. Allocated rising while the number of routes stays the same is a leak. Resident alone rising, or staying high after routes are withdrawn, is not.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_memory_allocated_bytes",
+          "legendFormat": "allocated",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_memory_resident_bytes",
+          "legendFormat": "resident",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 13,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 26
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Defects and losses",
+      "description": "Each should stay at 0. A panic is a defect to report. Log lines dropped leave a gap in the log; routing is not affected.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum(increase(ironbgpd_panics_total[5m]))",
+          "legendFormat": "panics",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum by (task) (increase(ironbgpd_task_failures_total[5m])) > 0",
+          "legendFormat": "task lost: {{task}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum(increase(ironbgpd_log_lines_dropped_total[5m]))",
+          "legendFormat": "log lines dropped",
+          "refId": "C",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0,
+            "axisSoftMax": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 14,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 26
+      }
+    },
+    {
+      "type": "row",
+      "title": "Monitoring stations (BMP)",
+      "collapsed": false,
+      "panels": [],
+      "id": 15,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 34
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Stations connected",
+      "description": "One box for each `[[bmp_station]]` in the configuration. A station only watches: while it is away, sessions and routes are not affected, and ironbgpd keeps trying to connect.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bmp_station_connected",
+          "legendFormat": "{{station}}",
+          "refId": "A",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#5a5f66",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "NOT CONNECTED",
+                  "color": "orange"
+                },
+                "1": {
+                  "text": "connected",
+                  "color": "green"
+                }
+              }
+            }
+          ],
+          "noValue": "none configured"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "auto",
+        "justifyMode": "auto"
+      },
+      "id": 16,
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 35
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Connections to stations ended since the start",
+      "description": "Connections that ended or could not be made, counted since ironbgpd started, by reason. Normal: none, or a line that no longer rises. `connect_failed`: nothing answered. `closed_by_station`: the station ended it. `failed`: the connection broke. `stalled`: the station took no data for 5 minutes. `behind`: too much news of sessions was waiting for it. The next try comes after 30 s, then later each time, up to 12 minutes.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bmp_station_connections_ended_total > 0",
+          "legendFormat": "{{station}} {{reason}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          },
+          "noValue": "none ended",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 17,
+      "gridPos": {
+        "h": 6,
+        "w": 18,
+        "x": 6,
+        "y": 35
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Stations up to date",
+      "description": "Whether the station has been sent everything there was when it connected. `not yet` while that goes on, and while it is not connected. Normal: `yes`, after the time the station takes to read the table. Later changes are in the graph beside this.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bmp_station_dump_complete",
+          "legendFormat": "{{station}}",
+          "refId": "A",
+          "range": false,
+          "instant": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#5a5f66",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 1
+              }
+            ]
+          },
+          "color": {
+            "mode": "thresholds"
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "not yet",
+                  "color": "orange"
+                },
+                "1": {
+                  "text": "yes",
+                  "color": "green"
+                }
+              }
+            }
+          ],
+          "noValue": "none configured"
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "auto",
+        "justifyMode": "auto"
+      },
+      "id": 18,
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 41
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Changes not yet sent to each station",
+      "description": "Prefixes that changed and have not been sent to the station yet. Normal: 0, with a peak during a load. If it stays up, the station reads more slowly than routes change. That delays only what the station sees, not the sessions. A prefix counts once however often it changes, so this has a limit: twice the table.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bmp_station_pending_prefixes",
+          "legendFormat": "{{station}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0,
+            "axisSoftMax": 10
+          },
+          "noValue": "none configured"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "id": 19,
+      "gridPos": {
+        "h": 6,
+        "w": 18,
+        "x": 6,
+        "y": 41
+      }
+    }
+  ]
+}
