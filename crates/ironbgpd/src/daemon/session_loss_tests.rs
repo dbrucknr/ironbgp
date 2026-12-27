@@ -158,7 +158,7 @@ fn announced_event(peer: std::net::Ipv4Addr) -> Vec<(proto::RouteEventType, Stri
 fn session_loss_withdraws_v6_from_every_peer() {
     let reasons = [
         TerminationReason::Unclean,
-        TerminationReason::OperatorStop,
+        TerminationReason::OperatorStop(None),
         TerminationReason::Notification(NotificationMessage {
             error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
             data: vec![],
@@ -238,7 +238,7 @@ fn remove_peer_withdraws_v6() {
     handle_session_terminated(
         &mut state,
         IpAddr::V4(PEER_A),
-        TerminationReason::OperatorStop,
+        TerminationReason::OperatorStop(None),
     );
 
     assert!(withdraws_v6(&sent_to(&mut state, &mut rx, PEER_B)));

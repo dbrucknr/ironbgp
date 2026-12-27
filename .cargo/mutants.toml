@@ -97,7 +97,7 @@ exclude_re = [
     # above), and the `#[cfg(not(target_os = "linux"))]` variant of
     # `restore_default`, which no test runs (CI only type-checks macOS).
     'ironbgp-session/src/transport/mod\.rs:2882:12: delete ! in Session<T>::start_idle_hold_timer$',
-    'ironbgp-session/src/transport/sink\.rs:125:57: replace - with (\+|/) in MessageSink<W>::queue$',
+    'ironbgp-session/src/transport/sink\.rs:130:57: replace - with (\+|/) in MessageSink<W>::queue$',
     'ironbgp-session/src/transport/ttl\.rs:157:5: replace restore_default -> io::Result<\(\)> with Ok\(\(\)\)$',
     # Only the `reserve` capacity hint changes, never the decoded result.
     'ironbgp-session/src/framing/mod\.rs:(167:36|183:33): replace - with \+ in <impl Decoder for BgpCodec>::decode$',
@@ -132,6 +132,9 @@ exclude_re = [
     'ironbgp-session/src/transport/listener\.rs:\d+:\d+: replace <impl fmt::Debug for (ListenerKeys|BgpListener)<P>>::fmt -> fmt::Result with Ok\(Default::default\(\)\)$',
     'ironbgp-session/src/transport/ttl\.rs:\d+:\d+: replace GtsmHops::get -> u8 with (0|1)$',
     'ironbgp-session/src/transport/ttl\.rs:\d+:\d+: replace <impl fmt::Display for SessionTtl>::fmt -> fmt::Result with Ok\(Default::default\(\)\)$',
+    # The default of a transport that keeps no record. Its reader's `opened` is
+    # `None` too, and `Link::record` needs both.
+    'ironbgp-session/src/transport/link\.rs:\d+:\d+: replace BgpWriter::sent_open -> Option<Bytes> with Some\(Default::default\(\)\)$',
     # Tuning sizes (`NOTSENT_LOWAT`, the batch size): only the batch
     # boundaries move.
     'ironbgp-session/src/transport/link\.rs:172:42: replace \* with /$',

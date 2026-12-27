@@ -397,7 +397,7 @@ async fn expect_session_held_over(obs: &mut Observed, peer: &mut FramedBgpTransp
     assert!(
         matches!(
             event,
-            SessionEvent::Terminated(TerminationReason::OperatorStop)
+            SessionEvent::Terminated(TerminationReason::OperatorStop(_))
         ),
         "{event:?}"
     );

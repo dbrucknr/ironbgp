@@ -650,7 +650,7 @@ fn clean_session_end_removes_the_peers_null_routes() {
 
     state.on_terminated(
         a(),
-        ironbgp_session::transport::TerminationReason::OperatorStop,
+        ironbgp_session::transport::TerminationReason::OperatorStop(None),
         false,
     );
 

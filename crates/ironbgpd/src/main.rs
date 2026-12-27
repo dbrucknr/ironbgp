@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod blackhole;
+mod bmp;
 mod command_line;
 #[cfg(test)]
 mod compatibility_tests;

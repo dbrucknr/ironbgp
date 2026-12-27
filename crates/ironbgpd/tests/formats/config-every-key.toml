@@ -116,3 +116,8 @@ is_rr_client = true
 address = "2001:db8::7"
 remote_as = 64507
 confederation_member = true
+
+[[bmp_station]]
+address = "192.0.2.10"
+port = 1790
+system_name = "router-1"

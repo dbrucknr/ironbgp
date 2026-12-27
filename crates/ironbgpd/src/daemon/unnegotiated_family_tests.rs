@@ -827,7 +827,10 @@ fn reconnect_uses_only_the_new_sessions_families() {
     let mut fx = fixture(&both());
     assert!(send(&mut fx, vec![mp_announce_v6(V6_PREFIX)]).v6_in_loc_rib);
 
-    for reason in [TerminationReason::Unclean, TerminationReason::OperatorStop] {
+    for reason in [
+        TerminationReason::Unclean,
+        TerminationReason::OperatorStop(None),
+    ] {
         handle_session_terminated(&mut fx.state, A, reason.clone());
         drain(&mut fx.state, &mut fx.rx);
         establish(&mut fx.state, PEER_A, AS_A, &ipv4_only());

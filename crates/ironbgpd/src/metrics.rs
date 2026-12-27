@@ -76,6 +76,8 @@
 //                                                                      subscribers, summed over them (ADR-083): the backlog
 //                                                                      of slow watch clients. Each is bounded by twice the
 //                                                                      table, however fast it changes
+//     ironbgpd_bmp_station_connected{station}                    — 1 while the daemon is connected to that BMP station
+//                                                                      (ADR-121). No series without a `[[bmp_station]]`
 //     ironbgpd_log_queue_bytes                                   — log lines waiting to be written to standard output, in
 //                                                                      bytes (ADR-094): stays up while nobody reads it.
 //                                                                      Refreshed each heartbeat
@@ -205,6 +207,12 @@
 //                                                                      watch_routes
 //     ironbgpd_http_connections_refused_total{listener}          — connections over the 16 that /metrics or /livez and
 //                                                                      /readyz serve at once; listener: metrics|health
+//     ironbgpd_bmp_station_connections_ended_total{station, reason}
+//                                                                    — connections to a BMP station that ended, or could not
+//                                                                      be made (ADR-121); reason: connect_failed|
+//                                                                      closed_by_station|failed|stalled (it took nothing for
+//                                                                      5 minutes)|behind (over 1 MiB of Peer Up and Peer Down
+//                                                                      waited for it). station: its address and port
 //     ironbgpd_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
@@ -419,6 +427,32 @@ pub(crate) fn on_listener_bind_failure(family: ListenerFamily) {
 /// Counts a failed accept on a BGP listener that is listening.
 pub(crate) fn on_bgp_accept_error(family: ListenerFamily) {
     metrics::counter!(BGP_ACCEPT_ERRORS, "afi" => family.afi()).increment(1);
+}
+
+const BMP_CONNECTED: &str = "ironbgpd_bmp_station_connected";
+const BMP_ENDED: &str = "ironbgpd_bmp_station_connections_ended_total";
+
+/// Creates a BMP station's series: not connected, and nothing ended for any of
+/// `reasons` yet. `station` is its address and port.
+pub(crate) fn init_bmp_station(station: &str, reasons: &[&'static str]) {
+    set_bmp_station_connected(station, false);
+    for &reason in reasons {
+        metrics::counter!(BMP_ENDED, "station" => station.to_owned(), "reason" => reason)
+            .increment(0);
+    }
+}
+
+pub(crate) fn set_bmp_station_connected(station: &str, connected: bool) {
+    metrics::gauge!(BMP_CONNECTED, "station" => station.to_owned()).set(if connected {
+        1.0
+    } else {
+        0.0
+    });
+}
+
+/// Counts a connection to a BMP station that ended, or could not be made.
+pub(crate) fn on_bmp_station_ended(station: &str, reason: &'static str) {
+    metrics::counter!(BMP_ENDED, "station" => station.to_owned(), "reason" => reason).increment(1);
 }
 
 /// Counts the loss of a long-lived task.
@@ -758,7 +792,7 @@ pub fn termination_reason_label(reason: &TerminationReason) -> &'static str {
         TerminationReason::Unclean => "unclean",
         TerminationReason::Notification(_) => "notification",
         TerminationReason::NotificationSent(_) => "notification_sent",
-        TerminationReason::OperatorStop => "operator_stop",
+        TerminationReason::OperatorStop(_) => "operator_stop",
         // RFC 9687 §7: report the reason in operational state.
         TerminationReason::SendHoldTimerExpired => "send_hold_timer_expired",
     }
@@ -1245,7 +1279,7 @@ mod tests {
 
         for (reason, expected_label) in [
             (TerminationReason::Unclean, "unclean"),
-            (TerminationReason::OperatorStop, "operator_stop"),
+            (TerminationReason::OperatorStop(None), "operator_stop"),
             (
                 TerminationReason::NotificationSent(NotificationMessage {
                     error: NotificationError::HoldTimerExpired,

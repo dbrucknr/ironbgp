@@ -164,6 +164,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
                 blackhole_authorized_prefixes: None,
             })
             .collect(),
+        bmp_stations: vec![],
         sidecar_path: None,
         restored: Default::default(),
         planned_restart_record: None,
@@ -719,6 +720,7 @@ fn established_info_for_peer(peer_as: u32) -> SessionEvent {
         )),
         without_capabilities: false,
         updates: None,
+        connection: None,
     })
 }
 

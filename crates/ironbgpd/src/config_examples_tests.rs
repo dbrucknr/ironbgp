@@ -36,6 +36,11 @@ const TABLES: &[(&str, &str, &str)] = &[
         "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\n",
         "max_prefixes_v4",
     ),
+    (
+        "[[bmp_station]]",
+        "[[bmp_station]]\naddress = \"192.0.2.10\"\n",
+        "port",
+    ),
 ];
 
 /// A file with `table`, whose last line is `line`, under a valid `[daemon]`.

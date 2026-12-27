@@ -473,7 +473,7 @@ fn f_bit_clear_removes_routes_retained_after_a_notification() {
     let (mut state, mut receivers, fib) = announced();
     state.config_capabilities =
         build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None);
-    state.on_terminated(a(), TerminationReason::OperatorStop, false);
+    state.on_terminated(a(), TerminationReason::OperatorStop(None), false);
     let n_bit = |preserved| Capability::GracefulRestart {
         restart_flags: 0x04,
         restart_time: 120,

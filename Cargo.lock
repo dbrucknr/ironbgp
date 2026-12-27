@@ -2011,10 +2011,12 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "async-stream",
+ "bytes",
  "dhat",
  "futures",
  "http",
  "http-body",
+ "ironbgp-bmp",
  "ironbgp-client",
  "ironbgp-credentials",
  "ironbgp-policy",

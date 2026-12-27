@@ -168,7 +168,11 @@ fn clean_termination_flushes_immediately() {
     establish_with_gr(&mut state, 120);
     state.on_route_update(IpAddr::V4(PEER_IP), announce(&["10.0.0.0/8"]));
 
-    state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, true);
+    state.on_terminated(
+        IpAddr::V4(PEER_IP),
+        TerminationReason::OperatorStop(None),
+        true,
+    );
 
     assert_eq!(
         state.rib.loc_rib.len(),
@@ -344,7 +348,11 @@ fn gr_clean_termination_during_window_flushes_immediately() {
 
     // Peer re-establishes, then we tear it down (operator stop).
     establish_with_gr(&mut state, 30);
-    state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, true);
+    state.on_terminated(
+        IpAddr::V4(PEER_IP),
+        TerminationReason::OperatorStop(None),
+        true,
+    );
 
     assert_eq!(
         state.rib.loc_rib.len(),

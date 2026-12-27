@@ -107,6 +107,7 @@ fn daemon_config(replay_timeout: u16, peers: &[&str]) -> config::Config {
     config::Config {
         daemon,
         peers: peers.iter().map(|a| peer(a)).collect(),
+        bmp_stations: vec![],
         sidecar_path: None,
         restored: Default::default(),
         planned_restart_record: None,

@@ -317,7 +317,7 @@ mod tests {
                     Op::Teardown { peer } if up[peer as usize] => {
                         state.on_terminated(
                             IpAddr::V4(peer_ip(peer)),
-                            TerminationReason::OperatorStop,
+                            TerminationReason::OperatorStop(None),
                             false,
                         );
                         up[peer as usize] = false;

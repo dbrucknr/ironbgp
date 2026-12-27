@@ -47,9 +47,10 @@
 //! never less than
 //! [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use bytes::Bytes;
 use ironbgp_types::{AfiSafi, PeerType, ReservedAsZero, Role, SpeakerAsn};
 
 mod idle_hold;
@@ -454,6 +455,25 @@ pub struct SessionInfo {
     /// Set by the transport layer, like `local_addr`; `None` from the FSM
     /// itself and from test doubles that have no queue. See [`UpdateSender`].
     pub updates: Option<UpdateSender>,
+    /// The connection the session runs on, for an observer such as a BMP
+    /// station. Set by the transport layer, like `local_addr`; `None` from
+    /// the FSM itself and from a transport that does not keep it.
+    pub connection: Option<ConnectionRecord>,
+}
+
+/// The connection of an Established session as RFC 7854 §4.10 (BMP Peer Up)
+/// describes it: its two ends, and the OPENs exchanged on it as they were on
+/// the wire, headers included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionRecord {
+    /// This end's address and port.
+    pub local: SocketAddr,
+    /// The peer's address and port.
+    pub remote: SocketAddr,
+    /// "The full OPEN message transmitted by the monitored router to its peer."
+    pub sent_open: Bytes,
+    /// "The full OPEN message received by the monitored router from its peer."
+    pub received_open: Bytes,
 }
 
 /// The sending end of one session's outbound UPDATE queue.
@@ -1731,6 +1751,7 @@ impl Fsm {
             peer_type,
             local_addr: None,
             updates: None,
+            connection: None,
         })
     }
 }

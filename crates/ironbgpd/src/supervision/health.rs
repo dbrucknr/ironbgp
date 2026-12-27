@@ -121,11 +121,15 @@ pub(crate) enum Condition {
     /// A family has originated at least `originated_routes_warn_percent` of
     /// its limit: new routes will soon be refused (ADR-093).
     OriginatedRoutesNearLimit,
+    /// The task that keeps a BMP station connected ended: that station gets
+    /// nothing until the daemon restarts (ADR-121). A station that can't be
+    /// reached is not this.
+    BmpStationTaskDead,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -145,6 +149,7 @@ impl Condition {
         Self::ReplayIncomplete,
         Self::RestartDetectionUnavailable,
         Self::OriginatedRoutesNearLimit,
+        Self::BmpStationTaskDead,
     ];
 
     /// The stable, machine-readable reason code.
@@ -169,6 +174,7 @@ impl Condition {
             Self::ReplayIncomplete => "replay_incomplete",
             Self::RestartDetectionUnavailable => "restart_detection_unavailable",
             Self::OriginatedRoutesNearLimit => "originated_routes_near_limit",
+            Self::BmpStationTaskDead => "bmp_station_task_dead",
         }
     }
 }
