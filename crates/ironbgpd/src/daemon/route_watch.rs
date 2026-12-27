@@ -179,6 +179,65 @@ impl Drop for RouteWatchers {
     }
 }
 
+/// Where a subscriber's changes go: `WatchRoutes` makes events of them, BMP
+/// Route Monitoring messages. What a subscriber is owed does not depend on it.
+/// Called under the state read lock.
+pub(crate) trait Changes<A: IpAddress> {
+    /// The walk reached `nlri`, unchanged since the subscription.
+    fn current(&mut self, peer: PeerId, nlri: Nlri<A>, route: RouteRef<'_, A>);
+    /// `nlri` changed, and has this best route now.
+    fn announced(&mut self, peer: PeerId, nlri: Nlri<A>, route: RouteRef<'_, A>);
+    /// `nlri`, which the subscriber was given, has no route now.
+    fn withdrawn(&mut self, nlri: Nlri<A>);
+}
+
+fn event(
+    kind: proto::RouteEventType,
+    route: Option<proto::Route>,
+    withdrawn_prefix: Option<String>,
+) -> proto::RouteEvent {
+    proto::RouteEvent {
+        r#type: kind as i32,
+        route,
+        withdrawn_prefix,
+        daemon_instance_id: String::new(),
+    }
+}
+
+impl<A: WatchedFamily> Changes<A> for Vec<proto::RouteEvent> {
+    fn current(&mut self, peer: PeerId, nlri: Nlri<A>, route: RouteRef<'_, A>) {
+        let route = A::to_proto(peer, nlri, route);
+        self.push(event(proto::RouteEventType::Current, Some(route), None));
+    }
+
+    fn announced(&mut self, peer: PeerId, nlri: Nlri<A>, route: RouteRef<'_, A>) {
+        let route = A::to_proto(peer, nlri, route);
+        self.push(event(proto::RouteEventType::Announced, Some(route), None));
+    }
+
+    fn withdrawn(&mut self, nlri: Nlri<A>) {
+        let prefix = Some(nlri.to_string());
+        self.push(event(proto::RouteEventType::Withdrawn, None, prefix));
+    }
+}
+
+/// A family as the management API shows it.
+pub(crate) trait WatchedFamily: IpAddress {
+    fn to_proto(peer: PeerId, nlri: Nlri<Self>, route: RouteRef<'_, Self>) -> proto::Route;
+}
+
+impl WatchedFamily for Ipv4Addr {
+    fn to_proto(peer: PeerId, nlri: Nlri<Self>, route: RouteRef<'_, Self>) -> proto::Route {
+        crate::grpc::route_to_proto(peer, nlri, route)
+    }
+}
+
+impl WatchedFamily for Ipv6Addr {
+    fn to_proto(peer: PeerId, nlri: Nlri<Self>, route: RouteRef<'_, Self>) -> proto::Route {
+        crate::grpc::route_v6_to_proto(peer, nlri, route)
+    }
+}
+
 /// One subscriber's state. See the module documentation.
 #[derive(Default)]
 pub(crate) struct RouteWatch {
@@ -232,19 +291,29 @@ impl RouteWatch {
     /// Up to `limit` pending prefixes as events, from the Loc-RIB as it is
     /// now. Call it under the state read lock. Empty if nothing is pending.
     pub(crate) fn take(&self, rib: &RibSnapshot, limit: usize) -> Vec<proto::RouteEvent> {
+        let mut out = Vec::new();
+        self.take_into(rib, limit, &mut out);
+        out
+    }
+
+    /// [`take`](Self::take), into any [`Changes`].
+    pub(crate) fn take_into(
+        &self,
+        rib: &RibSnapshot,
+        limit: usize,
+        out: &mut (impl Changes<Ipv4Addr> + Changes<Ipv6Addr>),
+    ) {
         self.change(|p| {
-            let mut out = Vec::new();
             let v6_first = p.v6_first;
             p.v6_first = !v6_first;
             if v6_first {
-                let left = limit - p.v6.take(&rib.loc_rib_v6, limit, v6_event, &mut out);
-                p.v4.take(&rib.loc_rib, left, v4_event, &mut out);
+                let left = limit - p.v6.take(&rib.loc_rib_v6, limit, out);
+                p.v4.take(&rib.loc_rib, left, out);
             } else {
-                let left = limit - p.v4.take(&rib.loc_rib, limit, v4_event, &mut out);
-                p.v6.take(&rib.loc_rib_v6, left, v6_event, &mut out);
+                let left = limit - p.v4.take(&rib.loc_rib, limit, out);
+                p.v6.take(&rib.loc_rib_v6, left, out);
             }
-            out
-        })
+        });
     }
 
     /// The next chunk of the snapshot, at most `limit` prefixes read, each
@@ -256,7 +325,7 @@ impl RouteWatch {
         walk: &mut Walk,
         limit: usize,
         keep: impl Fn(PeerId) -> bool,
-        out: &mut Vec<proto::RouteEvent>,
+        out: &mut (impl Changes<Ipv4Addr> + Changes<Ipv6Addr>),
     ) -> bool {
         let mut p = lock(&self.inner);
         if walk.v4_done {
@@ -266,21 +335,13 @@ impl RouteWatch {
                 walk.end_v6,
                 limit,
                 &keep,
-                v6_event,
                 out,
             );
             walk.after_v6 = after;
             return read == limit;
         }
-        let (read, after) = p.v4.walk(
-            &rib.loc_rib,
-            walk.after_v4,
-            walk.end_v4,
-            limit,
-            &keep,
-            v4_event,
-            out,
-        );
+        let (read, after) =
+            p.v4.walk(&rib.loc_rib, walk.after_v4, walk.end_v4, limit, &keep, out);
         walk.after_v4 = after;
         // IPv6 starts in the next hold.
         walk.v4_done = read < limit;
@@ -343,14 +404,6 @@ impl Walk {
     }
 }
 
-fn v4_event(peer: PeerId, nlri: Nlri<Ipv4Addr>, route: RouteRef<'_, Ipv4Addr>) -> proto::Route {
-    crate::grpc::route_to_proto(peer, nlri, route)
-}
-
-fn v6_event(peer: PeerId, nlri: Nlri<Ipv6Addr>, route: RouteRef<'_, Ipv6Addr>) -> proto::Route {
-    crate::grpc::route_v6_to_proto(peer, nlri, route)
-}
-
 /// One family's part of a subscriber's state.
 struct Family<A: IpAddress> {
     pending: DirtySet<A>,
@@ -380,8 +433,7 @@ impl<A: IpAddress> Family<A> {
         end: Option<Nlri<A>>,
         limit: usize,
         keep: &impl Fn(PeerId) -> bool,
-        to_proto: fn(PeerId, Nlri<A>, RouteRef<'_, A>) -> proto::Route,
-        out: &mut Vec<proto::RouteEvent>,
+        out: &mut impl Changes<A>,
     ) -> (usize, Option<Nlri<A>>) {
         let Some(end) = end else {
             return (0, after);
@@ -408,12 +460,7 @@ impl<A: IpAddress> Family<A> {
             if let (Some(peer), Some(route)) = (rib.best_peer(&nlri), rib.best(&nlri))
                 && keep(peer)
             {
-                out.push(proto::RouteEvent {
-                    r#type: proto::RouteEventType::Current as i32,
-                    route: Some(to_proto(peer, nlri, route)),
-                    withdrawn_prefix: None,
-                    daemon_instance_id: String::new(),
-                });
+                out.current(peer, nlri, route);
                 self.held.insert(nlri, ());
             }
         }
@@ -444,13 +491,7 @@ impl<A: IpAddress> Family<A> {
 
     /// Sends up to `limit` pending prefixes into `out`. Returns how many
     /// prefixes it handled.
-    fn take(
-        &mut self,
-        rib: &LocRib<A>,
-        limit: usize,
-        to_proto: fn(PeerId, Nlri<A>, RouteRef<'_, A>) -> proto::Route,
-        out: &mut Vec<proto::RouteEvent>,
-    ) -> usize {
+    fn take(&mut self, rib: &LocRib<A>, limit: usize, out: &mut impl Changes<A>) -> usize {
         let batch: Vec<Nlri<A>> = self
             .pending
             .pending_before(None)
@@ -469,22 +510,12 @@ impl<A: IpAddress> Family<A> {
                     let peer = rib
                         .best_peer(&nlri)
                         .unwrap_or_else(|| PeerId::from(Ipv4Addr::UNSPECIFIED));
-                    out.push(proto::RouteEvent {
-                        r#type: proto::RouteEventType::Announced as i32,
-                        route: Some(to_proto(peer, nlri, route)),
-                        withdrawn_prefix: None,
-                        daemon_instance_id: String::new(),
-                    });
+                    out.announced(peer, nlri, route);
                     self.held.insert(nlri, ());
                 }
                 None => {
                     if self.held.remove(&nlri).is_some() {
-                        out.push(proto::RouteEvent {
-                            r#type: proto::RouteEventType::Withdrawn as i32,
-                            route: None,
-                            withdrawn_prefix: Some(nlri.to_string()),
-                            daemon_instance_id: String::new(),
-                        });
+                        out.withdrawn(nlri);
                     }
                 }
             }
