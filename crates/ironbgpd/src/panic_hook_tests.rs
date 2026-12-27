@@ -33,16 +33,17 @@ pub(crate) fn child(test: &str, scenario: &str) -> Command {
     command
 }
 
-fn wait(child: &mut Child) -> ExitStatus {
+/// How `child` ended; `None` if it hung and was killed.
+fn wait(child: &mut Child) -> Option<ExitStatus> {
     let deadline = Instant::now() + HANGS;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            return status;
+            return Some(status);
         }
         if Instant::now() > deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("the child hangs");
+            return None;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -60,6 +61,10 @@ pub(crate) fn run(mut command: Command) -> Ended {
         file.read_to_string(&mut text).unwrap();
         text
     });
+    // With what it wrote, or a hang seen once leaves nothing to go by.
+    let Some(status) = status else {
+        panic!("the child hangs; it wrote:\n{stdout}\n{stderr}");
+    };
     Ended {
         status,
         stdout,
@@ -221,7 +226,11 @@ fn in_the_journal_the_line_is_an_error() {
         } else {
             command.stdout(stream);
         }
-        assert!(wait(&mut command.spawn().unwrap()).success());
+        assert!(
+            wait(&mut command.spawn().unwrap())
+                .expect("the child hangs")
+                .success()
+        );
         output.rewind().unwrap();
         let mut text = String::new();
         output.read_to_string(&mut text).unwrap();
