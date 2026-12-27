@@ -114,7 +114,7 @@ fn a_read_that_misses_an_addition_is_followed_by_a_wake_up() {
         let mut spins = 0_u32;
         while step.load(Ordering::Acquire) < round {
             spins += 1;
-            if spins % 1000 == 0 {
+            if spins.is_multiple_of(1000) {
                 std::thread::yield_now();
             }
             std::hint::spin_loop();

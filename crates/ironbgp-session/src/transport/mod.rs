@@ -3084,22 +3084,7 @@ impl<T: BgpTransport> Session<T> {
                     // Asked of the connection the session now runs on, so a
                     // collision can't leave the other one's OPENs here.
                     info.connection = self.link.as_ref().and_then(Link::record);
-                    // A queue of this session's own: nothing queued for an
-                    // earlier one can reach it, however far behind the
-                    // consumer is (#373).
-                    let (updates, update_rx) = mpsc::channel(UPDATE_CHANNEL);
-                    self.update_rx = Some(update_rx);
-                    info.updates = Some(SessionUpdates {
-                        sender: UpdateSender(updates),
-                        // The connection's own count, so that whatever writes
-                        // this session's UPDATEs, now or while closing, adds
-                        // to this one and to no other session's.
-                        written: self
-                            .link
-                            .as_ref()
-                            .map(|link| link.out.updates_written().clone())
-                            .unwrap_or_default(),
-                    });
+                    info.updates = Some(self.open_updates());
                     self.events.push(SessionEvent::Established(info));
                 }
                 FsmOutput::SessionTerminated => {
@@ -3126,6 +3111,25 @@ impl<T: BgpTransport> Session<T> {
             ));
         }
         all_sent
+    }
+
+    /// Opens the UPDATE queue of the session that has just reached Established.
+    ///
+    /// The queue is this session's own: nothing queued for an earlier one can
+    /// reach it, however far behind the consumer is (#373). So is the count,
+    /// which is the connection's: whatever writes this session's UPDATEs, now
+    /// or while closing, adds to it and to no other session's.
+    fn open_updates(&mut self) -> SessionUpdates {
+        let (updates, update_rx) = mpsc::channel(UPDATE_CHANNEL);
+        self.update_rx = Some(update_rx);
+        SessionUpdates {
+            sender: UpdateSender(updates),
+            written: self
+                .link
+                .as_ref()
+                .map(|link| link.out.updates_written().clone())
+                .unwrap_or_default(),
+        }
     }
 
     /// Tells the FSM how a message of its own came to be unsent: the
