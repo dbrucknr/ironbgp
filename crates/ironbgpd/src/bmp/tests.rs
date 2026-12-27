@@ -324,6 +324,34 @@ fn a_station_that_reads_nothing_costs_no_more_than_the_bound() {
     assert_eq!(queued(&stations, 0), []);
 }
 
+/// The bound is what may wait, so exactly that much may; and what was read no
+/// longer waits, to the octet, or a long-lived connection would drift to the
+/// bound or past it.
+#[test]
+fn what_waits_is_counted_exactly() {
+    let up = Stations::new(1);
+    up.established(A, &session(A, 1));
+    let up = up.subscribe(0)[0].len() + PER_MESSAGE;
+    // Common and per-peer header, and the reason.
+    let down = 6 + 42 + 1 + PER_MESSAGE;
+
+    for (bound, fits) in [(up + down, true), (up + down - 1, false)] {
+        let stations = Stations::with_bound(1, bound);
+        stations.subscribe(0);
+        stations.established(A, &session(A, 1));
+        assert_eq!(stations.waiting(0), up);
+        stations.terminated(A, &TerminationReason::Unclean);
+        assert_eq!(stations.is_behind(0), !fits);
+        if fits {
+            assert_eq!(stations.waiting(0), up + down);
+            stations.next(0);
+            assert_eq!(stations.waiting(0), down);
+            stations.next(0);
+            assert_eq!(stations.waiting(0), 0);
+        }
+    }
+}
+
 /// A station that is not connected is owed nothing but the state.
 #[test]
 fn nothing_is_queued_for_a_station_that_is_away() {

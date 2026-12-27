@@ -274,6 +274,37 @@ mod tests {
         BytesMut::from(msg.encode().as_slice())
     }
 
+    /// RFC 7854 §4.10 reports "the full OPEN message" each way. That is the one
+    /// the session was opened with: not another message, nor a later OPEN,
+    /// which RFC 4271 §6.6 makes an error of the FSM.
+    #[test]
+    fn the_first_open_each_way_is_kept_and_nothing_else() {
+        let first = open_bytes();
+        // Another Hold Time (RFC 4271 §4.2: after the header, version and AS).
+        let mut later = first.clone();
+        later[22..24].copy_from_slice(&30_u16.to_be_bytes());
+
+        let mut codec = BgpCodec::new();
+        codec.decode(&mut keepalive_bytes()).unwrap().unwrap();
+        assert_eq!(codec.received_open(), None);
+        for mut open in [first.clone(), later.clone()] {
+            codec.decode(&mut open).unwrap().unwrap();
+            assert_eq!(codec.received_open().unwrap(), first);
+        }
+        assert_eq!(codec.sent_open(), None);
+
+        let mut codec = BgpCodec::new();
+        let mut out = BytesMut::new();
+        codec.encode(BgpMessage::Keepalive, &mut out).unwrap();
+        assert_eq!(codec.sent_open(), None);
+        for open in [&first, &later] {
+            let open = BgpMessage::decode(open).unwrap();
+            codec.encode(open, &mut out).unwrap();
+            assert_eq!(codec.sent_open().unwrap(), first);
+        }
+        assert_eq!(codec.received_open(), None);
+    }
+
     // ── Decoder ───────────────────────────────────────────────────────────────
 
     /// What the codec found wrong with the next message.
