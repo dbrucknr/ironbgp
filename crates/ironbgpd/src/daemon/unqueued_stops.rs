@@ -2,7 +2,7 @@
 //! queue.
 //!
 //! The event loop decides a stop under the state lock and sends it after
-//! releasing the lock (sends are awaited). Anything else that commands the
+//! releasing the lock. Anything else that commands the
 //! same session under the lock in between would get its command into the
 //! queue first. For `StartPeer` that is wrong: the session ignores a `Start`
 //! while still Established, then takes the stop and stays down, and the
@@ -10,8 +10,9 @@
 //!
 //! The ordering contract: a stop that leaves the session down
 //! (`SessionCommand::Notification`) is registered here with [`begin`], under
-//! the state lock where it is decided, and the guard is dropped only after the
-//! send has returned. Whoever must order a command after such stops checks
+//! the state lock where it is decided, and the guard is dropped only once the
+//! stop is queued, or has its place in line for a full queue
+//! (`session_queue.rs`). Whoever must order a command after such stops checks
 //! [`is_pending`] under the state lock. When it is false, every stop decided
 //! before is already queued, so a command queued now is taken after it.
 //!

@@ -790,6 +790,8 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. A required task's loss ends the process, so alert on the exit status as well |
 | `ironbgpd_bgp_listener_bind_failures_total` | Counter | `afi` | Failed attempts to bind the BGP listener again after a TCP MD5 key change, about ten a second until one succeeds. Meanwhile `ironbgpd_health_degraded{reason="bgp_listener_<afi>_down"}` is `1`, or `ironbgpd_health_unmet_requirement` when no other BGP listener accepts |
 | `ironbgpd_bgp_accept_errors_total` | Counter | `afi` | Failed accepts on a BGP listener that is up, for example at the process's descriptor limit |
+| `ironbgpd_session_command_queue_full_total` | Counter | `peer` | Commands from the daemon that found the queue of the peer's session full and wait for the session to take them. No other peer waits. More than a rare one means the session is stuck |
+| `ironbgpd_bgp_inbound_connections_dropped_total` | Counter | `peer` | Connections from the peer closed because that queue was full |
 | `ironbgpd_task_restarts_total` | Counter | `task` | Lost tasks replaced. Only a peer's session task is replaced, after a backoff (`task="peer_session"`, ADR-032); nothing else is restarted |
 
 ### Quick check

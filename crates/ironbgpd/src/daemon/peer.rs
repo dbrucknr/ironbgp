@@ -5,11 +5,13 @@ use super::peering::{
     base_export_policy, import_policy_pair, install_rov_export_term, retire_off_lock,
 };
 use super::replay;
+use super::session_queue::queue_commands;
 use super::startup_gate::ReplayOutcome;
 #[allow(clippy::wildcard_imports)]
 use super::*;
-use crate::supervision::health::Health;
+use crate::supervision::{health::Health, log_limit::LogLimit};
 use ironbgp_session::transport::SESSION_LOG_TARGET;
+use tokio::sync::mpsc::error::TrySendError;
 
 impl DaemonState {
     pub(crate) fn add_peer(
@@ -1213,10 +1215,12 @@ pub(super) async fn run_command_processor<H, F, P>(
                         error: NotificationError::Cease(CeaseError::PeerDeconfigured),
                         data: vec![],
                     };
-                    let _ = tx.send(SessionCommand::HardStop(cease)).await;
-                    // A closed channel means the session task has died; its
-                    // forwarding task still ends with Retired.
-                    let _ = tx.send(SessionCommand::Retire).await;
+                    // If the session has ended, its forwarding task still
+                    // ends with Retired. If it takes no commands, the peer
+                    // stays marked, its address taken, until it does: only
+                    // the end of the task ends its connection.
+                    let stop = [SessionCommand::HardStop(cease), SessionCommand::Retire];
+                    queue_commands(peer_ip, &tx, stop);
                 } else {
                     // Nothing more is coming from the session: complete the
                     // removal from here, or the address would stay taken.
@@ -1390,9 +1394,10 @@ pub(super) async fn serve_bgp_listener<P: TcpMd5Port>(
     health: Health,
 ) {
     let accept_errors = super::listener_outage::watch(&mut listener, health);
+    let dropped = LogLimit::default();
     loop {
         match listener.accept().await {
-            Ok(inbound) => route_inbound(&listener, inbound, &incoming_senders).await,
+            Ok(inbound) => route_inbound(&listener, inbound, &incoming_senders, &dropped).await,
             Err(e) => {
                 accept_errors.record(&e, listener.is_listening());
                 // Do not spin on a persistent error (for example, a failed
@@ -1411,10 +1416,14 @@ pub(super) async fn serve_bgp_listener<P: TcpMd5Port>(
 /// peer, any key change made for it is visible here; a connection screened
 /// before that change (for example, accepted unkeyed just before `AddPeer`)
 /// is closed instead of reaching the new session.
+///
+/// `dropped` limits the lines about connections closed for want of room in a
+/// session's queue.
 pub(super) async fn route_inbound<P: TcpMd5Port>(
     listener: &BgpListener<P>,
     inbound: Inbound,
     incoming_senders: &RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
+    dropped: &LogLimit,
 ) {
     let peer = inbound.peer();
     let tx = incoming_senders.read().await.get(&peer.ip()).cloned();
@@ -1432,9 +1441,22 @@ pub(super) async fn route_inbound<P: TcpMd5Port>(
         }
         Some(tx) => {
             tracing::debug!(%peer, "accepted inbound BGP connection");
-            let _ = tx
-                .send(SessionCommand::IncomingConnection(inbound.into_stream()))
-                .await;
+            // Without waiting for room: this task accepts every peer's
+            // connections. A connection that finds none is closed, as one is
+            // while the session is Idle; the peer tries again, and so does the
+            // session itself.
+            let connection = SessionCommand::IncomingConnection(inbound.into_stream());
+            if let Err(TrySendError::Full(_)) = tx.try_send(connection) {
+                crate::metrics::on_inbound_connection_dropped(peer.ip());
+                if let Some(connections) = dropped.event() {
+                    tracing::warn!(
+                        %peer,
+                        connections,
+                        "inbound BGP connection closed: the session's command queue is full; \
+                         if this does not pass, the session is stuck"
+                    );
+                }
+            }
         }
         None => {
             tracing::debug!(%peer, "rejected inbound BGP connection from unknown peer");

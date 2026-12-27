@@ -2302,6 +2302,26 @@ Rejected:
   task) is not covered: it holds no state and has no code path that can panic, so it is
   not supervised.
 
+### Amendment, 2026-12-27: a session that is alive and takes no commands (#532)
+
+A session task that died is covered above. One that is alive but never gets back to its
+`select!` is not: its command queue fills, and whoever waits for room in it waits for good.
+No peer is known to be able to cause this, since the task waits for neither the peer nor the
+event loop. It would take a defect, and one session's defect must not stop the rest.
+
+- **No task that serves every peer waits for a session.** The command processor and the event
+  loop queue a command, or leave it waiting in its place in line in a task of its own. The
+  listener closes a connection that finds no room, as a session in Idle does (RFC 4271 §8.2.2);
+  the peer tries again, and so does the session.
+- **`RemovePeer` still completes only with the session's end.** Until then the address stays
+  taken and the peer's routes stay. Only the end of the task closes its connection, so a peer
+  said to be gone sooner could still hold a session with us, and one added again would meet it.
+
+Rejected: **a deadline after which `RemovePeer` treats the session as dead.** Nothing can end a
+task that does not yield, so the deadline would only change what is reported, to something untrue.
+Also rejected: **a watch over the forwarding tasks.** The reason above stands: they
+only receive and send, and end early only once the event loop has gone, which ends the process.
+
 ---
 
 ## ADR-033 — Whole-table management reads walk the RIB in chunks, without a held snapshot

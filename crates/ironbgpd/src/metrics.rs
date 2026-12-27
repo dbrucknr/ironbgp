@@ -218,6 +218,12 @@
 //                                                                      closed_by_station|failed|stalled (it took nothing for
 //                                                                      5 minutes)|behind (over 1 MiB of Peer Up and Peer Down
 //                                                                      waited for it). station: its address and port
+//     ironbgpd_session_command_queue_full_total{peer}            — times the daemon found a session's command queue full
+//                                                                      and left the command to wait for it (#532). More than
+//                                                                      a rare one means the session is stuck. No series
+//                                                                      until one is
+//     ironbgpd_bgp_inbound_connections_dropped_total{peer}       — inbound connections closed because the session's command
+//                                                                      queue was full (#532). No series until one is
 //     ironbgpd_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
@@ -432,6 +438,18 @@ pub(crate) fn on_listener_bind_failure(family: ListenerFamily) {
 /// Counts a failed accept on a BGP listener that is listening.
 pub(crate) fn on_bgp_accept_error(family: ListenerFamily) {
     metrics::counter!(BGP_ACCEPT_ERRORS, "afi" => family.afi()).increment(1);
+}
+
+/// Counts a command that found `peer`'s session's queue full and waits.
+pub(crate) fn on_session_command_queue_full(peer: IpAddr) {
+    metrics::counter!("ironbgpd_session_command_queue_full_total", "peer" => peer.to_string())
+        .increment(1);
+}
+
+/// Counts an inbound connection closed because its session's queue was full.
+pub(crate) fn on_inbound_connection_dropped(peer: IpAddr) {
+    metrics::counter!("ironbgpd_bgp_inbound_connections_dropped_total", "peer" => peer.to_string())
+        .increment(1);
 }
 
 const BMP_CONNECTED: &str = "ironbgpd_bmp_station_connected";
