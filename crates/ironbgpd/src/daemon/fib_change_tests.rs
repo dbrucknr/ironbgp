@@ -58,7 +58,7 @@ const FWD: Kind = Kind::Forward { metric: 10 };
 struct Table {
     routes: Vec<(Ipv4Addr, u8, Kind)>,
     generation: u64,
-    asked: HashMap<IpAddr, usize>,
+    asked: HashMap<Ipv4Addr, usize>,
 }
 
 /// The routing table next hops resolve against. IPv4 only.
@@ -109,16 +109,15 @@ impl ModelKernel {
             .copied()
     }
 
-    /// How many times selection asked whether a route for `prefix` resolves.
-    fn asked(&self, prefix: Nlri<Ipv4Addr>) -> usize {
-        let dest = IpAddr::V4(prefix.prefix().ip());
-        self.0
-            .lock()
-            .unwrap()
-            .asked
-            .get(&dest)
-            .copied()
-            .unwrap_or(0)
+    /// How many times selection asked whether a route through `next_hop`
+    /// resolves, an originated one or a learned one.
+    fn asked(&self, next_hop: Ipv4Addr) -> usize {
+        let table = self.0.lock().unwrap();
+        table.asked.get(&next_hop).copied().unwrap_or(0)
+    }
+
+    fn count(&self, next_hop: Ipv4Addr) {
+        *self.0.lock().unwrap().asked.entry(next_hop).or_default() += 1;
     }
 
     fn asked_total(&self) -> usize {
@@ -139,6 +138,7 @@ fn v4(next_hop: &NextHop) -> Ipv4Addr {
 
 impl NextHopOracle for ModelKernel {
     fn is_reachable(&self, next_hop: &NextHop) -> bool {
+        self.count(v4(next_hop));
         matches!(
             self.matching(v4(next_hop)),
             Some((_, _, Kind::Forward { .. }))
@@ -146,8 +146,8 @@ impl NextHopOracle for ModelKernel {
     }
 
     fn is_resolvable_for(&self, next_hop: &NextHop, destination: IpAddr, prefix_len: u8) -> bool {
-        *self.0.lock().unwrap().asked.entry(destination).or_default() += 1;
         let addr = v4(next_hop);
+        self.count(addr);
         let Some((_, matched, Kind::Forward { .. })) = self.matching(addr) else {
             return false;
         };
@@ -250,6 +250,37 @@ fn hosts(base: [u8; 2], n: u32) -> BTreeSet<Nlri<Ipv4Addr>> {
     (0..n).map(|i| host(base, i)).collect()
 }
 
+// ── A block that covers its own next hop ─────────────────────────────────────
+
+/// RFC 4271 §9.1.2.1 excludes routes "that would become unresolvable if they
+/// were installed in the Routing Table". An originated route is never installed
+/// (ADR-109), so a block may cover its own next hop: it is selected and sent.
+/// It still needs a next hop that resolves.
+#[test]
+fn an_originated_block_covering_its_next_hop_is_advertised() {
+    let block: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();
+    let discard = Ipv4Addr::new(192, 0, 2, 1);
+    let kernel = ModelKernel::with(&[("0.0.0.0/0", FWD)]);
+    let (mut state, mut rx) = established();
+    state.set_oracles(kernel.clone(), AlwaysReachable);
+
+    state.originate_route(originated(block, discard));
+    assert!(state.rib.loc_rib.best(&block).is_some(), "it is selected");
+    assert_eq!(
+        sent(&mut state, &mut rx),
+        (BTreeSet::from([block]), BTreeSet::new())
+    );
+
+    kernel.remove("0.0.0.0/0");
+    kernel_change(&mut state);
+    expire_mrai(&mut state);
+    assert_eq!(
+        sent(&mut state, &mut rx),
+        (BTreeSet::new(), BTreeSet::from([block])),
+        "nothing reaches the next hop any more"
+    );
+}
+
 // ── Work done ────────────────────────────────────────────────────────────────
 
 /// X starts resolving through a more specific route at another cost: every
@@ -261,16 +292,11 @@ fn check_one_next_hop_reruns_its_dependents() -> Result<(), String> {
     kernel.add("10.1.0.0/16", Kind::Forward { metric: 5 });
     kernel_change(&mut state);
 
-    for i in 0..50 {
-        let (x, y) = (
-            kernel.asked(host([198, 18], i)),
-            kernel.asked(host([198, 19], i)),
-        );
-        if (x, y) != (1, 0) {
-            return Err(format!(
-                "route {i}: run {x} times through X, {y} through Y; want 1, 0"
-            ));
-        }
+    let (x, y) = (kernel.asked(X), kernel.asked(Y));
+    if (x, y) != (50, 0) {
+        return Err(format!(
+            "run {x} times through X, {y} through Y; want 50, one per route, and 0"
+        ));
     }
     let (announced, withdrawn) = sent(&mut state, &mut rx);
     if !announced.is_empty() || !withdrawn.is_empty() {

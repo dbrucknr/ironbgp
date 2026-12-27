@@ -298,6 +298,17 @@ tables is an **interpretation**; the RFC does not discuss several.
 - The code also exempts some cases and restricts others. **This record does not accept
   them**; see ADR-009.
 
+### Amendment, 2026-12-27: originated routes
+
+The rule applies to learned routes only. §9.1.2.1 is about routes "that would become unresolvable
+if they were installed in the Routing Table", and since ADR-109 an originated route is never
+installed. Excluding one that covers its own next hop protected nothing: with `fib_install = true`,
+a block such as 192.0.2.0/24 with next hop 192.0.2.1 was accepted, logged once and never
+advertised. An originated route's next hop must still resolve.
+
+This is an **interpretation**: §9.1.2 says "if the route was installed", and does not say what to do
+with a route the speaker will never install.
+
 ---
 
 ## ADR-008 — Routes the kernel does not hold are still advertised
