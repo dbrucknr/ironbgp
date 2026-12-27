@@ -583,9 +583,10 @@ pub(crate) struct Entry {
     aside: bool,
     /// Its place in `ahead`, if it is there.
     ticket: u64,
-    /// If what is owed is a withdrawal, the time of the step that last took
+    /// A time its owner gives it ([`DirtySet::set_time`]). For a session, if what
+    /// is owed is a withdrawal, that of the step that last took
     /// the prefix out of the Adj-RIB-Out ([`FamilyQueue::clock`]).
-    pub(crate) withdrawn: u64,
+    pub(crate) time: u64,
 }
 
 impl Entry {
@@ -890,7 +891,7 @@ impl<A: IpAddress> DirtySet<A> {
                 ahead: false,
                 aside: false,
                 ticket: 0,
-                withdrawn: 0,
+                time: 0,
             },
         );
         self.order.insert(seq, nlri);
@@ -1095,10 +1096,10 @@ impl<A: IpAddress> DirtySet<A> {
         offered.into_iter().chain(self.apart.first().copied()).min()
     }
 
-    /// `nlri`, if it is pending, left the Adj-RIB-Out at `time`.
-    pub(crate) fn set_withdrawn(&mut self, nlri: &Nlri<A>, time: u64) {
+    /// Gives `nlri`, if it is pending, a time ([`Entry::time`]).
+    pub(crate) fn set_time(&mut self, nlri: &Nlri<A>, time: u64) {
         if let Some(entry) = self.entries.get_mut(nlri) {
-            entry.withdrawn = time;
+            entry.time = time;
         }
     }
 
@@ -1551,7 +1552,7 @@ impl<A: IpAddress> FamilyQueue<A> {
     fn move_to_walked(&mut self, nlri: Nlri<A>) {
         if let Some(entry) = self.changes.remove(&nlri) {
             self.walked.mark(nlri, entry.was_advertised);
-            self.walked.set_withdrawn(&nlri, entry.withdrawn);
+            self.walked.set_time(&nlri, entry.time);
             if entry.is_waiting() {
                 self.walked.set_aside(&nlri);
             }

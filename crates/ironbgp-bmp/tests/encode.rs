@@ -334,21 +334,6 @@ fn the_loc_rib_comes_up_as_an_emulated_peer() {
     assert_eq!(up.table_names(), ["global"]);
 }
 
-/// RFC 9069 §5.3: reason 6 and, since the Peer Up had it, the table name.
-#[test]
-fn the_loc_rib_goes_down_with_reason_6_and_its_name() {
-    let down = encode::loc_rib_down(&loc_rib_peer());
-    assert_eq!(down, whole(2, &[&LOC_RIB_HEADER, &[6], &GLOBAL]));
-    let decoded = BmpMessage::decode(&down).unwrap();
-    let BmpMessage::PeerDown { reason, .. } = decoded else {
-        panic!("not a Peer Down");
-    };
-    assert!(
-        matches!(reason, PeerDownReason::LocRibDown { .. }),
-        "{reason:?}"
-    );
-}
-
 /// RFC 7854 §4.6: "Following the common BMP header and per-peer header is a BGP
 /// Update PDU." Here the End-of-RIB of IPv4 unicast, an UPDATE of the minimum
 /// length (RFC 4724 §2).

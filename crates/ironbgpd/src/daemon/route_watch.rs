@@ -105,7 +105,19 @@ impl RouteWatchers {
     /// A new subscriber. Call it under the state lock, read or write, before
     /// the subscriber reads the table: every change after it is marked.
     pub(crate) fn subscribe(&self) -> Arc<RouteWatch> {
-        let watch = Arc::new(RouteWatch::default());
+        self.add(RouteWatch::default())
+    }
+
+    /// As [`subscribe`](Self::subscribe), for a BMP station (ADR-121): each
+    /// change has its time, and what is pending is counted in `pending`.
+    pub(crate) fn subscribe_station(&self, pending: metrics::Gauge) -> Arc<RouteWatch> {
+        let mut watch = RouteWatch::default();
+        watch.station = Some(pending);
+        self.add(watch)
+    }
+
+    fn add(&self, watch: RouteWatch) -> Arc<RouteWatch> {
+        let watch = Arc::new(watch);
         let mut watches = lock(&self.watches);
         watches.retain(|w| w.strong_count() > 0);
         watches.push(Arc::downgrade(&watch));
@@ -124,14 +136,16 @@ impl RouteWatchers {
     /// state write lock, after the change.
     pub(crate) fn mark_v4(&self, rib: &RibSnapshot, nlris: &[Nlri<Ipv4Addr>]) {
         for watch in self.live() {
-            watch.change(|p| p.v4.mark_all(&rib.loc_rib, nlris));
+            let at = watch.time();
+            watch.change(|p| p.v4.mark_all(&rib.loc_rib, nlris, at));
         }
     }
 
     /// IPv6 counterpart of [`mark_v4`](Self::mark_v4).
     pub(crate) fn mark_v6(&self, rib: &RibSnapshot, nlris: &[Nlri<Ipv6Addr>]) {
         for watch in self.live() {
-            watch.change(|p| p.v6.mark_all(&rib.loc_rib_v6, nlris));
+            let at = watch.time();
+            watch.change(|p| p.v6.mark_all(&rib.loc_rib_v6, nlris, at));
         }
     }
 
@@ -179,16 +193,26 @@ impl Drop for RouteWatchers {
     }
 }
 
+/// When a prefix last changed, in microseconds since the Unix epoch. 0 for a
+/// subscriber that does not ask for times ([`RouteWatch::station`]).
+pub(crate) type ChangedAt = u64;
+
+fn now() -> ChangedAt {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(0))
+}
+
 /// Where a subscriber's changes go: `WatchRoutes` makes events of them, BMP
 /// Route Monitoring messages. What a subscriber is owed does not depend on it.
 /// Called under the state read lock.
 pub(crate) trait Changes<A: IpAddress> {
     /// The walk reached `nlri`, unchanged since the subscription.
     fn current(&mut self, peer: PeerId, nlri: Nlri<A>, route: RouteRef<'_, A>);
-    /// `nlri` changed, and has this best route now.
-    fn announced(&mut self, peer: PeerId, nlri: Nlri<A>, route: RouteRef<'_, A>);
-    /// `nlri`, which the subscriber was given, has no route now.
-    fn withdrawn(&mut self, nlri: Nlri<A>);
+    /// `nlri` changed, last at `at`, and has this best route now.
+    fn announced(&mut self, peer: PeerId, nlri: Nlri<A>, route: RouteRef<'_, A>, at: ChangedAt);
+    /// `nlri`, which the subscriber was given, has no route since `at`.
+    fn withdrawn(&mut self, nlri: Nlri<A>, at: ChangedAt);
 }
 
 fn event(
@@ -210,12 +234,12 @@ impl<A: WatchedFamily> Changes<A> for Vec<proto::RouteEvent> {
         self.push(event(proto::RouteEventType::Current, Some(route), None));
     }
 
-    fn announced(&mut self, peer: PeerId, nlri: Nlri<A>, route: RouteRef<'_, A>) {
+    fn announced(&mut self, peer: PeerId, nlri: Nlri<A>, route: RouteRef<'_, A>, _: ChangedAt) {
         let route = A::to_proto(peer, nlri, route);
         self.push(event(proto::RouteEventType::Announced, Some(route), None));
     }
 
-    fn withdrawn(&mut self, nlri: Nlri<A>) {
+    fn withdrawn(&mut self, nlri: Nlri<A>, _: ChangedAt) {
         let prefix = Some(nlri.to_string());
         self.push(event(proto::RouteEventType::Withdrawn, None, prefix));
     }
@@ -244,6 +268,9 @@ pub(crate) struct RouteWatch {
     inner: Mutex<Pending>,
     /// Woken when a prefix is marked, and when the daemon's state goes.
     wake: Notify,
+    /// The gauge of a BMP station's pending prefixes; `None` for a
+    /// `WatchRoutes` client.
+    station: Option<metrics::Gauge>,
 }
 
 #[derive(Default)]
@@ -261,6 +288,30 @@ impl Pending {
 }
 
 impl RouteWatch {
+    /// The time to give changes made now.
+    fn time(&self) -> Option<ChangedAt> {
+        self.station.is_some().then(now)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn count(&self, before: usize, after: usize) {
+        match &self.station {
+            None => crate::metrics::add_watch_routes_pending(before, after),
+            // By the difference, which may be negative: changes are counted
+            // off the lock, so in any order.
+            Some(gauge) => gauge.increment(after as f64 - before as f64),
+        }
+    }
+
+    /// Whether every prefix first marked before `walk` ended has been taken,
+    /// for IPv4 and IPv6: with the walk's own, all there was at the
+    /// subscription. Changes made since the walk's end don't delay it, so it
+    /// becomes true however fast the table changes (ADR-121, decision 6).
+    pub(crate) fn dump_taken(&self, walk: &Walk) -> (bool, bool) {
+        let p = lock(&self.inner);
+        (p.v4.is_past(walk.marked_v4), p.v6.is_past(walk.marked_v6))
+    }
+
     /// Runs `f`, keeps the pending gauge in step, and wakes the stream if
     /// anything is pending.
     fn change<T>(&self, f: impl FnOnce(&mut Pending) -> T) -> T {
@@ -274,7 +325,7 @@ impl RouteWatch {
         if !spare.0.is_empty() || !spare.1.is_empty() {
             super::peering::retire_off_lock(spare);
         }
-        crate::metrics::add_watch_routes_pending(before, after);
+        self.count(before, after);
         if after > 0 {
             self.wake.notify_one();
         }
@@ -338,6 +389,9 @@ impl RouteWatch {
                 out,
             );
             walk.after_v6 = after;
+            if read < limit {
+                walk.marked_v6 = Some(p.v6.pending.next_seq());
+            }
             return read == limit;
         }
         let (read, after) =
@@ -345,6 +399,9 @@ impl RouteWatch {
         walk.after_v4 = after;
         // IPv6 starts in the next hold.
         walk.v4_done = read < limit;
+        if walk.v4_done {
+            walk.marked_v4 = Some(p.v4.pending.next_seq());
+        }
         true
     }
 
@@ -373,7 +430,7 @@ impl RouteWatch {
 impl Drop for RouteWatch {
     fn drop(&mut self) {
         let left = lock(&self.inner).len();
-        crate::metrics::add_watch_routes_pending(left, 0);
+        self.count(left, 0);
     }
 }
 
@@ -388,6 +445,10 @@ pub(crate) struct Walk {
     end_v4: Option<Nlri<Ipv4Addr>>,
     end_v6: Option<Nlri<Ipv6Addr>>,
     v4_done: bool,
+    /// Once the walk of the family is over, what the next prefix marked then
+    /// got as its place in the order: those before it belong to the dump.
+    marked_v4: Option<u64>,
+    marked_v6: Option<u64>,
 }
 
 impl Walk {
@@ -400,6 +461,8 @@ impl Walk {
             end_v4: rib.loc_rib.last_best_prefix(),
             end_v6: rib.loc_rib_v6.last_best_prefix(),
             v4_done: false,
+            marked_v4: None,
+            marked_v6: None,
         }
     }
 }
@@ -467,10 +530,19 @@ impl<A: IpAddress> Family<A> {
         (read, after)
     }
 
-    fn mark_all(&mut self, rib: &LocRib<A>, nlris: &[Nlri<A>]) {
+    fn mark_all(&mut self, rib: &LocRib<A>, nlris: &[Nlri<A>], at: Option<ChangedAt>) {
         for &nlri in nlris {
             self.mark(rib, nlri);
+            if let Some(at) = at {
+                self.pending.set_time(&nlri, at);
+            }
         }
+    }
+
+    /// Whether nothing pending was first marked before `end`, the place the
+    /// next mark would have had when the walk ended.
+    fn is_past(&self, end: Option<u64>) -> bool {
+        end.is_some_and(|end| self.pending.peek_oldest_seq().is_none_or(|seq| seq >= end))
     }
 
     fn mark(&mut self, rib: &LocRib<A>, nlri: Nlri<A>) {
@@ -492,13 +564,13 @@ impl<A: IpAddress> Family<A> {
     /// Sends up to `limit` pending prefixes into `out`. Returns how many
     /// prefixes it handled.
     fn take(&mut self, rib: &LocRib<A>, limit: usize, out: &mut impl Changes<A>) -> usize {
-        let batch: Vec<Nlri<A>> = self
+        let batch: Vec<(Nlri<A>, ChangedAt)> = self
             .pending
             .pending_before(None)
             .take(limit)
-            .map(|(nlri, _)| nlri)
+            .map(|(nlri, entry)| (nlri, entry.time))
             .collect();
-        for &nlri in &batch {
+        for &(nlri, at) in &batch {
             self.pending.remove(&nlri);
             // Negative control: the pending prefixes are dropped unsent.
             #[cfg(test)]
@@ -510,12 +582,12 @@ impl<A: IpAddress> Family<A> {
                     let peer = rib
                         .best_peer(&nlri)
                         .unwrap_or_else(|| PeerId::from(Ipv4Addr::UNSPECIFIED));
-                    out.announced(peer, nlri, route);
+                    out.announced(peer, nlri, route, at);
                     self.held.insert(nlri, ());
                 }
                 None => {
                     if self.held.remove(&nlri).is_some() {
-                        out.withdrawn(nlri);
+                        out.withdrawn(nlri, at);
                     }
                 }
             }

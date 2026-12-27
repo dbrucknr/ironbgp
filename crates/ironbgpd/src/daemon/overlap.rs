@@ -5,7 +5,7 @@
 //! [`FamilyQueue::apply`] marks: all that the coalescing buffers held for the
 //! session. Each announcement owed is in [`FamilyQueue::unsent`] with the step
 //! it has been owed since; a withdrawal's time is the last step that took the
-//! route away ([`Entry::withdrawn`](super::outbound_queue::Entry::withdrawn)).
+//! route away ([`Entry::time`](super::outbound_queue::Entry::time)).
 //!
 //! # Rule 1: a removal waits
 //!
@@ -853,13 +853,13 @@ impl<A: IpAddress> FamilyQueue<A> {
         if fault(Fault::WithdrawalTimedFirst) && self.withdrawn(nlri) > 0 {
             return;
         }
-        self.walked.set_withdrawn(nlri, time);
-        self.changes.set_withdrawn(nlri, time);
+        self.walked.set_time(nlri, time);
+        self.changes.set_time(nlri, time);
     }
 
     /// When the pending withdrawal of `nlri` was made.
     fn withdrawn(&self, nlri: &Nlri<A>) -> u64 {
-        self.pending_entry(nlri).map_or(0, |(_, e)| e.withdrawn)
+        self.pending_entry(nlri).map_or(0, |(_, e)| e.time)
     }
 
     /// The withdrawal of `nlri`, which is pending, waits.

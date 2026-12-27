@@ -112,21 +112,11 @@ const LOC_RIB_NAME: &[u8] = b"global";
 pub fn loc_rib_up(peer: &PerPeerHeader, open: &[u8]) -> Bytes {
     message(MessageType::PeerUpNotification, |body| {
         put_per_peer_header(body, peer);
-        // The local address and both ports: "not applicable".
-        body.put_bytes(0, 16 + 2 + 2);
+        // The local address (16 octets) and both ports (2 each): "not
+        // applicable".
+        body.put_bytes(0, 20);
         body.put_slice(open);
         body.put_slice(open);
-        put_tlv(body, PEER_UP_TLV_VRF_TABLE_NAME, LOC_RIB_NAME);
-    })
-}
-
-/// The Peer Down of that peer: "MUST use reason code 6", with the table name,
-/// which "MUST be included if it was in the Peer Up" (RFC 9069 §5.3).
-#[must_use]
-pub fn loc_rib_down(peer: &PerPeerHeader) -> Bytes {
-    message(MessageType::PeerDownNotification, |body| {
-        put_per_peer_header(body, peer);
-        body.put_u8(6);
         put_tlv(body, PEER_UP_TLV_VRF_TABLE_NAME, LOC_RIB_NAME);
     })
 }
