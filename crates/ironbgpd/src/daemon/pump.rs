@@ -65,7 +65,8 @@
 //! full UPDATEs and little is built only to be held back: a window ends short
 //! where the guess is wrong (the first, or where prefix lengths or attributes
 //! change), or where the hold's time cuts it short. The size is a guess for
-//! performance only (`FamilyQueue::prefixes_per_update`). Held back is built
+//! performance only (`FamilyQueue::prefixes_per_update`; changes have guesses
+//! of their own, `changes_per_update`). Held back is built
 //! twice: 1.0–1.6 % of prefixes in release dumps of 1M–3M routes.
 //!
 //! The walk, likewise, marks no more than its hold can then send in whole
@@ -434,7 +435,11 @@ impl DaemonState {
             let room_for_nlri = max_len.saturating_sub(UPDATE_FIXED_OVERHEAD);
             for (per_update, longest_nlri) in [
                 (&mut queue.v4.prefixes_per_update, 5),
+                (&mut queue.v4.changes_per_update, 5),
+                (&mut queue.v4.waiting_per_update, 5),
                 (&mut queue.v6.prefixes_per_update, 17),
+                (&mut queue.v6.changes_per_update, 17),
+                (&mut queue.v6.waiting_per_update, 17),
             ] {
                 if *per_update == 0 {
                     *per_update = (room_for_nlri / longest_nlri).max(1);
@@ -905,13 +910,15 @@ where
     // every prefix sent, for the density when none was full.
     let mut most_full = 0_usize;
     let mut prefixes = 0_usize;
+    // And every decision built, sent or not.
+    let mut decided = 0_usize;
     // Enough prefixes to fill what may be sent at the last pump's packing
     // density, doubled each time a window leaves room: the prefixes left
     // unsent in a window are at most what was sent, so the work stays
     // proportional to what goes out. Never more than the hold has left.
     let mut window = limit
         .min(*room)
-        .saturating_mul(queue.prefixes_per_update)
+        .saturating_mul(*queue.per_update(work))
         .max(1);
     while *room > 0 {
         // RFC 4724 §2, §4: once, as soon as the initial update is out.
@@ -1061,6 +1068,7 @@ where
             hold_work(HoldUnit::Grouped, 1);
             grouping.push(decision);
         }
+        decided += built;
         let mut held_back = false;
         if built > 0 {
             let mut packer = grouping.finish();
@@ -1162,18 +1170,7 @@ where
         }
         window = window.saturating_mul(2);
     }
-    // With no full UPDATE of walked prefixes (every route its own
-    // attributes), what was sent is the best guess there is. Not from later
-    // changes alone: each goes as it comes, in an UPDATE of its own, and says
-    // nothing of how many fit.
-    if most_full > 0 {
-        queue.prefixes_per_update = most_full;
-    } else if work == Work::Walk
-        && let Some(density) = prefixes.checked_div(pumped.sent)
-    {
-        queue.prefixes_per_update = density.max(1);
-    }
-
+    queue.learn_packing(work, most_full, prefixes, pumped.sent, decided > prefixes);
     Ok(pumped)
 }
 

@@ -363,6 +363,17 @@ pub(crate) enum Mutant {
     /// The prefixes of an UPDATE the flush rule holds back are taken out of
     /// the pending set as if sent: lost.
     HeldBackLost,
+    /// A pump that built more later changes than it could send does not lower
+    /// its guess of how many fit in an UPDATE: after a table that shares its
+    /// attributes, changes that share none are built by the hundred for each
+    /// one sent, in every hold.
+    ChangeEstimateKept,
+    /// The guess is lowered by any later change, also by single ones that all
+    /// went, each in an UPDATE of its own.
+    ChangeEstimateFollowsAll,
+    /// The guess, once lowered, is never raised by a pump that sent all it
+    /// built: a peer with room for one UPDATE at a time gets one prefix in each.
+    ChangeEstimateNeverRaised,
     /// Every UPDATE goes as soon as it is built: no open UPDATE of walked
     /// prefixes is held back for the prefixes the walk marks next, and a
     /// window too small to fill one is started anyway, as before ADR-068.

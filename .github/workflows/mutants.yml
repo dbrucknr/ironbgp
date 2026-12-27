@@ -1,0 +1,60 @@
+name: Mutants
+
+# Changes the lines a pull request touched, one small way at a time, and reports
+# the changes that no test notices (issue #617). Advisory: a missed mutant is a
+# question for the author, not a failure, so this job fails only when it could
+# not do its work. How to read and triage the list:
+# docs/src/commands/fuzz-coverage.md, "cargo-mutants".
+
+on:
+  pull_request:
+
+# A new push replaces the run in flight.
+concurrency:
+  group: mutants-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: Mutants (advisory, ${{ matrix.shard }} of 6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    env:
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      # The merge of the pull request into its base, and both parents.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      # The same lines the pull request shows, whatever its base branch.
+      - name: Find the changed Rust code
+        id: diff
+        run: |
+          git diff HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+          if [ -s "$RUNNER_TEMP/pr.diff" ]; then echo "rust=yes" >> "$GITHUB_OUTPUT"; fi
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.diff.outputs.rust
+      - name: Install protoc and mold
+        if: steps.diff.outputs.rust
+        run: .github/scripts/apt-install.sh protobuf-compiler mold
+      - uses: taiki-e/install-action@v2
+        if: steps.diff.outputs.rust
+        with:
+          tool: cargo-nextest,cargo-mutants@27.1.0
+      # Up to 75 minutes; what was not reached by then is reported as such.
+      - name: Test the mutants
+        if: steps.diff.outputs.rust
+        run: .github/scripts/mutants.py run "$RUNNER_TEMP/pr.diff" "$((${{ matrix.shard }} - 1))/6" "$RUNNER_TEMP" 75
+      - name: Report
+        if: always() && steps.diff.outputs.rust
+        run: .github/scripts/mutants.py report "$RUNNER_TEMP"
