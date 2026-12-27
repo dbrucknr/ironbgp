@@ -208,6 +208,30 @@ fn each_sessions_first_end_of_rib_is_logged_and_repeats_are_summarised() {
     }
 }
 
+/// DEBUG has each message once: the first by its INFO line, and the others by
+/// one of their own.
+#[test]
+fn debug_has_every_message() {
+    let (mut state, _receivers) = state();
+    let (captured, _guard) = capture(EnvFilter::new(
+        "ironbgpd::daemon::route=debug,ironbgpd::daemon::route_refresh=debug",
+    ));
+    for _ in 0..20 {
+        state.on_route_refresh(A.into(), V4);
+        state.on_route_update(A.into(), end_of_rib(V4));
+    }
+    let lines = captured.lines();
+    let of = |start| {
+        let matching = lines.iter().filter(|l| l.message.starts_with(start));
+        matching.count()
+    };
+    assert_eq!(of("re-advertising Adj-RIB-Out on ROUTE-REFRESH"), 1);
+    assert_eq!(of("answering ROUTE-REFRESH"), 19);
+    assert_eq!(of("received IPv4 End-of-RIB marker"), 1);
+    assert_eq!(of("another End-of-RIB from the peer"), 1);
+    assert_eq!(of("repeated End-of-RIB"), 18);
+}
+
 /// The heartbeat writes the summaries of a flood that is over, those of the
 /// messages and of the routes not sent, with the state lock released (#623).
 #[tokio::test(flavor = "current_thread")]
