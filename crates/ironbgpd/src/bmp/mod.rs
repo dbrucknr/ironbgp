@@ -131,15 +131,11 @@ impl Stations {
             tracing::debug!(%peer, "no record of the connection: no BMP Peer Up");
             return;
         };
-        let header = PerPeerHeader::global(
-            peer,
-            info.peer_as,
-            info.peer_bgp_id,
-            Some(SystemTime::now()),
-        );
+        let header = header(peer, info.peer_as, info.peer_bgp_id);
         let message = encode::peer_up(
             &header,
             &PeerConnection {
+                // In the family of the header, whose V flag covers both.
                 local_address: connection.local.ip().to_canonical(),
                 local_port: connection.local.port(),
                 remote_port: connection.remote.port(),
@@ -205,7 +201,7 @@ impl Stations {
         let Some(up) = inner.up.remove(&peer) else {
             return;
         };
-        let header = PerPeerHeader::global(peer, up.peer_as, up.bgp_id, Some(SystemTime::now()));
+        let header = header(peer, up.peer_as, up.bgp_id);
         let message = encode::peer_down(&header, reason);
         self.push(&mut inner, &message);
     }
@@ -311,6 +307,13 @@ impl Stations {
     fn waiting(&self, index: usize) -> usize {
         self.lock().queues[index].as_ref().map_or(0, |q| q.octets)
     }
+}
+
+/// `peer`'s header, as of now. An IPv4 peer can be configured by its
+/// IPv4-mapped IPv6 address, and is reported as the IPv4 peer it is.
+fn header(peer: IpAddr, peer_as: u32, bgp_id: Ipv4Addr) -> PerPeerHeader {
+    let now = SystemTime::now();
+    PerPeerHeader::global(peer.to_canonical(), peer_as, bgp_id, Some(now))
 }
 
 /// A station task that [`Stations::stop`] waits for, however it ends.

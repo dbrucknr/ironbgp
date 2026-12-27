@@ -137,6 +137,44 @@ fn a_station_is_told_of_every_session_once_whenever_it_connects() {
     assert_eq!(queued(&stations, 0), []);
 }
 
+/// RFC 7854 §4.10: the Local Address is IPv4 or IPv6 "as determined by the V
+/// flag" of the per-peer header, so both ends are written in one family. A peer
+/// configured by its IPv4-mapped address is an IPv4 peer (RFC 4291 §2.5.5.2: such
+/// an address is one "used to represent the addresses of IPv4 nodes").
+#[test]
+fn both_ends_of_a_connection_are_reported_in_one_family() {
+    let stations = Stations::new(1);
+    stations.subscribe(0);
+    let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+    let v6: IpAddr = "2001:db8::1".parse().unwrap();
+    for (peer, ours, reported, local) in [
+        (A, "192.0.2.254", A, "192.0.2.254"),
+        // As a dual-stack socket names them.
+        (A, "::ffff:192.0.2.254", A, "192.0.2.254"),
+        (mapped, "::ffff:192.0.2.254", A, "192.0.2.254"),
+        (mapped, "192.0.2.254", A, "192.0.2.254"),
+        (v6, "2001:db8::254", v6, "2001:db8::254"),
+    ] {
+        let mut info = session(peer, 1);
+        info.connection.as_mut().unwrap().local = SocketAddr::new(ours.parse().unwrap(), 179);
+        stations.established(peer, &info);
+        stations.terminated(peer, &TerminationReason::Unclean);
+        let Next::Send(message) = stations.next(0) else {
+            panic!("no Peer Up");
+        };
+        let Ok(BmpMessage::PeerUp(up)) = BmpMessage::decode(&message) else {
+            panic!("not a Peer Up");
+        };
+        assert_eq!(up.peer.address(), Some(reported), "{peer} {ours}");
+        assert_eq!(up.local_address, local.parse::<IpAddr>().unwrap());
+        // The Peer Down is for the same peer.
+        let Next::Send(message) = stations.next(0) else {
+            panic!("no Peer Down");
+        };
+        assert_eq!(read_back(&message), Said::Down(reported, 4));
+    }
+}
+
 /// A peer that was never reported up is not reported down: a connection that
 /// failed before Established, or a session held down after a maximum-prefix
 /// Cease, which the daemon does not take on.
