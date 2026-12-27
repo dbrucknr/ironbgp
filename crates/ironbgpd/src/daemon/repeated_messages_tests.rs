@@ -92,12 +92,15 @@ fn counted(peer: Ipv4Addr, family: &str, n: u64) -> ((String, String), u64) {
 /// The lines about these messages at INFO.
 fn lines(captured: &Captured) -> Vec<Line> {
     let mut lines = captured.lines();
-    lines.retain(|l| l.target == "ironbgpd::daemon::repeated_messages");
+    lines.retain(|l| l.message.contains("End-of-RIB") || l.message.contains("ROUTE-REFRESH"));
     lines
 }
 
 fn logged() -> (Captured, tracing::subscriber::DefaultGuard) {
-    capture(EnvFilter::new("ironbgpd::daemon::repeated_messages=info"))
+    // The targets these lines have always had, as `docs/` shows them.
+    capture(EnvFilter::new(
+        "ironbgpd::daemon::route=info,ironbgpd::daemon::route_refresh=info",
+    ))
 }
 
 /// Peer, family and count of each line.

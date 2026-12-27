@@ -16,6 +16,11 @@ use ironbgp_types::AfiSafi;
 use super::DaemonState;
 use super::family_gate::{DiscardLog, FamilyLabel, LogLine, SUMMARY_INTERVAL, Summary};
 
+/// The targets of the lines are those of the modules that handle the messages,
+/// for `RUST_LOG` filters that name them.
+const END_OF_RIB: &str = "ironbgpd::daemon::route";
+const ROUTE_REFRESH: &str = "ironbgpd::daemon::route_refresh";
+
 /// The message, and the family it is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Message {
@@ -53,9 +58,9 @@ impl DaemonState {
         if !first {
             self.report_message(peer, Message::EndOfRib(family), Instant::now());
         } else if afi_safi == AfiSafi::IPV4_UNICAST {
-            tracing::info!(%peer, "received IPv4 End-of-RIB marker (RFC 4724 §2)");
+            tracing::info!(target: END_OF_RIB, %peer, "received IPv4 End-of-RIB marker (RFC 4724 §2)");
         } else {
-            tracing::info!(%peer, "received IPv6 unicast End-of-RIB marker (RFC 4724 §2)");
+            tracing::info!(target: END_OF_RIB, %peer, "received IPv6 unicast End-of-RIB marker (RFC 4724 §2)");
         }
     }
 
@@ -64,6 +69,7 @@ impl DaemonState {
         let line = self.message_log().count(peer, message, 0, now);
         match (line, message) {
             (LogLine::First, Message::RouteRefresh(_)) => tracing::info!(
+                target: ROUTE_REFRESH,
                 %peer,
                 family,
                 "re-advertising Adj-RIB-Out on ROUTE-REFRESH (RFC 2918 §4); further requests \
@@ -71,6 +77,7 @@ impl DaemonState {
                 SUMMARY_INTERVAL.as_secs()
             ),
             (LogLine::First, Message::EndOfRib(_)) => tracing::info!(
+                target: END_OF_RIB,
                 %peer,
                 family,
                 "another End-of-RIB from the peer in the same session; further ones are \
@@ -82,7 +89,14 @@ impl DaemonState {
         }
         // As many as the peer sends: DEBUG (ADR-079).
         if line != LogLine::First {
-            tracing::debug!(%peer, ?message, "repeated message");
+            match message {
+                Message::RouteRefresh(_) => {
+                    tracing::debug!(target: ROUTE_REFRESH, %peer, family, "answering ROUTE-REFRESH");
+                }
+                Message::EndOfRib(_) => {
+                    tracing::debug!(target: END_OF_RIB, %peer, family, "repeated End-of-RIB");
+                }
+            }
         }
     }
 
@@ -104,12 +118,14 @@ fn log_summary(peer: IpAddr, message: Message, count: u64) {
     let family = message.family();
     match message {
         Message::RouteRefresh(_) => tracing::info!(
+            target: ROUTE_REFRESH,
             %peer,
             family,
             count,
             "more ROUTE-REFRESH requests answered since the last line"
         ),
         Message::EndOfRib(_) => tracing::info!(
+            target: END_OF_RIB,
             %peer,
             family,
             count,
