@@ -287,8 +287,11 @@ pub(crate) const HOLD_PREFIXES: usize = 4_096;
 
 /// The first ticket of the prefixes that a new session is sent early because
 /// they were last originated as urgent (#789): after any ticket of a change made
-/// urgent during the session, which so never waits behind them.
+/// urgent during the session. While both are pending, one urgent UPDATE in
+/// [`URGENT_RUN`] + 1 is theirs ([`FamilyQueue::recent_run`]).
 const RECENT: u64 = 1 << 63;
+const NEW_TICKETS: std::ops::Range<u64> = 0..RECENT;
+const RECENT_TICKETS: std::ops::Range<u64> = RECENT..u64::MAX;
 
 /// How many units of work (prefixes visited by a walk, decisions built and
 /// grouped, prefixes put in UPDATEs) pass between readings of the clock.
@@ -1157,13 +1160,16 @@ impl<A: IpAddress> DirtySet<A> {
     }
 
     /// The urgent prefixes that do not wait, by their tickets, with their
-    /// entries, of those marked before `before` if it is given.
+    /// entries: those whose ticket is in `tickets`, and that were marked before
+    /// `before` if it is given.
     pub(crate) fn urgent_before(
         &self,
+        tickets: std::ops::Range<u64>,
         before: Option<u64>,
     ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         self.urgent
-            .values()
+            .range(tickets)
+            .map(|(_, nlri)| nlri)
             .filter_map(|nlri| self.entries.get(nlri).map(|e| (*nlri, *e)))
             .filter(move |(_, e)| before.is_none_or(|b| e.seq < b))
     }
@@ -1525,6 +1531,11 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// as urgent ([`recent_urgent`](super::recent_urgent)), which it visits
     /// before their place in the table. Empty once the walk has ended.
     pub(crate) recent: super::recent_urgent::Unvisited,
+    /// UPDATEs of changes made urgent in this session, since the last with one
+    /// of the prefixes sent early: after [`URGENT_RUN`], one of these is next.
+    /// Without that, changes made urgent without a pause would keep them from
+    /// the peer, and End-of-RIB, which waits for them.
+    recent_run: usize,
     /// Changes whenever a pass begins or takes an earlier time: what there is
     /// to visit for a withdrawal that waits is then to be looked at afresh.
     pub(crate) passes_seen: u64,
@@ -1585,6 +1596,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             next_urgent: 0,
             urgent_held: ironbgp_rib::growing::GrowingMap::new(),
             recent: 0..0,
+            recent_run: 0,
             passes_seen: 0,
             changed_ahead: ironbgp_rib::growing::GrowingMap::new(),
             end_of_rib: EndOfRib::NotDue,
@@ -1787,8 +1799,9 @@ impl<A: IpAddress> FamilyQueue<A> {
     }
 
     /// `nlri`, which a new session is sent early because it was last originated
-    /// as urgent, takes its place among the urgent changes: behind every change
-    /// made urgent in this session, now or later.
+    /// as urgent, takes its place among the urgent changes: behind those made
+    /// urgent in this session, now or later, but for a turn of its own
+    /// ([`recent_run`](Self::recent_run)).
     pub(crate) fn make_recent_urgent(&mut self, nlri: Nlri<A>) {
         #[cfg(test)]
         let first = if super::mutants::active(super::mutants::Mutant::RecentBeforeNew) {
@@ -1829,9 +1842,12 @@ impl<A: IpAddress> FamilyQueue<A> {
         self.urgent_held.remove(&nlri.masked());
     }
 
-    /// How many urgent prefixes are pending that do not wait (ADR-101).
-    pub(crate) fn urgent_offered(&self) -> usize {
-        self.walked.urgent.len() + self.changes.urgent.len()
+    /// Whether at least `n` of the prefixes sent early are pending and do not
+    /// wait (ADR-101). Looks at `n` at the most.
+    pub(crate) fn recent_offers(&self, n: usize) -> bool {
+        let walked = self.walked.urgent.range(RECENT_TICKETS);
+        let changes = self.changes.urgent.range(RECENT_TICKETS);
+        walked.chain(changes).take(n).count() >= n
     }
 
     /// Whether MRAI may hold an urgent change back.
@@ -2097,11 +2113,56 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
     }
 
-    /// The urgent prefixes that can be sent now, in the order they were made
-    /// urgent, whichever set they are in.
+    /// The urgent prefixes that can be sent now: those made urgent in this
+    /// session, then those sent early because they were before it; or the other
+    /// way round if it is their turn ([`recent_run`](Self::recent_run)).
     pub(crate) fn urgent_now(&self) -> impl Iterator<Item = Nlri<A>> + '_ {
-        let mut walked = self.walked.urgent_before(self.walked_horizon()).peekable();
-        let mut changes = self.changes.urgent_before(None).peekable();
+        #[cfg(test)]
+        let starved = super::mutants::active(super::mutants::Mutant::RecentStarved);
+        #[cfg(not(test))]
+        let starved = false;
+        let (first, then) = if self.recent_run >= URGENT_RUN && !starved {
+            (RECENT_TICKETS, NEW_TICKETS)
+        } else {
+            (NEW_TICKETS, RECENT_TICKETS)
+        };
+        self.urgent_in(first).chain(self.urgent_in(then))
+    }
+
+    /// Whether prefixes of both kinds ([`urgent_now`](Self::urgent_now)) are
+    /// pending: they then take turns, an UPDATE at a time.
+    pub(crate) fn recent_takes_turns(&self) -> bool {
+        let any = |tickets: std::ops::Range<u64>| {
+            [&self.walked, &self.changes]
+                .iter()
+                .any(|set| set.urgent.range(tickets.clone()).next().is_some())
+        };
+        any(NEW_TICKETS) && any(RECENT_TICKETS)
+    }
+
+    /// An UPDATE of urgent prefixes with `carried` is about to be taken out:
+    /// counts it for [`recent_run`](Self::recent_run).
+    pub(crate) fn urgent_sent(&mut self, carried: &[Nlri<A>]) {
+        if !self.recent_takes_turns() {
+            self.recent_run = 0;
+            return;
+        }
+        let recent = carried.iter().any(|nlri| {
+            self.pending_entry(nlri)
+                .is_some_and(|(_, entry)| entry.urgent && entry.ticket >= RECENT)
+        });
+        self.recent_run = if recent { 0 } else { self.recent_run + 1 };
+    }
+
+    /// The urgent prefixes with a ticket in `tickets` that can be sent now, in
+    /// that order, whichever set they are in.
+    fn urgent_in(&self, tickets: std::ops::Range<u64>) -> impl Iterator<Item = Nlri<A>> + '_ {
+        let horizon = self.walked_horizon();
+        let mut walked = self
+            .walked
+            .urgent_before(tickets.clone(), horizon)
+            .peekable();
+        let mut changes = self.changes.urgent_before(tickets, None).peekable();
         std::iter::from_fn(move || {
             let from_walked = match (walked.peek(), changes.peek()) {
                 (Some((_, w)), Some((_, c))) => w.ticket < c.ticket,
@@ -2608,7 +2669,10 @@ mod tests {
                 .collect();
             apart.sort_unstable();
             let apart: Vec<_> = apart.into_iter().map(|(_, n)| n).collect();
-            let offered_apart: Vec<_> = set.urgent_before(None).map(|(n, _)| n).collect();
+            let offered_apart: Vec<_> = set
+                .urgent_before(0..u64::MAX, None)
+                .map(|(n, _)| n)
+                .collect();
             if offered_apart != apart {
                 return Err(format!(
                     "after {after}: urgent {offered_apart:?}, expected {apart:?}"

@@ -1076,9 +1076,10 @@ impl<A: IpAddress> FamilyQueue<A> {
     }
 
     /// Visits the prefixes last originated as urgent, before the initial walk
-    /// comes to their place in the table (#789), until `want` urgent prefixes
-    /// are pending, the list ends, or `budget` is spent. A change made urgent
-    /// meanwhile goes before them all ([`FamilyQueue::make_recent_urgent`]).
+    /// comes to their place in the table (#789): once fewer than `per_update` of
+    /// them are pending, `want` more, unless the list ends or `budget` is spent.
+    /// Changes made urgent in the session do not count, or they would keep the
+    /// list from being visited.
     ///
     /// The walk itself does not move. Coming to a prefix visited here, it finds
     /// that the peer holds the route, or that it is pending, and does not send
@@ -1088,10 +1089,16 @@ impl<A: IpAddress> FamilyQueue<A> {
         recent: &super::recent_urgent::RecentUrgent<A>,
         adj: &mut AdjRibOut<A>,
         table: &mut Table<'_, A>,
-        want: usize,
+        (want, per_update): (usize, usize),
         budget: &mut HoldBudget,
     ) {
-        while !self.recent.is_empty() && self.urgent_offered() < want && !budget.spent() {
+        if self.recent.is_empty() || self.recent_offers(per_update) {
+            return;
+        }
+        for _ in 0..want {
+            if budget.spent() {
+                return;
+            }
             let Some(walk) = self
                 .walk
                 .filter(|walk| walk.mode == super::outbound_queue::WalkMode::Initial)

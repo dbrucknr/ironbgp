@@ -288,6 +288,8 @@ pub(crate) enum Mutant {
     RecentMovesTheWalk,
     /// They go before a change made urgent since the session began.
     RecentBeforeNew,
+    /// They get no turn while changes made urgent since are pending.
+    RecentStarved,
     /// A withdrawal leaves its prefix among them.
     RecentKeepsWithdrawn,
     /// A window of urgent changes is sent to its end, though one of its

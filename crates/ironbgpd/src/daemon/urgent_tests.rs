@@ -999,3 +999,40 @@ fn a_turn_that_also_sends_is_used_up() {
     assert!(at[0] <= 1, "at once: {at:?}");
     assert_eq!(at[1] - at[0], WALK_RUN + 1 + WALK_RUN + 1, "{at:?}");
 }
+
+/// Changes made urgent without a pause, one for each UPDATE the peer reads, do
+/// not keep the list, and End-of-RIB after it, from the peer: of 4 urgent
+/// UPDATEs, at least 1 is of the list while both are pending.
+fn check_the_list_is_not_starved() {
+    let mut net = before_a_reconnect(60, 20);
+    net.reconnect(1);
+    let mut sent = Vec::new();
+    let mut live = 1_000;
+    while net.end_of_ribs < 2 {
+        // 60 of the table at 1 UPDATE in 4, and what it takes to begin and end.
+        assert!(sent.len() < 4 * 60 + 40, "no End-of-RIB: {}", kinds(&sent));
+        net.originate(Class::Urgent, &[(&urgent(live), live)]);
+        live += 1;
+        sent.extend(net.read(1));
+    }
+    let list = names(20, urgent);
+    let last = sent
+        .iter()
+        .rposition(|u| list.iter().any(|name| name == u.prefix()))
+        .expect("the list");
+    // 20 of the list at 1 in 4 of 3 in 4, and a run of each kind around it.
+    assert!(last < 20 * 16 / 3 + 8, "the list ended at {last}");
+}
+
+#[test]
+fn urgent_changes_without_a_pause_do_not_starve_the_list() {
+    check_the_list_is_not_starved();
+}
+
+#[test]
+fn control_urgent_changes_starve_the_list() {
+    assert!(fails_under(
+        Mutant::RecentStarved,
+        check_the_list_is_not_starved
+    ));
+}

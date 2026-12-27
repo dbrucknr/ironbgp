@@ -10073,7 +10073,9 @@ The daemon can't tell which routes matter: a block and an entry of a list look t
      sent, never whether.
    - Each is evaluated as the walk would, a few UPDATEs' worth ahead. The walk doesn't move, and doesn't
      send it again. End-of-RIB still follows the whole table.
-   - Changes made urgent since the session began go before what is left of the list.
+   - Changes made urgent since the session began go before what is left of the list, 3 UPDATEs to 1 while
+     both are pending. Always before would let changes made without a pause, as in an attack, keep the
+     list from the peer, and End-of-RIB, which waits for what was visited, for good.
 
 ### What it doesn't do
 
@@ -10105,6 +10107,6 @@ and of the whole daemon make urgent calls among all their other steps. Each rule
 fail its test: ordinary changes demote; MRAI's release forgets; the walk takes the class; the class is set
 after the pump; urgent changes share the rest's rotation of families; an urgent withdrawal waits with the
 rest; the count starts again at every wake-up; the rest gets nothing; an urgent UPDATE overtakes End-of-RIB;
-the list is put ahead without being evaluated, moves the walk, keeps a withdrawn prefix, or goes before a new
-urgent change.
+the list is put ahead without being evaluated, moves the walk, keeps a withdrawn prefix, goes before a new
+urgent change, or gets no turn while there are new ones.
 The last was a defect in the first version, found by the model.
