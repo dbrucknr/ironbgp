@@ -317,7 +317,12 @@ fn cease(kind: &str, subcode: CeaseError) -> String {
 /// De-configured"), and its end takes the peer and its routes.
 #[tokio::test(start_paused = true)]
 async fn removing_a_stuck_peer_holds_up_no_other_and_completes_when_it_ends() {
-    for queue in QUEUES {
+    const FULL: &str = "ironbgpd_session_command_queue_full_total";
+    let recorder = DebuggingRecorder::new();
+    let metrics = recorder.snapshotter();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+
+    for (queue, waited) in QUEUES.into_iter().zip([1, 2]) {
         let daemon = Daemon::start(queue, 0, &[STUCK]).await;
         daemon.event(STUCK, established()).await;
         daemon.event(STUCK, announcement()).await;
@@ -331,6 +336,8 @@ async fn removing_a_stuck_peer_holds_up_no_other_and_completes_when_it_ends() {
         daemon.command(DaemonCommand::RemovePeer(ip(STUCK))).await;
         daemon.add(OTHER).await.expect("another peer is added");
         assert_eq!(daemon.takes(OTHER, 1).await, ["Start"]);
+        assert_eq!(counter(&metrics, FULL, STUCK), waited);
+        assert_eq!(counter(&metrics, FULL, OTHER), 0);
 
         assert!(
             matches!(daemon.add(STUCK).await, Err(AddPeerError::Removing)),
@@ -412,7 +419,28 @@ async fn a_stuck_held_session_does_not_keep_the_others_from_starting() {
     }
 }
 
-/// The same when the replay timeout starts them.
+/// A held session whose task has died is reported as gone, by its peer alone,
+/// and the others start.
+#[tokio::test(start_paused = true)]
+async fn a_dead_held_session_is_reported_and_the_others_start() {
+    let (logged, _capture) = crate::log_capture::capture_all();
+    let daemon = Daemon::start(8, REPLAY_TIMEOUT, &[STUCK, OTHER]).await;
+    daemon
+        .until("the hold", |s| s.startup_gate.is_holding())
+        .await;
+    drop(daemon.queues.lock().unwrap().remove(&ip(STUCK)));
+
+    assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
+    assert_eq!(daemon.takes(OTHER, 2).await, ["SetCapabilities", "Start"]);
+    for message in [
+        "held BGP session is gone; not given its capabilities",
+        "held BGP session is gone; not started",
+    ] {
+        assert_eq!(logged.one(message).field("peer"), Some(STUCK));
+    }
+}
+
+/// The same as for a stuck one when the replay timeout starts them.
 #[tokio::test(start_paused = true)]
 async fn a_stuck_held_session_does_not_hold_up_the_replay_timeout() {
     for queue in QUEUES {
@@ -481,8 +509,7 @@ async fn the_event_loop_goes_on_past_a_stuck_session_it_must_stop() {
 
 // ── The listener ─────────────────────────────────────────────────────────────
 
-fn counter(metrics: &Snapshotter, name: &str) -> u64 {
-    let peer = Ipv4Addr::LOCALHOST.to_string();
+fn counter(metrics: &Snapshotter, name: &str, peer: &str) -> u64 {
     metrics
         .snapshot()
         .into_vec()
@@ -524,7 +551,7 @@ async fn an_inbound_connection_to_a_stuck_session_is_closed_and_the_next_served(
             let read = within("closing the connection", refused.read(&mut [0; 1])).await;
             assert_eq!(read.unwrap(), 0, "closed, with nothing sent");
         }
-        assert_eq!(counter(&metrics, DROPPED), dropped);
+        assert_eq!(counter(&metrics, DROPPED, "127.0.0.1"), dropped);
 
         for _ in 0..queue {
             assert_eq!(label(&received.recv().await.unwrap()), "filler");
@@ -535,6 +562,6 @@ async fn an_inbound_connection_to_a_stuck_session_is_closed_and_the_next_served(
             command,
             Some(SessionCommand::IncomingConnection(_))
         ));
-        assert_eq!(counter(&metrics, DROPPED), dropped);
+        assert_eq!(counter(&metrics, DROPPED, "127.0.0.1"), dropped);
     }
 }

@@ -21,5 +21,5 @@ from ever yielding, so this is a guard, not a fix for something seen.
 - The tasks that forward each session's events stay unwatched, as ADR-032 decided: they have no code
   path that can panic.
 
-The tests fill a session's queue, at its real size and at a size of one, and leave it unread. All six
+Six tests fill a session's queue, at its real size and at a size of one, and leave it unread. All
 fail without the change. Negative control: `Mutant::PlaceInLineNotTaken`.
