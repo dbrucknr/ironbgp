@@ -115,8 +115,8 @@ impl DaemonState {
             .then(|| family_gate::end_of_rib_family(&msg))
             .flatten();
         if eor == Some(AfiSafi::IPV4_UNICAST) {
-            tracing::info!(peer = %peer_ip, "received IPv4 End-of-RIB marker (RFC 4724 §2)");
-            Arc::make_mut(&mut self.rib).eor_received.insert(peer_ip);
+            let first = Arc::make_mut(&mut self.rib).eor_received.insert(peer_ip);
+            self.report_end_of_rib(peer_ip, AfiSafi::IPV4_UNICAST, first);
             // RFC 4724 §4.2: "Once the End-of-RIB marker for an address family
             // is received from the peer, it MUST immediately remove any routes
             // from the peer that are still marked as stale for that address
@@ -150,8 +150,8 @@ impl DaemonState {
         }
         // IPv6 EOR: UPDATE with only an empty MP_UNREACH_NLRI for IPv6 unicast.
         if eor == Some(AfiSafi::IPV6_UNICAST) {
-            tracing::info!(peer = %peer_ip, "received IPv6 unicast End-of-RIB marker (RFC 4724 §2)");
-            Arc::make_mut(&mut self.rib).eor_received_v6.insert(peer_ip);
+            let first = Arc::make_mut(&mut self.rib).eor_received_v6.insert(peer_ip);
+            self.report_end_of_rib(peer_ip, AfiSafi::IPV6_UNICAST, first);
             // RFC 4724 §4.2, as for IPv4 above.
             if let Some(awaited) = self.gr.stale_nlri_v6.remove(&peer_ip) {
                 let held = awaited.len();
