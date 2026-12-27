@@ -115,6 +115,7 @@ mod route_refresh;
 pub(crate) mod route_watch;
 mod rpki_feed;
 mod session_log;
+mod session_queue;
 mod session_restarts;
 mod shutdown;
 mod stale_timer;
@@ -277,6 +278,9 @@ mod closing_session_tests;
 // A peer whose queue is full gets the change once there is room, unreset (#281).
 #[cfg(test)]
 mod stalled_peer_tests;
+// Issue #532: a session that takes no commands holds up no other peer.
+#[cfg(test)]
+mod stuck_session_tests;
 // A session over its prefix limit leaves nothing behind.
 #[cfg(test)]
 mod max_prefix_teardown_tests;

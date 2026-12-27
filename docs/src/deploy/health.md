@@ -149,6 +149,8 @@ The ones to graph first:
 | `ironbgpd_task_failures_total` | `task` | long-lived tasks lost |
 | `ironbgpd_bgp_listener_bind_failures_total` | `afi` | failed attempts to bind the BGP listener again after a TCP MD5 key change, about ten a second while it lasts. Also shows an outage too short for `ironbgpd_health_degraded`, which is refreshed once a second |
 | `ironbgpd_bgp_accept_errors_total` | `afi` | failed accepts on a BGP listener that is up, for example at the process's descriptor limit |
+| `ironbgpd_session_command_queue_full_total` | `peer` | commands from the daemon (a start, a reset, a removal) that found the queue of the peer's session full and wait for the session to take them. More than a rare one means the session is stuck: [Troubleshooting](troubleshooting.md#a-removed-peer-stays-listed) |
+| `ironbgpd_bgp_inbound_connections_dropped_total` | `peer` | connections from the peer closed because that queue was full |
 | `ironbgpd_state_lock_hold_seconds`, `ironbgpd_state_lock_wait_seconds` | `kind` | histograms of how long the routing state was held and waited for |
 
 Not every series exists from the start:

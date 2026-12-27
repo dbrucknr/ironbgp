@@ -186,6 +186,15 @@ and `ironbgpd_grpc_requests_too_large_total` count every one. DEBUG has each.
 | `BGP listener bound again` | INFO, once, with how many attempts failed | |
 | `BGP listener accept error` | WARN, at most every 10 seconds for each listener. The listener is still up | `ironbgpd_bgp_accept_errors_total` |
 
+## A session that takes no commands
+
+| Message | When | Counted in |
+|---|---|---|
+| `the session's command queue is full: ...` | WARN, for each command that has to wait for the peer's session to take it | `ironbgpd_session_command_queue_full_total` |
+| `inbound BGP connection closed: the session's command queue is full; ...` | WARN, at most every 10 seconds for each listener; `connections` is how many since the last line | `ironbgpd_bgp_inbound_connections_dropped_total` |
+
+Neither is expected. What to do: [Troubleshooting](troubleshooting.md#a-removed-peer-stays-listed).
+
 ## Per-route lines
 
 The origination API can log each route it originates or withdraws, as the

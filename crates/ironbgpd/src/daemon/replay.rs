@@ -20,7 +20,11 @@ use tokio::sync::{RwLock, mpsc};
 use ironbgp_session::message::Capability;
 
 use super::{
-    DaemonState, capabilities::SpawnConfig, capabilities::peer_session, event_loop::StopSenders,
+    DaemonState,
+    capabilities::SpawnConfig,
+    capabilities::peer_session,
+    event_loop::StopSenders,
+    session_queue::{Queued, queue_commands},
     startup_gate::ReplayOutcome,
 };
 
@@ -91,14 +95,15 @@ impl DaemonState {
     }
 }
 
-async fn start(sessions: Vec<Held>) {
-    start_with(sessions.into_iter().map(|(p, s)| (p, s, None)).collect()).await;
+fn start(sessions: Vec<Held>) {
+    start_with(sessions.into_iter().map(|(p, s)| (p, s, None)).collect());
 }
 
 /// Starts each session, first giving it the capabilities of its first OPEN
 /// where they are given: on the same channel, so the session has them before
-/// it acts on `Start`.
-async fn start_with(sessions: Vec<Starting>) {
+/// it acts on `Start`. A session that takes no commands does not keep the
+/// others from starting.
+fn start_with(sessions: Vec<Starting>) {
     for (peer, session, caps) in sessions {
         #[cfg(test)]
         let caps = if super::mutants::active(super::mutants::Mutant::ReplayClaimNotGiven) {
@@ -108,11 +113,9 @@ async fn start_with(sessions: Vec<Starting>) {
         };
         // A closed channel means the session task has died; its `Retired`
         // clears the peer.
-        let given = match caps {
-            Some(caps) => session.send(SessionCommand::SetCapabilities(caps)).await,
-            None => Ok(()),
-        };
-        if given.is_err() || session.send(SessionCommand::Start).await.is_err() {
+        let given = caps.map(SessionCommand::SetCapabilities);
+        let commands = given.into_iter().chain([SessionCommand::Start]);
+        if queue_commands(peer, &session, commands) == Queued::SessionEnded {
             tracing::warn!(%peer, "held BGP session is gone; not started");
         }
     }
@@ -134,7 +137,7 @@ pub(super) async fn start_initial(state: &RwLock<DaemonState>, stop_senders: &St
             .filter_map(|peer| Some((peer, senders.get(&peer)?.clone())))
             .collect()
     };
-    start(sessions).await;
+    start(sessions);
 }
 
 /// Starts the replay timeout of a daemon that is holding its sessions.
@@ -184,7 +187,7 @@ pub(super) async fn complete_replay(
             #[cfg(not(test))]
             let after_release = false;
             if !after_release {
-                queue_first_capabilities(&mut sessions).await;
+                queue_first_capabilities(&mut sessions);
             }
             sessions
         } else {
@@ -205,26 +208,23 @@ pub(super) async fn complete_replay(
     }
     #[cfg(test)]
     hooks::after_release().await;
-    start_with(sessions).await;
+    start_with(sessions);
     outcome
 }
 
 /// Queues each session's first-OPEN capabilities, taking them out of
 /// `sessions` so that [`start_with`] sends only `Start`. Called with the
-/// state lock held. A session's command channel is drained by its own task,
-/// which takes no daemon lock, so the wait is bounded by it; a held session
-/// has been sent nothing else since it was spawned.
-async fn queue_first_capabilities(sessions: &mut [Starting]) {
+/// state lock held, so it waits for no session. In a full queue they have
+/// their place in line (`session_queue.rs`), and a `Start` still comes after.
+fn queue_first_capabilities(sessions: &mut [Starting]) {
     for (peer, session, caps) in sessions {
         #[cfg(test)]
         if super::mutants::active(super::mutants::Mutant::ReplayClaimNotGiven) {
             caps.take();
         }
         if let Some(caps) = caps.take()
-            && session
-                .send(SessionCommand::SetCapabilities(caps))
-                .await
-                .is_err()
+            && queue_commands(*peer, session, [SessionCommand::SetCapabilities(caps)])
+                == Queued::SessionEnded
         {
             tracing::warn!(%peer, "held BGP session is gone; not given its capabilities");
         }
@@ -262,7 +262,7 @@ pub(super) async fn expire_replay_timeout(
              peers remove the routes they kept from the previous process"
         );
     }
-    start(sessions).await;
+    start(sessions);
 }
 
 /// Publishes how long the daemon has waited for `CompleteReplay`, if it is

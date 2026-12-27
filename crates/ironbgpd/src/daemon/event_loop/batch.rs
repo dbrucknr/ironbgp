@@ -74,8 +74,7 @@ pub(in crate::daemon) async fn on_session_events(
                     stop_senders,
                     peer_ip,
                     hold_down(CeaseError::ConnectionRejected),
-                )
-                .await;
+                );
                 return;
             }
             handle_session_established(&mut s, peer_ip, info);
@@ -123,19 +122,19 @@ pub(in crate::daemon) async fn on_session_events(
                 let reset = route_reset(&s, peer_ip, err);
                 drop(s);
                 if let Some(reset) = reset {
-                    send_to_session(stop_senders, peer_ip, reset).await;
+                    send_to_session(stop_senders, peer_ip, reset);
                 }
                 drop(queued);
                 return;
             }
         }
     }
-    drain_and_flush(s, held_since, max_hold, event_rx, stop_senders).await;
+    drain_and_flush(s, held_since, max_hold, event_rx, stop_senders);
 }
 
 /// The rest of a batch, entered holding the write lock taken for its first
 /// event. Releases it before sending anything.
-async fn drain_and_flush(
+fn drain_and_flush(
     mut s: TimedWriteGuard<'_, DaemonState>,
     held_since: Instant,
     max_hold: Duration,
@@ -228,7 +227,7 @@ async fn drain_and_flush(
     drop(s);
 
     if let Some((peer, reset)) = reset {
-        send_to_session(stop_senders, peer, reset).await;
+        send_to_session(stop_senders, peer, reset);
     }
 
     for peer in idle_hold_rejected {
@@ -240,7 +239,6 @@ async fn drain_and_flush(
             stop_senders,
             peer,
             hold_down(CeaseError::ConnectionRejected),
-        )
-        .await;
+        );
     }
 }

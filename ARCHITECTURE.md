@@ -203,6 +203,12 @@ Four `SessionEvent` variants drive all daemon state changes:
 `RemovePeer` stops the session and then retires it. Retiring ends the session task, which closes
 the event stream and so ends the daemon's forwarding task.
 
+The tasks that serve every peer (the command processor, the event loop, the BGP listeners) never
+wait for one session to take a command (`daemon/session_queue.rs`). A command that finds the
+session's queue full waits in a task of its own, in its place in line; an inbound connection that
+does is closed. A session that takes no commands therefore holds up nobody else, but a removal of
+its peer does not complete until it ends.
+
 ---
 
 ## Management plane
@@ -282,8 +288,7 @@ See `crates/ironbgpd/README.md`, "Checking a configuration", and ADR-015.
 ## Supervision and health
 
 `crates/ironbgpd/src/supervision/` classifies failures and watches the long-lived tasks,
-except, so far, the per-session event forwarders, originated-store compaction and store
-confirmation (#532).
+except the per-session event forwarders, which have no code path that can panic (ADR-032).
 
 ### Failure classes
 

@@ -30,6 +30,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpSocket, TcpStream};
 
 use super::*;
+use crate::supervision::log_limit::LogLimit;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -544,7 +545,7 @@ async fn accepted_before_add_peer_body() {
     incoming.write().await.insert(LOOPBACK, tx.clone());
     let _routed = TcpStream::connect(listener.local_addr()).await.unwrap();
     let inbound = listener.accept().await.unwrap();
-    super::peer::route_inbound(&listener, inbound, &incoming).await;
+    super::peer::route_inbound(&listener, inbound, &incoming, &LogLimit::default()).await;
     assert!(session_got_connection(&mut session_rx).await);
     incoming.write().await.clear();
 
@@ -553,7 +554,7 @@ async fn accepted_before_add_peer_body() {
     let inbound = listener.accept().await.unwrap();
     set_listener_key(&keys, LOOPBACK, TcpMd5Auth::required(key("k"))).unwrap();
     incoming.write().await.insert(LOOPBACK, tx);
-    super::peer::route_inbound(&listener, inbound, &incoming).await;
+    super::peer::route_inbound(&listener, inbound, &incoming, &LogLimit::default()).await;
 
     assert!(
         refused(client, &mut session_rx).await,

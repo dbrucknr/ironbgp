@@ -116,8 +116,10 @@ named in both is a warning, and the file wins.
 
 ### PR-5: Supervise required background tasks and expose meaningful readiness
 
-**Open:** [#532](https://github.com/dbrucknr/ironbgp/issues/532) (some
-long-lived tasks are not watched). Detection, readiness and recovery of a dead
+**Open:** [#532](https://github.com/dbrucknr/ironbgp/issues/532) (a
+peer without a maximum-prefix limit gets no warning, and whether the queue of
+kernel route notifications can grow without bound is not measured). The
+per-session event forwarders are not watched, by decision (ADR-032). Detection, readiness and recovery of a dead
 session task are implemented; failures were injected in process only, never on a
 deployed daemon. Plan around:
 

@@ -532,6 +532,35 @@ async fn stop_takes_effect_while_the_event_channel_is_full() {
     }
 }
 
+/// Commands are taken whatever else the session is waiting for, here a peer
+/// that reads nothing and a consumer that takes nothing at once: many times
+/// what the queue holds go in without one having to wait for either (#532).
+#[tokio::test(start_paused = true)]
+async fn commands_are_taken_while_the_peer_and_the_consumer_are_both_stalled() {
+    let (handle, peer, updates) = established_with_updates(config(90)).await;
+    peer.set_reading(false);
+    updates.send(update(1)).await.unwrap();
+    for n in 0..1_000 {
+        peer.push(update_msg(n));
+    }
+    settle().await;
+    assert!(peer.consumed() < 200, "the consumer is not stalled");
+
+    let commands = handle.stop_sender();
+    let start = Instant::now();
+    for _ in 0..10 * commands.max_capacity() {
+        commands
+            .send(SessionCommand::SetReconnectCapabilities(vec![]))
+            .await
+            .unwrap();
+    }
+    settle().await;
+    assert_eq!(commands.capacity(), commands.max_capacity());
+    // Paused time moves only when every task waits: none had to.
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(peer.connection_open());
+}
+
 /// Dropping the handle ends the session task rather than leaving it running.
 #[tokio::test(start_paused = true)]
 async fn session_task_exits_when_its_handle_is_dropped() {
