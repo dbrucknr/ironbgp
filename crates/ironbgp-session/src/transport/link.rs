@@ -526,12 +526,12 @@ impl<T: BgpTransport> Link<T> {
     /// What identifies this connection to an observer, once both OPENs have
     /// been exchanged on it. `None` if the transport does not keep them.
     pub(super) fn record(&self) -> Option<ConnectionRecord> {
-        let sent_open = self.out.sent_open()?;
+        let sent_open = self.out.sent_open();
         let (local, remote, received_open) = self.reader.opened()?;
         Some(ConnectionRecord {
             local,
             remote,
-            sent_open,
+            sent_open: sent_open?,
             received_open,
         })
     }
