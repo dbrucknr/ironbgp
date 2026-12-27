@@ -167,6 +167,17 @@ daemon. A slow reader of either watch stream now catches up: it is sent each
 changed peer or prefix as it is when it reads. How far behind route watchers are
 is `ironbgpd_watch_routes_pending_prefixes`.
 
+## A removed peer stays listed
+
+`RemovePeer` answers once the removal is accepted. The peer goes, with its
+routes, when its session has ended, normally within a few seconds. Until then
+it is listed, its routes stay in use, and `AddPeer` for the address is refused
+("its removal is in progress"), so that a new session never meets the old one.
+
+| Confirm | Cause | Fix |
+|---|---|---|
+| Log `the session's command queue is full: …` (WARN) for the peer; `ironbgpd_session_command_queue_full_total{peer}` rises | The peer's session has stopped taking commands. This is a defect of ironbgpd: no peer is known to be able to cause it. Other peers are not affected | Report it, with the log. Only a restart of the daemon ends the session, and [what a restart costs](graceful-restart.md) applies to every peer. A removal that was saved stays removed after it |
+
 ## Still stuck
 
 - Readiness reasons and their meaning:

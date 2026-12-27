@@ -10,7 +10,9 @@ use ironbgp_session::{
 };
 
 use super::StopSenders;
-use crate::daemon::{DaemonState, max_prefix_cease::is_max_prefix_cease};
+use crate::daemon::{
+    DaemonState, max_prefix_cease::is_max_prefix_cease, session_queue::queue_commands,
+};
 use crate::proto;
 
 /// Handles one [`SessionEvent::Retired`](ironbgp_session::transport::SessionEvent::Retired):
@@ -226,16 +228,11 @@ pub(super) fn route_reset(
     })
 }
 
-/// Sends `command` to `peer`'s session, if it still has one.
-///
-/// The stop-sender lock is released before the send is awaited.
-pub(super) async fn send_to_session(
-    stop_senders: &StopSenders,
-    peer: IpAddr,
-    command: SessionCommand,
-) {
+/// Queues `command` for `peer`'s session, if it still has one, without waiting
+/// for a session that takes none: the event loop serves every peer.
+pub(super) fn send_to_session(stop_senders: &StopSenders, peer: IpAddr, command: SessionCommand) {
     let session = stop_senders.lock().unwrap().get(&peer).cloned();
     if let Some(session) = session {
-        let _ = session.send(command).await;
+        queue_commands(peer, &session, [command]);
     }
 }

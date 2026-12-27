@@ -583,6 +583,11 @@ pub(crate) enum Mutant {
     /// flush it goes unreported.
     MarkerDirectoryNotFlushed,
 
+    // daemon/session_queue.rs
+    /// A command that finds a session's queue full does not take its place in
+    /// line at once: a later one can overtake it (#532).
+    PlaceInLineNotTaken,
+
     // validation/daemon.rs
     /// Validation lets `forwarding_state_after_crash` through without
     /// `replay_timeout > 0`.
