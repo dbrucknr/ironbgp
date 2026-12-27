@@ -361,7 +361,7 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
         Loss::AutomaticReset => session
             .stop_sender()
             .send(SessionCommand::AutomaticStop {
-                session: info.updates.clone().expect("the session's queue"),
+                session: info.updates.clone().expect("the session's queue").sender,
                 notification: cease(CeaseError::OutOfResources),
             })
             .await

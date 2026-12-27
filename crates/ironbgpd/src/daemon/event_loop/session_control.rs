@@ -119,7 +119,7 @@ fn handle_session_task_death(s: &mut DaemonState, peer_ip: IpAddr, stop_senders:
 /// recorded (GH #105).
 pub(super) fn handle_session_established(s: &mut DaemonState, peer_ip: IpAddr, info: SessionInfo) {
     s.bmp.established(peer_ip, &info);
-    s.adopt_update_queue(peer_ip, info.updates);
+    s.adopt_update_queue(peer_ip, info.updates.map(|updates| updates.sender));
     s.record_open_form(peer_ip, info.without_capabilities);
     s.on_session_established(
         peer_ip,

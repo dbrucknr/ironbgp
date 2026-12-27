@@ -18,7 +18,7 @@ use tokio_util::codec::{Decoder, FramedRead};
 
 use super::sink::MessageSink;
 use crate::framing::{BgpCodec, FramingError};
-use crate::fsm::ConnectionRecord;
+use crate::fsm::{ConnectionRecord, UpdatesWritten};
 use crate::message::{AsnWidth, BgpMessage, MessageSizeLimit, RouteRefreshMessage};
 use ironbgp_types::PeerType;
 
@@ -407,6 +407,7 @@ pub(super) fn ready_now<F: Future>(future: F) -> Option<F::Output> {
 enum Queued {
     Keepalive,
     RouteRefresh(RouteRefreshMessage),
+    Update,
     Other,
 }
 
@@ -417,6 +418,9 @@ pub(super) struct Outbound<W> {
     waiting: VecDeque<Queued>,
     // Set when a message has been written.
     sent: bool,
+    // How many UPDATEs have been. A connection carries one session, so this
+    // is that session's count.
+    updates_written: UpdatesWritten,
 }
 
 impl<W: BgpWriter> Outbound<W> {
@@ -425,12 +429,18 @@ impl<W: BgpWriter> Outbound<W> {
             writer,
             waiting: VecDeque::new(),
             sent: false,
+            updates_written: UpdatesWritten::default(),
         }
     }
 
     /// See [`BgpWriter::sent_open`].
     fn sent_open(&self) -> Option<Bytes> {
         self.writer.sent_open()
+    }
+
+    /// How many UPDATEs this connection has taken in full.
+    pub(super) fn updates_written(&self) -> &UpdatesWritten {
+        &self.updates_written
     }
 
     /// Whether queued messages are still waiting to be written.
@@ -440,14 +450,18 @@ impl<W: BgpWriter> Outbound<W> {
 
     /// Buffer `msg`, returning the bytes added. A KEEPALIVE or ROUTE-REFRESH
     /// identical to one still waiting to be written adds nothing: queuing it
-    /// would grow the buffer without telling the peer anything.
+    /// would grow the buffer without telling the peer anything. An UPDATE
+    /// always is one message more: its place among the UPDATEs is how the
+    /// caller knows which have been written ([`UpdatesWritten`]).
     pub(super) fn queue(&mut self, msg: BgpMessage) -> io::Result<usize> {
         let queued = match &msg {
             BgpMessage::Keepalive => Queued::Keepalive,
             BgpMessage::RouteRefresh(rr) => Queued::RouteRefresh(rr.clone()),
+            BgpMessage::Update(_) => Queued::Update,
             _ => Queued::Other,
         };
-        if queued != Queued::Other && self.waiting.contains(&queued) {
+        let repeats = matches!(queued, Queued::Keepalive | Queued::RouteRefresh(_));
+        if repeats && self.waiting.contains(&queued) {
             return Ok(0);
         }
         let added = self.writer.queue(msg)?;
@@ -462,8 +476,14 @@ impl<W: BgpWriter> Outbound<W> {
             // The writer holds nothing, so nothing is waiting.
             self.waiting.clear();
         } else {
-            self.waiting.drain(..written.min(self.waiting.len()));
+            let mut updates = 0;
+            for message in self.waiting.drain(..written.min(self.waiting.len())) {
+                updates += u64::from(message == Queued::Update);
+            }
             self.sent = true;
+            if updates > 0 {
+                self.updates_written.add(updates);
+            }
         }
         Ok(())
     }

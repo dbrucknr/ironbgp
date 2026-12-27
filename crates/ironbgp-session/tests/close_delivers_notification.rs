@@ -132,7 +132,7 @@ async fn close_behind_unread_updates(peer_speaks_after_close: bool) -> Read {
             .expect("no Established")
             .expect("the session ended")
         {
-            break info.updates.expect("an UPDATE queue");
+            break info.updates.expect("an UPDATE queue").sender;
         }
     };
 

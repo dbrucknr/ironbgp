@@ -120,7 +120,10 @@ async fn expect_established(handle: &mut SpawnedSessionHandle) -> mpsc::Sender<U
     let SessionEvent::Established(info) = event else {
         panic!("expected Established, got {event:?}");
     };
-    info.updates.expect("a spawned session has a queue").0
+    info.updates
+        .expect("a spawned session has a queue")
+        .sender
+        .0
 }
 
 /// A well-formed UPDATE of exactly `total` octets from AS 65002, padded with an

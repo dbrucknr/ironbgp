@@ -378,7 +378,10 @@ pub async fn established_on(
     (
         handle,
         peer,
-        info.updates.expect("a spawned session has a queue").0,
+        info.updates
+            .expect("a spawned session has a queue")
+            .sender
+            .0,
     )
 }
 
