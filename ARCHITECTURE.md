@@ -322,6 +322,7 @@ is handled as the table below says.
 | Kernel route tracking | required: exit. Optional: degraded | `kernel_fib_tracking_stopped` / `kernel_fib_tracking_unavailable` |
 | RPKI client, RPKI import re-evaluation | required: exit. Optional: degraded | `rpki_client_stopped`, `rpki_reevaluation_stopped` |
 | Metrics exporter | degraded | `metrics_exporter_down` |
+| A BMP station's task | degraded | `bmp_station_task_dead` |
 | A configured peer's session task | torn down as a lost connection and replaced after a backoff; degraded until the replacement is Established or the peer is removed (ADR-032) | `peer_session_task_dead` |
 
 Startup failures are coded `management_server_bind_failed`,

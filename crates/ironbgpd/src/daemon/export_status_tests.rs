@@ -141,7 +141,7 @@ fn establish(state: &mut DaemonState, capacity: usize) -> mpsc::Receiver<UpdateM
 }
 
 fn terminate(state: &mut DaemonState) {
-    state.on_terminated(peer(), TerminationReason::OperatorStop, false);
+    state.on_terminated(peer(), TerminationReason::OperatorStop(None), false);
 }
 
 /// The readback of `prefixes`, read as the gRPC handler reads it.

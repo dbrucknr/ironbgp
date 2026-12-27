@@ -256,6 +256,7 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
             shutdown_message: None,
         },
         peers,
+        bmp_stations: vec![],
         sidecar_path: None,
         restored: Default::default(),
         planned_restart_record: None,

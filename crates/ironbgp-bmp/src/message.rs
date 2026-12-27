@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::SystemTime;
 
 use ironbgp_session::message::{BgpMessage, NotificationMessage, OpenMessage};
 use ironbgp_types::{Afi, AfiSafi, Safi};
@@ -206,6 +207,21 @@ impl From<u8> for MessageType {
     }
 }
 
+impl From<MessageType> for u8 {
+    fn from(v: MessageType) -> Self {
+        match v {
+            MessageType::RouteMonitoring => 0,
+            MessageType::StatisticsReport => 1,
+            MessageType::PeerDownNotification => 2,
+            MessageType::PeerUpNotification => 3,
+            MessageType::Initiation => 4,
+            MessageType::Termination => 5,
+            MessageType::RouteMirroring => 6,
+            MessageType::Unknown(other) => other,
+        }
+    }
+}
+
 /// The common header that starts every BMP message (RFC 7854 §4.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommonHeader {
@@ -277,6 +293,18 @@ impl From<u8> for PeerType {
     }
 }
 
+impl From<PeerType> for u8 {
+    fn from(v: PeerType) -> Self {
+        match v {
+            PeerType::Global => 0,
+            PeerType::RouteDistinguisher => 1,
+            PeerType::LocalInstance => 2,
+            PeerType::LocRib => 3,
+            PeerType::Unknown(other) => other,
+        }
+    }
+}
+
 /// RFC 7854 §4.2 V flag: the peer address is IPv6.
 const FLAG_V: u8 = 0x80;
 /// RFC 7854 §4.2 L flag: post-policy.
@@ -335,6 +363,33 @@ impl PerPeerHeader {
             timestamp_secs: cur.u32(F)?,
             timestamp_micros: cur.u32(F)?,
         })
+    }
+
+    /// The header for a peer in the global routing instance (Peer Type 0),
+    /// with no flag but V set. `time` is `None` if it is not known.
+    #[must_use]
+    pub fn global(
+        address: IpAddr,
+        peer_as: u32,
+        bgp_id: Ipv4Addr,
+        time: Option<SystemTime>,
+    ) -> Self {
+        // 0 is "the time is unavailable" (§4.2), which a clock before 1970 or
+        // past the field's end in 2106 also comes to.
+        let since_epoch = time
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .filter(|d| u32::try_from(d.as_secs()).is_ok())
+            .unwrap_or_default();
+        Self {
+            peer_type: PeerType::Global,
+            flags: if address.is_ipv6() { FLAG_V } else { 0 },
+            distinguisher: 0,
+            address_bytes: encode_address(address),
+            peer_as,
+            bgp_id,
+            timestamp_secs: u32::try_from(since_epoch.as_secs()).unwrap_or(0),
+            timestamp_micros: since_epoch.subsec_micros(),
+        }
     }
 
     /// Whether the peer types RFC 7854 defines (0–2) govern the flags: V, L,
@@ -397,6 +452,19 @@ impl PerPeerHeader {
             return None;
         }
         Some(decode_address(self.address_bytes, self.is_ipv6()))
+    }
+}
+
+/// "4 bytes long if an IPv4 address is carried in this field (with the 12 most
+/// significant bytes zero-filled)" (RFC 7854 §4.2).
+pub(crate) fn encode_address(address: IpAddr) -> [u8; 16] {
+    match address {
+        IpAddr::V4(v4) => {
+            let mut bytes = [0; 16];
+            bytes[12..].copy_from_slice(&v4.octets());
+            bytes
+        }
+        IpAddr::V6(v6) => v6.octets(),
     }
 }
 
@@ -542,6 +610,19 @@ impl From<u16> for TerminationReason {
             3 => Self::RedundantConnection,
             4 => Self::PermanentlyAdministrativelyClosed,
             other => Self::Unknown(other),
+        }
+    }
+}
+
+impl From<TerminationReason> for u16 {
+    fn from(v: TerminationReason) -> Self {
+        match v {
+            TerminationReason::AdministrativelyClosed => 0,
+            TerminationReason::Unspecified => 1,
+            TerminationReason::OutOfResources => 2,
+            TerminationReason::RedundantConnection => 3,
+            TerminationReason::PermanentlyAdministrativelyClosed => 4,
+            TerminationReason::Unknown(other) => other,
         }
     }
 }

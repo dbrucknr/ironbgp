@@ -56,10 +56,10 @@ use tokio::time::{Instant, Sleep};
 use tracing::Instrument as _;
 
 use crate::framing::FramingError;
+pub use crate::fsm::{ConnectionRecord, InvalidSendHoldTime, SendHoldTime, UpdateSender};
 use crate::fsm::{
     Fsm, FsmConfig, FsmInput, FsmOutput, RequiredCapability, SessionInfo, UpdateRecovery,
 };
-pub use crate::fsm::{InvalidSendHoldTime, SendHoldTime, UpdateSender};
 use crate::message::{
     AsnWidth, BgpMessage, Capability, CeaseError, DecodeFailureClass, MessageSizeLimit,
     NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
@@ -573,7 +573,11 @@ pub enum TerminationReason {
     /// [`SessionCommand::Stop`], [`SessionCommand::Notification`],
     /// [`SessionCommand::HardStop`], [`SessionCommand::StopForRestart`] or
     /// [`SessionCommand::Retire`].  Always flushes routes immediately.
-    OperatorStop,
+    ///
+    /// Carries the NOTIFICATION this side generated for it, whether or not it
+    /// could be written; `None` if it closed the connection without one, as
+    /// [`SessionCommand::StopForRestart`] may.
+    OperatorStop(Option<crate::message::NotificationMessage>),
     /// The RFC 9687 `SendHoldTimer` expired: nothing could be sent to the peer.
     ///
     /// This side generated a "Send Hold Timer Expired" NOTIFICATION (which the
@@ -1190,9 +1194,13 @@ impl<T: BgpTransport> Session<T> {
             let established = self.fsm.is_established();
             let reason_from_input = established.then(|| match &input {
                 // The caller keeps the session down; always flush.
-                FsmInput::ManualStop
-                | FsmInput::NotificationToSend(_)
-                | FsmInput::CloseWithoutNotification => Some(TerminationReason::OperatorStop),
+                FsmInput::ManualStop => Some(TerminationReason::OperatorStop(Some(cease(
+                    CeaseError::AdministrativeShutdown,
+                )))),
+                FsmInput::NotificationToSend(n) => {
+                    Some(TerminationReason::OperatorStop(Some(n.clone())))
+                }
+                FsmInput::CloseWithoutNotification => Some(TerminationReason::OperatorStop(None)),
                 FsmInput::SendHoldTimerExpired => Some(TerminationReason::SendHoldTimerExpired),
                 // Peer sent a NOTIFICATION — carry it so the daemon can
                 // apply RFC 8538 logic (HardReset vs. non-HardReset).
@@ -3070,6 +3078,9 @@ impl<T: BgpTransport> Session<T> {
                         link.reader.set_peer_type(info.peer_type);
                     }
                     info.local_addr = self.local_addr;
+                    // Asked of the connection the session now runs on, so a
+                    // collision can't leave the other one's OPENs here.
+                    info.connection = self.link.as_ref().and_then(Link::record);
                     // A queue of this session's own: nothing queued for an
                     // earlier one can reach it, however far behind the
                     // consumer is (#373).
@@ -4840,7 +4851,7 @@ mod tests {
 
             let reason = expect_terminated(&mut handle, Duration::from_secs(1)).await;
             assert!(
-                matches!(reason, TerminationReason::OperatorStop),
+                matches!(reason, TerminationReason::OperatorStop(_)),
                 "{reason:?}"
             );
             assert!(
@@ -6298,7 +6309,7 @@ mod tests {
         assert!(
             matches!(
                 terminated_event,
-                SessionEvent::Terminated(TerminationReason::OperatorStop)
+                SessionEvent::Terminated(TerminationReason::OperatorStop(_))
             ),
             "expected Terminated(OperatorStop) for the deliberate teardown, \
              got {terminated_event:?}"

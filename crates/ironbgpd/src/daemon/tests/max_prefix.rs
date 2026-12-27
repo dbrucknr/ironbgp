@@ -379,6 +379,7 @@ fn peer_established_info(peer_as: u32) -> SessionInfo {
         )),
         without_capabilities: false,
         updates: None,
+        connection: None,
     }
 }
 
@@ -535,7 +536,7 @@ async fn over_limit_routes_flushed_after_termination() {
     event_tx
         .send((
             IpAddr::V4(peer_ip),
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();
@@ -589,7 +590,7 @@ async fn event_loop_idle_hold_blocks_reconnect() {
     event_tx
         .send((
             IpAddr::V4(peer_ip),
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();
@@ -740,7 +741,7 @@ async fn event_loop_idle_hold_blocks_reconnect_in_drain_loop() {
     event_tx
         .send((
             IpAddr::V4(peer_ip),
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();
@@ -950,7 +951,11 @@ fn displaced_best_path_reverts_after_termination() {
     );
 
     // Step 3: Terminate Peer B. LocRib must revert fully to Peer A's world.
-    state.on_terminated(IpAddr::V4(PEER_B), TerminationReason::OperatorStop, true);
+    state.on_terminated(
+        IpAddr::V4(PEER_B),
+        TerminationReason::OperatorStop(None),
+        true,
+    );
 
     assert_eq!(
         state.rib.loc_rib.best_peer(&shared),

@@ -7,7 +7,8 @@
 **In short.** `ironbgp-bmp` is a library for the *receiving* end of BMP: a
 router connects to it and streams what its BGP sessions carry, and the station
 rebuilds per-peer views of the router's tables. It never sends anything to a
-router, and ironbgpd itself does not send BMP.
+router. For ironbgpd reporting to a station, see
+[BMP stations](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#bmp-stations).
 
 The crate's [README](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-bmp/README.md)
 is the authoritative description; its clause-by-clause compliance table is
@@ -46,7 +47,7 @@ know, is listed with
 | Route Monitoring that uses ADD-PATH is refused (`Anomaly::AddPathUnsupported`), not applied; GoBGP's Loc-RIB stream is one such case | [#331](https://github.com/dbrucknr/ironbgp/issues/331) |
 | The station only listens; it cannot connect out to a router that waits for the station | [#332](https://github.com/dbrucknr/ironbgp/issues/332) |
 | Interop with BIRD is not tested. BIRD 3.4.1 can send BMP, pre- and post-policy Adj-RIB-In only; its manual calls it "a preliminary release with a limited feature set" | — |
-| ironbgpd cannot send BMP to a station (the router side) | [#335](https://github.com/dbrucknr/ironbgp/issues/335) |
+| ironbgpd reports its sessions to a station, but no routes yet | [#335](https://github.com/dbrucknr/ironbgp/issues/335) |
 
 The views are decoded, not byte-exact: UPDATEs go through the session codec,
 which applies RFC 7606 error handling before a route is stored. State lasts as

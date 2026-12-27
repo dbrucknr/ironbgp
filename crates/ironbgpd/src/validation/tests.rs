@@ -1237,3 +1237,79 @@ fn the_limits_on_originated_routes_are_at_least_one_and_the_fraction_a_percentag
     }
     assert_eq!(config("", &[]).daemon.originated_routes_warn_percent, 90);
 }
+
+// ── BMP stations ─────────────────────────────────────────────────────────────
+
+/// `[[bmp_station]]` tables with these bodies.
+fn station_errors(bodies: &[&str]) -> Vec<String> {
+    let mut text = BASE.to_owned();
+    for body in bodies {
+        text.push_str("[[bmp_station]]\n");
+        text.push_str(body);
+        text.push('\n');
+    }
+    let cfg: Config = toml::from_str(&text).unwrap();
+    cfg.validate().error_lines()
+}
+
+#[test]
+fn a_bmp_station_needs_an_address_and_a_port_that_can_be_dialled() {
+    for good in [
+        "address = \"192.0.2.10\"\nport = 1790",
+        "address = \"2001:db8::10\"\nport = 1\nsystem_name = \"edge router 1\"",
+    ] {
+        assert!(station_errors(&[good]).is_empty(), "{good}");
+    }
+    for (bad, needle) in [
+        ("address = \"192.0.2.10\"\nport = 0", "port: is 0"),
+        ("address = \"0.0.0.0\"\nport = 1", "address: is not"),
+        ("address = \"::\"\nport = 1", "address: is not"),
+        ("address = \"224.0.0.1\"\nport = 1", "address: is not"),
+        (
+            "address = \"::ffff:224.0.0.1\"\nport = 1",
+            "address: is not",
+        ),
+        ("address = \"ff02::1\"\nport = 1", "address: is not"),
+        ("address = \"255.255.255.255\"\nport = 1", "address: is not"),
+    ] {
+        let found = station_errors(&[bad]);
+        assert!(
+            found.len() == 1 && found[0].contains(needle),
+            "{bad}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bmp_station_is_configured_once() {
+    let one = "address = \"192.0.2.10\"\nport = 1790";
+    let other_port = "address = \"192.0.2.10\"\nport = 1791";
+    let mapped = "address = \"::ffff:192.0.2.10\"\nport = 1790";
+    assert!(station_errors(&[one, other_port]).is_empty());
+    for twice in [[one, one], [one, mapped]] {
+        let found = station_errors(&twice);
+        assert!(
+            found.len() == 1 && found[0].contains("configured twice"),
+            "{found:?}"
+        );
+    }
+}
+
+/// RFC 7854 §4.4: sysName is "an ASCII string", as in RFC 1213, which allows
+/// it 255 characters.
+#[test]
+fn a_bmp_system_name_is_printable_ascii_of_at_most_255() {
+    let with = |name: &str| {
+        station_errors(&[&format!(
+            "address = \"192.0.2.10\"\nport = 1790\nsystem_name = \"{name}\""
+        )])
+    };
+    assert!(with(&"a".repeat(255)).is_empty());
+    for bad in ["", "caf\u{e9}", "a\\nb", &"a".repeat(256)] {
+        let found = with(bad);
+        assert!(
+            found.len() == 1 && found[0].contains("system_name: must be"),
+            "{bad:?}: {found:?}"
+        );
+    }
+}

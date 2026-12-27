@@ -9,7 +9,9 @@ use std::{
 
 use ironbgp_rib::oracle::NextHopOracle;
 use ironbgp_session::fsm::SessionInfo;
-use ironbgp_session::message::{Capability, GracefulRestartFamily, PathAttribute, UpdateMessage};
+use ironbgp_session::message::{
+    BgpMessage, Capability, GracefulRestartFamily, OpenMessage, PathAttribute, UpdateMessage,
+};
 use ironbgp_session::transport::{SessionCommand, SessionEvent, TerminationReason};
 use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
@@ -60,6 +62,7 @@ fn established_info(peer_as: u32) -> SessionInfo {
         )),
         without_capabilities: false,
         updates: None,
+        connection: None,
     }
 }
 
@@ -243,7 +246,9 @@ async fn coalesced_terminated_zeroes_session_up_and_counts_every_update() {
     event_tx
         .send((
             peer_ip,
-            SessionEvent::Terminated(ironbgp_session::transport::TerminationReason::OperatorStop),
+            SessionEvent::Terminated(ironbgp_session::transport::TerminationReason::OperatorStop(
+                None,
+            )),
         ))
         .await
         .unwrap();
@@ -459,7 +464,7 @@ async fn terminated_first_event_refreshes_loc_rib_gauge() {
     event_tx
         .send((
             peer_ip,
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();
@@ -644,7 +649,7 @@ async fn idle_hold_reconnect_is_stopped_when_batch_ends_in_notification() {
         (DRAIN_PEER_A, SessionEvent::RouteUpdate(over_limit)),
         (
             DRAIN_PEER_A,
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ),
         // One batch: B starts it, the other two are drained behind it.
         (
@@ -791,7 +796,7 @@ async fn drain_loop_early_exit_refreshes_loc_rib_gauge() {
         ),
         (
             DRAIN_PEER_A,
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ),
         (DRAIN_PEER_B, session_reset_update(65003)),
     ] {
@@ -2057,6 +2062,7 @@ async fn on_established_tracks_route_refresh_when_both_sides_negotiated() {
         )),
         without_capabilities: false,
         updates: None,
+        connection: None,
     };
 
     event_tx
@@ -2099,6 +2105,7 @@ async fn on_established_does_not_track_route_refresh_when_peer_omits_capability(
         )),
         without_capabilities: false,
         updates: None,
+        connection: None,
     };
 
     event_tx
@@ -2139,6 +2146,7 @@ async fn on_terminated_clears_route_refresh_peers() {
         )),
         without_capabilities: false,
         updates: None,
+        connection: None,
     };
 
     event_tx
@@ -2481,7 +2489,7 @@ async fn removing_an_established_peer_tears_it_down_once() {
         &stop_senders,
         REMOVED,
         vec![
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
             SessionEvent::Retired(ironbgp_session::transport::NotificationDelivery::NotOwed),
         ],
     )
@@ -2593,7 +2601,7 @@ async fn retired_withdraws_routes_retained_for_graceful_restart() {
         &stop_senders,
         REMOVED,
         vec![
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
             SessionEvent::Retired(ironbgp_session::transport::NotificationDelivery::NotOwed),
         ],
     )
@@ -3081,4 +3089,107 @@ async fn batch_boundaries_do_not_change_the_outcome() {
     assert_eq!(coalesced.0.len(), 15, "twenty announced, five withdrawn");
     assert_eq!(coalesced.1.len(), 15, "B holds the same fifteen");
     assert_eq!(split, coalesced);
+}
+
+/// BMP (RFC 7854 §3.3) hears of every session that starts and ends, whether its
+/// event came first in a batch or was coalesced behind another, and of one
+/// whose task died without a word, also while its peer is being removed. It does
+/// not hear of a session the daemon refuses to take on.
+#[tokio::test]
+async fn bmp_stations_hear_of_every_session_whatever_path_its_events_take() {
+    use ironbgp_bmp::message::{BmpMessage, PeerDownReason};
+
+    let [a, b, held]: [IpAddr; 3] =
+        ["10.0.0.2", "10.0.0.3", "10.0.0.4"].map(|a| a.parse().unwrap());
+    let (state, _rxs, stop_senders) = make_state(&[(a, 65002), (b, 65003), (held, 65004)], 64);
+    let stations = Arc::new(crate::bmp::Stations::new(1));
+    stations.subscribe(0);
+    {
+        let mut s = state.write().await;
+        s.bmp = Arc::clone(&stations);
+        s.max_prefix_latched.insert(held);
+    }
+    let up = |asn| {
+        let open: bytes::Bytes = BgpMessage::Open(OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 9),
+            capabilities: vec![],
+        })
+        .encode()
+        .into();
+        let mut info = established_info(asn);
+        info.connection = Some(ironbgp_session::fsm::ConnectionRecord {
+            local: "10.0.0.1:179".parse().unwrap(),
+            remote: "10.0.0.2:5000".parse().unwrap(),
+            sent_open: open.clone(),
+            received_open: open,
+        });
+        SessionEvent::Established(info)
+    };
+    let down = || SessionEvent::Terminated(TerminationReason::Unclean);
+    let died = || SessionEvent::Retired(ironbgp_session::transport::NotificationDelivery::NotOwed);
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    // A batch ends after a `Terminated` that came first, so the second one is
+    // coalesced behind an Established.
+    for event in [
+        (b, up(65003)),
+        (held, up(65004)),
+        (a, down()),
+        (a, up(65002)),
+        (b, down()),
+        (a, died()),
+    ] {
+        event_tx.send(event).await.unwrap();
+    }
+    let mut first = Some((a, up(65002)));
+    let mut removal = Some((b, died()));
+    event_tx.send((b, up(65003))).await.unwrap();
+    while let Some((peer, event)) = first.take().or_else(|| event_rx.try_recv().ok()) {
+        crate::daemon::event_loop::batch::on_session_events(
+            peer,
+            event,
+            &mut event_rx,
+            &state,
+            &stop_senders,
+            std::time::Duration::from_secs(3600),
+        )
+        .await;
+        if event_rx.is_empty()
+            && let Some(removal) = removal.take()
+        {
+            state.write().await.pending_removal.insert(b);
+            event_tx.send(removal).await.unwrap();
+        }
+    }
+
+    let mut heard = vec![];
+    while let crate::bmp::Next::Send(message) = stations.next(0) {
+        heard.push(match BmpMessage::decode(&message).unwrap() {
+            BmpMessage::PeerUp(up) => (up.peer.address().unwrap(), "up"),
+            BmpMessage::PeerDown { peer, reason } => (
+                peer.address().unwrap(),
+                match reason {
+                    PeerDownReason::RemoteNoNotification => "down: lost",
+                    PeerDownReason::LocalNoNotification { fsm_event: 0 } => "down: died here",
+                    other => panic!("{other:?}"),
+                },
+            ),
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(
+        heard,
+        [
+            (a, "up"),
+            (b, "up"),
+            (a, "down: lost"),
+            (a, "up"),
+            (b, "down: lost"),
+            (a, "down: died here"),
+            (b, "up"),
+            (b, "down: died here"),
+        ]
+    );
 }

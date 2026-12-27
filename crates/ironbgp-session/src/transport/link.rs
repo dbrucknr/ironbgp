@@ -8,7 +8,9 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 
+use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -16,6 +18,7 @@ use tokio_util::codec::{Decoder, FramedRead};
 
 use super::sink::MessageSink;
 use crate::framing::{BgpCodec, FramingError};
+use crate::fsm::ConnectionRecord;
 use crate::message::{AsnWidth, BgpMessage, MessageSizeLimit, RouteRefreshMessage};
 use ironbgp_types::PeerType;
 
@@ -75,6 +78,18 @@ pub trait BgpReader: Send + 'static {
     /// and §7.10 handling of received UPDATEs. Default implementation is a
     /// no-op.
     fn set_peer_type(&mut self, _peer_type: PeerType) {}
+
+    /// The peer's OPEN on this connection, as it was on the wire, once
+    /// [`Self::recv`] has returned it. Default: `None`, not kept.
+    fn received_open(&self) -> Option<Bytes> {
+        None
+    }
+
+    /// The two ends of the connection, this one first. Default: `None`, not
+    /// known.
+    fn endpoints(&self) -> Option<(SocketAddr, SocketAddr)> {
+        None
+    }
 
     /// Read and discard whatever the peer still sends, until it ends the
     /// connection or it fails.
@@ -152,6 +167,12 @@ pub trait BgpWriter: Send + 'static {
     /// advertised (RFC 8654 §4). [`Self::queue`] refuses a longer one.
     /// Default implementation is a no-op.
     fn set_send_limit(&mut self, _limit: MessageSizeLimit) {}
+
+    /// This side's OPEN on this connection, as it was queued, once one was.
+    /// Default: `None`, not kept.
+    fn sent_open(&self) -> Option<Bytes> {
+        None
+    }
 
     /// The connection is about to be dropped with data still unwritten:
     /// discard it rather than leave the kernel trying to deliver it to a peer
@@ -300,6 +321,15 @@ impl BgpReader for SocketReader {
         self.0.decoder_mut().set_peer_type(peer_type);
     }
 
+    fn received_open(&self) -> Option<Bytes> {
+        self.0.decoder().received_open()
+    }
+
+    fn endpoints(&self) -> Option<(SocketAddr, SocketAddr)> {
+        let stream: &TcpStream = self.0.get_ref().as_ref();
+        Some((stream.local_addr().ok()?, stream.peer_addr().ok()?))
+    }
+
     async fn discard_until_closed(&mut self) {
         // Raw reads: what the peer sends now is not decoded, and need not be
         // well formed. Cancel safe: a dropped read loses only discarded bytes.
@@ -343,6 +373,10 @@ impl BgpWriter for SocketWriter {
 
     fn set_asn_width(&mut self, width: AsnWidth) {
         self.0.set_asn_width(width);
+    }
+
+    fn sent_open(&self) -> Option<Bytes> {
+        self.0.sent_open()
     }
 
     fn set_send_limit(&mut self, limit: MessageSizeLimit) {
@@ -400,6 +434,11 @@ impl<W: BgpWriter> Outbound<W> {
             waiting: VecDeque::new(),
             sent: false,
         }
+    }
+
+    /// See [`BgpWriter::sent_open`].
+    fn sent_open(&self) -> Option<Bytes> {
+        self.writer.sent_open()
     }
 
     /// Whether queued messages are still waiting to be written.
@@ -490,6 +529,18 @@ impl<T: BgpTransport> Link<T> {
             reader,
             out: Outbound::new(writer),
         }
+    }
+
+    /// What identifies this connection to an observer, once both OPENs have
+    /// been exchanged on it. `None` if the transport does not keep them.
+    pub(super) fn record(&self) -> Option<ConnectionRecord> {
+        let (local, remote) = self.reader.endpoints()?;
+        Some(ConnectionRecord {
+            local,
+            remote,
+            sent_open: self.out.sent_open()?,
+            received_open: self.reader.received_open()?,
+        })
     }
 
     /// Take a closing connection one step: write what is still queued, then

@@ -1496,7 +1496,11 @@ mod tests {
         state.on_route_update(IpAddr::V4(PEER_IP), announce("10.0.0.0/8"));
         fib.v4.lock().unwrap().clear();
 
-        state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, true);
+        state.on_terminated(
+            IpAddr::V4(PEER_IP),
+            TerminationReason::OperatorStop(None),
+            true,
+        );
 
         let changes = fib.v4_changes();
         assert!(
@@ -1548,7 +1552,11 @@ mod tests {
         );
         fib.v6.lock().unwrap().clear();
 
-        state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, true);
+        state.on_terminated(
+            IpAddr::V4(PEER_IP),
+            TerminationReason::OperatorStop(None),
+            true,
+        );
 
         let v6_changes = fib.v6.lock().unwrap().clone();
         assert!(

@@ -306,7 +306,11 @@ fn operator_stop_always_flushes() {
         "unexpected CEASE on route announce"
     );
 
-    state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, false);
+    state.on_terminated(
+        IpAddr::V4(PEER_IP),
+        TerminationReason::OperatorStop(None),
+        false,
+    );
 
     let adj_len = state
         .adj_ribs_in

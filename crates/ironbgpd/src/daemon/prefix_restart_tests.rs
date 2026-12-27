@@ -67,7 +67,7 @@ fn over_the_limit() -> UpdateMessage {
 fn exceed_once(state: &mut DaemonState) {
     state.on_established(PEER, PEER_IP, PeerType::External, 65002, 90, &[], None);
     assert!(state.on_route_update(PEER, over_the_limit()).is_some());
-    handle_session_terminated(state, PEER, TerminationReason::OperatorStop);
+    handle_session_terminated(state, PEER, TerminationReason::OperatorStop(None));
 }
 
 /// A session that has been Established for `up` when it exceeds its limit.
@@ -76,7 +76,7 @@ async fn exceed_after(state: &mut DaemonState, up: Duration) {
     state.on_established(PEER, PEER_IP, PeerType::External, 65002, 90, &[], None);
     tokio::time::advance(up).await;
     assert!(state.on_route_update(PEER, over_the_limit()).is_some());
-    handle_session_terminated(state, PEER, TerminationReason::OperatorStop);
+    handle_session_terminated(state, PEER, TerminationReason::OperatorStop(None));
 }
 
 fn timed_hold(state: &mut DaemonState) -> bool {
@@ -167,7 +167,7 @@ async fn a_recovered_session_ends_the_run_however_it_ends() {
 
         state.on_established(PEER, PEER_IP, PeerType::External, 65002, 90, &[], None);
         tokio::time::advance(up).await;
-        handle_session_terminated(&mut state, PEER, TerminationReason::OperatorStop);
+        handle_session_terminated(&mut state, PEER, TerminationReason::OperatorStop(None));
 
         exceed_after(&mut state, Duration::ZERO).await;
         assert_eq!(

@@ -156,7 +156,7 @@ fn session_down_by_a_lost_connection_is_warn_without_a_code() {
 /// A stop this daemon was asked for: INFO, nothing to look into.
 #[test]
 fn session_down_on_request_is_info() {
-    let line = session_down_line(TerminationReason::OperatorStop);
+    let line = session_down_line(TerminationReason::OperatorStop(None));
 
     assert_eq!(line.level, Level::INFO);
     assert_identifies_the_peer(&line);

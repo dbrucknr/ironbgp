@@ -506,6 +506,8 @@ mod tests {
             "reason",
             "result",
             "state",
+            // A BMP station, from the configuration: as many as it has.
+            "station",
             "table",
             "task",
             "type_code",

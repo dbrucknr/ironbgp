@@ -185,6 +185,7 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
             shutdown_message: None,
         },
         peers: static_peers,
+        bmp_stations: vec![],
         sidecar_path: None,
         restored: Default::default(),
         planned_restart_record: None,
@@ -489,7 +490,7 @@ async fn address_stays_taken_until_the_removed_session_is_retired() {
     event_tx
         .send((
             PEER_IP,
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();

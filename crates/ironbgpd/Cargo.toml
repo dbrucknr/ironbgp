@@ -14,6 +14,7 @@ keywords.workspace = true
 [dependencies]
 ahash = { workspace = true }
 ironbgp-credentials = { workspace = true, features = ["serde"] }
+ironbgp-bmp     = { workspace = true }
 ironbgp-policy  = { workspace = true }
 ironbgp-rib     = { workspace = true }
 ironbgp-rpki    = { workspace = true }
@@ -36,11 +37,13 @@ http               = "1"
 http-body          = "1"
 tower-layer        = "0.3"
 tower-service      = "0.3"
-# The limit on open file descriptors (`supervision::descriptors`).
-nix                = { version = "0.31", default-features = false, features = ["resource"] }
+# The limit on open file descriptors (`supervision::descriptors`) and the
+# host's name (`config::BmpStationConfig`).
+nix                = { version = "0.31", default-features = false, features = ["resource", "hostname"] }
 prost              = { workspace = true }
 prost-types        = { workspace = true }
 async-stream       = { workspace = true }
+bytes              = { workspace = true }
 futures            = { workspace = true }
 serde              = { version = "1", features = ["derive"] }
 serde_json         = "1"

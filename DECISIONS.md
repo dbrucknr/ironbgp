@@ -9759,7 +9759,7 @@ a speaker that originates blocking routes, having them dropped is worse than an 
 ## ADR-121 — ironbgpd sends BMP from its tables, by prefix owed, and no BGP path waits for a station
 
 **Date:** 2026-12-26  
-**Status:** Proposed (#335), revised the same day after two reviews of #796
+**Status:** Accepted (#335, #796). Step 1 of the order of work is implemented
 
 ### Context
 
@@ -9916,6 +9916,8 @@ and 9736):
 One PR each. pmacct (`pmbmpd`) and the `ironbgp-bmp` station read the output from the first on.
 
 1. Encoder, configuration, connection, Initiation, Peer Up, Peer Down, Termination.
+   The metric for how long a station has been without a complete dump (decision 8) comes with
+   step 2, which has the End-of-RIB that completes one.
 2. Loc-RIB, with the queue of decisions 1 and 2.
 3. Adj-RIB-Out: the watermark, what is in flight, the index, and then the view.
 4. Statistics Reports, and metrics per station: connected, prefixes pending, messages, reconnects.
@@ -9976,6 +9978,8 @@ stays in `PRODUCTION_READINESS.md`.
 
 - **Memory of several views and stations.** Each has its own set of prefixes for each family. If step 2
   or 3 finds that too much, stations with the same view can share one change log.
-- **How long a station may take no octet** before its connection is closed.
+- **How long a station may take no octet** before its connection is closed. Step 1 uses 5 minutes:
+  longer than a collector's restart or a long pause, and short enough that a hung one is reported
+  while someone can still look. A closed connection costs the station a new dump and nothing else.
 - **Whether 1 MiB is enough lifecycle** for a deployment with many peers. It affects how often a very
   slow station reconnects, never what it ends up with.

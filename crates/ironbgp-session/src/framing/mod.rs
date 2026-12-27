@@ -6,7 +6,7 @@
 
 use std::io;
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use ironbgp_types::PeerType;
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -94,6 +94,8 @@ pub struct BgpCodec {
     send_limit: MessageSizeLimit,
     asn_width: AsnWidth,
     peer_type: PeerType,
+    received_open: Option<Bytes>,
+    sent_open: Option<Bytes>,
 }
 
 impl BgpCodec {
@@ -112,7 +114,24 @@ impl BgpCodec {
             // Replaced once Established, before any UPDATE is acted on: the
             // FSM answers an UPDATE in any earlier state with an FSM Error.
             peer_type: PeerType::Internal,
+            received_open: None,
+            sent_open: None,
         }
+    }
+
+    /// The first OPEN decoded, as it was on the wire, header included. BMP
+    /// carries it (RFC 7854 §4.10: "The full OPEN message received by the
+    /// monitored router from its peer"), and encoding the decoded message
+    /// again could order or group its capabilities differently.
+    #[must_use]
+    pub fn received_open(&self) -> Option<Bytes> {
+        self.received_open.clone()
+    }
+
+    /// The first OPEN encoded, as it was put on the wire (RFC 7854 §4.10).
+    #[must_use]
+    pub fn sent_open(&self) -> Option<Bytes> {
+        self.sent_open.clone()
     }
 
     /// Set how long a received message may be: the limit this side
@@ -193,9 +212,18 @@ impl Decoder for BgpCodec {
         }
 
         let frame = src.split_to(msg_len);
-        BgpMessage::decode_with_limit_and_caps(&frame, max_msg_len, self.asn_width, self.peer_type)
-            .map(Some)
-            .map_err(|error| DecodeFailure::classify(&frame, error).into())
+        let decoded = BgpMessage::decode_with_limit_and_caps(
+            &frame,
+            max_msg_len,
+            self.asn_width,
+            self.peer_type,
+        )
+        .map_err(|error| DecodeFailure::classify(&frame, error))?;
+        if matches!(decoded, BgpMessage::Open(_)) && self.received_open.is_none() {
+            // Copied: a slice would keep the whole read buffer alive.
+            self.received_open = Some(Bytes::copy_from_slice(&frame));
+        }
+        Ok(Some(decoded))
     }
 }
 
@@ -209,6 +237,9 @@ impl Encoder<BgpMessage> for BgpCodec {
             .encode_within(self.asn_width, self.send_limit)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         dst.put_slice(&bytes);
+        if matches!(msg, BgpMessage::Open(_)) && self.sent_open.is_none() {
+            self.sent_open = Some(Bytes::from(bytes));
+        }
         Ok(())
     }
 }

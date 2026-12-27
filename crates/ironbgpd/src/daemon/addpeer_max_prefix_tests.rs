@@ -215,6 +215,7 @@ impl Daemon {
             local_addr: Some(IpAddr::V4(super::tests::INJECTED_LOCAL_V4)),
             without_capabilities: false,
             updates: None,
+            connection: None,
         }))
         .await;
     }

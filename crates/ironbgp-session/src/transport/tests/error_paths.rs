@@ -374,7 +374,11 @@ async fn teardown_closes_a_staged_graceful_restart_candidate_without_a_notificat
         );
         assert_eq!(
             expect_terminated(&mut handle, STEP).await,
-            TerminationReason::OperatorStop
+            // RFC 7854 §4.9 has a monitoring station told of this very message.
+            TerminationReason::OperatorStop(match on_existing {
+                Some(Ok(BgpMessage::Notification(n))) => Some(n),
+                _ => None,
+            })
         );
     }
 }

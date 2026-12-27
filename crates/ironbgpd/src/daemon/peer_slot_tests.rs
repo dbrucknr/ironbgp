@@ -106,7 +106,7 @@ fn a_removed_peers_slot_goes_to_the_next_peer_and_ties_follow_identity() {
 
     // As at removal (`DaemonCommand::RemovePeer`): the session's hard stop
     // ends it, its Terminated withdraws the routes, then the peer goes.
-    state.on_terminated(IpAddr::V4(A.0), TerminationReason::OperatorStop, true);
+    state.on_terminated(IpAddr::V4(A.0), TerminationReason::OperatorStop(None), true);
     assert!(state.remove_peer(IpAddr::V4(A.0)));
     assert_eq!(state.rib.loc_rib.peer_slots(), (1, 2), "A's slot is free");
     assert_eq!(

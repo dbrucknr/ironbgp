@@ -357,6 +357,7 @@ impl Daemon {
                 shutdown_message: None,
             },
             peers: vec![peer_cfg.clone()],
+            bmp_stations: vec![],
             sidecar_path: None,
             restored: Default::default(),
             planned_restart_record: None,

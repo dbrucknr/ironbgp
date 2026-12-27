@@ -9,8 +9,9 @@ the pre-policy Adj-RIB-In above all, and the post-policy Adj-RIB-In, the
 Adj-RIB-Out ([RFC 8671](https://www.rfc-editor.org/rfc/rfc8671)) and the Loc-RIB
 ([RFC 9069](https://www.rfc-editor.org/rfc/rfc9069)) when the router sends them.
 
-The station only receives. It never writes to a router, and it does not make
-`ironbgpd` send BMP.
+The station only receives and never writes to a router. The `encode` module is
+the other direction: the messages a router sends about its sessions, which
+`ironbgpd` uses to report to stations. It has no Route Monitoring yet (#335).
 
 ---
 

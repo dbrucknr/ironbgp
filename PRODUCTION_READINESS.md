@@ -259,7 +259,7 @@ are retried.
 ### PR-14: Send BMP to the operator's collector
 
 **Open:** [#335](https://github.com/dbrucknr/ironbgp/issues/335), designed in
-[ADR-121](DECISIONS.md) (proposed). Owner decision, 2026-12-26: required before
+[ADR-121](DECISIONS.md). Sessions are reported; routes are not yet. Owner decision, 2026-12-26: required before
 production, not for lab work.
 
 Closes when, on a release build:
@@ -284,7 +284,7 @@ acceptable restoration time is _not yet set_. Conditions and failure modes: the
 ## Not implemented
 
 Treat one of these as a blocking gate if your deployment needs it: ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), dynamic
-neighbors and peer groups, AS-path regular expressions, sending BMP
+neighbors and peer groups, AS-path regular expressions, sending routes over BMP
 (PR-14), full confederation
 membership, route flap damping. Two-byte-only peers (RFC 6793) are implemented
 but not tested against a real one.

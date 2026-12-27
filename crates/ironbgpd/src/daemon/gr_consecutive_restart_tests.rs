@@ -74,7 +74,7 @@ fn announced(n_bit: bool) -> (DaemonState, Receivers, Arc<RecordingFib>) {
     let (mut state, receivers, fib) = established_gr();
     state.config_capabilities =
         build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None);
-    state.on_terminated(a(), TerminationReason::OperatorStop, false);
+    state.on_terminated(a(), TerminationReason::OperatorStop(None), false);
     establish_a(&mut state, n_bit);
     let scope = BlackholeScope::new(["192.0.2.0/24", "2001:db8:ffff::/48"]).unwrap();
     state.set_blackhole_scope(a(), Some(&scope));
