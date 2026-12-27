@@ -365,6 +365,18 @@ impl PerPeerHeader {
         })
     }
 
+    /// The header of the emulated peer that stands for the global instance's
+    /// Loc-RIB (RFC 9069 §5.1): Peer Type 3, everything zero but the router's
+    /// own AS number and BGP Identifier, and no flag, so not filtered (F).
+    /// `time` is when the routes were installed, `None` if it is not known.
+    #[must_use]
+    pub fn loc_rib(local_as: u32, bgp_id: Ipv4Addr, time: Option<SystemTime>) -> Self {
+        Self {
+            peer_type: PeerType::LocRib,
+            ..Self::global(Ipv4Addr::UNSPECIFIED.into(), local_as, bgp_id, time)
+        }
+    }
+
     /// The header for a peer in the global routing instance (Peer Type 0),
     /// with no flag but V set. `time` is `None` if it is not known.
     #[must_use]

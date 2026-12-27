@@ -6,13 +6,16 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 
 use common::*;
+use futures::SinkExt as _;
 use ironbgp_bmp::{
-    RouterMonitor,
+    PeerKey, RibKind, RouterMonitor,
     message::{BmpMessage, PeerDownReason, TerminationReason},
 };
+use ironbgp_session::message::{BgpMessage, PathAttribute, UpdateMessage};
+use ironbgp_types::{AsPath, Asn, NextHop, Nlri, Origin};
 use tokio::{
     io::AsyncReadExt as _,
     net::{TcpListener, TcpStream},
@@ -107,6 +110,87 @@ async fn a_station_follows_a_session_from_its_start_to_the_daemons_end() {
     assert!(rest.is_empty(), "nothing follows it: {rest:?}");
     let status = daemon.exit_status(Duration::from_secs(10)).await;
     assert_eq!(status.code(), Some(0), "{}", daemon.log_text());
+}
+
+async fn wait_for_metric(daemon: &Daemon, series: &str, expected: f64) {
+    let reached = async {
+        while metric_value(LOOPBACK, daemon.metrics_port, series).await != Some(expected) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(TIMEOUT, reached)
+        .await
+        .unwrap_or_else(|_| panic!("{series} did not become {expected}"));
+}
+
+/// The Loc-RIB as the station has it: prefixes, and the next hop of each.
+fn loc_rib(monitor: &RouterMonitor) -> BTreeMap<String, Option<NextHop>> {
+    let key = PeerKey::LocRib {
+        distinguisher: 0,
+        bgp_id: Ipv4Addr::new(10, 0, 0, 1),
+    };
+    let Some(view) = monitor.peer(&key).and_then(|p| p.view(RibKind::LocRib)) else {
+        return BTreeMap::new();
+    };
+    let v4 = view.v4.routes().map(|(n, r)| (n.to_string(), r.next_hop()));
+    let v6 = view.v6.routes().map(|(n, r)| (n.to_string(), r.next_hop()));
+    v4.chain(v6).collect()
+}
+
+/// A route learned from a peer reaches the station with the peer's attributes,
+/// and leaves when the session does.
+#[tokio::test]
+async fn a_station_follows_the_loc_rib() {
+    let station = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = station.local_addr().unwrap().port();
+    let series =
+        |name: &str| format!("ironbgpd_bmp_station_{name}{{station=\"127.0.0.1:{port}\"}}");
+    let peer = FakePeer::bind().await;
+    let mut site = Site::new(format!(
+        "{}{}",
+        peer.table("import_default = \"accept\""),
+        station_table(port, "views = [\"loc-rib\"]")
+    ));
+    site.choose_metrics_port = true;
+    let daemon = site.start().await;
+    let complete = series("dump_complete");
+
+    let (mut stream, _) = tokio::time::timeout(TIMEOUT, station.accept())
+        .await
+        .expect("the daemon connects to its station")
+        .unwrap();
+    let mut monitor = RouterMonitor::new();
+    // Without Graceful Restart its routes go when the session does.
+    let mut session = peer.accept_without_graceful_restart().await;
+    let prefix: Nlri<Ipv4Addr> = "203.0.113.0/24".parse().unwrap();
+    let hop = Ipv4Addr::new(192, 0, 2, 77);
+    let announcement = UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(u32::from(PEER_AS))])),
+            PathAttribute::NextHop(hop),
+        ],
+        announced: vec![prefix],
+    };
+    let update = BgpMessage::Update(announcement);
+    session.writer.send(update).await.unwrap();
+
+    let expected = BTreeMap::from([(prefix.to_string(), Some(NextHop::V4(hop)))]);
+    while loc_rib(&monitor) != expected {
+        next(&mut stream, &mut monitor).await;
+    }
+    wait_for_metric(&daemon, &complete, 1.0).await;
+    wait_for_metric(&daemon, &series("pending_prefixes"), 0.0).await;
+
+    session.close_without_notification().await;
+    while !loc_rib(&monitor).is_empty() {
+        next(&mut stream, &mut monitor).await;
+    }
+
+    // The station goes: what it was sent says nothing of the next connection.
+    drop(stream);
+    wait_for_metric(&daemon, &complete, 0.0).await;
 }
 
 /// Monitoring that does not work leaves routing alone: the daemon starts, its
