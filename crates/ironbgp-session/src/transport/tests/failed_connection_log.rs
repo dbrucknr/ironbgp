@@ -943,7 +943,13 @@ async fn a_write_error_in_established_is_a_warning_with_its_cause() {
                 .await
                 .unwrap();
         } else {
-            info.updates.unwrap().0.send(announcement()).await.unwrap();
+            info.updates
+                .unwrap()
+                .sender
+                .0
+                .send(announcement())
+                .await
+                .unwrap();
         }
         let _ = expect_terminated(&mut handle, Duration::from_secs(1)).await;
         end(handle).await;

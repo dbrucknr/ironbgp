@@ -1619,7 +1619,11 @@ async fn updates_to_a_legacy_peer_are_encoded_with_two_octet_asns() {
     let SessionEvent::Established(info) = next_event(&mut handle).await else {
         panic!("not Established");
     };
-    let updates = info.updates.expect("a spawned session has a queue").0;
+    let updates = info
+        .updates
+        .expect("a spawned session has a queue")
+        .sender
+        .0;
 
     let msg = UpdateMessage {
         withdrawn: vec![],
@@ -1684,7 +1688,11 @@ async fn four_octet_peer_keeps_four_octet_as_path_and_as4_path_is_discarded() {
     let SessionEvent::Established(info) = next_event(&mut handle).await else {
         panic!("not Established");
     };
-    let updates = info.updates.expect("a spawned session has a queue").0;
+    let updates = info
+        .updates
+        .expect("a spawned session has a queue")
+        .sender
+        .0;
 
     let got = expect_route_update(next_event(&mut handle).await);
     assert!(got.withdrawn.is_empty());

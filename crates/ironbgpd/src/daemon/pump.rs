@@ -1027,7 +1027,7 @@ where
                 // old. In a turn of those that wait, this has been asked.
                 Owed::Withdraw
                     if work != Work::Waiting
-                        && !may_go(unsent.index(), &passes, nlri, entry.withdrawn) =>
+                        && !may_go(unsent.index(), &passes, nlri, entry.time) =>
                 {
                     set_aside.push(nlri);
                     budget.spend(1);

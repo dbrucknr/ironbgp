@@ -1322,6 +1322,7 @@ fn a_bmp_station_is_always_told_a_name() {
         address: "192.0.2.10".parse().unwrap(),
         port: 1790,
         system_name: Some("edge router 1".to_owned()),
+        views: vec![],
     };
     assert_eq!(station.reported_name(), "edge router 1");
     station.system_name = None;
