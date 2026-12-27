@@ -342,7 +342,9 @@ fn flow_diagram_doc_lists_every_query_verbatim() {
 /// names, so documentation that has gone stale does not count.
 struct Emitted {
     metrics: BTreeMap<String, BTreeSet<String>>,
-    daemon: String,
+    /// The `kind`s of the state lock's timings: what the calls that take the
+    /// lock name.
+    lock_kinds: BTreeSet<String>,
     /// The lab's own exporters. They build their label sets at run time, so
     /// only the names can be read.
     lab: String,
@@ -392,11 +394,25 @@ impl Emitted {
                 }
             }
         }
+        let mut lock_kinds = BTreeSet::new();
+        for call in ["write_timed(", "read_timed(", "apply_in_holds("] {
+            for call in daemon.split(call).skip(1) {
+                if let Some(kind) = in_parentheses(call).split('"').nth(1) {
+                    lock_kinds.insert(kind.to_owned());
+                }
+            }
+        }
         Self {
             metrics,
-            daemon,
+            lock_kinds,
             lab,
         }
+    }
+
+    /// The values `metric` can have for `label`, or `None` if this check does
+    /// not know them.
+    fn values(&self, metric: &str, label: &str) -> Option<&BTreeSet<String>> {
+        (metric.starts_with("ironbgpd_state_lock_") && label == "kind").then_some(&self.lock_kinds)
     }
 
     /// Whether the lab's exporters have `metric`, as a whole word.
@@ -545,9 +561,23 @@ fn faults(emitted: &Emitted, expr: &str, legend: &str) -> Vec<String> {
         };
         if !labels.contains(label) {
             faults.push(format!("{metric} has no label {label}"));
+            continue;
         }
-        for one in value.split('|').filter(|v| v.chars().all(is_name)) {
-            if !emitted.daemon.contains(&format!("\"{one}\"")) {
+        if label == "le" {
+            continue;
+        }
+        // Not guessed from the rest of the source: a value that some other
+        // label has would pass, and leave the panel empty.
+        let Some(known) = emitted.values(metric, label) else {
+            faults.push(format!("add the values of {metric}'s {label} to `values`"));
+            continue;
+        };
+        for one in value.split('|') {
+            let found = match one.strip_suffix(".*") {
+                Some(start) => known.iter().any(|k| k.starts_with(start)),
+                None => known.contains(one),
+            };
+            if !found {
                 faults.push(format!("{metric} never has {label}=\"{one}\""));
             }
         }
@@ -614,6 +644,22 @@ fn the_query_check_finds_each_kind_of_mistake() {
             "rate(ironbgpd_state_lock_wait_seconds_count{kind=~\"event_batch|no_such_kind\"}[5s])",
             "",
             Some("never has kind=\"no_such_kind\""),
+        ),
+        // A value that only another metric's label has.
+        (
+            "ironbgpd_state_lock_wait_seconds_count{kind=\"ipv4\"}",
+            "",
+            Some("never has kind=\"ipv4\""),
+        ),
+        (
+            "ironbgpd_state_lock_wait_seconds_count{kind=~\"no_such.*\"}",
+            "",
+            Some("never has kind=\"no_such.*\""),
+        ),
+        (
+            "ironbgpd_bgp_session_up{peer=\"ipv4\"}",
+            "",
+            Some("add the values of"),
         ),
         (
             "sum by (reason) (ironbgpd_bgp_session_up)",
