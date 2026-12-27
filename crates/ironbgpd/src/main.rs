@@ -14,6 +14,7 @@ mod log_capture;
 mod log_output;
 mod log_queue;
 mod management;
+mod memory;
 mod metrics;
 mod metrics_endpoint;
 mod originated_next_hop;
