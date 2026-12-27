@@ -654,3 +654,72 @@ fn control_an_urgent_batch_overtakes_end_of_rib() {
         check_end_of_rib
     ));
 }
+
+/// The session ends while urgent and ordinary changes are pending, in the
+/// urgent share (`sent` below 3) or in the turn of the rest (3): the queue is
+/// over at once (RFC 4271 §3.1: the session's routes go with it), and a later
+/// urgent change is not marked for it. The next session is sent everything.
+fn a_session_ends_after(sent: usize) {
+    let mut net = Net::idle(1, &[]);
+    let (blocks, list) = (names(10, urgent), names(10, bulk));
+    net.originate(Class::Ordinary, &routes(&list, 1_000));
+    net.originate(Class::Urgent, &routes(&blocks, 1));
+    // The ordinary one in the queue already, then `sent` urgent ones.
+    let read = net.read(1 + sent);
+    assert_eq!(kinds(&read), format!(".{}", "U".repeat(sent)));
+
+    // The session takes the UPDATE left in its queue, and is gone.
+    let (_, gone) = mpsc::channel(1);
+    while net.rx.try_recv().is_ok() {}
+    net.rx = gone;
+    net.wake();
+    assert!(net.state.outbound[&PEER].closed, "nobody reads this queue");
+    net.originate(Class::Urgent, &[(&urgent(20), 500)]);
+    assert!(!net.state.has_outbound_work());
+
+    let (tx, rx) = mpsc::channel(1);
+    net.state.on_terminated(
+        PEER,
+        ironbgp_session::transport::TerminationReason::Unclean,
+        false,
+    );
+    net.state.update_senders.insert(PEER, tx);
+    net.rx = rx;
+    net.table.clear();
+    net.state
+        .on_established(PEER, PEER_ID, PeerType::Internal, LOCAL_AS, 90, &[], None);
+    net.read_all();
+    let mut expected: BTreeMap<Name, u32> = blocks.into_iter().zip(1..).collect();
+    expected.extend(list.into_iter().zip(1_000..));
+    expected.insert(urgent(20), 500);
+    assert_eq!(net.table, expected);
+}
+
+#[test]
+fn a_session_that_ends_in_the_urgent_share_leaves_nothing_owed() {
+    a_session_ends_after(1);
+}
+
+#[test]
+fn a_session_that_ends_in_the_turn_of_the_rest_leaves_nothing_owed() {
+    a_session_ends_after(3);
+}
+
+/// Choosing which urgent prefixes go next is work under the state lock like
+/// any other, and ends with the hold's time (ADR-068). Holds with no time at
+/// all still send every change.
+#[test]
+fn urgent_changes_go_in_holds_that_have_run_out_of_time() {
+    let mut net = Net::idle(16, &[]);
+    net.state.hold_limits.time = std::time::Duration::ZERO;
+    let blocks = names(200, urgent);
+    // One set of attributes, so that a window has many prefixes.
+    let same: Vec<_> = blocks.iter().map(|b| (b.as_str(), 7)).collect();
+    net.originate(Class::Urgent, &same);
+    let read = net.read_all();
+    assert!(
+        read.len() > 1,
+        "precondition: no hold had the time for them all"
+    );
+    assert_eq!(net.table, blocks.into_iter().map(|b| (b, 7)).collect());
+}
