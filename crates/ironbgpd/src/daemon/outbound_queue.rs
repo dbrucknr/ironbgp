@@ -579,6 +579,8 @@ impl HoldBudget {
 
 /// One pending prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Each flag is independent of the others.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Entry {
     /// Its place in the order of first marks.
     seq: u64,
@@ -2170,6 +2172,8 @@ pub(crate) type Spare = (Option<UnsentIndex<Ipv4Addr>>, Option<UnsentIndex<Ipv6A
 /// What one Established session still owes its peer. See the module
 /// documentation.
 #[derive(Debug)]
+// Each flag is independent of the others.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct PeerQueue {
     /// Which session this is: a number no earlier session of any peer had.
     pub(crate) generation: u64,

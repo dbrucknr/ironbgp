@@ -266,7 +266,7 @@ fn is_urgent(update: &Update) -> bool {
     update.prefix().starts_with("198.18.")
 }
 
-fn routes<'a>(names: &'a [Name], first_med: u32) -> Vec<(&'a str, u32)> {
+fn routes(names: &[Name], first_med: u32) -> Vec<(&str, u32)> {
     names.iter().map(String::as_str).zip(first_med..).collect()
 }
 
@@ -630,7 +630,7 @@ fn check_end_of_rib() {
     // One UPDATE is in the queue, and the other prefix is left.
     let (tx, rx) = mpsc::channel(16);
     let first = net.take().unwrap();
-    let left = if first.prefix() == urgent(0) { 1 } else { 0 };
+    let left = u32::from(first.prefix() == urgent(0));
     net.state.update_senders.insert(PEER, tx);
     net.rx = rx;
     net.originate(
