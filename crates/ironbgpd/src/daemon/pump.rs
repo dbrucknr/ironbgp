@@ -65,7 +65,8 @@
 //! full UPDATEs and little is built only to be held back: a window ends short
 //! where the guess is wrong (the first, or where prefix lengths or attributes
 //! change), or where the hold's time cuts it short. The size is a guess for
-//! performance only (`FamilyQueue::prefixes_per_update`). Held back is built
+//! performance only (`FamilyQueue::prefixes_per_update`; changes have guesses
+//! of their own, `changes_per_update`). Held back is built
 //! twice: 1.0–1.6 % of prefixes in release dumps of 1M–3M routes.
 //!
 //! The walk, likewise, marks no more than its hold can then send in whole
@@ -435,8 +436,10 @@ impl DaemonState {
             for (per_update, longest_nlri) in [
                 (&mut queue.v4.prefixes_per_update, 5),
                 (&mut queue.v4.changes_per_update, 5),
+                (&mut queue.v4.waiting_per_update, 5),
                 (&mut queue.v6.prefixes_per_update, 17),
                 (&mut queue.v6.changes_per_update, 17),
+                (&mut queue.v6.waiting_per_update, 17),
             ] {
                 if *per_update == 0 {
                     *per_update = (room_for_nlri / longest_nlri).max(1);
@@ -1168,22 +1171,32 @@ where
         window = window.saturating_mul(2);
     }
     // With no full UPDATE (every route its own attributes), what was sent is
-    // the best guess there is. Of later changes, only if more were built than
-    // could be sent: a few that all went say nothing of how many fit. The
-    // two guesses are apart, since a table that shares its attributes says
-    // nothing of changes that each have their own, and the other way round.
+    // the best guess there is. Of changes, only if more were built than could
+    // be sent: if all went, the guess may be too low, never too high. It then
+    // doubles while more wait, or a peer with room for one UPDATE at a time
+    // would be sent as few in each for good.
     let left_unsent = decided > prefixes;
     #[cfg(test)]
     let left_unsent = (left_unsent
         || super::mutants::active(super::mutants::Mutant::ChangeEstimateFollowsAll))
         && !super::mutants::active(super::mutants::Mutant::ChangeEstimateKept);
-    let density = match prefixes.checked_div(pumped.sent) {
-        _ if most_full > 0 => Some(most_full),
-        density if work == Work::Walk || left_unsent => density,
-        _ => None,
-    };
-    if let Some(density) = density {
-        *queue.per_update(work) = density.max(1);
+    let raise = work != Work::Walk
+        && prefixes > 0
+        && !left_unsent
+        && queue.pending_of(work).next().is_some();
+    #[cfg(test)]
+    let raise = raise && !super::mutants::active(super::mutants::Mutant::ChangeEstimateNeverRaised);
+    let guess = queue.per_update(work);
+    if most_full > 0 {
+        *guess = most_full;
+    } else if work == Work::Walk || left_unsent {
+        if let Some(density) = prefixes.checked_div(pumped.sent) {
+            *guess = density.max(1);
+        }
+    } else if raise {
+        *guess = guess
+            .saturating_mul(2)
+            .min(super::outbound_queue::HOLD_PREFIXES);
     }
 
     Ok(pumped)

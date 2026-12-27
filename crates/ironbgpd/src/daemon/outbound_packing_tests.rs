@@ -67,13 +67,24 @@ fn session(
     limits: HoldLimits,
     extended: bool,
 ) -> (DaemonState, mpsc::Receiver<UpdateMessage>) {
+    session_with_room(table, limits, extended, QUEUE)
+}
+
+/// As [`session`], with room for `queue` UPDATEs at a time: 1 is a peer so
+/// slow that the pump runs for one UPDATE after another.
+fn session_with_room(
+    table: &BTreeMap<Nlri<Ipv4Addr>, u32>,
+    limits: HoldLimits,
+    extended: bool,
+    queue: usize,
+) -> (DaemonState, mpsc::Receiver<UpdateMessage>) {
     let cfg: config::Config = toml::from_str(&format!(
         "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
          [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
          import_default = \"accept\"\nexport_default = \"accept\"\n"
     ))
     .unwrap();
-    let (tx, rx) = mpsc::channel(QUEUE);
+    let (tx, rx) = mpsc::channel(queue);
     let mut state = DaemonState::new(
         LOCAL_AS,
         LOCAL_ID,
@@ -975,4 +986,46 @@ fn the_packing_check_fails_when_a_single_change_lowers_the_estimate() {
     let _on = mutants::activate(Mutant::ChangeEstimateFollowsAll);
     let (updates, fewest) = updates_for_a_batch_after_a_single_change();
     assert!(updates > fewest, "{updates} UPDATEs, the fewest");
+}
+
+/// To a peer with room for one UPDATE at a time: 500 changes that share
+/// nothing, then 20,000 that share their attributes. The UPDATEs of the
+/// second batch, and the fewest it can take.
+fn updates_for_a_shared_batch_after_distinct_ones() -> (usize, usize) {
+    let limits = HoldLimits {
+        time: Duration::from_secs(3600),
+        ..HoldLimits::DAEMON
+    };
+    let (mut state, mut rx) = session_with_room(&base_table(2_000), limits, false, 1);
+    let mut peer = Peer::new(MAX_LEN);
+    run(&mut state, &mut rx, &mut peer, |_, _| {});
+    state.originate_routes((0..500).map(|i| route(base_prefix(i), 1_000 + i)).collect());
+    per_pump(&mut state, &mut rx, &mut peer);
+    let batch: Vec<_> = (0..20_000).map(change_prefix).collect();
+    state.originate_routes(batch.iter().map(|&p| route(p, 100)).collect());
+    let pumps = per_pump(&mut state, &mut rx, &mut peer);
+    assert!(batch.iter().all(|p| peer.table.get(p) == Some(&100)));
+    let fewest = fewest_updates(&batch, peer.attributes_len.unwrap(), MAX_LEN);
+    (pumps.iter().map(Vec::len).sum(), fewest)
+}
+
+/// The guess rises again once all that was built goes: doubled each time, so
+/// from 1 to the 810 prefixes a full UPDATE holds here in ten UPDATEs.
+const RAMP: usize = 10;
+
+#[test]
+fn a_slow_peer_gets_full_updates_again_after_changes_that_share_nothing() {
+    let (updates, fewest) = updates_for_a_shared_batch_after_distinct_ones();
+    assert!(
+        updates <= fewest + RAMP,
+        "{updates} UPDATEs, where {fewest} suffice"
+    );
+}
+
+/// Negative control: with the guess never raised, each UPDATE has one prefix.
+#[test]
+fn the_slow_peer_check_fails_when_the_estimate_is_never_raised() {
+    let _on = mutants::activate(Mutant::ChangeEstimateNeverRaised);
+    let (updates, fewest) = updates_for_a_shared_batch_after_distinct_ones();
+    assert!(updates > fewest + RAMP, "only {updates} UPDATEs");
 }

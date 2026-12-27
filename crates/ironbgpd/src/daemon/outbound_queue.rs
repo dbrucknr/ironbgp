@@ -1411,10 +1411,14 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// only: a window that is too large leaves an open UPDATE to hold back,
     /// one too small sends fewer prefixes per hold.
     pub(crate) prefixes_per_update: usize,
-    /// The same guess for later changes, lowered only by a pump that built more
-    /// of them than it could send. While it was the walk's, changes that each
-    /// had their own attributes were built by the hundred for each one sent.
+    /// The same guess for later changes. Lowered by a pump that built more of
+    /// them than it could send, doubled by one that sent all it built with more
+    /// waiting. While it was the walk's, changes that each had their own
+    /// attributes were built by the hundred for each one sent (#286).
     pub(crate) changes_per_update: usize,
+    /// And for the withdrawals that wait and what they wait for, whose turns
+    /// alternate with the later changes' and may pack quite differently.
+    pub(crate) waiting_per_update: usize,
     /// An UPDATE other than End-of-RIB went while End-of-RIB was ready
     /// (tests' oracle for RFC 4724 §4's "once it completes").
     #[cfg(test)]
@@ -1441,6 +1445,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             replay_barrier: None,
             prefixes_per_update: 0,
             changes_per_update: 0,
+            waiting_per_update: 0,
             #[cfg(test)]
             end_of_rib_overtaken: false,
         }
@@ -1452,7 +1457,8 @@ impl<A: IpAddress> FamilyQueue<A> {
     pub(crate) fn per_update(&mut self, work: Work) -> &mut usize {
         match work {
             Work::Walk => &mut self.prefixes_per_update,
-            _ => &mut self.changes_per_update,
+            Work::Later => &mut self.changes_per_update,
+            Work::Waiting => &mut self.waiting_per_update,
         }
     }
 
