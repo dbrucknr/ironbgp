@@ -10,18 +10,18 @@
 //! the resolution, so the exclusion does not apply to it. The RFC does not
 //! discuss several tables; that step is an interpretation.
 //!
+//! An originated route is not installed at all (ADR-109), so it may cover its
+//! own next hop: that nothing is installed is what makes it safe, and is
+//! checked here too. That a learned route is excluded is checked against a real
+//! kernel by `fib::kernel_tests` in ironbgpd.
+//!
 //! IPv4 only. `OriginateRoute` does not use the `next_hop` of an IPv6 request
 //! (the originated route has none), so IPv6 origination cannot express this
 //! case and is not covered.
-//!
-//! Nothing here asserts what an originated route does to the kernel table.
 
 use std::{net::IpAddr, time::Duration};
 
-use ironbgp_client::{
-    DaemonClient,
-    types::{Origin, OriginateRouteParams},
-};
+use ironbgp_client::types::{Origin, OriginateRouteParams};
 use ironbgp_e2e::{
     FibHarness, docker_output, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
     wait_for_route,
@@ -88,33 +88,36 @@ async fn assert_listed(h: &mut FibHarness, prefix: &str) {
     assert_eq!(route.next_hop, Some(NEXT_HOP.parse::<IpAddr>().unwrap()));
 }
 
-/// The covering route is accepted and kept, but is not eligible: it is not the
-/// best route and the peer is not told of it. Routes originated before and
-/// after it, with the same next hop, reach the peer, so the next hop resolves
-/// and the absence is not a matter of timing.
+/// The covering route is selected and reaches the peer, as routes before and
+/// after it with the same next hop do. Nothing is installed for it, so the next
+/// hop resolves as it did: by the shorter route, by way of the peer.
 #[tokio::test]
-async fn an_originated_route_that_would_resolve_itself_is_not_advertised() {
+async fn an_originated_route_covering_its_next_hop_is_advertised() {
     let mut h = FibHarness::new().await;
     resolve_by_a_shorter_route(&h);
 
-    originate(&mut h, BEFORE).await;
-    wait_at_peer(&h, BEFORE).await;
-    originate(&mut h, COVERING).await;
-    originate(&mut h, AFTER).await;
-    wait_at_peer(&h, AFTER).await;
-
-    let at_peer = docker_output(&h.gobgpd_id, &["gobgp", "global", "rib"]);
-    assert!(at_peer.contains(BEFORE), "{at_peer}");
-    assert!(!at_peer.contains(COVERING), "advertised:\n{at_peer}");
-    let best = h.client.get_best_route(COVERING).await.expect("best route");
-    assert_eq!(best, None, "selected");
+    for prefix in [BEFORE, COVERING, AFTER] {
+        originate(&mut h, prefix).await;
+        wait_at_peer(&h, prefix).await;
+    }
+    let best = wait_for_route(&mut h.client, COVERING, Duration::from_secs(5))
+        .await
+        .expect("selected");
+    assert_eq!(best.peer_address, None, "not the originated route");
     assert_listed(&mut h, COVERING).await;
+
+    let installed = docker_output(&h.ironbgpd_id, &["ip", "route", "show", "exact", COVERING]);
+    assert!(installed.trim().is_empty(), "installed: {installed}");
+    let resolved = docker_output(&h.ironbgpd_id, &["ip", "route", "get", NEXT_HOP]);
+    assert!(
+        resolved.contains(&format!("via {} ", h.gobgp_ip)),
+        "{resolved}"
+    );
 }
 
-/// With the route installed into another table than the one resolving its next
-/// hop, the same origination is selected and advertised.
+/// The same with another `fib_table` than the one resolving next hops.
 #[tokio::test]
-async fn an_originated_route_installed_beside_the_resolving_table_is_advertised() {
+async fn an_originated_route_covering_its_next_hop_is_advertised_with_two_tables() {
     let mut h = FibHarness::new_with_daemon_settings("fib_table = 100\nnext_hop_table = 254").await;
     resolve_by_a_shorter_route(&h);
 

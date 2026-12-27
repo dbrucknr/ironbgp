@@ -43,15 +43,17 @@ use ironbgp_types::NextHop;
 pub trait NextHopOracle {
     /// Returns `true` if `next_hop` is reachable in the local FIB.
     ///
-    /// Selection calls [`is_resolvable_for`](Self::is_resolvable_for), whose
-    /// default delegates here: routes for which this returns `false` are
+    /// Selection calls this for an originated route. For a learned one it calls
+    /// [`is_resolvable_for`](Self::is_resolvable_for), whose default delegates
+    /// here: routes for which this returns `false` are
     /// excluded from best-path selection (RFC 4271 §9.1.2, step 1). A route
     /// without a `NEXT_HOP` is never passed to the oracle and is not excluded.
     fn is_reachable(&self, next_hop: &NextHop) -> bool;
 
     /// Returns `true` if `next_hop` is reachable and would stay so with a route
     /// for `destination/prefix_len` installed. Selection calls this with each
-    /// candidate's own prefix.
+    /// learned candidate's own prefix; an originated route is not installed, so
+    /// selection only asks [`is_reachable`](Self::is_reachable) for it.
     ///
     /// RFC 4271 §9.1.2 excludes a route whose `NEXT_HOP` "would become
     /// unresolvable if the route was installed in the routing table", and
