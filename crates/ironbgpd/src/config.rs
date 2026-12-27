@@ -863,6 +863,19 @@ pub struct BmpStationConfig {
     /// §4.4). The host's name if unset.
     #[serde(default)]
     pub system_name: Option<String>,
+    /// The tables it is sent. None if unset: only the sessions, which every
+    /// station is told of.
+    #[serde(default)]
+    pub views: Vec<BmpView>,
+}
+
+/// A table a BMP station can be sent (ADR-121).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BmpView {
+    /// The routes selected as best, whichever peer or client they came from
+    /// (RFC 9069).
+    LocRib,
 }
 
 impl BmpStationConfig {

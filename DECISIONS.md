@@ -9759,7 +9759,7 @@ a speaker that originates blocking routes, having them dropped is worse than an 
 ## ADR-121 — ironbgpd sends BMP from its tables, by prefix owed, and no BGP path waits for a station
 
 **Date:** 2026-12-26  
-**Status:** Accepted (#335, #796). Step 1 of the order of work is implemented
+**Status:** Accepted (#335, #796). Steps 1 and 2 of the order of work are implemented
 
 ### Context
 
@@ -9795,8 +9795,12 @@ and 9736):
    and station inside the write hold, chunks of at most `LIST_CHUNK` prefixes in read holds, and the
    turns of decision 4. That cost grows with the number of stations, and is measured (below).
 3. **The Loc-RIB view** is marked where `WatchRoutes` is. Its peer has type 3, zero addresses,
-   a fabricated OPEN and the table name "global" (RFC 9069 §5.1, §5.2). Its Peer Down has reason 6
-   (§5.3).
+   a fabricated OPEN and the table name "global" (RFC 9069 §5.1, §5.2). It is up for as long as the
+   station's connection, so it has no Peer Down: the end of the connection ends it. (An earlier version
+   of this record gave it one, with reason 6, §5.3.) Its OPEN has the Extended Message capability, since
+   a route received in a long message may need one: UPDATEs are packed to 4,096 octets, and a route
+   that needs more gets one of its own. A route originated without a next hop shows the unspecified
+   address.
 4. **The Adj-RIB-Out view is post-policy, and is what has been transmitted in the session.**
    - *The boundary.* A route counts as transmitted when the session's writer has written the whole
      UPDATE that carries it to the connection. The session's queue accepting it (`AdjRibOut::sent`)
@@ -9891,7 +9895,8 @@ and 9736):
 11. **Peer Up carries the OPENs as they were on the wire** (RFC 7854 §4.10: "The full OPEN message").
     The session hands both over with `Established`; they are not rebuilt from the configuration.
     Peer Down carries the reason, and the NOTIFICATION if there was one.
-12. **Timestamps.** A change carries the time it was marked. A route in a dump carries 0,
+12. **Timestamps.** A change carries the time the prefix was last marked, which is that of the state
+    reported. It takes no memory: a pending entry had a time that this use of it left unused. A route in a dump carries 0,
     "unavailable": a time for every stored route would cost memory in every deployment.
 13. **Statistics Reports**, at an interval, 0 for none: routes per family in the Loc-RIB (types 8,
     10), the Adj-RIB-In (7, 9) and the post-policy Adj-RIB-Out (15, 17). Only counts the daemon keeps

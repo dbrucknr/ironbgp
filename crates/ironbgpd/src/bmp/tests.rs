@@ -43,7 +43,7 @@ fn open(asn: u16, bgp_id: Ipv4Addr) -> OpenMessage {
 }
 
 /// `peer`'s session, told apart from another by the peer's port.
-fn session(peer: IpAddr, remote_port: u16) -> SessionInfo {
+pub(super) fn session(peer: IpAddr, remote_port: u16) -> SessionInfo {
     let id = Ipv4Addr::new(10, 0, 0, 2);
     SessionInfo {
         peer_as: 65002,
@@ -372,6 +372,16 @@ fn config(address: SocketAddr) -> BmpStationConfig {
         address: address.ip(),
         port: address.port(),
         system_name: Some("r1".to_owned()),
+        views: vec![],
+    }
+}
+
+/// For a station that is sent no routes.
+fn nobody() -> loc_rib::Speaker {
+    loc_rib::Speaker {
+        state: std::sync::Weak::new(),
+        local_as: 65001,
+        router_id: Ipv4Addr::new(10, 0, 0, 1),
     }
 }
 
@@ -386,6 +396,7 @@ fn connect(
         &config("192.0.2.9:1790".parse().unwrap()),
         0,
         stations,
+        &nobody(),
         TIMING,
     );
     let running = stations.enter();
@@ -587,6 +598,7 @@ async fn a_station_that_comes_back_is_told_everything_again() {
         &config(listener.local_addr().unwrap()),
         0,
         &stations,
+        &nobody(),
         timing,
     ));
     stations.established(A, &session(A, 1));
@@ -610,7 +622,7 @@ async fn nothing_is_kept_for_a_station_while_it_is_away() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stations = Arc::new(Stations::new(1));
     let config = config(listener.local_addr().unwrap());
-    let _task = tokio::spawn(run_with(&config, 0, &stations, TIMING));
+    let _task = tokio::spawn(run_with(&config, 0, &stations, &nobody(), TIMING));
     let mut stream = accept(&listener).await;
     assert_eq!(said(&mut stream).await, Said::Initiation);
     drop(stream);
@@ -646,7 +658,7 @@ async fn a_reset_connection_ends_as_failed() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let stations = Arc::new(Stations::new(1));
-    let station = Station::new(&config(address), 0, &stations, TIMING);
+    let station = Station::new(&config(address), 0, &stations, &nobody(), TIMING);
     let ours = TcpStream::connect(address).await.unwrap();
     let task = tokio::spawn(async move { station.serve(ours).await });
     let mut theirs = accept(&listener).await;
@@ -700,7 +712,7 @@ async fn a_write_that_fails_or_takes_nothing_ends_the_connection() {
     for (result, expected) in [(Err(BrokenPipe), BrokenPipe), (Ok(0), WriteZero)] {
         let stations = Arc::new(Stations::new(1));
         let address = "192.0.2.9:1790".parse().unwrap();
-        let station = Station::new(&config(address), 0, &stations, TIMING);
+        let station = Station::new(&config(address), 0, &stations, &nobody(), TIMING);
         let ended = tokio::time::timeout(TIMING.stall, station.send(Writes(result)))
             .await
             .expect("the connection ends");
@@ -718,7 +730,7 @@ async fn the_writer_stops_when_it_finds_the_queue_given_up() {
     let stations = Arc::new(Stations::with_bound(1, 1024));
     let (ours, mut theirs) = tokio::io::duplex(1);
     let address = "192.0.2.9:1790".parse().unwrap();
-    let station = Station::new(&config(address), 0, &stations, TIMING);
+    let station = Station::new(&config(address), 0, &stations, &nobody(), TIMING);
     // The writer alone, without the watch.
     let task = tokio::spawn(async move { station.send(ours).await });
     tokio::time::sleep(Duration::from_secs(1)).await;

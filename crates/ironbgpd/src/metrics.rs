@@ -78,6 +78,11 @@
 //                                                                      table, however fast it changes
 //     ironbgpd_bmp_station_connected{station}                    — 1 while the daemon is connected to that BMP station
 //                                                                      (ADR-121). No series without a `[[bmp_station]]`
+//     ironbgpd_bmp_station_dump_complete{station}                — 1 once the station has been sent all there was when it
+//                                                                      connected, End-of-RIB included; 0 while it is not
+//                                                                      connected or still being sent it (ADR-121)
+//     ironbgpd_bmp_station_pending_prefixes{station}             — prefixes changed and not yet sent to that station:
+//                                                                      at most twice the table, however fast it changes
 //     ironbgpd_log_queue_bytes                                   — log lines waiting to be written to standard output, in
 //                                                                      bytes (ADR-094): stays up while nobody reads it.
 //                                                                      Refreshed each heartbeat
@@ -430,12 +435,16 @@ pub(crate) fn on_bgp_accept_error(family: ListenerFamily) {
 }
 
 const BMP_CONNECTED: &str = "ironbgpd_bmp_station_connected";
+const BMP_DUMPED: &str = "ironbgpd_bmp_station_dump_complete";
+const BMP_PENDING: &str = "ironbgpd_bmp_station_pending_prefixes";
 const BMP_ENDED: &str = "ironbgpd_bmp_station_connections_ended_total";
 
-/// Creates a BMP station's series: not connected, and nothing ended for any of
-/// `reasons` yet. `station` is its address and port.
+/// Creates a BMP station's series: not connected, nothing owed, and nothing
+/// ended for any of `reasons` yet. `station` is its address and port.
 pub(crate) fn init_bmp_station(station: &str, reasons: &[&'static str]) {
     set_bmp_station_connected(station, false);
+    set_bmp_station_dumped(station, false);
+    bmp_station_pending(station).set(0.0);
     for &reason in reasons {
         metrics::counter!(BMP_ENDED, "station" => station.to_owned(), "reason" => reason)
             .increment(0);
@@ -448,6 +457,17 @@ pub(crate) fn set_bmp_station_connected(station: &str, connected: bool) {
     } else {
         0.0
     });
+}
+
+/// Whether the station has been sent all there was when it connected.
+pub(crate) fn set_bmp_station_dumped(station: &str, dumped: bool) {
+    metrics::gauge!(BMP_DUMPED, "station" => station.to_owned()).set(f64::from(u8::from(dumped)));
+}
+
+/// The gauge of the prefixes changed and not yet sent to a station. The caller
+/// keeps it: looking it up for each change would cost more than the change.
+pub(crate) fn bmp_station_pending(station: &str) -> metrics::Gauge {
+    metrics::gauge!(BMP_PENDING, "station" => station.to_owned())
 }
 
 /// Counts a connection to a BMP station that ended, or could not be made.
