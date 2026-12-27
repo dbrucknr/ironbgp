@@ -11,7 +11,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::message::{
     BMP_VERSION, COMMON_HEADER_LEN, INIT_TLV_SYS_DESCR, INIT_TLV_SYS_NAME, MessageType,
-    PerPeerHeader, TERM_TLV_REASON, TERM_TLV_STRING, TerminationReason, encode_address,
+    PEER_UP_TLV_VRF_TABLE_NAME, PerPeerHeader, TERM_TLV_REASON, TERM_TLV_STRING, TerminationReason,
+    encode_address,
 };
 
 /// An Initiation message (RFC 7854 §4.3): "The sysDescr and sysName
@@ -95,6 +96,48 @@ pub fn peer_down(peer: &PerPeerHeader, reason: PeerDown<'_>) -> Bytes {
             }
             PeerDown::RemoteNoNotification => body.put_u8(4),
         }
+    })
+}
+
+/// The name of the default Loc-RIB instance: "The default value of "global"
+/// MUST be used for the default Loc-RIB instance with a zero-filled
+/// distinguisher" (RFC 9069 §5.2.1).
+const LOC_RIB_NAME: &[u8] = b"global";
+
+/// The Peer Up of the emulated peer that stands for the Loc-RIB (RFC 9069
+/// §5.2), whose header is [`PerPeerHeader::loc_rib`]. `open` is "a fabricated
+/// BGP OPEN message" with the capabilities its Route Monitoring uses, the
+/// four-octet AS number always among them, sent for both directions.
+#[must_use]
+pub fn loc_rib_up(peer: &PerPeerHeader, open: &[u8]) -> Bytes {
+    message(MessageType::PeerUpNotification, |body| {
+        put_per_peer_header(body, peer);
+        // The local address and both ports: "not applicable".
+        body.put_bytes(0, 16 + 2 + 2);
+        body.put_slice(open);
+        body.put_slice(open);
+        put_tlv(body, PEER_UP_TLV_VRF_TABLE_NAME, LOC_RIB_NAME);
+    })
+}
+
+/// The Peer Down of that peer: "MUST use reason code 6", with the table name,
+/// which "MUST be included if it was in the Peer Up" (RFC 9069 §5.3).
+#[must_use]
+pub fn loc_rib_down(peer: &PerPeerHeader) -> Bytes {
+    message(MessageType::PeerDownNotification, |body| {
+        put_per_peer_header(body, peer);
+        body.put_u8(6);
+        put_tlv(body, PEER_UP_TLV_VRF_TABLE_NAME, LOC_RIB_NAME);
+    })
+}
+
+/// A Route Monitoring message (RFC 7854 §4.6): the per-peer header and one
+/// whole BGP UPDATE, header included.
+#[must_use]
+pub fn route_monitoring(peer: &PerPeerHeader, update: &[u8]) -> Bytes {
+    message(MessageType::RouteMonitoring, |body| {
+        put_per_peer_header(body, peer);
+        body.put_slice(update);
     })
 }
 

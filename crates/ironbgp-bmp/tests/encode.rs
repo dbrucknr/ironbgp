@@ -284,3 +284,82 @@ fn every_type_and_reason_is_written_as_its_code() {
         assert_eq!(u16::from(T::from(u16::from(code))), u16::from(code));
     }
 }
+
+// ── The Loc-RIB's emulated peer (RFC 9069) ───────────────────────────────────
+
+/// The per-peer header of RFC 9069 §5.1: type 3, no flag, zero distinguisher
+/// and address, our AS 65001 and identifier 10.0.0.1, and 1 s, 2 us.
+const LOC_RIB_HEADER: [u8; 42] = {
+    let mut h = [0; 42];
+    h[0] = 3;
+    h[28] = 0xfd;
+    h[29] = 0xe9;
+    h[30] = 10;
+    h[33] = 1;
+    h[37] = 1;
+    h[41] = 2;
+    h
+};
+/// The VRF/Table Name TLV: type 3, length 6, "global" (RFC 9069 §5.2.1).
+const GLOBAL: [u8; 10] = *b"\0\x03\0\x06global";
+
+fn loc_rib_peer() -> PerPeerHeader {
+    PerPeerHeader::loc_rib(65001, "10.0.0.1".parse().unwrap(), Some(at(1, 2)))
+}
+
+/// A whole message: version 3, its length, `kind`, then `parts`.
+fn whole(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let body = parts.concat();
+    let length = u32::try_from(6 + body.len()).unwrap();
+    [&[3][..], &length.to_be_bytes(), &[kind], &body].concat()
+}
+
+/// RFC 9069 §5.2: zero address and ports, and the received OPEN a "repeat of
+/// the same sent OPEN message".
+#[test]
+fn the_loc_rib_comes_up_as_an_emulated_peer() {
+    let up = encode::loc_rib_up(&loc_rib_peer(), &SENT_OPEN);
+    let expected = [
+        &LOC_RIB_HEADER[..],
+        &[0; 20],
+        &SENT_OPEN,
+        &SENT_OPEN,
+        &GLOBAL,
+    ];
+    assert_eq!(up, whole(3, &expected));
+    let BmpMessage::PeerUp(up) = BmpMessage::decode(&up).unwrap() else {
+        panic!("not a Peer Up");
+    };
+    assert_eq!(up.peer.peer_type, PeerType::LocRib);
+    assert_eq!(up.table_names(), ["global"]);
+}
+
+/// RFC 9069 §5.3: reason 6 and, since the Peer Up had it, the table name.
+#[test]
+fn the_loc_rib_goes_down_with_reason_6_and_its_name() {
+    let down = encode::loc_rib_down(&loc_rib_peer());
+    assert_eq!(down, whole(2, &[&LOC_RIB_HEADER, &[6], &GLOBAL]));
+    let decoded = BmpMessage::decode(&down).unwrap();
+    let BmpMessage::PeerDown { reason, .. } = decoded else {
+        panic!("not a Peer Down");
+    };
+    assert!(
+        matches!(reason, PeerDownReason::LocRibDown { .. }),
+        "{reason:?}"
+    );
+}
+
+/// RFC 7854 §4.6: "Following the common BMP header and per-peer header is a BGP
+/// Update PDU." Here the End-of-RIB of IPv4 unicast, an UPDATE of the minimum
+/// length (RFC 4724 §2).
+#[test]
+fn route_monitoring_is_the_header_and_the_update() {
+    let mut end_of_rib = [0xff; 23];
+    end_of_rib[16..].copy_from_slice(&[0, 23, 2, 0, 0, 0, 0]);
+    let message = encode::route_monitoring(&loc_rib_peer(), &end_of_rib);
+    assert_eq!(message, whole(0, &[&LOC_RIB_HEADER, &end_of_rib]));
+    assert!(matches!(
+        BmpMessage::decode(&message).unwrap(),
+        BmpMessage::RouteMonitoring { .. }
+    ));
+}
