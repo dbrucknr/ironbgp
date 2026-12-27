@@ -195,7 +195,7 @@ The durable decisions are recorded in `DECISIONS.md` (ADR-010).
 **Owns:** the messages (`encode.rs`, here), and in `ironbgpd` the connection to
 each station (`src/bmp/`). The design is ADR-121 in `DECISIONS.md`.
 **Verified by:** tests named `encode::…` are in `tests/encode.rs`; the others are in
-`crates/ironbgpd`, in `src/bmp/tests.rs`, or in `tests/bmp.rs` against the real daemon.
+`crates/ironbgpd`, in `src/bmp/`, or in `tests/bmp.rs` against the real daemon.
 
 | Requirement | File | Status | Verified by |
 |---|---|---|---|
@@ -206,5 +206,13 @@ each station (`src/bmp/`). The design is ADR-121 in `DECISIONS.md`.
 | §4.5 A Termination, and nothing after it | `encode.rs`, `ironbgpd` `bmp/station.rs` | ✅ | `a_stop_ends_the_stream_with_a_termination_between_messages`, `a_station_follows_a_session_from_its_start_to_the_daemons_end` |
 | §4.9 Peer Down reasons 1 to 4 with their data | `encode.rs`, `ironbgpd` `bmp/mod.rs` | ✅ | `each_end_of_a_session_has_its_reason_and_its_data` |
 | §4.10 Peer Up with both OPENs as they were on the wire, addresses and ports | `encode.rs`, `ironbgp-session` `ConnectionRecord` | ✅ | `a_station_follows_a_session_from_its_start_to_the_daemons_end`, `ironbgp-session` `tests/connection_record.rs` |
-| §4.6, §4.8, §5 Route Monitoring, Statistics Reports and End-of-RIB; RFC 8671; RFC 9069 | — | ❌ | — (#335, next steps) |
+| §4.6 Route Monitoring: the per-peer header and one UPDATE | `encode.rs` | ✅ | `encode::route_monitoring_is_the_header_and_the_update` |
+| §4.2 Timestamp: when the route was installed, or zero for "unavailable" | `ironbgpd` `bmp/loc_rib.rs` | ✅ | `a_change_has_the_time_of_its_last_change`, `the_dump_is_the_table_once_then_one_end_of_rib_for_each_family` |
+| §3.3 An End-of-RIB after the initial routes, for each family | `ironbgpd` `bmp/loc_rib.rs` | ✅ | `end_of_rib_comes_after_everything_there_was_and_what_changed_meanwhile`, `end_of_rib_comes_under_endless_change` |
+| §5 "it is acceptable that the router generate the final state of that prefix"; RFC 9069 §5.4.2 "State compression and throttling SHOULD be used" | `ironbgpd` `daemon/route_watch.rs` | ✅ | `a_station_ends_with_the_table_whatever_changes_while_it_reads` |
+| RFC 9069 §4.2, §5.1 Peer type 3, no flag, zero distinguisher and address, our AS and BGP Identifier | `message.rs` | ✅ | `encode::the_loc_rib_comes_up_as_an_emulated_peer`, `bmp_pmacct` |
+| RFC 9069 §5.2, §5.2.1 The OPEN's capabilities, repeated as the received one, and the name "global" | `encode.rs`, `ironbgpd` `bmp/loc_rib.rs` | ✅ | `the_loc_rib_peer_has_the_capabilities_its_routes_use`, `encode::the_loc_rib_comes_up_as_an_emulated_peer` |
+| RFC 9069 §5.4.1 UPDATEs with four-octet AS numbers | `ironbgpd` `bmp/loc_rib.rs` | ✅ | `a_station_follows_the_loc_rib` |
+| RFC 9069 §5.3 Peer Down with reason 6 | — | n/a | — (the Loc-RIB is up for as long as the connection) |
+| §5 Adj-RIB-In, §4.8 Statistics Reports; RFC 8671 | — | ❌ | — (#335, next steps) |
 | §4.7 Route Mirroring | — | ❌ | — (optional: "MAY"; not planned) |

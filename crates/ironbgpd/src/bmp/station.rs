@@ -10,8 +10,11 @@ use tokio::{
     time::Instant,
 };
 
-use super::{Next, Stations};
-use crate::config::BmpStationConfig;
+use super::{
+    Next, Stations,
+    loc_rib::{Feed, Speaker},
+};
+use crate::config::{BmpStationConfig, BmpView};
 
 /// How the connection to a station is timed.
 #[derive(Debug, Clone, Copy)]
@@ -130,17 +133,19 @@ pub(crate) fn run(
     config: &BmpStationConfig,
     index: usize,
     stations: &Arc<Stations>,
+    speaker: &Speaker,
 ) -> impl Future<Output = ()> + Send + 'static {
-    run_with(config, index, stations, Timing::DEFAULT)
+    run_with(config, index, stations, speaker, Timing::DEFAULT)
 }
 
 pub(super) fn run_with(
     config: &BmpStationConfig,
     index: usize,
     stations: &Arc<Stations>,
+    speaker: &Speaker,
     timing: Timing,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let station = Station::new(config, index, stations, timing);
+    let station = Station::new(config, index, stations, speaker, timing);
     // Here and not in the task, so that a stop can't miss one just spawned.
     let running = stations.enter();
     async move {
@@ -166,6 +171,8 @@ pub(super) struct Station {
     initiation: Bytes,
     index: usize,
     stations: Arc<Stations>,
+    /// Whose Loc-RIB the station is sent, if it is to have that.
+    loc_rib: Option<Speaker>,
     timing: Timing,
 }
 
@@ -174,13 +181,16 @@ impl Station {
         config: &BmpStationConfig,
         index: usize,
         stations: &Arc<Stations>,
+        speaker: &Speaker,
         timing: Timing,
     ) -> Self {
+        let loc_rib = config.views.contains(&BmpView::LocRib);
         Self {
             address: SocketAddr::new(config.address, config.port),
             initiation: encode::initiation(&system_description(), &config.reported_name()),
             index,
             stations: Arc::clone(stations),
+            loc_rib: loc_rib.then(|| speaker.clone()),
             timing,
         }
     }
@@ -199,6 +209,7 @@ impl Station {
                         let ended = self.serve(stream).await;
                         self.stations.unsubscribe(self.index);
                         crate::metrics::set_bmp_station_connected(&label, false);
+                        crate::metrics::set_bmp_station_dumped(&label, false);
                         (ended, since.elapsed())
                     }
                     Err(e) => (Some(Ended::ConnectFailed(e)), Duration::ZERO),
@@ -258,10 +269,18 @@ impl Station {
     /// Writes the stream of RFC 7854 §3.3: "It MUST begin by sending an
     /// Initiation message. It subsequently sends a Peer Up message over the
     /// BMP session for each of its monitored BGP peers that is in the
-    /// Established state", and then what happens.
+    /// Established state", then the routes, and then what happens.
+    ///
+    /// What happens to a session goes ahead of routes still to be sent: it
+    /// can't be merged, so it should wait as little as it can, and its order
+    /// among the Loc-RIB's messages, which are another peer's, says nothing.
     pub(super) async fn send(&self, mut writer: impl AsyncWrite + Unpin) -> Option<Ended> {
-        let mut dump =
-            std::iter::once(self.initiation.clone()).chain(self.stations.subscribe(self.index));
+        let label = self.address.to_string();
+        let mut dump = std::iter::once(self.initiation.clone())
+            .chain(self.stations.subscribe(self.index))
+            .chain(self.loc_rib.as_ref().map(Speaker::loc_rib_up));
+        let mut feed = None;
+        let mut complete = false;
         loop {
             // Only ever between two messages, so the Termination is readable.
             if self.stations.is_stopping() {
@@ -274,11 +293,34 @@ impl Station {
                 Next::Send(message) => message,
                 Next::Behind => return Some(Ended::Behind),
                 Next::Wait => {
-                    tokio::select! {
-                        () = self.stations.woken(self.index) => {}
-                        () = self.stations.stop_requested() => {}
+                    if feed.is_none()
+                        && let Some(speaker) = &self.loc_rib
+                    {
+                        let pending = crate::metrics::bmp_station_pending(&label);
+                        feed = Feed::subscribe(speaker, self.address.ip(), pending).await;
                     }
-                    continue;
+                    let route = match &mut feed {
+                        Some(feed) => feed.next().await,
+                        None => None,
+                    };
+                    let told = match &feed {
+                        Some(feed) => feed.is_complete(),
+                        None => self.loc_rib.is_none(),
+                    };
+                    if told && !complete {
+                        complete = true;
+                        crate::metrics::set_bmp_station_dumped(&label, true);
+                    }
+                    if let Some(message) = route {
+                        message
+                    } else {
+                        tokio::select! {
+                            () = self.stations.woken(self.index) => {}
+                            () = changed(feed.as_mut()) => {}
+                            () = self.stations.stop_requested() => {}
+                        }
+                        continue;
+                    }
                 }
             };
             if let Err(ended) = self.write(&mut writer, message).await {
@@ -317,6 +359,13 @@ impl Station {
             }
         }
         Ok(())
+    }
+}
+
+async fn changed(feed: Option<&mut Feed>) {
+    match feed {
+        Some(feed) => feed.changed().await,
+        None => std::future::pending().await,
     }
 }
 

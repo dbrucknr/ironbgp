@@ -87,8 +87,8 @@ per-peer maximum-prefix limits; RFC 9003 shutdown messages.
 
 Not supported, or not yet: ADD-PATH ([#330](https://github.com/dbrucknr/ironbgp/issues/330)),
 ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), route flap
-damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending routes over
-BMP (sessions only so far, [#335](https://github.com/dbrucknr/ironbgp/issues/335)), jitter on
+damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending what
+each peer was sent or sent us over BMP (sessions and Loc-RIB only so far, [#335](https://github.com/dbrucknr/ironbgp/issues/335)), jitter on
 `advertisement_interval` ([#206](https://github.com/dbrucknr/ironbgp/issues/206)), peer groups and
 dynamic neighbours ([#245](https://github.com/dbrucknr/ironbgp/issues/245)),
 configuration reload ([#244](https://github.com/dbrucknr/ironbgp/issues/244)),

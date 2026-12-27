@@ -200,7 +200,7 @@ enum Key {
 }
 
 /// Entries per read-guard hold of a whole-table listing (#107).
-const LIST_CHUNK: usize = 2048;
+pub(crate) const LIST_CHUNK: usize = 2048;
 
 /// The one place a listing takes the read lock: `step` runs under
 /// successive holds, each told to read at most `chunk` entries into the

@@ -1326,6 +1326,19 @@ impl<D: OutboundDecision, G> UpdatePacker<D, G> {
             && self.groups.len() == 0
     }
 
+    /// Packs to `len` octets, less than the packer was made for: a route that
+    /// needs more gets a longer UPDATE to itself, for a reader that takes both
+    /// (BMP).
+    pub(crate) fn preferring(mut self, len: usize) -> Self {
+        self.max_len = len;
+        self
+    }
+
+    /// [`into_withheld`](Self::into_withheld), before the UPDATEs are taken.
+    pub(crate) fn take_withheld(&mut self) -> Withheld<D::Addr> {
+        Withheld(std::mem::take(&mut self.withheld))
+    }
+
     /// The prefixes whose route does not fit one UPDATE. None is in any UPDATE.
     pub(crate) fn into_withheld(self) -> Withheld<D::Addr> {
         Withheld(self.withheld)
@@ -2297,7 +2310,7 @@ fn mp_reach_v6(
 }
 
 /// An UPDATE withdrawing `nlris` in MP_UNREACH_NLRI.
-fn mp_unreach_v6(nlris: &[Nlri<Ipv6Addr>]) -> UpdateMessage {
+pub(crate) fn mp_unreach_v6(nlris: &[Nlri<Ipv6Addr>]) -> UpdateMessage {
     UpdateMessage {
         withdrawn: vec![],
         attributes: vec![PathAttribute::MpUnreachNlri(MpUnreachNlri {
