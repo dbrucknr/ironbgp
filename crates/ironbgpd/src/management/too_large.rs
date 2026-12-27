@@ -2,9 +2,10 @@
 //!
 //! tonic refuses a request larger than a service's `max_decoding_message_size`
 //! (`grpc::MAX_REQUEST_BYTES`) while decoding it, before the method runs, with
-//! `OUT_OF_RANGE`, and answers with the status in the response headers. No
-//! method of the daemon returns `OUT_OF_RANGE` itself (the proto says so), so
-//! that status in the headers is the refusal, and is counted here: each bound
+//! `OUT_OF_RANGE`, and answers with the status in the response headers. The
+//! only methods that return `OUT_OF_RANGE` themselves are the urgent batches,
+//! for more entries than one may have (`grpc::URGENT_ENTRIES`). So that status
+//! in the headers is a refusal for size, and is counted here: each bound
 //! shows when it is reached (ENGINEERING_PRINCIPLES.md, "Let work flow through
 //! bounded stages").
 

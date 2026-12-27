@@ -224,6 +224,21 @@ pub(crate) mod tests {
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
         }
 
+        async fn originate_urgent_routes(
+            &mut self,
+            routes: Vec<ironbgp_client::types::OriginateRouteParams>,
+        ) -> Result<ironbgp_client::types::OriginateRoutesOutcome, ironbgp_client::error::ClientError>
+        {
+            self.originate_routes(routes).await
+        }
+
+        async fn withdraw_urgent_routes(
+            &mut self,
+            prefixes: Vec<String>,
+        ) -> Result<u32, ironbgp_client::error::ClientError> {
+            self.withdraw_originated_routes(prefixes).await
+        }
+
         async fn complete_replay(
             &mut self,
             _instance: &ironbgp_client::types::DaemonInstanceId,

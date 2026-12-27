@@ -55,6 +55,12 @@
 //!     fn withdraw_originated_routes(&mut self, _: Vec<String>) -> impl Future<Output = Result<u32, ClientError>> + Send {
 //!         async { Ok(0) }
 //!     }
+//!     fn originate_urgent_routes(&mut self, _: Vec<OriginateRouteParams>) -> impl Future<Output = Result<ironbgp_client::types::OriginateRoutesOutcome, ClientError>> + Send {
+//!         async { Ok(ironbgp_client::types::OriginateRoutesOutcome { count: 0 }) }
+//!     }
+//!     fn withdraw_urgent_routes(&mut self, _: Vec<String>) -> impl Future<Output = Result<u32, ClientError>> + Send {
+//!         async { Ok(0) }
+//!     }
 //!     fn list_originated_routes(&mut self) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send {
 //!         async { Ok(vec![]) }
 //!     }
@@ -262,6 +268,20 @@ pub trait DaemonClient {
     /// Batch-withdraw locally originated routes.  Returns the number of
     /// prefixes withdrawn.
     fn withdraw_originated_routes(
+        &mut self,
+        prefixes: Vec<String>,
+    ) -> impl Future<Output = Result<u32, ClientError>> + Send;
+
+    /// Originate up to 1,024 routes ahead of what else waits for each peer; see
+    /// [`IronbgpClient::originate_urgent_routes`].
+    fn originate_urgent_routes(
+        &mut self,
+        routes: Vec<OriginateRouteParams>,
+    ) -> impl Future<Output = Result<OriginateRoutesOutcome, ClientError>> + Send;
+
+    /// Withdraw up to 1,024 routes ahead of what else waits for each peer; see
+    /// [`IronbgpClient::withdraw_urgent_routes`].
+    fn withdraw_urgent_routes(
         &mut self,
         prefixes: Vec<String>,
     ) -> impl Future<Output = Result<u32, ClientError>> + Send;
@@ -709,6 +729,17 @@ impl DaemonClient for IronbgpClient {
         IronbgpClient::withdraw_originated_routes(self, prefixes).await
     }
 
+    async fn originate_urgent_routes(
+        &mut self,
+        routes: Vec<OriginateRouteParams>,
+    ) -> Result<OriginateRoutesOutcome, ClientError> {
+        IronbgpClient::originate_urgent_routes(self, routes).await
+    }
+
+    async fn withdraw_urgent_routes(&mut self, prefixes: Vec<String>) -> Result<u32, ClientError> {
+        IronbgpClient::withdraw_urgent_routes(self, prefixes).await
+    }
+
     async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
         IronbgpClient::list_originated_routes(self).await
     }
@@ -943,6 +974,20 @@ mod tests {
             prefixes: Vec<String>,
         ) -> Result<u32, ClientError> {
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
+        }
+
+        async fn originate_urgent_routes(
+            &mut self,
+            routes: Vec<OriginateRouteParams>,
+        ) -> Result<OriginateRoutesOutcome, ClientError> {
+            self.originate_routes(routes).await
+        }
+
+        async fn withdraw_urgent_routes(
+            &mut self,
+            prefixes: Vec<String>,
+        ) -> Result<u32, ClientError> {
+            self.withdraw_originated_routes(prefixes).await
         }
 
         async fn complete_replay(
@@ -1186,6 +1231,10 @@ mod tests {
             Err(ClientError::Rpc(_))
         ));
         assert!(matches!(
+            c.withdraw_urgent_routes(vec!["1.2.3.4/32".into()]).await,
+            Err(ClientError::Rpc(_))
+        ));
+        assert!(matches!(
             c.list_originated_routes().await,
             Err(ClientError::Rpc(_))
         ));
@@ -1324,6 +1373,15 @@ mod tests {
                 p: Vec<String>,
             ) -> Result<u32, ClientError> {
                 Ok(u32::try_from(p.len()).unwrap_or(u32::MAX))
+            }
+            async fn originate_urgent_routes(
+                &mut self,
+                routes: Vec<OriginateRouteParams>,
+            ) -> Result<OriginateRoutesOutcome, ClientError> {
+                self.originate_routes(routes).await
+            }
+            async fn withdraw_urgent_routes(&mut self, p: Vec<String>) -> Result<u32, ClientError> {
+                self.withdraw_originated_routes(p).await
             }
             async fn complete_replay(
                 &mut self,

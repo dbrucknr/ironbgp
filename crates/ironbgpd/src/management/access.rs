@@ -48,6 +48,11 @@ pub(crate) const RPC_ACCESS: &[(&str, RpcAccess)] = {
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
             Write,
         ),
+        (
+            "/ironbgp.v1.OriginationService/OriginateUrgentRoutes",
+            Write,
+        ),
+        ("/ironbgp.v1.OriginationService/WithdrawUrgentRoutes", Write),
         ("/ironbgp.v1.OriginationService/ListOriginatedRoutes", Read),
         ("/ironbgp.v1.OriginationService/GetOriginationLimits", Read),
         ("/ironbgp.v1.OriginationService/GetExportStatus", Read),
@@ -335,6 +340,8 @@ mod tests {
                 "OriginateRoutes",
                 "WithdrawOriginatedRoute",
                 "WithdrawOriginatedRoutes",
+                "OriginateUrgentRoutes",
+                "WithdrawUrgentRoutes",
             ]
         );
     }

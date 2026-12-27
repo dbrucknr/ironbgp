@@ -341,6 +341,20 @@ async fn every_mutation(client: &mut IronbgpClient) -> Outcomes {
                 .map(drop),
         ),
         (
+            "OriginateUrgentRoutes",
+            client
+                .originate_urgent_routes(vec![route("192.0.2.64/26")])
+                .await
+                .map(drop),
+        ),
+        (
+            "WithdrawUrgentRoutes",
+            client
+                .withdraw_urgent_routes(vec!["192.0.2.64/26".to_owned()])
+                .await
+                .map(drop),
+        ),
+        (
             "SetImportDefault",
             client.set_import_default(PEER_ADDRESS, false).await,
         ),
@@ -657,6 +671,20 @@ async fn every_raw_mutation(
         "/ironbgp.v1.OriginationService/OriginateRoutes",
         OriginateRoutesRequest {
             routes: vec![originate("192.0.2.128/25")],
+            expect_daemon_instance_id: None
+        }
+    );
+    call!(
+        "/ironbgp.v1.OriginationService/OriginateUrgentRoutes",
+        OriginateRoutesRequest {
+            routes: vec![originate("192.0.2.64/26")],
+            expect_daemon_instance_id: None
+        }
+    );
+    call!(
+        "/ironbgp.v1.OriginationService/WithdrawUrgentRoutes",
+        WithdrawOriginatedRoutesRequest {
+            prefixes: vec!["192.0.2.64/26".into()],
             expect_daemon_instance_id: None
         }
     );

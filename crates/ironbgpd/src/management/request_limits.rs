@@ -29,6 +29,12 @@
 //! - Once both are running, the state lock is what they share, and a
 //!   withdrawal waits for one hold of a batch (ADR-064).
 //!
+//! # An urgent batch is not refused for an ordinary one
+//!
+//! The urgent calls (#789, ADR-122) have lanes of their own, so ordinary
+//! batches at their limit do not keep them out. An urgent withdrawal is a
+//! withdrawal in every rule here.
+//!
 //! # How long a place is held
 //!
 //! Until the last octet of the response has been written to the connection, or
@@ -140,6 +146,9 @@ pub(crate) enum Lane {
     OriginateBatch,
     Withdraw,
     WithdrawBatch,
+    /// Of its own, so that ordinary batches cannot take an urgent one's place.
+    OriginateUrgent,
+    WithdrawUrgent,
     /// Every other change, such as `CompleteReplay`.
     OtherWrite,
     Read,
@@ -151,11 +160,13 @@ pub(crate) enum Lane {
 }
 
 impl Lane {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Originate,
         Self::OriginateBatch,
         Self::Withdraw,
         Self::WithdrawBatch,
+        Self::OriginateUrgent,
+        Self::WithdrawUrgent,
         Self::OtherWrite,
         Self::Read,
         Self::Watch,
@@ -170,6 +181,8 @@ impl Lane {
             "/ironbgp.v1.OriginationService/OriginateRoutes" => Self::OriginateBatch,
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute" => Self::Withdraw,
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes" => Self::WithdrawBatch,
+            "/ironbgp.v1.OriginationService/OriginateUrgentRoutes" => Self::OriginateUrgent,
+            "/ironbgp.v1.OriginationService/WithdrawUrgentRoutes" => Self::WithdrawUrgent,
             "/ironbgp.v1.RibService/WatchRoutes" => Self::WatchRoutes,
             "/ironbgp.v1.PeerService/WatchPeers" | REFLECTION => Self::Watch,
             other => match required_access(other) {
@@ -188,7 +201,7 @@ impl Lane {
             Self::Originate | Self::Withdraw => 64,
             Self::OtherWrite | Self::Watch => 16,
             Self::Read => 48,
-            Self::WatchRoutes => 8,
+            Self::OriginateUrgent | Self::WithdrawUrgent | Self::WatchRoutes => 8,
         }
     }
 
@@ -199,6 +212,8 @@ impl Lane {
             Self::OriginateBatch => "originate_batch",
             Self::Withdraw => "withdraw",
             Self::WithdrawBatch => "withdraw_batch",
+            Self::OriginateUrgent => "originate_urgent",
+            Self::WithdrawUrgent => "withdraw_urgent",
             Self::OtherWrite => "other_write",
             Self::Read => "read",
             Self::Watch => "watch",
@@ -209,7 +224,16 @@ impl Lane {
     /// Whether the place is held until the response has been sent ("How long a
     /// place is held", above).
     fn holds_response(self) -> bool {
-        !matches!(self, Self::Withdraw | Self::WithdrawBatch)
+        !self.is_withdrawal()
+    }
+
+    /// Whether its requests are withdrawals, which no other lane may keep out
+    /// ("A withdrawal is never refused for an origination", above).
+    const fn is_withdrawal(self) -> bool {
+        matches!(
+            self,
+            Self::Withdraw | Self::WithdrawBatch | Self::WithdrawUrgent
+        )
     }
 }
 
@@ -218,7 +242,7 @@ pub(crate) const OTHER_PLACES: usize = {
     let mut others = 0;
     let mut i = 0;
     while i < Lane::ALL.len() {
-        if !matches!(Lane::ALL[i], Lane::Withdraw | Lane::WithdrawBatch) {
+        if !Lane::ALL[i].is_withdrawal() {
             others += Lane::ALL[i].places();
         }
         i += 1;
@@ -271,6 +295,7 @@ impl RequestLimits {
             }
             Lane::Withdraw => Lane::Originate,
             Lane::WithdrawBatch => Lane::OriginateBatch,
+            Lane::WithdrawUrgent => Lane::OriginateUrgent,
             lane => lane,
         };
         let place = Arc::clone(&self.0.places[lane as usize])

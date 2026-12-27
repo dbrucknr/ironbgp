@@ -63,9 +63,9 @@ use tokio::sync::mpsc;
 
 use std::time::Duration;
 
-use super::DaemonState;
 use super::mutants::{self, Mutant};
 use super::outbound_queue::{HoldLimits, WalkMode};
+use super::{Class, DaemonState};
 use crate::config;
 
 const LOCAL_AS: u32 = 65001;
@@ -104,6 +104,11 @@ enum Step {
     /// is the same: only the order between prefixes may differ.
     SingleAnnounce(u8, u32),
     SingleWithdraw(u8),
+    /// As `Announce` and `Withdraw`, asked for as urgent
+    /// (`OriginateUrgentRoutes`, `WithdrawUrgentRoutes`, #789): again only the
+    /// order between prefixes may differ.
+    UrgentAnnounce(u8, u32),
+    UrgentWithdraw(u8),
     /// The peer reads up to this many messages, and the event loop is told
     /// there is room.
     Room(usize),
@@ -123,6 +128,8 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (0..PREFIXES).prop_map(Step::Withdraw),
         2 => (0..PREFIXES, 1..1000u32).prop_map(|(i, m)| Step::SingleAnnounce(i, m)),
         1 => (0..PREFIXES).prop_map(Step::SingleWithdraw),
+        2 => (0..PREFIXES, 1..1000u32).prop_map(|(i, m)| Step::UrgentAnnounce(i, m)),
+        1 => (0..PREFIXES).prop_map(Step::UrgentWithdraw),
         5 => (0..=QUEUE).prop_map(Step::Room),
         1 => Just(Step::Refresh),
         1 => Just(Step::Heartbeat),
@@ -453,6 +460,19 @@ impl World {
                 self.state.withdraw_originated_route(prefix(i));
                 self.originated.remove(&prefix(i));
             }
+            Step::UrgentAnnounce(i, med) => {
+                self.change(prefix(i), self.exporting);
+                self.known.insert(prefix(i));
+                self.state
+                    .originate_routes_as(Class::Urgent, vec![route(i, med)]);
+                self.originated.insert(prefix(i), med);
+            }
+            Step::UrgentWithdraw(i) => {
+                self.change(prefix(i), false);
+                self.state
+                    .withdraw_originated_routes_as(Class::Urgent, &[prefix(i)]);
+                self.originated.remove(&prefix(i));
+            }
             Step::Room(n) => {
                 self.peer.read(n);
                 self.room();
@@ -670,6 +690,19 @@ fn the_model_catches_a_refresh_that_joins_the_walk_at_its_cursor() {
     assert!(
         failure.contains("not re-advertised after the refresh"),
         "caught, but not by the refresh check: {failure}"
+    );
+}
+
+/// Negative control (#789): a window of urgent changes that carries the last
+/// prefix of the initial update must not go on ahead of End-of-RIB. Found by
+/// this model.
+#[test]
+fn the_model_catches_urgent_changes_that_overtake_end_of_rib() {
+    let failure = finds_a_failure_with(Mutant::UrgentOvertakesEndOfRib);
+    eprintln!("{failure}");
+    assert!(
+        failure.contains("ahead of a ready End-of-RIB"),
+        "caught, but not by the End-of-RIB check: {failure}"
     );
 }
 

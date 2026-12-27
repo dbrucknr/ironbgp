@@ -112,7 +112,7 @@ impl Side {
         };
         let mut budget = HoldBudget::new(HoldLimits::default());
         self.queue
-            .waiting_turn(&mut self.adj, &mut table, 100, &mut budget)
+            .waiting_turn(false, &mut self.adj, &mut table, 100, &mut budget)
     }
 }
 
@@ -294,7 +294,7 @@ fn a_turn_that_sends_several_updates_moves_its_withdrawal_back_once_cheaply() {
         "the turn looked at {looked} records"
     );
     for update in 1..=4 {
-        side.queue.waiting_served(&turn);
+        side.queue.waiting_served(false, &turn);
         let looked = turn_trace::take();
         assert!(
             looked <= MOST_PER_CALL,

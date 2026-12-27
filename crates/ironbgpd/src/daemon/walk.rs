@@ -245,7 +245,8 @@ pub(super) fn visit_owes(mode: WalkMode, held: bool, kind: DecisionKind, holds: 
 }
 
 /// Visits the prefixes after `queue`'s walk cursor, in the Loc-RIB's order,
-/// until `want` are pending in `queue.walked`, the table runs out, or
+/// until `want` are offered in `queue.walked` (what waits there, or is urgent,
+/// is not the walk's to send), the table runs out, or
 /// `budget` is spent. `evaluate` applies export policy to one prefix,
 /// updating the Adj-RIB-Out, and says what changed.
 fn step<A: IpAddress>(
@@ -267,7 +268,7 @@ fn step<A: IpAddress>(
     let one_pass = super::mutants::active(super::mutants::Mutant::WholeTableInOneStep);
     #[cfg(not(test))]
     let one_pass = false;
-    while one_pass || (queue.walked.len() < want && !budget.spent()) {
+    while one_pass || (queue.walked.offered() < want && !budget.spent()) {
         // The walk's range ends at the last prefix the table had when it
         // began; one added after it since is a later change.
         let Some(nlri) = prefixes.next().filter(|&p| walk.covers(p)) else {
@@ -299,6 +300,9 @@ fn step<A: IpAddress>(
                 adj.resend(&nlri);
             }
             queue.mark_walked(nlri, held);
+            if kind != DecisionKind::NoChange {
+                queue.released(nlri);
+            }
         }
         walk.cursor = Some(nlri);
         walk.walked += 1;

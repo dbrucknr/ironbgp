@@ -126,6 +126,7 @@ mod state;
 mod unqueued_stops;
 mod walk;
 
+pub(crate) use origination::Class;
 pub(crate) use outbound_queue::{HoldBudget, HoldLimits, TIME_CHECK};
 pub(crate) use start_peer::StartPeerError;
 pub(crate) use startup_gate::ReplayOutcome;
@@ -189,6 +190,8 @@ mod originated_peer_next_hop_tests;
 mod session_next_hop_tests;
 #[cfg(test)]
 mod unnegotiated_family_tests;
+#[cfg(test)]
+mod urgent_tests;
 // ADR-025: originated routes share equal attribute sets; the wire is unchanged.
 #[cfg(test)]
 mod origination_interning_tests;

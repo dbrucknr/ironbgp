@@ -10008,3 +10008,76 @@ stays in `PRODUCTION_READINESS.md`.
   while someone can still look. A closed connection costs the station a new dump and nothing else.
 - **Whether 1 MiB is enough lifecycle** for a deployment with many peers. It affects how often a very
   slow station reconnects, never what it ends up with.
+
+## ADR-122 — Urgent changes are a class the caller asks for, with three quarters of a session while they last
+
+**Date:** 2026-12-27  
+**Status:** Accepted (#789). The calls, the class and the shares are implemented. The list for a reconnect
+and early withdrawals (below) are not
+
+### Context
+
+A block made because an attack has just started must not wait behind work that is large and not urgent.
+At a peer that reads slowly it could, in two ways: later changes get one UPDATE in four while a table is
+sent (ADR-022), and all later changes share that one UPDATE, so a block made in a batch waits behind a
+long list applied before it. A single change goes ahead of other later changes (ADR-082), but only one
+at a time, and the newest first.
+
+The daemon can't tell which routes matter: a block and an entry of a list look the same. The caller can.
+
+### Decision
+
+1. **The caller says so, with calls of their own:** `OriginateUrgentRoutes` and `WithdrawUrgentRoutes`.
+   They take the requests of the batch calls and change the same routes, with the same checks, limits
+   and answers. Calls, not a field: an older daemon would skip a field it doesn't know and report
+   success, and refuses a call it doesn't know.
+2. **At most 1,024 entries.** More is refused whole with `OUT_OF_RANGE`, never cut short or taken as
+   ordinary. The limit catches a whole table sent as urgent by mistake. It doesn't promise how long
+   1,024 take, and is provisional until measured.
+3. **Contents and class are separate.** The last change applied under the state lock decides what is
+   announced, whoever made it. The class says only when: for each peer, a prefix owed as urgent stays
+   urgent until it is sent or nothing is owed. An ordinary change to it meanwhile replaces the contents
+   and keeps the class, since the urgent request has not been met. MRAI delays an urgent change like any
+   other, and it is urgent when released.
+4. **The class is set in the hold that applies the change,** before anything is sent. A call cancelled
+   between two holds leaves changes that are applied and urgent.
+5. **3 UPDATEs of urgent changes, then 1 of everything else,** while both are pending. The rest shares
+   its part as before. Counted in UPDATEs handed to the session and kept from one hold to the next, so
+   the shares hold for a peer that takes one UPDATE at a time. The urgent share has a rotation of its own
+   between the two families.
+6. **RFC rules and coverage come first.** End-of-RIB, once ready, is the next UPDATE (RFC 4724 §4), also
+   if an urgent change completed the initial update. An urgent withdrawal that must wait for
+   overlapping routes (ADR-101) brings them along in the urgent share.
+7. **Places of their own** among the requests in progress (ADR-096), so that ordinary batches at their
+   limit don't keep urgent ones out.
+
+### What it doesn't do
+
+- **An older list still being applied can overwrite a newer urgent change** to the same prefix. The
+  caller must not send both at once.
+- **Bytes already on a gRPC connection are ahead** of an urgent call sent on it. The caller should keep a
+  second connection.
+- **A session that is down has no class.** After it comes back, everything is part of its initial
+  update. Next is a list of the prefixes last originated as urgent, sent first in that update; after it,
+  withdrawals that need not wait for End-of-RIB.
+- What is already in the session's own queue and the kernel is ahead, as for any change (ADR-022).
+
+### Options considered
+
+- **3 to 1 within the later changes only.** Urgent changes would then get 3 UPDATEs in 32 while a table
+  is sent, too few in the case this is for.
+- **Urgent changes before everything.** Nothing bounds how many a caller sends, and a table that never
+  finishes never gets its End-of-RIB.
+- **Put them at the front, as ADR-082 does.** The newest would go first, an ordinary change to the
+  prefix would lose its place, and they would still share one UPDATE in four with the walk.
+- **Infer urgency from the size of the batch or from a community.** Either would be wrong without anyone
+  noticing.
+
+### How it is tested
+
+Expected orders are written from decision 5, and the tables from the calls. The random models of a session
+and of the whole daemon make urgent calls among all their other steps. Each rule has a mutant that must
+fail its test: ordinary changes demote; MRAI's release forgets; the walk takes the class; the class is set
+after the pump; urgent changes share the rest's rotation of families; an urgent withdrawal waits with the
+rest; the count starts again at every wake-up; the rest gets nothing; an urgent UPDATE overtakes End-of-RIB.
+The last was a defect in the first version, found by the model.

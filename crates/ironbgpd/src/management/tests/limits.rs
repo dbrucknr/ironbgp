@@ -33,6 +33,9 @@ const WAIT: Duration = Duration::from_secs(20);
 const ORIGINATE: &str = "/ironbgp.v1.OriginationService/OriginateRoute";
 const WITHDRAW: &str = "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute";
 const ORIGINATE_BATCH: &str = "/ironbgp.v1.OriginationService/OriginateRoutes";
+const ORIGINATE_URGENT: &str = "/ironbgp.v1.OriginationService/OriginateUrgentRoutes";
+const WITHDRAW_BATCH: &str = "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes";
+const WITHDRAW_URGENT: &str = "/ironbgp.v1.OriginationService/WithdrawUrgentRoutes";
 
 fn plaintext(max_connections: usize) -> Daemon {
     Daemon::start(
@@ -499,9 +502,9 @@ async fn until_refused(channel: &Channel, path: &'static str) -> Status {
 }
 
 /// Every lane but the withdrawals' filled over **one** connection. A
-/// withdrawal sent on that same connection, single or `batch`, is accepted; an
+/// withdrawal sent on that same connection, single or by `batch`, is accepted; an
 /// origination is refused with a status of its own and changes nothing.
-async fn a_withdrawal_gets_through(batch: bool) {
+async fn a_withdrawal_gets_through(batch: Option<&'static str>) {
     let metrics = metrics();
     let daemon = plaintext(2);
     let busy = channel(&daemon).await;
@@ -509,6 +512,7 @@ async fn a_withdrawal_gets_through(batch: bool) {
     for (path, lane) in [
         (ORIGINATE, Lane::Originate),
         (ORIGINATE_BATCH, Lane::OriginateBatch),
+        (ORIGINATE_URGENT, Lane::OriginateUrgent),
         ("/ironbgp.v1.PeerService/CompleteReplay", Lane::OtherWrite),
         ("/ironbgp.v1.RibService/ListRoutes", Lane::Read),
         ("/ironbgp.v1.PeerService/WatchPeers", Lane::Watch),
@@ -519,6 +523,7 @@ async fn a_withdrawal_gets_through(batch: bool) {
     for (path, kind) in [
         (ORIGINATE, "originate"),
         (ORIGINATE_BATCH, "originate_batch"),
+        (ORIGINATE_URGENT, "originate_urgent"),
     ] {
         let status = until_refused(&busy, path).await;
         assert_eq!(status.code(), Code::Aborted, "{status:?}");
@@ -544,10 +549,10 @@ async fn a_withdrawal_gets_through(batch: bool) {
     assert_eq!(refused.code(), Code::Aborted, "{refused:?}");
     assert_eq!(daemon.routing().await.originated, [ORIGINATED]);
 
-    if batch {
+    if let Some(batch) = batch {
         unary::<_, proto::WithdrawOriginatedRoutesResponse>(
             &busy,
-            "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
+            batch,
             proto::WithdrawOriginatedRoutesRequest {
                 prefixes: vec![ORIGINATED.to_owned()],
                 expect_daemon_instance_id: None,
@@ -576,26 +581,64 @@ async fn a_withdrawal_gets_through(batch: bool) {
 
 #[tokio::test]
 async fn a_withdrawal_gets_through_while_everything_else_is_at_its_limit() {
-    a_withdrawal_gets_through(false).await;
+    a_withdrawal_gets_through(None).await;
 }
 
 #[tokio::test]
 async fn a_batch_of_withdrawals_gets_through_while_everything_else_is_at_its_limit() {
-    a_withdrawal_gets_through(true).await;
+    a_withdrawal_gets_through(Some(WITHDRAW_BATCH)).await;
+}
+
+#[tokio::test]
+async fn an_urgent_withdrawal_gets_through_while_everything_else_is_at_its_limit() {
+    a_withdrawal_gets_through(Some(WITHDRAW_URGENT)).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a batch of withdrawals is accepted")]
+async fn control_urgent_withdrawals_share_the_originations_places() {
+    let _mutant = activate(Mutant::WithdrawalsShareLanes);
+    a_withdrawal_gets_through(Some(WITHDRAW_URGENT)).await;
+}
+
+/// Ordinary batches, of both kinds, do not take the places of urgent ones.
+#[tokio::test]
+async fn an_urgent_batch_gets_through_while_ordinary_batches_are_at_their_limit() {
+    let daemon = plaintext(2);
+    let busy = channel(&daemon).await;
+    let mut calls = Vec::new();
+    for (path, lane) in [
+        (ORIGINATE_BATCH, Lane::OriginateBatch),
+        (WITHDRAW_BATCH, Lane::WithdrawBatch),
+    ] {
+        calls.extend((0..lane.places()).map(|_| stalled(&busy, path)));
+        assert_eq!(until_refused(&busy, path).await.code(), Code::Aborted);
+    }
+    let mut client = daemon.client();
+    let originated = client
+        .originate_urgent_routes(batch(["192.0.2.0/24".to_owned()]))
+        .await
+        .expect("an urgent batch is accepted");
+    assert_eq!(originated.count, 1);
+    client
+        .withdraw_urgent_routes(vec!["192.0.2.0/24".to_owned()])
+        .await
+        .expect("an urgent withdrawal is accepted");
+    assert!(calls.iter().all(|call| !call.is_finished()));
 }
 
 #[tokio::test]
 #[should_panic(expected = "a withdrawal is accepted")]
 async fn control_withdrawals_share_the_originations_places() {
     let _mutant = activate(Mutant::WithdrawalsShareLanes);
-    a_withdrawal_gets_through(false).await;
+    a_withdrawal_gets_through(None).await;
 }
 
 #[tokio::test]
 #[should_panic(expected = "a batch of withdrawals is accepted")]
 async fn control_batches_of_withdrawals_share_the_originations_places() {
     let _mutant = activate(Mutant::WithdrawalsShareLanes);
-    a_withdrawal_gets_through(true).await;
+    a_withdrawal_gets_through(Some(WITHDRAW_BATCH)).await;
 }
 
 /// #656: with every place for originations taken, on the same connection, a
@@ -1155,7 +1198,11 @@ async fn places_are_held_for_as_long_as_the_request_holds_memory() {
         assert_eq!(limits.free(lane), all - 1, "{path}");
         let response = call.as_mut().await.unwrap();
         drop(call);
-        let held = usize::from(!matches!(lane, Lane::Withdraw | Lane::WithdrawBatch));
+        let withdrawal = matches!(
+            lane,
+            Lane::Withdraw | Lane::WithdrawBatch | Lane::WithdrawUrgent
+        );
+        let held = usize::from(!withdrawal);
         assert_eq!(limits.free(lane), all - held, "{path}: response unread");
         drop(response);
         assert_eq!(limits.free(lane), all, "{path}: response read");
@@ -1304,6 +1351,8 @@ fn the_lanes_have_the_places_that_are_documented() {
             ("originate_batch", 4),
             ("withdraw", 64),
             ("withdraw_batch", 4),
+            ("originate_urgent", 8),
+            ("withdraw_urgent", 8),
             ("other_write", 16),
             ("read", 48),
             ("watch", 16),
@@ -1312,7 +1361,7 @@ fn the_lanes_have_the_places_that_are_documented() {
     );
     assert_eq!(
         crate::management::request_limits::OTHER_PLACES,
-        64 + 4 + 16 + 48 + 16 + 8
+        64 + 4 + 8 + 16 + 48 + 16 + 8
     );
 }
 
@@ -1326,6 +1375,8 @@ fn every_rpc_has_the_lane_it_should() {
             "OriginateRoutes" => Lane::OriginateBatch,
             "WithdrawOriginatedRoute" => Lane::Withdraw,
             "WithdrawOriginatedRoutes" => Lane::WithdrawBatch,
+            "OriginateUrgentRoutes" => Lane::OriginateUrgent,
+            "WithdrawUrgentRoutes" => Lane::WithdrawUrgent,
             "WatchRoutes" => Lane::WatchRoutes,
             "WatchPeers" | "ServerReflectionInfo" => Lane::Watch,
             _ if access == RpcAccess::Read => Lane::Read,

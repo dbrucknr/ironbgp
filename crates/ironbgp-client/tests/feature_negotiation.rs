@@ -41,9 +41,14 @@ use proto::{
 };
 
 /// How many mutating requests reached the daemon, and the process each
-/// origination or withdrawal named.
+/// origination or withdrawal named; and what the urgent calls answer, if they
+/// fail.
 #[derive(Clone, Default)]
-struct Received(Arc<AtomicUsize>, Arc<Mutex<Vec<Option<String>>>>);
+struct Received(
+    Arc<AtomicUsize>,
+    Arc<Mutex<Vec<Option<String>>>>,
+    Arc<Mutex<Option<Code>>>,
+);
 
 impl Received {
     fn count(&self) -> usize {
@@ -51,6 +56,13 @@ impl Received {
     }
     fn record(&self) {
         self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    #[allow(clippy::result_large_err)]
+    fn urgent(&self) -> Result<(), Status> {
+        match *self.2.lock().unwrap() {
+            Some(code) => Err(Status::new(code, "refused")),
+            None => Ok(()),
+        }
     }
     fn record_for(&self, expected: Option<String>) {
         self.record();
@@ -107,6 +119,22 @@ impl OriginationService for Received {
         Ok(Response::new(
             proto::WithdrawOriginatedRoutesResponse::default(),
         ))
+    }
+
+    async fn originate_urgent_routes(
+        &self,
+        request: Request<proto::OriginateRoutesRequest>,
+    ) -> Result<Response<proto::OriginateRoutesResponse>, Status> {
+        self.urgent()?;
+        self.originate_routes(request).await
+    }
+
+    async fn withdraw_urgent_routes(
+        &self,
+        request: Request<proto::WithdrawOriginatedRoutesRequest>,
+    ) -> Result<Response<proto::WithdrawOriginatedRoutesResponse>, Status> {
+        self.urgent()?;
+        self.withdraw_originated_routes(request).await
     }
 
     async fn list_originated_routes(
@@ -484,7 +512,7 @@ async fn one_feature_does_not_stand_for_the_other() {
 
 /// Every originating or withdrawing call, with the outcome of each. Through the
 /// trait, as an application makes them.
-async fn each_write(client: &mut impl DaemonClient) -> [Result<(), ClientError>; 4] {
+async fn each_write(client: &mut impl DaemonClient) -> [Result<(), ClientError>; 6] {
     let prefix = "198.51.100.0/24";
     [
         client.originate_route(route(POLICY)).await.map(drop),
@@ -494,10 +522,18 @@ async fn each_write(client: &mut impl DaemonClient) -> [Result<(), ClientError>;
             .withdraw_originated_routes(vec![prefix.to_owned()])
             .await
             .map(drop),
+        client
+            .originate_urgent_routes(vec![route(POLICY)])
+            .await
+            .map(drop),
+        client
+            .withdraw_urgent_routes(vec![prefix.to_owned()])
+            .await
+            .map(drop),
     ]
 }
 
-/// An expected daemon process (#644): named in each of the four writes to a
+/// An expected daemon process (#644): named in each of the six writes to a
 /// daemon that honours it, and none of them sent to one that does not, which
 /// would apply them whatever process it is.
 #[tokio::test]
@@ -527,7 +563,7 @@ async fn an_expected_process_is_sent_with_every_write_or_the_write_is_not_sent()
         for outcome in each_write(&mut client).await {
             outcome.unwrap();
         }
-        assert_eq!(*received.1.lock().unwrap(), vec![None; 4]);
+        assert_eq!(*received.1.lock().unwrap(), vec![None; 6]);
     }
 
     let listed = Features(Ok(vec![proto::Feature::ExpectDaemonInstance]));
@@ -536,7 +572,41 @@ async fn an_expected_process_is_sent_with_every_write_or_the_write_is_not_sent()
     for outcome in each_write(&mut client).await {
         outcome.unwrap();
     }
-    assert_eq!(*received.1.lock().unwrap(), vec![Some("one".to_owned()); 4]);
+    assert_eq!(*received.1.lock().unwrap(), vec![Some("one".to_owned()); 6]);
+}
+
+/// The urgent calls (#789) on a daemon from before them, which answers
+/// `UNIMPLEMENTED` as gRPC has it for a method a server does not know:
+/// `Unsupported`, naming the call, which a controller can tell from a failure
+/// and fall back from. Any other failure is returned as it is.
+#[tokio::test]
+async fn the_urgent_calls_are_unsupported_by_a_daemon_without_them() {
+    let (mut client, received) = daemon(Some(Features(Ok(vec![])))).await;
+    *received.2.lock().unwrap() = Some(Code::Unimplemented);
+    let [.., originated, withdrawn] = each_write(&mut client).await;
+    assert!(
+        matches!(
+            originated,
+            Err(ClientError::Unsupported("OriginateUrgentRoutes"))
+        ),
+        "{originated:?}"
+    );
+    assert!(
+        matches!(
+            withdrawn,
+            Err(ClientError::Unsupported("WithdrawUrgentRoutes"))
+        ),
+        "{withdrawn:?}"
+    );
+
+    *received.2.lock().unwrap() = Some(Code::OutOfRange);
+    let [.., originated, withdrawn] = each_write(&mut client).await;
+    for outcome in [originated, withdrawn] {
+        assert!(
+            matches!(&outcome, Err(ClientError::Rpc(s)) if s.code() == Code::OutOfRange),
+            "{outcome:?}"
+        );
+    }
 }
 
 /// The limits on originated routes: from a daemon that serves them, as it gave
