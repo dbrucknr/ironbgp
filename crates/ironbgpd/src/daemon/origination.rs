@@ -3,6 +3,17 @@ use super::originated_limit::Key;
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// How soon a batch of changes is to reach the peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// In its turn, with every other change.
+    Ordinary,
+    /// Ahead of ordinary changes: each session sends urgent ones in
+    /// [`URGENT_RUN`](super::outbound_queue::URGENT_RUN) of every
+    /// `URGENT_RUN + 1` UPDATEs while both are pending.
+    Urgent,
+}
+
 impl DaemonState {
     /// How many routes of each family are originated now, IPv4 first.
     pub(super) fn originated_count(&self) -> [usize; 2] {
@@ -43,6 +54,11 @@ impl DaemonState {
     /// origination, of either family and from any caller, passes through here
     /// or `originate_routes_v6`.
     pub(crate) fn originate_routes(&mut self, routes: Vec<Route<Ipv4Addr>>) {
+        self.originate_routes_as(Class::Ordinary, routes);
+    }
+
+    /// [`originate_routes`](Self::originate_routes), of `class`.
+    pub(crate) fn originate_routes_as(&mut self, class: Class, routes: Vec<Route<Ipv4Addr>>) {
         self.route_activity.originated(false, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
         let mut fib_changes = Vec::new();
@@ -68,9 +84,25 @@ impl DaemonState {
         // wins best-path (issue #120).
         self.emit_route_events(&nlris);
         self.propagate_to_all_peers(&nlris);
-        self.flush_pending();
+        self.flush_as(class, &nlris, &[]);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
+    }
+
+    /// Sends what the changes just made to `nlris` and `nlris_v6` buffered.
+    ///
+    /// Urgent ones are given their class before anything is pumped, in the
+    /// hold that made them: a batch is applied over several holds, and may be
+    /// cancelled between two, so its end is too late.
+    fn flush_as(&mut self, class: Class, nlris: &[Nlri<Ipv4Addr>], nlris_v6: &[Nlri<Ipv6Addr>]) {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::UrgentAfterThePump) {
+            self.flush_pending();
+        }
+        if class == Class::Urgent {
+            self.send_urgent(nlris, nlris_v6);
+        }
+        self.flush_pending();
     }
 
     /// The record for one more originated route with `attrs`.
@@ -169,6 +201,11 @@ impl DaemonState {
     /// Injects a batch of IPv6 routes into `loc_rib_v6` and propagates all of
     /// them in a single pass (one `propagate_to_all_peers_v6` call).
     pub(crate) fn originate_routes_v6(&mut self, routes: Vec<Route<Ipv6Addr>>) {
+        self.originate_routes_v6_as(Class::Ordinary, routes);
+    }
+
+    /// [`originate_routes_v6`](Self::originate_routes_v6), of `class`.
+    pub(crate) fn originate_routes_v6_as(&mut self, class: Class, routes: Vec<Route<Ipv6Addr>>) {
         self.route_activity.originated(true, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
         for mut route in routes {
@@ -185,7 +222,7 @@ impl DaemonState {
         // wins best-path (issue #120).
         self.emit_route_events_v6(&nlris);
         self.propagate_to_all_peers_v6(&nlris);
-        self.flush_pending();
+        self.flush_as(class, &[], &nlris);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
     }
@@ -202,6 +239,12 @@ impl DaemonState {
     /// Withdraws a batch of locally originated routes in a single propagation
     /// pass.
     pub(crate) fn withdraw_originated_routes(&mut self, nlris: &[Nlri<Ipv4Addr>]) {
+        self.withdraw_originated_routes_as(Class::Ordinary, nlris);
+    }
+
+    /// [`withdraw_originated_routes`](Self::withdraw_originated_routes), of
+    /// `class`.
+    pub(crate) fn withdraw_originated_routes_as(&mut self, class: Class, nlris: &[Nlri<Ipv4Addr>]) {
         #[cfg(test)]
         if super::mutants::active(super::mutants::Mutant::Ipv4OriginatedWithdrawalIgnored) {
             return;
@@ -227,7 +270,7 @@ impl DaemonState {
         // was not originated is a no-op and reports nothing.
         self.emit_route_events(&withdrawn);
         self.propagate_to_all_peers(&nlris);
-        self.flush_pending();
+        self.flush_as(class, &nlris, &[]);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
     }
@@ -244,6 +287,16 @@ impl DaemonState {
     /// Withdraws a batch of locally originated IPv6 routes in a single
     /// propagation pass.
     pub(crate) fn withdraw_originated_routes_v6(&mut self, nlris: &[Nlri<Ipv6Addr>]) {
+        self.withdraw_originated_routes_v6_as(Class::Ordinary, nlris);
+    }
+
+    /// [`withdraw_originated_routes_v6`](Self::withdraw_originated_routes_v6),
+    /// of `class`.
+    pub(crate) fn withdraw_originated_routes_v6_as(
+        &mut self,
+        class: Class,
+        nlris: &[Nlri<Ipv6Addr>],
+    ) {
         let nlris: Vec<_> = nlris.iter().map(|n| n.masked()).collect();
         self.originated_attrs.released(nlris.len());
         let mut withdrawn = Vec::with_capacity(nlris.len());
@@ -265,7 +318,7 @@ impl DaemonState {
         );
         self.emit_route_events_v6(&withdrawn);
         self.propagate_to_all_peers_v6(&nlris);
-        self.flush_pending();
+        self.flush_as(class, &[], &nlris);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
     }

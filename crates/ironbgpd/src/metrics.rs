@@ -105,7 +105,8 @@
 //                                                                       outbound_heartbeat|grpc_* writes|grpc_read_* reads);
 //                                                                      buckets from 50 µs to 30 s, finer around a few ms.
 //                                                                      A management batch is one sample per hold
-//                                                                      (grpc_originate_batch, grpc_withdraw_batch, and
+//                                                                      (grpc_originate_batch, grpc_withdraw_batch,
+//                                                                      grpc_originate_urgent, grpc_withdraw_urgent, and
 //                                                                      grpc_originate_batch_check reads; ADR-064), so the
 //                                                                      count is its holds and each sample one hold's time
 //     ironbgpd_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
@@ -226,8 +227,8 @@
 //     ironbgpd_management_requests_refused_total{kind}           — management requests refused with ABORTED because as many
 //                                                                      of the kind as the daemon works on at once were in
 //                                                                      progress (ADR-096); kind: originate|originate_batch|
-//                                                                      withdraw|withdraw_batch|other_write|read|watch|
-//                                                                      watch_routes
+//                                                                      originate_urgent|withdraw|withdraw_batch|
+//                                                                      withdraw_urgent|other_write|read|watch|watch_routes
 //     ironbgpd_http_connections_refused_total{listener}          — connections over the 16 that /metrics or /livez and
 //                                                                      /readyz serve at once; listener: metrics|health
 //     ironbgpd_bmp_station_connections_ended_total{station, reason}

@@ -588,7 +588,8 @@ A client is identified by a DNS or URI Subject Alternative Name of its
 certificate (`dns:<name>`, `uri:<uri>`), never by its Common Name. Writes are
 `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay`,
 `SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`, `OriginateRoute`,
-`OriginateRoutes`, `WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`;
+`OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`,
+`OriginateUrgentRoutes` and `WithdrawUrgentRoutes`;
 everything else is a read. A refused call is `PERMISSION_DENIED` and logged at
 WARN.
 
@@ -875,7 +876,7 @@ Six services, in `proto/ironbgp/v1/management.proto`; the rendered reference is
 
 | Service | What a controller uses it for |
 |---|---|
-| `OriginationService` | `OriginateRoute`, `OriginateRoutes` (batch), `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes` (batch), `ListOriginatedRoutes` (paged, with `daemon_instance_id`), `GetOriginationLimits`, `GetExportStatus` (per-peer readback) |
+| `OriginationService` | `OriginateRoute`, `OriginateRoutes` (batch), `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes` (batch), `OriginateUrgentRoutes` and `WithdrawUrgentRoutes` (up to 1,024 that must go first), `ListOriginatedRoutes` (paged, with `daemon_instance_id`), `GetOriginationLimits`, `GetExportStatus` (per-peer readback) |
 | `PeerService` | `ListPeers`, `GetPeer`, `WatchPeers`, `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
 | `RibService` | `GetBestRoute`, `ListRoutes` (paged), `ListCandidates`, `WatchRoutes` |
 | `PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
@@ -910,6 +911,24 @@ The rules a controller has to build on:
   to **4 MiB** encoded; a larger one is refused with `OUT_OF_RANGE` and nothing
   is applied, so split large sets. Responses are a few bytes, whatever the
   batch size.
+- **Urgent changes.** `OriginateUrgentRoutes` and `WithdrawUrgentRoutes` are for
+  the blocks of an attack that has just started, while the peers may still be
+  taking a large list. While a peer is owed urgent changes and others, it is sent
+  3 UPDATEs of urgent changes, then 1 of everything else. They take at most
+  **1,024 entries**; a longer batch is refused whole with `OUT_OF_RANGE`. In
+  everything else they are the batch calls. Four things to keep to:
+  - Use them only for what cannot wait. If everything is urgent, nothing is.
+  - Send them on a gRPC connection of their own: on one that is also carrying a
+    large batch, the batch's bytes arrive first.
+  - Don't have the same prefix in an ordinary batch at the same time. The last
+    change the daemon applies decides what is announced, so an older list still
+    being applied can overwrite a newer urgent change.
+  - After a session comes back, what was urgent before is part of the whole table
+    being sent. It has no precedence there yet.
+
+  In `ironbgp-client`: `originate_urgent_routes` and `withdraw_urgent_routes`,
+  which return `ClientError::Unsupported` on an older daemon (gRPC's
+  `UNIMPLEMENTED`); use the batch calls there.
 - **Over the limit.** A call that would take a family past
   `max_originated_routes_v4`/`_v6` is refused whole with `RESOURCE_EXHAUSTED`,
   and nothing of it is applied. Prefixes already originated do not count again,
@@ -1364,6 +1383,7 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | `OriginateRoute` fails `FAILED_PRECONDITION` | An exact next hop was asked for and some established peer would get another | As above |
 | A write fails `FAILED_PRECONDITION`, `expect_daemon_instance_id is not this process's` | The daemon restarted since the controller read the ID; nothing was applied | Have the controller send its whole set again, with the new ID |
 | `OriginateRoutes` fails `OUT_OF_RANGE` | The request is over 4 MiB | Split the batch |
+| `OriginateUrgentRoutes` or `WithdrawUrgentRoutes` fails `OUT_OF_RANGE` | More than 1,024 entries; nothing of it was applied | Split the batch, or send what can wait with the ordinary calls |
 | An origination fails `RESOURCE_EXHAUSTED` naming `max_originated_routes_v4`/`_v6` | The call would pass the limit on originated routes; nothing of it was applied | `ironbgp route limits` shows the limit and the count. Withdraw what is no longer needed. If the table is meant to be that large, raise the limit, and the router's maximum-prefix first |
 | A call fails `ABORTED`, `… requests of this kind (…) are in progress` | More calls of that kind at once than the daemon works on; nothing of it was applied | Send it again after a pause; send fewer at once. `ironbgpd_management_requests_refused_total{kind}` counts them |
 | `SoftReset` fails `ABORTED`, `… its command queue is full` | That peer's session is not taking commands just now; no ROUTE-REFRESH was sent | Send it again after a pause. If it keeps failing, the session is stuck: see [troubleshooting](deploy/troubleshooting.md) |

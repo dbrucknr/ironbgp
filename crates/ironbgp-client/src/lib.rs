@@ -134,6 +134,16 @@ pub struct IronbgpClient {
     expected_instance: Option<types::DaemonInstanceId>,
 }
 
+/// The error for `status`, an answer to `method`: a daemon too old to have the
+/// method answers `UNIMPLEMENTED`.
+fn unless_served(status: tonic::Status, method: &'static str) -> ClientError {
+    if status.code() == tonic::Code::Unimplemented {
+        ClientError::Unsupported(method)
+    } else {
+        status.into()
+    }
+}
+
 impl IronbgpClient {
     /// Connect to an `ironbgpd` daemon in plaintext.
     ///
@@ -481,6 +491,72 @@ impl IronbgpClient {
                 expect_daemon_instance_id: expected,
             })
             .await?
+            .into_inner();
+        Ok(resp.count)
+    }
+
+    /// Originate up to 1,024 routes ahead of what else waits for each peer:
+    /// for blocks that have to take effect now, while a large batch or a table
+    /// is still being sent. Otherwise as
+    /// [`originate_routes`](Self::originate_routes).
+    ///
+    /// While a peer is owed both, 3 of every 4 UPDATEs it is sent carry urgent
+    /// changes. Use a client with a connection of its own for these calls: on
+    /// one that is also carrying a large batch, the batch's bytes arrive
+    /// first. And do not send the same prefix in an ordinary batch at the same
+    /// time: the last change the daemon applies decides, not the urgent one.
+    ///
+    /// # Errors
+    ///
+    /// As [`originate_routes`](Self::originate_routes); `OUT_OF_RANGE` also
+    /// for more than 1,024 routes, and none is originated then.
+    /// [`ClientError::Unsupported`] if the daemon is too old to have the call:
+    /// nothing is originated, and `originate_routes` can be used instead.
+    pub async fn originate_urgent_routes(
+        &mut self,
+        routes: Vec<OriginateRouteParams>,
+    ) -> Result<types::OriginateRoutesOutcome, ClientError> {
+        self.require_for_origination(&routes).await?;
+        let expected = self.require_expected_instance().await?;
+        let resp = self
+            .origination
+            .originate_urgent_routes(proto::OriginateRoutesRequest {
+                routes: routes
+                    .into_iter()
+                    .map(proto::OriginateRouteRequest::from)
+                    .collect(),
+                expect_daemon_instance_id: expected,
+            })
+            .await
+            .map_err(|status| unless_served(status, "OriginateUrgentRoutes"))?
+            .into_inner();
+        Ok(types::OriginateRoutesOutcome { count: resp.count })
+    }
+
+    /// Withdraw up to 1,024 routes, however they were originated, ahead of
+    /// what else waits for each peer; see
+    /// [`originate_urgent_routes`](Self::originate_urgent_routes). Returns the
+    /// number of prefixes withdrawn.
+    ///
+    /// # Errors
+    ///
+    /// As [`withdraw_originated_routes`](Self::withdraw_originated_routes);
+    /// `OUT_OF_RANGE` also for more than 1,024 prefixes, and none is withdrawn
+    /// then. [`ClientError::Unsupported`] if the daemon is too old to have the
+    /// call: nothing is withdrawn.
+    pub async fn withdraw_urgent_routes(
+        &mut self,
+        prefixes: Vec<String>,
+    ) -> Result<u32, ClientError> {
+        let expected = self.require_expected_instance().await?;
+        let resp = self
+            .origination
+            .withdraw_urgent_routes(proto::WithdrawOriginatedRoutesRequest {
+                prefixes,
+                expect_daemon_instance_id: expected,
+            })
+            .await
+            .map_err(|status| unless_served(status, "WithdrawUrgentRoutes"))?
             .into_inner();
         Ok(resp.count)
     }

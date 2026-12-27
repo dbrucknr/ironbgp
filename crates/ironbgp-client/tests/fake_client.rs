@@ -161,6 +161,15 @@ impl DaemonClient for Fake {
     async fn withdraw_originated_routes(&mut self, _: Vec<String>) -> Result<u32, ClientError> {
         unimplemented!()
     }
+    async fn originate_urgent_routes(
+        &mut self,
+        _: Vec<OriginateRouteParams>,
+    ) -> Result<OriginateRoutesOutcome, ClientError> {
+        unimplemented!()
+    }
+    async fn withdraw_urgent_routes(&mut self, _: Vec<String>) -> Result<u32, ClientError> {
+        unimplemented!()
+    }
     async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
         unimplemented!()
     }

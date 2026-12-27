@@ -539,10 +539,12 @@ fn status<A: IpAddress>(
         // `AdjRibOut::owed`). A pass that will visit the prefix after makes
         // it what the verdict says: that is what the peer ends with.
         (Some((work, _)), _) if owes || revisit.is_some() => {
-            let stage = match work {
-                Work::Walk => proto::ExportQueue::Walked,
-                // A withdrawal that waits is still listed with the changes.
-                Work::Later | Work::Waiting => proto::ExportQueue::Changes,
+            // The set it is in, whichever turns it goes in: a withdrawal that
+            // waits, or an urgent change, is still listed with its set.
+            let stage = if work == Work::Walk {
+                proto::ExportQueue::Walked
+            } else {
+                proto::ExportQueue::Changes
             };
             let announce = if revisit.is_some() {
                 send

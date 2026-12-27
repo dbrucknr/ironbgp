@@ -459,6 +459,10 @@ impl<A: IpAddress> WaitingStorage<A> {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    pub(super) fn append(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
 }
 
 /// See [`PeerQueue::take_waiting_spare`](super::outbound_queue::PeerQueue::take_waiting_spare).
@@ -506,12 +510,12 @@ impl<A: IpAddress> Waiting<A> {
         self.turns.values().copied().collect()
     }
 
-    fn contains(&self, nlri: &Nlri<A>) -> bool {
+    pub(super) fn contains(&self, nlri: &Nlri<A>) -> bool {
         self.entries.contains_key(nlri)
     }
 
     /// `nlri` waits, behind the others.
-    fn push(&mut self, nlri: Nlri<A>) {
+    pub(super) fn push(&mut self, nlri: Nlri<A>) {
         if self.contains(&nlri) {
             return;
         }
@@ -660,6 +664,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             }
             if kind != DecisionKind::NoChange {
                 self.mark_change(nlri);
+                self.released(nlri);
             } else if come.is_none() && !self.is_pending(&nlri) {
                 continue;
             }
@@ -751,8 +756,9 @@ impl<A: IpAddress> FamilyQueue<A> {
                 lost.extend(was.part.map(|part| (part.prefix, part.since)));
             }
         }
-        if owes != Owes::Withdrawal && self.waiting.contains(&nlri) {
+        if owes != Owes::Withdrawal && self.waits(&nlri) {
             self.waiting.remove(&nlri);
+            self.urgent_waiting.remove(&nlri);
             if fault(Fault::RestoredStaysAside) {
                 return;
             }
@@ -866,10 +872,31 @@ impl<A: IpAddress> FamilyQueue<A> {
     pub(super) fn wait(&mut self, nlri: Nlri<A>) {
         self.walked.set_aside(&nlri);
         self.changes.set_aside(&nlri);
-        self.waiting.push(nlri);
+        let urgent = self
+            .pending_entry(&nlri)
+            .is_some_and(|(_, e)| e.is_urgent());
+        #[cfg(test)]
+        let urgent =
+            urgent && !super::mutants::active(super::mutants::Mutant::UrgentWaitsWithTheRest);
+        self.lane(urgent).push(nlri);
     }
 
-    /// A turn of the withdrawals that wait: up to `most` prefixes to send now.
+    /// The withdrawals that wait, the urgent ones or the others.
+    fn lane(&mut self, urgent: bool) -> &mut Waiting<A> {
+        if urgent {
+            &mut self.urgent_waiting
+        } else {
+            &mut self.waiting
+        }
+    }
+
+    /// Whether `nlri` is a withdrawal that waits, urgent or not.
+    fn waits(&self, nlri: &Nlri<A>) -> bool {
+        self.waiting.contains(nlri) || self.urgent_waiting.contains(nlri)
+    }
+
+    /// A turn of the withdrawals that wait, of the urgent ones if `urgent` and
+    /// else of the others: up to `most` prefixes to send now.
     /// Either withdrawals, of those that need not wait any more; or
     /// announcements, those that the first in turn waits for before any
     /// others'. While there are both, turns alternate.
@@ -877,6 +904,7 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// The caller sends them, and then says so ([`waiting_served`](Self::waiting_served)).
     pub(super) fn waiting_turn(
         &mut self,
+        urgent: bool,
         adj: &mut AdjRibOut<A>,
         table: &mut Table<'_, A>,
         most: usize,
@@ -888,7 +916,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         let mut needed_by = None;
         let (mut after, mut blocked) = (None, 0);
         while free.len() < most && blocked < WAITING_CHECKS {
-            let Some((ticket, nlri)) = self.waiting.next_after(after) else {
+            let Some((ticket, nlri)) = self.lane(urgent).next_after(after) else {
                 break;
             };
             if self.withdrawn(&nlri) < self.policy_at
@@ -902,7 +930,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             }
             after = Some(ticket);
             let time = self.withdrawn(&nlri);
-            let looked = self.look(adj, table, nlri, time, most, budget);
+            let looked = self.look(urgent, adj, table, nlri, time, most, budget);
             let mut waits = false;
             for unsent in self.unsent.index(&self.walked).blocking(nlri, time) {
                 waits = true;
@@ -926,7 +954,7 @@ impl<A: IpAddress> FamilyQueue<A> {
                 break;
             }
         }
-        if free.is_empty() || (self.waiting.needed_next && !needed.is_empty()) {
+        if free.is_empty() || (self.lane(urgent).needed_next && !needed.is_empty()) {
             WaitingTurn {
                 prefixes: needed,
                 needed_by,
@@ -953,15 +981,16 @@ impl<A: IpAddress> FamilyQueue<A> {
         let come = self.passes().unvisited_since(nlri);
         let since = come.map_or(self.policy_at, |come| come.min(self.policy_at));
         self.track(adj, nlri, since, &mut Vec::new(), false);
-        !self.waiting.contains(&nlri)
+        !self.waits(&nlri)
     }
 
-    /// Some of `turn`'s prefixes were sent. The pump says so after each UPDATE;
+    /// Some of the prefixes of `turn`, an `urgent` one or not, were sent. The pump says so after each UPDATE;
     /// the withdrawal whose turn it was goes to the back after the first only.
-    pub(super) fn waiting_served(&mut self, turn: &WaitingTurn<A>) {
-        self.waiting.needed_next = turn.needed_by.is_none();
+    pub(super) fn waiting_served(&mut self, urgent: bool, turn: &WaitingTurn<A>) {
+        let lane = self.lane(urgent);
+        lane.needed_next = turn.needed_by.is_none();
         if let Some((nlri, ticket)) = turn.needed_by {
-            self.waiting.rotate(&nlri, ticket);
+            lane.rotate(&nlri, ticket);
         }
     }
 
@@ -970,8 +999,10 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// does not hold: from where it last looked, until `most` are found owed,
     /// `budget` is spent, or something it has to wait for is known. Returns
     /// whether it has looked at them all.
+    #[allow(clippy::too_many_arguments)]
     fn look(
         &mut self,
+        urgent: bool,
         adj: &mut AdjRibOut<A>,
         table: &mut Table<'_, A>,
         nlri: Nlri<A>,
@@ -983,7 +1014,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         if !passes.may_overlap(nlri, time) {
             return true;
         }
-        let Some(&(mut look)) = self.waiting.entries.get(&nlri) else {
+        let Some(&(mut look)) = self.lane(urgent).entries.get(&nlri) else {
             return true;
         };
         if (look.time, look.passes) != (time, self.passes_seen)
@@ -1038,7 +1069,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             look.after = Some(next);
             budget.pace(1);
         }
-        if let Some(entry) = self.waiting.entries.get_mut(&nlri) {
+        if let Some(entry) = self.lane(urgent).entries.get_mut(&nlri) {
             *entry = look;
         }
         look.done

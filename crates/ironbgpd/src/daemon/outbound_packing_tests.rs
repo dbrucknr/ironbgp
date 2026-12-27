@@ -1108,6 +1108,8 @@ fn what_a_pump_teaches_of_how_many_prefixes_fit() {
         for (work, expected) in [
             (Work::Later, changes),
             (Work::Waiting, changes),
+            (Work::Urgent, changes),
+            (Work::UrgentWaiting, changes),
             (Work::Walk, walked),
         ] {
             let mut queue = FamilyQueue::<Ipv4Addr>::default();
@@ -1117,6 +1119,15 @@ fn what_a_pump_teaches_of_how_many_prefixes_fit() {
                     Work::Walk => queue.mark_walked(change_prefix(1), false),
                     Work::Later => queue.mark_change(change_prefix(1)),
                     Work::Waiting => queue.wait(change_prefix(1)),
+                    Work::Urgent => {
+                        queue.mark_change(change_prefix(1));
+                        queue.make_urgent(change_prefix(1), false);
+                    }
+                    Work::UrgentWaiting => {
+                        queue.mark_change(change_prefix(1));
+                        queue.make_urgent(change_prefix(1), false);
+                        queue.wait(change_prefix(1));
+                    }
                 }
             }
             queue.learn_packing(work, most_full, prefixes, updates, unsent);

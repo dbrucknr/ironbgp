@@ -87,6 +87,22 @@ impl OriginationService for Pages {
         Err(Status::unimplemented(""))
     }
 
+    async fn originate_urgent_routes(
+        &self,
+        request: Request<proto::OriginateRoutesRequest>,
+    ) -> Result<Response<proto::OriginateRoutesResponse>, Status> {
+        let _ = request;
+        Err(Status::unimplemented(""))
+    }
+
+    async fn withdraw_urgent_routes(
+        &self,
+        request: Request<proto::WithdrawOriginatedRoutesRequest>,
+    ) -> Result<Response<proto::WithdrawOriginatedRoutesResponse>, Status> {
+        let _ = request;
+        Err(Status::unimplemented(""))
+    }
+
     async fn get_origination_limits(
         &self,
         _: Request<proto::GetOriginationLimitsRequest>,

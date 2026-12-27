@@ -63,11 +63,13 @@ proto file.
 | Call | Service | Handler | What it is for |
 |---|---|---|---|
 | `OriginateRoutes` | `OriginationService` | `originate_routes_unbounded` | Announce a batch of routes (or replace them) |
+| `OriginateUrgentRoutes` | `OriginationService` | `originate_routes_unbounded` | The same for up to 1,024 that must not wait behind a large batch or a table being sent |
 | `GetExportStatus` | `OriginationService` | `get_export_status` | Read back, per peer, what it should hold and how far it got |
 | `CompleteReplay` | `PeerService` | `complete_replay` | "My whole table is in": start held sessions, let End-of-RIB go |
 | `StartPeer` | `PeerService` | `start_peer` | Restart a session the daemon is holding down after repeated failures |
 
-A controller also uses `WithdrawOriginatedRoutes` to take blocks down and
+A controller also uses `WithdrawOriginatedRoutes` (or, when it cannot wait,
+`WithdrawUrgentRoutes`) to take blocks down and
 `ListOriginatedRoutes` to read the inventory and the `daemon_instance_id`
 (below). The `ironbgp` CLI covers originate, withdraw and list
 (`ironbgp route --help`); for `GetExportStatus`, `CompleteReplay` and

@@ -1139,8 +1139,8 @@ certificate from it can issue any listed name.
 
 **Read and write.** Writes are `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`,
 `CompleteReplay`, `SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`,
-`OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute` and
-`WithdrawOriginatedRoutes`.
+`OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`,
+`WithdrawOriginatedRoutes`, `OriginateUrgentRoutes` and `WithdrawUrgentRoutes`.
 Every other RPC, streams included, is a read. Reads are not harmless: they show peers and the
 routing table.
 
@@ -1162,6 +1162,7 @@ descriptors too. So the daemon bounds what its listeners take
 | Connections being served | `max_connections`, 64 | The new connection is closed, which its client reports as a transport failure (tonic: `UNKNOWN`); the open ones stay |
 | Connections starting: TLS, and the first octets of HTTP/2 | 32, 10 s each | The **oldest** of them is closed |
 | `OriginateRoutes`; `WithdrawOriginatedRoutes` | 4 each | `ABORTED` |
+| `OriginateUrgentRoutes`; `WithdrawUrgentRoutes` | 8 each | `ABORTED` |
 | `OriginateRoute`; `WithdrawOriginatedRoute` | 64 each | `ABORTED` |
 | Every other change | 16 | `ABORTED` |
 | Reads | 48 | `ABORTED` |
@@ -1352,7 +1353,7 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 | `ironbgp.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
 | `ironbgp.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates`, `WatchRoutes` (stream) |
 | `ironbgp.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
-| `ironbgp.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes`, `GetOriginationLimits`, `GetExportStatus` |
+| `ironbgp.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `OriginateUrgentRoutes`, `WithdrawUrgentRoutes`, `ListOriginatedRoutes`, `GetOriginationLimits`, `GetExportStatus` |
 | `ironbgp.v1.RpkiService` | `GetRpkiStatus`, `ValidateRoa` |
 | `ironbgp.v1.DaemonService` | `GetFeatures` (read-only: which request behaviours this daemon implements, so a client need not send a field an older daemon would silently ignore) |
 
@@ -1430,6 +1431,15 @@ see [Per-peer export readback](#per-peer-export-readback)).
   route is selected, peers are sent that route, with its own next hop.
   A request that cannot be honoured under any setting (a peer's own address, an
   IPv6 `::` that is no address) is refused too.
+- <a id="urgent-changes"></a>**Urgent changes.** `OriginateUrgentRoutes` and
+  `WithdrawUrgentRoutes` take the same requests as the batch calls, of at most
+  1,024 entries, and change the same routes. What they differ in is when each
+  peer is sent the change: while a peer is owed urgent changes and others, it
+  gets 3 UPDATEs of urgent changes and then 1 of everything else (a batch's
+  backlog, a table being sent). A longer batch is refused whole with
+  `OUT_OF_RANGE`. See
+  [the operator guide](../../docs/src/operator-guide.md#the-grpc-api-for-a-controller)
+  for what a controller must keep to, and ADR-122.
 - **What success means.** A successful `OriginateRoute` or `OriginateRoutes`
   acknowledges **local acceptance only**: the daemon holds the route, subject to
   best-path selection and export policy. It does not mean any peer has received
@@ -2388,7 +2398,7 @@ that were not sent again.
 | `ironbgpd_bgp_outbound_queue_full_total{peer}` | Times a pump found the session's queue full and waited for room. |
 | `ironbgpd_bgp_outbound_walk_prefixes_walked{peer,afi}`, `..._remaining{peer,afi}` | Progress of a whole-table walk under way. |
 | `ironbgpd_bgp_initial_export_seconds{peer,afi}` | Established to End-of-RIB, per session. |
-| `ironbgpd_state_lock_hold_seconds{kind}`, `ironbgpd_state_lock_wait_seconds{kind}` | How long each kind of work held, or waited for, the daemon's state lock (`outbound_pump`, `event_batch`, `grpc_*`, ...). An `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is one sample per hold (`grpc_originate_batch`, `grpc_withdraw_batch`, and `grpc_originate_batch_check` for its read holds), each at most 4,096 entries or 2 ms of work (ADR-064). |
+| `ironbgpd_state_lock_hold_seconds{kind}`, `ironbgpd_state_lock_wait_seconds{kind}` | How long each kind of work held, or waited for, the daemon's state lock (`outbound_pump`, `event_batch`, `grpc_*`, ...). An `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is one sample per hold (`grpc_originate_batch`, `grpc_withdraw_batch`, and `grpc_originate_batch_check` for its read holds; an urgent one, `grpc_originate_urgent` and `grpc_withdraw_urgent`), each at most 4,096 entries or 2 ms of work (ADR-064). |
 | `ironbgpd_bgp_sessions_terminated_total{peer,reason}` | Sessions ended, by reason; a SendHoldTimer close is `reason="send_hold_timer_expired"`. |
 | `ironbgpd_bgp_session_up`, `GetPeer` / `ListPeers` / `WatchPeers` | Session state; compare `uptime_seconds` rather than the state alone, as a poller can miss a short outage. |
 

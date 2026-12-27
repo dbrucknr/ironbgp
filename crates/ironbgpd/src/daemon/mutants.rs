@@ -240,6 +240,22 @@ pub(crate) enum Mutant {
     /// it is offered twice in one window, as before #700 (when the item it
     /// had before it waited turned live again beside the new one).
     LaneItemTwice,
+    /// An ordinary change to a prefix pending as urgent makes it ordinary.
+    UrgentDemotedByOrdinary,
+    /// An urgent change that MRAI held back is released as an ordinary one.
+    UrgentForgottenAtMrai,
+    /// Urgent changes are ordinary: the calls that ask for them do nothing
+    /// more than the others.
+    UrgentIsOrdinary,
+    /// An urgent change to a prefix that a walk has to take over, to go before
+    /// End-of-RIB, is ordinary from then on.
+    UrgentLostToTheWalk,
+    /// Urgent changes and later ones share one rotation of which family goes
+    /// first.
+    UrgentSharesRotation,
+    /// An urgent withdrawal that waits takes its turns with the ordinary ones
+    /// that wait, and what it waits for goes in the rest's share.
+    UrgentWaitsWithTheRest,
     /// Turns of the waiting withdrawals and of the later changes share one
     /// rotation of which family goes first, and so may lock in step.
     WaitingSharesRotation,
@@ -260,6 +276,19 @@ pub(crate) enum Mutant {
     /// A second change during the walk does not start it again: a route it had
     /// passed keeps the verdict from before the second.
     OwnAddressWalkNotRestarted,
+
+    // daemon/origination.rs, daemon/pump.rs
+    /// An urgent change is given its class after the sessions were pumped, not
+    /// before: older ordinary changes take the room there was.
+    UrgentAfterThePump,
+    /// A window of urgent changes is sent to its end, though one of its
+    /// UPDATEs was the last that End-of-RIB waited for.
+    UrgentOvertakesEndOfRib,
+    /// How much of its share each kind has had is forgotten at every wake-up:
+    /// with room for one UPDATE at a time, only urgent changes go.
+    UrgentRunForgotten,
+    /// Only urgent changes go while any are pending.
+    UrgentStarvesTheRest,
 
     // daemon/overlap.rs
     /// A change ahead of a walk is timed by the change, not by the walk.

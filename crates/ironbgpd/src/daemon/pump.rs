@@ -14,12 +14,17 @@
 //!   hold, and a later-change turn that is owed goes before any step: a step
 //!   can visit only prefixes it need not send (export-rejected, or unchanged
 //!   on re-evaluation), and must not take every hold until the walk ends;
-//! - walked prefixes and later changes take turns: every [`WALK_RUN`] UPDATEs
+//! - urgent changes (#789, ADR-122) get [`URGENT_RUN`] UPDATEs, and then
+//!   everything below gets one, while both have something to send. The count
+//!   is kept from one hold to the next. What an urgent withdrawal waits for
+//!   goes in the urgent share, with it;
+//! - of the rest, walked prefixes and later changes take turns: every [`WALK_RUN`] UPDATEs
 //!   of walked prefixes, of either family, are followed by one of later
 //!   changes, so neither waits for the other to run out. Withdrawals that wait
 //!   for an overlapping route (`overlap.rs`, ADR-101) have every other turn of
 //!   the later changes. Each End-of-RIB goes the moment the last prefix of its
-//!   initial update is accepted, before anything else. Within each kind of turn the families take turns
+//!   initial update is accepted, before anything else, urgent changes
+//!   included (a window of them that carried that prefix is cut short there). Within each kind of turn the families take turns
 //!   ([`PeerQueue::next_first`]);
 //! - it stops once its hold has done what [`HoldLimits`](super::outbound_queue::HoldLimits) allows (a time and
 //!   a prefix count), or the session's queue is full. If work is left, it asks
@@ -93,14 +98,14 @@ use ironbgp_types::{Nlri, PeerType};
 use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
 
 use super::DaemonState;
-use super::mrai::MraiInstant;
+use super::mrai::{MraiInstant, MraiTracker};
 use super::outbound_queue::{
-    EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, WALK_RUN, Work, hold_work,
+    EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, URGENT_RUN, WALK_RUN, Work, hold_work,
 };
 use super::overlap::{Table, may_go};
 use super::walk::{evaluator_v4, evaluator_v6};
 use crate::outbound::{
-    Grouping, GroupingV4, GroupingV6, OutboundDecision, PackedUpdate, PrefixDecision,
+    DecisionKind, Grouping, GroupingV4, GroupingV6, OutboundDecision, PackedUpdate, PrefixDecision,
     PrefixDecisionV6, UPDATE_FIXED_OVERHEAD, UpdatePacker, eor_ipv4, eor_ipv6,
 };
 
@@ -203,6 +208,15 @@ struct Family<D: OutboundDecision, P> {
     end_of_rib: fn() -> UpdateMessage,
 }
 
+/// What one share of a session's queue sent.
+#[derive(Default)]
+struct Served {
+    /// UPDATEs of prefixes.
+    sent: usize,
+    /// As [`Pumped::set_aside`].
+    set_aside: bool,
+}
+
 /// How one turn of a pump ended.
 enum Turn {
     /// Something was sent, or a walk advanced: go round again.
@@ -300,12 +314,48 @@ impl DaemonState {
         };
         if let Some(adj) = self.adj_ribs_out.get(&peer_ip) {
             queue.v4.apply(adj, &self.rib.loc_rib, &decisions, now);
+            settle_held(&mut queue.v4, &decisions, &self.mrai, peer_ip);
         }
         if let Some(adj) = self.adj_ribs_out_v6.get(&peer_ip) {
             queue
                 .v6
                 .apply(adj, &self.rib.loc_rib_v6, &decisions_v6, now);
+            settle_held(&mut queue.v6, &decisions_v6, &self.mrai_v6, peer_ip);
         }
+    }
+
+    /// The last changes to `nlris`, just made and buffered, were asked for as
+    /// urgent: whatever each session owes for them goes in the urgent changes'
+    /// turns ([`FamilyQueue::make_urgent`]). Then pumps every session that has
+    /// any: before that no session may be, or older changes would take the
+    /// room these are to have.
+    pub(crate) fn send_urgent(&mut self, nlris: &[Nlri<Ipv4Addr>], nlris_v6: &[Nlri<Ipv6Addr>]) {
+        let mut peers: Vec<IpAddr> = self
+            .outbound
+            .keys()
+            .chain(self.pending_decisions.keys())
+            .chain(self.pending_decisions_v6.keys())
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        // In a fixed order, as `flush_pending`.
+        peers.sort_unstable();
+        for &peer_ip in &peers {
+            self.mark_buffered(peer_ip);
+            let Some(queue) = self.outbound.get_mut(&peer_ip).filter(|q| !q.closed) else {
+                continue;
+            };
+            for &nlri in nlris {
+                let held = self.mrai.is_pending(peer_ip, &nlri);
+                queue.v4.make_urgent(nlri, held);
+            }
+            for &nlri in nlris_v6 {
+                let held = self.mrai_v6.is_pending(peer_ip, &nlri);
+                queue.v6.make_urgent(nlri, held);
+            }
+        }
+        self.pump_buffered(peers);
     }
 
     /// A single change through the management API (`OriginateRoute`,
@@ -390,6 +440,10 @@ impl DaemonState {
         match self.outbound.get_mut(&peer_ip) {
             Some(queue) if queue.generation == generation => {
                 queue.waiting = false;
+                #[cfg(test)]
+                if super::mutants::active(super::mutants::Mutant::UrgentRunForgotten) {
+                    queue.urgent_run = 0;
+                }
                 self.pump_peer(peer_ip);
             }
             _ => {}
@@ -437,9 +491,13 @@ impl DaemonState {
                 (&mut queue.v4.prefixes_per_update, 5),
                 (&mut queue.v4.changes_per_update, 5),
                 (&mut queue.v4.waiting_per_update, 5),
+                (&mut queue.v4.urgent_per_update, 5),
+                (&mut queue.v4.urgent_waiting_per_update, 5),
                 (&mut queue.v6.prefixes_per_update, 17),
                 (&mut queue.v6.changes_per_update, 17),
                 (&mut queue.v6.waiting_per_update, 17),
+                (&mut queue.v6.urgent_per_update, 17),
+                (&mut queue.v6.urgent_waiting_per_update, 17),
             ] {
                 if *per_update == 0 {
                     *per_update = (room_for_nlri / longest_nlri).max(1);
@@ -525,10 +583,15 @@ impl DaemonState {
         });
     }
 
-    /// One turn of the pump: each End-of-RIB that is ready; walk steps, to
-    /// keep enough pending for the room there is, unless a later-change turn
-    /// is owed; then one share of the session's queue for walked prefixes or
-    /// for later changes.
+    /// One turn of the pump: each End-of-RIB that is ready; then one share of
+    /// the session's queue for urgent changes ([`pump_urgent`](Self::pump_urgent))
+    /// or for the rest ([`pump_rest`](Self::pump_rest)).
+    ///
+    /// While both are pending, [`URGENT_RUN`] UPDATEs are urgent, then one is
+    /// of the rest, counted across holds and wake-ups
+    /// ([`PeerQueue::urgent_run`]). A share that can send nothing now does not
+    /// keep the other waiting: each is tried at most once before the other
+    /// has its turn.
     #[allow(clippy::too_many_arguments)]
     fn pump_turn(
         &mut self,
@@ -552,6 +615,189 @@ impl DaemonState {
             return Turn::Stop;
         }
 
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return Turn::Stop;
+        };
+        let urgent = [Work::Urgent, Work::UrgentWaiting]
+            .iter()
+            .any(|&work| queue.v4.can_send(work) || queue.v6.can_send(work));
+        if !urgent {
+            return match self.pump_rest(
+                peer_ip,
+                sender,
+                room,
+                budget,
+                withheld,
+                walked,
+                packing,
+                usize::MAX,
+            ) {
+                Ok((turn, sent)) => {
+                    self.rest_served(peer_ip, sent);
+                    turn
+                }
+                Err(SessionGone) => Turn::Gone,
+            };
+        }
+        let rest = queue.v4.walk.is_some()
+            || queue.v6.walk.is_some()
+            || [Work::Walk, Work::Later, Work::Waiting]
+                .iter()
+                .any(|&work| queue.v4.can_send(work) || queue.v6.can_send(work));
+        #[cfg(test)]
+        let rest = rest && !super::mutants::active(super::mutants::Mutant::UrgentStarvesTheRest);
+        let owed = rest && queue.urgent_run >= URGENT_RUN;
+        let after_rest = queue.rest_tried;
+        let served = if owed && !after_rest {
+            // Its turn, one UPDATE: urgent changes go on after it, whatever
+            // it says about the rest having more.
+            match self.pump_rest(peer_ip, sender, room, budget, withheld, walked, packing, 1) {
+                Ok((_, sent)) => {
+                    self.rest_served(peer_ip, sent);
+                    if sent == 0
+                        && let Some(queue) = self.outbound.get_mut(&peer_ip)
+                    {
+                        queue.rest_tried = true;
+                    }
+                    true
+                }
+                Err(SessionGone) => return Turn::Gone,
+            }
+        } else {
+            let limit = match (rest, owed) {
+                (false, _) => usize::MAX,
+                (true, false) => URGENT_RUN - queue.urgent_run,
+                (true, true) => 1,
+            };
+            let served =
+                match self.pump_urgent(peer_ip, sender, room, budget, withheld, packing, limit) {
+                    Ok(served) => served,
+                    Err(SessionGone) => return Turn::Gone,
+                };
+            let progress = served.sent > 0 || served.set_aside;
+            if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+                queue.rest_tried = false;
+                queue.urgent_run = if progress {
+                    queue.urgent_run.saturating_add(served.sent).min(URGENT_RUN)
+                } else {
+                    // Nothing urgent can go now: the rest is next.
+                    URGENT_RUN
+                };
+            }
+            // Neither could send anything: this pump is done.
+            progress || (rest && !after_rest)
+        };
+        if served && *room > 0 && !budget.spent() {
+            Turn::More
+        } else {
+            Turn::Stop
+        }
+    }
+
+    /// The rest was sent `sent` UPDATEs: after one, urgent changes have their
+    /// run again.
+    fn rest_served(&mut self, peer_ip: IpAddr, sent: usize) {
+        if sent > 0
+            && let Some(queue) = self.outbound.get_mut(&peer_ip)
+        {
+            queue.urgent_run = 0;
+            queue.rest_tried = false;
+        }
+    }
+
+    /// Urgent changes' share of the session's queue, up to `limit` UPDATEs:
+    /// those that need not wait, and the withdrawals that wait with what they
+    /// wait for (ADR-101), in turn while there are both. What an urgent
+    /// withdrawal waits for goes in this share, urgent itself or not:
+    /// otherwise the withdrawal would be as late as the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn pump_urgent(
+        &mut self,
+        peer_ip: IpAddr,
+        sender: &mpsc::Sender<UpdateMessage>,
+        room: &mut usize,
+        budget: &mut HoldBudget,
+        withheld: &mut bool,
+        packing: &mut [WalkPacking; 2],
+        limit: usize,
+    ) -> Result<Served, SessionGone> {
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return Ok(Served::default());
+        };
+        let free = queue.v4.can_send(Work::Urgent) || queue.v6.can_send(Work::Urgent);
+        let waiting =
+            queue.v4.can_send(Work::UrgentWaiting) || queue.v6.can_send(Work::UrgentWaiting);
+        let (work, limit) = match (free, waiting) {
+            (true, true) if queue.urgent_waiting_next => (Work::UrgentWaiting, 1),
+            (true, true) => (Work::Urgent, 1),
+            (false, true) => (Work::UrgentWaiting, limit),
+            _ => (Work::Urgent, limit),
+        };
+        let served = self.serve(
+            peer_ip, sender, room, budget, withheld, packing, work, limit,
+        )?;
+        if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            queue.urgent_waiting_next = work == Work::Urgent;
+        }
+        Ok(served)
+    }
+
+    /// Sends up to `limit` UPDATEs of `work`, of the family whose turn it is
+    /// first, then of the other.
+    #[allow(clippy::too_many_arguments)]
+    fn serve(
+        &mut self,
+        peer_ip: IpAddr,
+        sender: &mpsc::Sender<UpdateMessage>,
+        room: &mut usize,
+        budget: &mut HoldBudget,
+        withheld: &mut bool,
+        packing: &mut [WalkPacking; 2],
+        work: Work,
+        limit: usize,
+    ) -> Result<Served, SessionGone> {
+        let first_v6 = self
+            .outbound
+            .get(&peer_ip)
+            .is_some_and(|queue| queue.v6_first(work));
+        let mut served = Served::default();
+        let mut last_v6 = None;
+        for v6 in [first_v6, !first_v6] {
+            if served.sent >= limit || *room == 0 || budget.spent() {
+                break;
+            }
+            let left = limit - served.sent;
+            let pumped =
+                self.pump_family(peer_ip, v6, sender, room, budget, work, left, packing)?;
+            *withheld |= pumped.withheld;
+            served.set_aside |= pumped.set_aside;
+            if pumped.sent > 0 {
+                served.sent += pumped.sent;
+                last_v6 = Some(v6);
+            }
+        }
+        if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            queue.next_first(work, last_v6);
+        }
+        Ok(served)
+    }
+
+    /// The share of everything that is not urgent, up to `most` UPDATEs: walk
+    /// steps, to keep enough pending for the room there is, unless a
+    /// later-change turn is owed; then one share for walked prefixes or for
+    /// later changes. Returns how it ended, and how many UPDATEs went.
+    #[allow(clippy::too_many_arguments)]
+    fn pump_rest(
+        &mut self,
+        peer_ip: IpAddr,
+        sender: &mpsc::Sender<UpdateMessage>,
+        room: &mut usize,
+        budget: &mut HoldBudget,
+        withheld: &mut bool,
+        walked: &mut bool,
+        packing: &mut [WalkPacking; 2],
+        most: usize,
+    ) -> Result<(Turn, usize), SessionGone> {
         // A later-change turn that is owed during a walk (the walks have had
         // their run) goes before the walks are stepped.
         let later_owed = self.outbound.get(&peer_ip).is_some_and(|queue| {
@@ -576,7 +822,7 @@ impl DaemonState {
                 break;
             }
             let Some(queue) = self.outbound.get(&peer_ip) else {
-                return Turn::Stop;
+                return Ok((Turn::Stop, 0));
             };
             let (walking, pending, per_update, fills) = if v6 {
                 let f = &queue.v6;
@@ -600,7 +846,11 @@ impl DaemonState {
             // One share's worth: the walk's next turn, not the whole room,
             // so that a hold spends its budget sending as well as walking,
             // and later changes get their turn in it.
-            let mut want = (*room).min(WALK_RUN).saturating_mul(per_update).max(1);
+            let mut want = (*room)
+                .min(WALK_RUN)
+                .min(most)
+                .saturating_mul(per_update)
+                .max(1);
             // Under the flush rule, no more than this hold can send in whole
             // UPDATEs: `s` sent after `s - pending` visited fits the hold's
             // `left` units when `s <= (left + pending) / 2`. What is marked
@@ -635,10 +885,14 @@ impl DaemonState {
             let sendable = self.outbound.get(&peer_ip).is_some_and(|q| {
                 (q.v4.has(Work::Walk) && !packing[0].done)
                     || (q.v6.has(Work::Walk) && !packing[1].done)
-                    || q.v4.has(Work::Later)
-                    || q.v6.has(Work::Later)
-                    || q.v4.has(Work::Waiting)
-                    || q.v6.has(Work::Waiting)
+                    || [
+                        Work::Later,
+                        Work::Waiting,
+                        Work::Urgent,
+                        Work::UrgentWaiting,
+                    ]
+                    .iter()
+                    .any(|&work| q.v4.has(work) || q.v6.has(work))
             });
             let mut part = if sendable && !starved {
                 Some(budget.half())
@@ -659,15 +913,15 @@ impl DaemonState {
             stepped_any |= stepped.visited > 0;
             if stepped.finished {
                 // Its End-of-RIB, if it was the initial walk, goes first.
-                return Turn::More;
+                return Ok((Turn::More, 0));
             }
             if budget.spent() {
-                return Turn::Stop;
+                return Ok((Turn::Stop, 0));
             }
         }
 
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
-            return Turn::Stop;
+            return Ok((Turn::Stop, 0));
         };
         // What can be sent now, not what is pending: walked prefixes that
         // must wait for End-of-RIB are not walk work yet. Choosing walk work
@@ -698,11 +952,12 @@ impl DaemonState {
                 // ended, and one not stepped this turn waits for the next
                 // pump.
                 let walking = queue.v4.walk.is_some() || queue.v6.walk.is_some();
-                return if walking && stepped_any {
+                let turn = if walking && stepped_any {
                     Turn::More
                 } else {
                     Turn::Stop
                 };
+                return Ok((turn, 0));
             }
             (true, false) => (Work::Walk, usize::MAX),
             // An owed turn, taken before the walks were stepped: one
@@ -712,58 +967,38 @@ impl DaemonState {
             (true, true) if queue.walk_run < WALK_RUN => (Work::Walk, WALK_RUN - queue.walk_run),
             (true, true) => (other, 1),
         };
-        let first_v6 = queue.v6_first(work);
-        let mut sent = 0;
-        let mut set_aside = false;
-        let mut last_v6 = None;
         let done_before = packing.map(|p| p.done);
-        for v6 in [first_v6, !first_v6] {
-            if sent >= limit || *room == 0 || budget.spent() {
-                break;
-            }
-            match self.pump_family(
-                peer_ip,
-                v6,
-                sender,
-                room,
-                budget,
-                work,
-                limit - sent,
-                packing,
-            ) {
-                Ok(pumped) => {
-                    *withheld |= pumped.withheld;
-                    set_aside |= pumped.set_aside;
-                    if pumped.sent > 0 {
-                        sent += pumped.sent;
-                        last_v6 = Some(v6);
-                    }
-                }
-                Err(SessionGone) => return Turn::Gone,
-            }
-        }
+        let Served { sent, set_aside } = self.serve(
+            peer_ip,
+            sender,
+            room,
+            budget,
+            withheld,
+            packing,
+            work,
+            limit.min(most),
+        )?;
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
-            queue.next_first(work, last_v6);
-            match work {
-                Work::Walk => queue.walk_run = queue.walk_run.saturating_add(sent),
-                Work::Later | Work::Waiting => {
-                    queue.waiting_next = work == Work::Later;
-                    // A turn that only set withdrawals aside has not used the
-                    // later changes' share.
-                    if sent > 0 || !set_aside {
-                        queue.walk_run = 0;
-                    }
+            if work == Work::Walk {
+                queue.walk_run = queue.walk_run.saturating_add(sent);
+            } else {
+                queue.waiting_next = work == Work::Later;
+                // A turn that only set withdrawals aside has not used the
+                // later changes' share.
+                if sent > 0 || !set_aside {
+                    queue.walk_run = 0;
                 }
             }
         }
         // A family the flush rule has just done with goes round once more,
         // so that later changes still get this pump.
         let newly_done = packing.map(|p| p.done) != done_before;
-        if sent == 0 && !newly_done && !set_aside {
+        let turn = if sent == 0 && !newly_done && !set_aside {
             Turn::Stop
         } else {
             Turn::More
-        }
+        };
+        Ok((turn, sent))
     }
 
     /// Sends up to `limit` UPDATEs of one family's `work` (see
@@ -872,6 +1107,26 @@ impl DaemonState {
     }
 }
 
+/// Forgets the urgent changes that MRAI held back and that came to nothing:
+/// of the `decisions` just applied, those that change nothing for a prefix no
+/// longer held, as the peer has the route already.
+fn settle_held<D: OutboundDecision>(
+    queue: &mut FamilyQueue<D::Addr>,
+    decisions: &[D],
+    mrai: &MraiTracker<D::Addr>,
+    peer_ip: IpAddr,
+) {
+    if !queue.holds_urgent() {
+        return;
+    }
+    for decision in decisions {
+        let nlri = decision.prefix().masked();
+        if decision.kind() == DecisionKind::NoChange && !mrai.is_pending(peer_ip, &nlri) {
+            queue.hold_came_to_nothing(nlri);
+        }
+    }
+}
+
 /// Sends up to `limit` UPDATEs of one family's `work`, while there is `room`
 /// and `budget`, building them from the Adj-RIB-Out at that moment. Before
 /// each, if the family's initial update is out, its End-of-RIB (not counted
@@ -971,7 +1226,10 @@ where
         let passes = queue.passes();
         // Not from the front of a set: a turn of the withdrawals that wait, or,
         // with no walked prefix to send, what End-of-RIB waits for (`overlap`).
-        let turn = (work == Work::Waiting).then(|| queue.waiting_turn(adj, table, n, budget));
+        let urgent = work == Work::UrgentWaiting;
+        let turn = work
+            .is_waiting()
+            .then(|| queue.waiting_turn(urgent, adj, table, n, budget));
         let served: Vec<_> = match &turn {
             Some(turn) => turn.prefixes.clone(),
             None if work == Work::Walk && queue.pending_of(work).next().is_none() => {
@@ -984,6 +1242,17 @@ where
                 }
                 needed
             }
+            // Nor urgent changes, which may be in either set.
+            None if work == Work::Urgent => {
+                let mut first = Vec::new();
+                for nlri in queue.urgent_now().take(n) {
+                    first.push(nlri);
+                    if budget.pace(1) {
+                        break;
+                    }
+                }
+                first
+            }
             None => Vec::new(),
         };
         let served: Vec<_> = served
@@ -993,7 +1262,11 @@ where
         let (set, horizon, mut unsent) = queue.source(work);
         let offered = set
             .offered_before(horizon)
-            .take(if turn.is_some() { 0 } else { n });
+            .take(if turn.is_some() || work == Work::Urgent {
+                0
+            } else {
+                n
+            });
         let mut batch = offered.chain(served).peekable();
         if batch.peek().is_none() {
             break;
@@ -1033,8 +1306,7 @@ where
                 // Rule 1 (ADR-101): not before what overlaps it and is as
                 // old. In a turn of those that wait, this has been asked.
                 Owed::Withdraw
-                    if work != Work::Waiting
-                        && !may_go(unsent.index(), &passes, nlri, entry.time) =>
+                    if !work.is_waiting() && !may_go(unsent.index(), &passes, nlri, entry.time) =>
                 {
                     set_aside.push(nlri);
                     budget.spend(1);
@@ -1100,8 +1372,14 @@ where
                     held_back = true;
                     break;
                 }
-                // RFC 4724 §4: End-of-RIB, once ready, is the next UPDATE
-                // (the loop above sends it before anything else).
+                // RFC 4724 §4: End-of-RIB, once ready, is the next UPDATE. An
+                // UPDATE of this window can have made it so, if the window is
+                // not the walk's own but had the last of the initial update
+                // in it (an urgent change, or what a withdrawal waited for).
+                // The loop above sends it; what is left here is built again.
+                if queue.end_of_rib_ready() && !overtakes_end_of_rib() {
+                    break;
+                }
                 #[cfg(test)]
                 if queue.end_of_rib_ready() {
                     queue.end_of_rib_overtaken = true;
@@ -1124,7 +1402,7 @@ where
                         *room -= 1;
                         pumped.sent += 1;
                         if let Some(turn) = &turn {
-                            queue.waiting_served(turn);
+                            queue.waiting_served(urgent, turn);
                         }
                         prefixes += carried.len();
                         if !open {
@@ -1195,6 +1473,19 @@ fn owed<A: ironbgp_types::IpAddress>(
     #[cfg(not(test))]
     let _ = was_advertised;
     adj.owed(nlri)
+}
+
+/// `Mutant::UrgentOvertakesEndOfRib` (test builds only): a window is sent to
+/// its end, though an UPDATE of it was the last that End-of-RIB waited for.
+/// So it is under `Mutant::AnnounceWithdrawsFirst`, which puts a prefix in two
+/// UPDATEs of a window: with the first sent, the prefix is no longer pending,
+/// so a window cut short there would lose the second.
+fn overtakes_end_of_rib() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::UrgentOvertakesEndOfRib)
+        || super::mutants::active(super::mutants::Mutant::AnnounceWithdrawsFirst);
+    #[cfg(not(test))]
+    false
 }
 
 /// `Mutant::OpenUpdatesFlushed` (test builds only): no flush rule.
