@@ -25,6 +25,10 @@ pub struct Params {
     pub rate: f64,
     /// Addresses the single changes take turns over.
     pub pool: usize,
+    /// They go by the urgent calls (ADR-122), not the single-change ones. A
+    /// plan from before there was a choice has no such field.
+    #[serde(default)]
+    pub urgent: bool,
     /// Burst sizes, taken in turn: each burst withdraws that many routes and
     /// announces them again, with no pause.
     pub burst_sizes: Vec<usize>,
@@ -222,6 +226,7 @@ mod tests {
             settle: 2.0,
             rate: 10.0,
             pool: 100,
+            urgent: false,
             burst_sizes: vec![10, 100],
             burst_gap: 1.0,
             batch: 100,
@@ -270,5 +275,15 @@ mod tests {
         };
         assert!(total(&long) > 4 * total(&small));
         assert!(total(&big) > 100 * total(&small));
+    }
+
+    /// A run made before `--urgent` can still be judged: it used the
+    /// single-change calls.
+    #[test]
+    fn a_plan_without_the_urgent_choice_used_the_single_change_calls() {
+        let mut json = serde_json::to_value(params()).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("urgent").is_some());
+        let read: Params = serde_json::from_value(json).unwrap();
+        assert!(!read.urgent);
     }
 }

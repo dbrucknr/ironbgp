@@ -29,6 +29,7 @@ fn params() -> Params {
         settle: 2.0,
         rate: 5.0,
         pool: 100,
+        urgent: false,
         burst_sizes: vec![2],
         burst_gap: 1.0,
         batch: 10,

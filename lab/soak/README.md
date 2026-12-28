@@ -98,7 +98,8 @@ At least one block is always made at rest: when the router is late or
 `--steady` is short, the phase lasts longer than planned.
 
 The single changes go on through load, steady and burst, by the API's
-single-change calls: only those go ahead of a batch's backlog (ADR-082). They are sent on
+single-change calls, which go ahead of a batch's backlog (ADR-082), or with `--urgent` by
+the urgent calls (ADR-122). They are sent on
 time whatever ironbgpd is doing, so that a stall shows in every change it
 delays. `--seed` fixes which addresses and in what order. At the end every
 route is withdrawn, and ironbgpd is stopped.
