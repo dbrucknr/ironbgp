@@ -62,6 +62,8 @@ pub enum Fault {
     LoseAtSecond,
     /// It goes on reading when it is to stop.
     NeverStops,
+    /// Its session ends once more than the scenario counts, and it recovers.
+    OneMoreEnd,
 }
 
 pub async fn run(
@@ -230,6 +232,11 @@ async fn phases(
         second.receiver.read(Reading::Full);
         second.full(rig, all).await?;
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    if second.fault == Fault::OneMoreEnd {
+        second.reconnect(rig).await?;
+        second.ends -= 1;
+        second.full(rig, all).await?;
     }
     rig.stop_urgent().await;
     rig.settle("end", Instant::now()).await?;

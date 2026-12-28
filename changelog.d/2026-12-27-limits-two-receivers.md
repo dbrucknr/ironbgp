@@ -2,4 +2,4 @@
 
 `limits peers` runs one ironbgpd with two receivers and times urgent changes to the first while the second is
 well, is sent the whole table, or has stopped reading. With up to 6 million routes none took more than 11 ms.
-Four new controls, one with nothing broken.
+Five new controls, one with nothing broken.

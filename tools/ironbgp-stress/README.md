@@ -333,8 +333,8 @@ allowed; on one connection, only one is.
 Each has a negative control, run by `limits controls`: a lost route, a stale
 one, a wrong attribute, late blocks, memory still in use, a session reset nobody
 reported, one that comes in place of the Hold Timer's, a limit that does not
-refuse, a refusal not reported, an error in the
-daemon's log, a receiver that never reads again, and a killed daemon. A control
+refuse, a refusal not reported, a second receiver whose session ends once more
+than the scenario counts, an error in the daemon's log, a receiver that never reads again, and a killed daemon. A control
 passes only if the checks named for it fail and no other does. It also runs
 `exhaust` to each of its ends, and confirms that a run that shows nothing fails
 and says why.

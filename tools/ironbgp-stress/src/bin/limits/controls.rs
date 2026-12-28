@@ -166,6 +166,12 @@ fn all(o: &Options) -> Vec<Control> {
             none,
             &["second-stuck"],
         ),
+        control(
+            "a second receiver whose session ends once more",
+            Scenario::Peers(peers::Fault::OneMoreEnd),
+            none,
+            &["second-session"],
+        ),
         Control {
             name: "a receiver that never reads again",
             scenario: burst(Interference::Deaf),
