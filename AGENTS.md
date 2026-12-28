@@ -12,6 +12,22 @@ port or a negative control, read the matching
 [lessons in TESTING.md](TESTING.md#lessons): the mistakes this project's tests
 actually made, and how to check for each. A table there says which ones apply.
 
+## Keep callers' business logic out
+
+ironbgp is a general, RFC-compliant BGP system. **Nothing of the business logic
+of a program that drives it may enter the daemon, its API, its client or their
+defaults.** Read [the principle](ENGINEERING_PRINCIPLES.md#keep-the-daemon-independent-of-what-drives-it)
+before a change that such a program prompted, and check it when reviewing one:
+
+1. The issue or PR states the need in BGP terms, without the program's concepts.
+2. The change makes sense to an operator who has never heard of that program.
+3. It keeps every RFC requirement under a load that never pauses, and a test
+   shows it when the change is about order, priority or a limit.
+4. Names, comments, errors and API text use BGP's words, and each limit says
+   what it comes from.
+
+If one of these fails, the change belongs in the calling program.
+
 ## When to open an issue
 
 Reviews and fixes keep finding work that's out of scope. Put each finding in
