@@ -786,6 +786,11 @@ pub struct AddPeerParams {
     /// `None`: 10. `Some(0)`: without bound.
     #[cfg_attr(feature = "serde", serde(default))]
     pub automatic_retry_limit: Option<u16>,
+    /// The most prefixes a second the peer is sent in bulk (full tables and
+    /// ordinary changes), both families together. Single and urgent changes
+    /// never wait for it. At least 1. `None`: no limit.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub send_rate_limit: Option<u32>,
 }
 
 impl AddPeerParams {
@@ -821,6 +826,7 @@ impl AddPeerParams {
             idle_hold_time: None,
             max_idle_hold_time: None,
             automatic_retry_limit: None,
+            send_rate_limit: None,
         }
     }
 
@@ -844,6 +850,7 @@ impl AddPeerParams {
             max_prefixes_v4: _,
             max_prefixes_v6: _,
             max_prefixes_restart: _,
+            send_rate_limit: _,
             hold_time,
             connect_retry_time,
             stale_route_time,

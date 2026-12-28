@@ -431,6 +431,7 @@ impl From<AddPeerParams> for proto::AddPeerRequest {
             idle_hold_time: p.idle_hold_time.map(u32::from),
             max_idle_hold_time: p.max_idle_hold_time.map(u32::from),
             automatic_retry_limit: p.automatic_retry_limit.map(u32::from),
+            send_rate_limit: p.send_rate_limit,
         }
     }
 }

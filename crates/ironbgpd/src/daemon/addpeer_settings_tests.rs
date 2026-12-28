@@ -244,6 +244,7 @@ async fn the_session_has_the_settings() {
         connect_retry_time: Some(7),
         idle_hold_time: Some(3),
         max_idle_hold_time: Some(40),
+        send_rate_limit: None,
         automatic_retry_limit: Some(0),
         ebgp_multihop: Some(5),
         ..Default::default()

@@ -765,6 +765,7 @@ async fn the_daemon_hands_its_drains_to_every_session_it_spawns() {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,

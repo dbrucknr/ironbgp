@@ -170,7 +170,7 @@ async fn what_a_cancelled_call_applied_is_urgent() {
         }
         let mut state = state.write().await;
         for request in state.room.take() {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
     }
     let blocks = sent.iter().filter(|p| p.starts_with("198.18.")).count();

@@ -62,6 +62,7 @@ fn make_capped(
             max_prefixes_restart: None,
             idle_hold_time: None,
             max_idle_hold_time: None,
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,
@@ -86,7 +87,7 @@ fn make_capped(
 /// every wait for room the pumps asked for (see `daemon::pump`).
 fn room_again(state: &mut DaemonState) {
     for request in state.room.take() {
-        state.on_room(request.peer, request.generation);
+        state.on_room(request.wake());
     }
 }
 
@@ -208,7 +209,7 @@ fn on_established_with_a_full_queue_waits_then_sends_the_dump_and_end_of_rib() {
     let mut sent = Vec::new();
     for request in waits {
         sent.extend(drain(&mut rx));
-        state.on_room(request.peer, request.generation);
+        state.on_room(request.wake());
     }
     for _ in 0..3 {
         sent.extend(drain(&mut rx));

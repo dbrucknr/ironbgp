@@ -156,6 +156,7 @@ fn peer_with_role(remote_as: u32, role: Option<config::PeerRole>) -> config::Pee
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role,
         confederation_member: false,

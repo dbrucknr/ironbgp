@@ -201,7 +201,7 @@ fn load() -> (usize, usize, usize) {
                 break;
             }
             for request in requests {
-                state.on_room(request.peer, request.generation);
+                state.on_room(request.wake());
             }
         }
         assert_eq!(received, ROUTES as usize, "every route reaches the peer");

@@ -126,6 +126,13 @@ fn check_timers(peer: &PeerConfig, report: &mut Report) {
              (RFC 4271 §8.2.2: the value SHOULD be large enough to allow TCP initialization)",
         );
     }
+    if peer.send_rate_limit == Some(0) {
+        report.error(
+            field(peer, "send_rate_limit"),
+            "0 would never send the table; leave the key out for no limit, or set at least 1 \
+             prefix a second",
+        );
+    }
     if let Some(interval) = peer.advertisement_interval
         && interval > crate::daemon::MAX_ADVERTISEMENT_INTERVAL_SECS
     {

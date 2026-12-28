@@ -132,6 +132,10 @@ fn each_setting() -> Vec<(&'static str, AddPeerRequest)> {
             "automatic_retry_limit = 3",
             with(|r| r.automatic_retry_limit = Some(3)),
         ),
+        (
+            "send_rate_limit = 70000",
+            with(|r| r.send_rate_limit = Some(70_000)),
+        ),
         ("max_prefixes_v4 = 0", with(|r| r.max_prefixes_v4 = Some(0))),
         ("max_prefixes_v6 = 9", with(|r| r.max_prefixes_v6 = Some(9))),
         (

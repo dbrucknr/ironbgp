@@ -276,6 +276,7 @@ use ironbgp_rib::UnsentIndex;
 use ironbgp_types::{IpAddress, Nlri};
 
 use super::overlap::{Fault, Unsent, UnsentView, Waiting, fault};
+use super::send_limit::SendLimit;
 
 /// T: the longest a pump, walk steps included, keeps the state lock. See the
 /// module documentation.
@@ -378,7 +379,7 @@ pub(crate) fn hold_work(unit: HoldUnit, n: usize) {
 }
 
 /// The clock a hold reads.
-fn hold_now() -> Instant {
+pub(crate) fn hold_now() -> Instant {
     #[cfg(test)]
     return hold_trace::now();
     #[cfg(not(test))]
@@ -2318,6 +2319,13 @@ pub(crate) struct PeerQueue {
     /// hold's budget ran out, is registered with the event loop and has not
     /// fired yet.
     pub(crate) waiting: bool,
+    /// How fast the session may be sent bulk (`send_rate_limit`, ADR-123);
+    /// `None` is no limit.
+    pub(crate) limit: Option<SendLimit>,
+    /// A wait for the limit is registered with the event loop and has not fired
+    /// yet. Apart from `waiting`: an urgent change that waits for room must not
+    /// wait for the limit as well.
+    pub(crate) paced: bool,
     /// Per [`Work`] kind, whether its next turn serves IPv6 first: the
     /// family that was not served last in a turn of that kind. See
     /// [`PeerQueue::next_first`].
@@ -2378,6 +2386,8 @@ impl PeerQueue {
             v4: FamilyQueue::default(),
             v6: FamilyQueue::default(),
             waiting: false,
+            limit: None,
+            paced: false,
             v6_first: [false; Work::KINDS],
             waiting_next: false,
             urgent_waiting_next: false,
@@ -2386,6 +2396,31 @@ impl PeerQueue {
             walk_run: WALK_RUN,
             walk_has_last: false,
             closed: false,
+        }
+    }
+
+    /// Whether bulk (everything but urgent changes and End-of-RIB) may be sent
+    /// now: always, without a limit.
+    pub(crate) fn bulk_may_go(&mut self) -> bool {
+        self.limit
+            .as_mut()
+            .is_none_or(|limit| limit.allows(hold_now()))
+    }
+
+    /// Whether any urgent change can be sent now.
+    pub(crate) fn urgent_can_go(&mut self) -> bool {
+        [Work::Urgent, Work::UrgentWaiting]
+            .iter()
+            .any(|&work| self.v4.can_send(work) || self.v6.can_send(work))
+    }
+
+    /// Counts `prefixes` of `work`, just sent, against the limit.
+    pub(crate) fn count_sent(&mut self, work: Work, prefixes: usize) {
+        if let Some(limit) = &mut self.limit {
+            match work {
+                Work::Urgent | Work::UrgentWaiting => limit.passed(prefixes),
+                Work::Walk | Work::Later | Work::Waiting => limit.sent(prefixes),
+            }
         }
     }
 

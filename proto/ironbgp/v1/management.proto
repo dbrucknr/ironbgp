@@ -578,6 +578,12 @@ message AddPeerRequest {
   /// refusing it, or that keeps passing its prefix limit (RFC 4486 section 4).
   /// Unset: 10. 0: without bound. At most 65535.
   optional uint32 automatic_retry_limit = 26;
+  /// The most prefixes a second this peer is sent in bulk (full tables and
+  /// ordinary changes), IPv4 and IPv6 together. Single-route calls, urgent calls
+  /// and End-of-RIB never wait for it; they count, but bulk keeps a quarter of
+  /// it, so the total can be above it. Unset: no limit. 0 is refused. Needs
+  /// FEATURE_PEER_SEND_RATE_LIMIT: a daemon without it ignores the field.
+  optional uint32 send_rate_limit = 27;
 }
 
 message AddPeerResponse {
@@ -1816,6 +1822,8 @@ enum Feature {
   /// AddPeer honours hold_time and every later field of AddPeerRequest up to
   /// automatic_retry_limit, and returns warnings (ADR-117).
   FEATURE_PEER_SETTINGS = 9;
+  /// AddPeer honours send_rate_limit (ADR-123).
+  FEATURE_PEER_SEND_RATE_LIMIT = 10;
 }
 
 message GetFeaturesRequest {}

@@ -249,7 +249,7 @@ impl Net {
     fn wake(&mut self) -> bool {
         let requests = self.state.room.take();
         for request in &requests {
-            self.state.on_room(request.peer, request.generation);
+            self.state.on_room(request.wake());
         }
         !requests.is_empty()
     }

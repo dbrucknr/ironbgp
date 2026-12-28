@@ -99,6 +99,7 @@ fn peer_config(p: &Peer) -> config::PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: p.role,
         confederation_member: p.member,

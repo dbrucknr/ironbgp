@@ -9,6 +9,7 @@ use super::{OriginatedNextHops, originated_next_hops};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::NonZeroU32,
     sync::Arc,
     time::Instant,
 };
@@ -245,6 +246,9 @@ pub(crate) struct DaemonState {
     /// §9.2.1.1). A peer with no entry has none
     /// ([`effective_interval`](super::mrai::effective_interval)).
     pub(super) advertisement_intervals: PeerMap<u16>,
+    /// Each peer's configured `send_rate_limit` (ADR-123). A peer with no entry
+    /// has none. Read when a session is Established.
+    pub(super) send_rate_limits: PeerMap<NonZeroU32>,
     /// RFC 4724 §4.2 GR state: active windows, stale-NLRI snapshots, peer families.
     ///
     /// See [`GracefulRestartState`] for field-level documentation.
@@ -540,6 +544,11 @@ impl DaemonState {
             .filter_map(|p| p.advertisement_interval.map(|i| (p.address, i)))
             .collect();
 
+        let send_rate_limits = peers
+            .iter()
+            .filter_map(|p| Some((p.address, NonZeroU32::new(p.send_rate_limit?)?)))
+            .collect();
+
         let peer_max_prefixes_v4: HashMap<IpAddr, u32> = peers
             .iter()
             .filter_map(|p| p.max_prefixes_v4.map(|n| (p.address, n)))
@@ -659,6 +668,7 @@ impl DaemonState {
             removal_torn_down: HashSet::new(),
             stale_route_times,
             advertisement_intervals,
+            send_rate_limits,
             gr: GracefulRestartState::new(),
             established_peers: EstablishedPeers::default(),
             selection_deferral: SelectionDeferral::disabled(),

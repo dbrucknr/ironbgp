@@ -236,6 +236,7 @@ where
                             idle_hold_time: settings.idle_hold_time,
                             max_idle_hold_time: settings.max_idle_hold_time,
                             automatic_retry_limit: settings.automatic_retry_limit,
+                            send_rate_limit: settings.send_rate_limit,
                         })
                         .await?;
                     outln!("Peer {ip} added.");

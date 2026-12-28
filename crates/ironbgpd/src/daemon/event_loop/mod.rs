@@ -15,6 +15,7 @@ use ironbgp_session::transport::{SessionCommand, SessionEvent};
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
 use super::DaemonState;
+use super::pump::Wake;
 use crate::supervision::health::{HEARTBEAT_INTERVAL, Heartbeat};
 
 pub(in crate::daemon) mod batch;
@@ -110,7 +111,7 @@ pub(crate) async fn run_event_loop_quiescable(
     // Sessions whose UPDATE queue filled with work still owed, and the waits
     // for room in them. Each resolves to the peer and session it was for.
     let room_requests = Arc::clone(&state.read().await.room);
-    let mut room: FuturesUnordered<BoxFuture<'static, (IpAddr, u64)>> = FuturesUnordered::new();
+    let mut room: FuturesUnordered<BoxFuture<'static, Wake>> = FuturesUnordered::new();
     // Rung when a hold made outside the loop ends sooner than the MRAI
     // wake-up it is waiting for (#512).
     let mrai_wake = Arc::clone(&state.read().await.mrai_wake);
@@ -169,8 +170,8 @@ pub(crate) async fn run_event_loop_quiescable(
                 }
             }
 
-            Some((peer, generation)) = room.next(), if !room.is_empty() => {
-                timers::on_room(&state, peer, generation).await;
+            Some(wake) = room.next(), if !room.is_empty() => {
+                timers::on_room(&state, wake).await;
             }
 
             // RFC 4724 §4.2 — GR deadline timer.  Fire whenever the earliest

@@ -51,6 +51,7 @@ fn full_peer() -> PeerConfig {
         max_prefixes_restart: Some(30),
         idle_hold_time: Some(2),
         max_idle_hold_time: Some(120),
+        send_rate_limit: Some(10_000),
         automatic_retry_limit: Some(0),
         role: Some(PeerRole::Provider),
         confederation_member: true,
@@ -68,6 +69,7 @@ fn version_2_peer() -> PeerConfig {
         ttl_security_hops: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         ..full_peer()
     }
@@ -88,7 +90,13 @@ const ENTRY: &str = "[[peers]]\naddress = \"192.0.2.1\"\nremote_as = 65001\n";
 fn a_new_peer_field_needs_a_new_format_version() {
     let table = toml::Table::try_from(full_peer()).unwrap();
     let mut written: Vec<&str> = table.keys().map(String::as_str).collect();
-    let mut known = [PEER_KEYS_V1, PEER_KEYS_ADDED_V2, PEER_KEYS_ADDED_V3].concat();
+    let mut known = [
+        PEER_KEYS_V1,
+        PEER_KEYS_ADDED_V2,
+        PEER_KEYS_ADDED_V3,
+        PEER_KEYS_ADDED_V4,
+    ]
+    .concat();
     written.sort_unstable();
     known.sort_unstable();
     assert_eq!(written, known);
@@ -161,6 +169,28 @@ fn each_version_3_key_makes_the_file_version_3() {
         }
     }
     assert_eq!(lines.len(), PEER_KEYS_ADDED_V3.len(), "a key is not tested");
+}
+
+/// ADR-123: `send_rate_limit` makes the file version 4, whatever else it holds,
+/// and an older version that has it was damaged or edited by hand.
+#[test]
+fn a_send_rate_limit_makes_the_file_version_4() {
+    let line = "send_rate_limit = 10000";
+    let limited: PeerConfig = toml::from_str(&format!(
+        "address = \"192.0.2.2\"\nremote_as = 65001\n{line}\n"
+    ))
+    .unwrap();
+    let text = encode(&peers_only(vec![version_2_peer(), limited])).unwrap();
+    assert!(text.starts_with("version = 4\n"), "{text}");
+    let sidecar = decode(&text).unwrap();
+    assert_eq!(sidecar.version, FormatVersion::V4);
+    assert_eq!(sidecar.contents.peers[1].send_rate_limit, Some(10_000));
+    for version in [1, 2, 3] {
+        assert!(matches!(
+            refused(&format!("version = {version}\n{ENTRY}{line}\n")),
+            FormatError::Corrupt(_)
+        ));
+    }
 }
 
 /// A version 1 file never held `advertisement_interval`: one that does was
@@ -408,6 +438,9 @@ fn the_committed_sidecar_means_what_it_did() {
     );
     // 0: started again without bound.
     assert_eq!(peer.automatic_retry_limit, Some(0));
+
+    let v4 = decode(&committed(4)).unwrap().contents;
+    assert_eq!(v4.peers[0].send_rate_limit, Some(10_000));
 }
 
 /// The committed files hold every key of their version, so none can be dropped
@@ -419,6 +452,7 @@ fn the_committed_sidecars_hold_every_key() {
         (1, &[][..]),
         (2, PEER_KEYS_ADDED_V2),
         (3, PEER_KEYS_ADDED_V3),
+        (4, PEER_KEYS_ADDED_V4),
     ] {
         keys.extend(added);
         let document: toml::Table = toml::from_str(&committed(version)).unwrap();

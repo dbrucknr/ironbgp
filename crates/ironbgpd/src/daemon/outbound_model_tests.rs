@@ -443,7 +443,7 @@ impl World {
     /// What the event loop does when it is told there is room.
     fn room(&mut self) {
         for request in self.state.room.take() {
-            self.state.on_room(request.peer, request.generation);
+            self.state.on_room(request.wake());
         }
     }
 
@@ -955,7 +955,7 @@ fn one_familys_later_changes_do_not_hold_back_the_other_familys_end_of_rib() {
             received.push(update);
         }
         for request in state.room.take() {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
     }
     let v6_eor = received
@@ -1085,7 +1085,7 @@ fn both_families_later_changes_are_served_during_a_walk() {
                 }
             }
             for request in state.room.take() {
-                state.on_room(request.peer, request.generation);
+                state.on_room(request.wake());
             }
         }
         let queue = &state.outbound[&PEER];
@@ -1231,7 +1231,7 @@ fn drain(
             }
         }
         for request in state.room.take() {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
         if !state.has_outbound_work() && rx.is_empty() {
             return kinds;
@@ -1438,7 +1438,7 @@ fn check_later_changes_pass_rejected_routes(hold: usize) {
         );
         // Each wake-up of the event loop is one hold.
         for request in state.room.take() {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
         holds += 1;
     }

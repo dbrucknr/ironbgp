@@ -115,6 +115,7 @@ mod route;
 mod route_refresh;
 pub(crate) mod route_watch;
 mod rpki_feed;
+mod send_limit;
 mod session_log;
 mod session_queue;
 mod session_restarts;

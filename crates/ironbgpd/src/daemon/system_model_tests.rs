@@ -1425,6 +1425,7 @@ fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: our_role(k).map(|r| match r {
             Role::Provider => config::PeerRole::Provider,

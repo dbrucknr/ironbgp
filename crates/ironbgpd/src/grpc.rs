@@ -1510,6 +1510,7 @@ pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::PeerMaxPrefixes,
     proto::Feature::PeerAddConfirmed,
     proto::Feature::PeerSettings,
+    proto::Feature::PeerSendRateLimit,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -2938,6 +2939,7 @@ pub(crate) mod tests {
             max_prefixes_restart: None,
             idle_hold_time: None,
             max_idle_hold_time: None,
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,
