@@ -17,7 +17,7 @@ in every report. This page is how to run it and how each verdict is reached.
                                                   |   one eBGP session
                                                   | eth1 198.51.100.1/24
  source --eth1-------------------eth2-- router: FRR, AS 64497 --eth3--------eth1-- sink
- 192.0.2.130/25             192.0.2.129/25              203.0.113.1/24    203.0.113.10, .11, .20, .21
+ 192.0.2.130/25             192.0.2.129/25              203.0.113.1/24    203.0.113.10, .11, .20, .21, .32 to .39
 ```
 
 ironbgpd originates only, with Graceful Restart set up as the
@@ -116,7 +116,9 @@ After one block that stays for the whole run, cycles repeat until the time is
 up. A cycle has four phases:
 
 - **load**: every route is announced again with new attributes, until ironbgpd
-  has nothing left to send, and then one probe address is blocked;
+  has nothing left to send, and then one probe address is blocked.
+  While it is being sent, eight probe addresses of their own are blocked one by
+  one, at even points of it;
 - **steady**: single blocks and unblocks at a fixed rate, and, once the
   router has applied that block, the same address unblocked and blocked in
   turn;
@@ -132,6 +134,14 @@ effect. The run prints how long that took, and fails after 60 s of it.
 At least one block is always made at rest: when the router is late or
 `--steady` is short, the phase lasts longer than planned.
 
+The eight blocks made during a load show what an attack depends on: how soon a
+block stops traffic while the router is still taking in a table. They are
+reported apart for the first load, whose routes are all new to the router, and
+have no limit, since much of that time is the router's. Each must take effect
+before it is ended, which is once the router has caught up, and hold until then.
+The time is that of the first probe lost, so it is known to one interval between
+probes (50 ms by default).
+
 The single changes go on through load, steady and burst, by the API's
 single-change calls, which go ahead of a batch's backlog (ADR-082), or with `--urgent` by
 the urgent calls (ADR-122). They are sent on
@@ -144,7 +154,7 @@ route is withdrawn, and ironbgpd is stopped.
 | Verdict | Decided from |
 |---|---|
 | `soak.routes` | The router's own dump of its table (FRR: MRT, RFC 6396, read with the lab's decoder; vJunos: JSON), against the controller's list: every prefix, with every attribute. At the end of each cycle, at the end, and after the withdrawal |
-| `soak.blocking` | Probes to an address blocked throughout, to one toggled, and to a control beside each, by the live probe judgement's rules (`src/live.rs`) |
+| `soak.blocking` | Probes to an address blocked throughout, to one toggled, to eight blocked during each load, and to controls beside them, by the live probe judgement's rules (`src/live.rs`) |
 | `soak.latency` | The time a request is sent, against the capture of its UPDATE at the router's interface; p50, p99 and worst, over the run and over every interval |
 | `soak.sessions` | ironbgpd's counters, the router's record of the session, and the capture: any SYN, FIN, RST, OPEN or NOTIFICATION |
 | `soak.memory` | RSS at rest and at its peak, cycle against cycle |

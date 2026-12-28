@@ -38,6 +38,7 @@ fn params() -> Params {
         router_read: 10.0,
         probe_rate: 10.0,
         toggle: 2.0,
+        in_load: 2,
     }
 }
 
@@ -125,6 +126,8 @@ fn run(name: &str, c: &Change) -> Run {
     };
     ask(START - 1.0, "held", true, 0, 1, 1);
     let mut toggles = Vec::new();
+    // Per address: when each block takes effect, and its unblock.
+    let mut in_load: [Vec<(f64, f64)>; 2] = Default::default();
     for k in 0..CYCLES {
         let t = START + CYCLE * k as f64;
         for (kind, a, b) in [
@@ -189,11 +192,25 @@ fn run(name: &str, c: &Change) -> Run {
         for (t, m) in timed {
             send(&mut packets, t, &m);
         }
+        // The probe addresses' changes, in the order made, as in a ledger.
+        // Two are blocked while the load is being sent: the first load's
+        // blocks take 1 s to act, the others' 0.2 s.
+        let mut probed = Vec::new();
+        for (i, blocks) in in_load.iter_mut().enumerate() {
+            let (block, unblock) = (t + 0.55 + 0.5 * i as f64, t + 4.05);
+            probed.push((block, "inload", true, i));
+            probed.push((unblock, "inload", false, i));
+            blocks.push((block + if k == 0 { 1.0 } else { 0.2 }, unblock));
+        }
         // One behind the load, and one at rest.
         for (block, unblock) in [(t + 1.9, t + 4.0), (t + 6.0, t + 8.0)] {
-            ask(block, "toggle", true, 0, 1, 1);
-            ask(unblock, "toggle", false, 0, 1, 0);
+            probed.push((block, "toggle", true, 0));
+            probed.push((unblock, "toggle", false, 0));
             toggles.push((block, unblock));
+        }
+        probed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (t, set, announce, i) in probed {
+            ask(t, set, announce, i, 1, u16::from(announce));
         }
     }
     for (label, n, settled) in [("final", 4, 5.0), ("withdrawn", 0, 5.0)] {
@@ -280,6 +297,8 @@ fn run(name: &str, c: &Change) -> Run {
             "203.0.113.21",
             "203.0.113.10",
             "203.0.113.11",
+            "203.0.113.32",
+            "203.0.113.33",
         ] {
             sent.push_str(&format!(
                 "{{\"event\":\"sent\",\"dst\":\"{dst}\",\"seq\":{i},\"t\":{t}}}\n"
@@ -289,6 +308,8 @@ fn run(name: &str, c: &Change) -> Run {
                 "203.0.113.10" => toggles
                     .iter()
                     .any(|(a, b)| (a + 0.05..b + 0.05).contains(&t)),
+                "203.0.113.32" => in_load[0].iter().any(|(a, b)| (*a..*b).contains(&t)),
+                "203.0.113.33" => in_load[1].iter().any(|(a, b)| (*a..*b).contains(&t)),
                 _ => false,
             };
             if c.delivered
@@ -488,6 +509,84 @@ fn a_control_that_never_arrives_fails_blocking() {
         });
         assert_eq!(failed(&j), [judge::BLOCKING]);
     }
+}
+
+fn in_a_load(j: &Judged) -> Option<&str> {
+    let mut found = j.findings.iter();
+    let row = found.find(|f| f.what == "blocked while a load is sent")?;
+    Some(&row.measured)
+}
+
+/// Reported apart for the first load, which is all new to the router, and
+/// without a limit: over 2 s passes.
+#[test]
+fn blocks_during_a_load_are_timed_and_not_limited() {
+    let r = run("in-load", &Change::default());
+    let j = judged(&r.dir);
+    assert!(j.passed, "{:#?}", j.failures);
+    let said = in_a_load(&j).unwrap();
+    assert!(said.contains("first load 2 blocks, median 1"), "{said}");
+    assert!(said.contains("later loads 14 blocks, median 2"), "{said}");
+    let slow = Change {
+        delivered: Some(|dst, t| dst == "203.0.113.32" && (1020.0..1023.5).contains(&t)),
+        ..Change::default()
+    };
+    let r = run("in-load-slow", &slow);
+    let j = judged(&r.dir);
+    assert!(j.passed, "{:#?}", j.failures);
+    let said = in_a_load(&j).unwrap();
+    assert!(
+        said.contains("worst 29") || said.contains("worst 30"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_block_during_a_load_that_leaks_or_does_nothing_fails_blocking() {
+    let leak = Change {
+        delivered: Some(|dst, t| dst == "203.0.113.33" && (t - 1023.0).abs() < 0.01),
+        ..Change::default()
+    };
+    fails_only("in-load-leak", &leak, judge::BLOCKING);
+    let nothing = Change {
+        delivered: Some(|dst, t| dst == "203.0.113.33" && (1020.0..1025.0).contains(&t)),
+        ..Change::default()
+    };
+    fails_only("in-load-nothing", &nothing, judge::BLOCKING);
+}
+
+/// A run from before there were such blocks: no row, and no failure for it.
+#[test]
+fn a_run_without_blocks_during_a_load_is_judged_without_them() {
+    let r = run("no-in-load", &Change::default());
+    let path = r.dir.join(rec::PLAN);
+    let mut plan: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    plan["params"].as_object_mut().unwrap().remove("in_load");
+    std::fs::write(&path, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let requests = std::fs::read_to_string(r.dir.join(rec::REQUESTS)).unwrap();
+    let seqs: Vec<Value> = requests
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["set"] == "inload")
+        .map(|v| v["seq"].clone())
+        .collect();
+    let gone = |l: &str| {
+        let v: Value = serde_json::from_str(l).unwrap();
+        v.get("seq")
+            .is_some_and(|s| v.get("dst").is_none() && seqs.contains(s))
+            || ["203.0.113.32", "203.0.113.33"]
+                .iter()
+                .any(|a| v["dst"] == *a)
+    };
+    for rel in [rec::REQUESTS, rec::SENT, rec::RECV] {
+        let text = std::fs::read_to_string(r.dir.join(rel)).unwrap();
+        let kept = text.lines().filter(|l| !gone(l));
+        let kept = kept.fold(String::new(), |o, l| o + l + "\n");
+        std::fs::write(r.dir.join(rel), kept).unwrap();
+    }
+    let j = judged(&r.dir);
+    assert!(j.passed, "{:#?}", j.failures);
+    assert_eq!(in_a_load(&j), None);
 }
 
 /// More changes than `Live` keeps rows for, the first without any effect on
@@ -804,7 +903,7 @@ fn a_workload_not_as_planned_is_not_complete() {
     fn bulk(v: &Value) -> bool {
         v["set"] == "bulk"
     }
-    let cases: [(&str, &str, Edit); 12] = [
+    let cases: [(&str, &str, Edit); 13] = [
         ("no-bursts", "no burst of 2 routes ran", |v| {
             !(bulk(v) && v["count"] == 2)
         }),
@@ -849,6 +948,11 @@ fn a_workload_not_as_planned_is_not_complete() {
             "no-block-behind-the-load",
             "no probe block at its end",
             |v| !(v["set"] == "toggle" && at(v) < 1002.0),
+        ),
+        (
+            "no-block-in-a-load",
+            "1 probe blocks of 2 while it was being sent",
+            |v| !(v["set"] == "inload" && v["first"] == 1 && at(v) < 1022.0 && at(v) > 1020.0),
         ),
         ("no-block-at-rest", "0 probe blocks of 1", |v| {
             !(v["set"] == "toggle" && (at(v) - 1000.0) % 20.0 > 5.0)

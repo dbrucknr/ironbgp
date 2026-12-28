@@ -6,7 +6,7 @@
 #   router (Junos, AS 64497) ge-0/0/0 198.51.100.1/24
 #      ge-0/0/1 192.0.2.129/25 -- eth1 192.0.2.130 source
 #      ge-0/0/2 192.0.2.65/30  -- eth1 192.0.2.66 sink, which has
-#                                 203.0.113.10, .11, .20 and .21
+#                                 203.0.113.10, .11, .20, .21, .32-.39
 #
 # vrnetlab runs the router as a virtual machine inside its container and
 # redirects the container's eth1, eth2 and eth3 to ge-0/0/0, /1 and /2, so
@@ -107,6 +107,14 @@ topology:
         - ip addr add 203.0.113.11/32 dev eth1
         - ip addr add 203.0.113.20/32 dev eth1
         - ip addr add 203.0.113.21/32 dev eth1
+        - ip addr add 203.0.113.32/32 dev eth1
+        - ip addr add 203.0.113.33/32 dev eth1
+        - ip addr add 203.0.113.34/32 dev eth1
+        - ip addr add 203.0.113.35/32 dev eth1
+        - ip addr add 203.0.113.36/32 dev eth1
+        - ip addr add 203.0.113.37/32 dev eth1
+        - ip addr add 203.0.113.38/32 dev eth1
+        - ip addr add 203.0.113.39/32 dev eth1
         - ip route add 192.0.2.128/25 via 192.0.2.65
 
   links:

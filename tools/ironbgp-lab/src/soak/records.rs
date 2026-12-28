@@ -36,6 +36,8 @@ pub enum Set {
     Held,
     /// The probe address blocked and unblocked in turn.
     Toggle,
+    /// The probe addresses blocked one by one while a load is being sent.
+    InLoad,
 }
 
 /// One request, recorded with the host time just before its RPC is sent:

@@ -13,7 +13,7 @@ use serde::Serialize;
 use super::growth::{Growth, Point, Trend, growth, median};
 use super::latency::{During, Matcher, Summary, percentile, place, summarise};
 use super::logs::{Count, LINES_LOST, reviewed};
-use super::model::{HELD, HELD_CONTROL, TOGGLE, TOGGLE_CONTROL, locate};
+use super::model::{HELD, HELD_CONTROL, IN_LOAD_MAX, TOGGLE, TOGGLE_CONTROL, locate, net};
 use super::performed;
 use super::plan::{Limits, Params, Plan};
 use super::records::{
@@ -55,7 +55,7 @@ pub fn requires(id: &str, p: &Params, l: &Limits) -> String {
             p.settle
         ),
         BLOCKING => format!(
-            "No probe reaches an address that is blocked, through loads and bursts too; a block or unblock made at rest takes effect on traffic within {} s; no control probe is lost.",
+            "No probe reaches an address that is blocked, through loads and bursts too; a block or unblock made at rest takes effect on traffic within {} s, and one made while a load is being sent takes effect before it is ended; no control probe is lost.",
             l.traffic_secs
         ),
         LATENCY => format!(
@@ -252,7 +252,7 @@ pub fn judge(dir: &Path) -> Result<Judged, String> {
 
     complete(&mut out, p, &end, &phases, &requests);
     routes(&mut out, dir, p, &end);
-    blocking(&mut out, dir, l, &asks, &phases, &end);
+    blocking(&mut out, dir, &plan, &asks, &phases, &end);
     let scan = capture(&mut out, dir, &plan, &asks, &phases, &end);
     let latency = latency(&mut out, l, &scan, &phases);
     sessions(&mut out, dir, &inside, &scan, l, &end);
@@ -428,13 +428,19 @@ pub(super) struct Probes {
     pub received: BTreeMap<String, Vec<f64>>,
 }
 
+/// The probe address `i` that is blocked while a load is being sent.
+fn in_load(i: usize) -> String {
+    net(Set::InLoad, i).addr.to_string()
+}
+
 /// Feeds the probe logs to the live probe judgement (`crate::live`) in the order of their
 /// times, each mark before the probes sent after it.
 pub(super) fn probes(dir: &Path, asks: &[Ask], settle: f64) -> Result<Probes, String> {
-    let pairs = [
+    let mut pairs = vec![
         (HELD.to_string(), HELD_CONTROL.to_string()),
         (TOGGLE.to_string(), TOGGLE_CONTROL.to_string()),
     ];
+    pairs.extend((0..IN_LOAD_MAX).map(|i| (in_load(i), TOGGLE_CONTROL.to_string())));
     let mut live = Live::new(&pairs, settle);
     let open = |rel: &str| {
         std::fs::File::open(dir.join(rel))
@@ -447,6 +453,7 @@ pub(super) fn probes(dir: &Path, asks: &[Ask], settle: f64) -> Result<Probes, St
         .filter_map(|a| match a.set {
             Set::Held => Some((HELD.to_string(), a)),
             Set::Toggle => Some((TOGGLE.to_string(), a)),
+            Set::InLoad => Some((in_load(a.first), a)),
             _ => None,
         })
         .peekable();
@@ -510,11 +517,12 @@ fn gap_of(times: &BTreeMap<String, Vec<f64>>, dst: &str, end: &End) -> (f64, f64
 }
 
 /// Whether the probe logs are whole: the monitor's part.
-fn probe_logs(out: &mut Out, p: &Probes, l: &Limits, end: &End) {
+fn probe_logs(out: &mut Out, p: &Probes, l: &Limits, blocks: usize, end: &End) {
     let mut bad = Vec::new();
     let mut worst = 0.0_f64;
-    for dst in [HELD, HELD_CONTROL, TOGGLE, TOGGLE_CONTROL] {
-        let (gap, at) = gap_of(&p.sent, &dst.to_string(), end);
+    let to = [HELD, HELD_CONTROL, TOGGLE, TOGGLE_CONTROL].map(|a| a.to_string());
+    for dst in to.into_iter().chain((0..blocks).map(in_load)) {
+        let (gap, at) = gap_of(&p.sent, &dst, end);
         worst = worst.max(gap);
         if gap > l.probe_gap {
             bad.push(format!(
@@ -550,11 +558,15 @@ fn probe_logs(out: &mut Out, p: &Probes, l: &Limits, end: &End) {
 /// Seconds after its send a probe counts as lost: the exporter's default.
 pub(super) const SETTLE: f64 = 5.0;
 
-fn blocking(out: &mut Out, dir: &Path, l: &Limits, asks: &[Ask], phases: &[Phase], end: &End) {
+fn blocking(out: &mut Out, dir: &Path, plan: &Plan, asks: &[Ask], phases: &[Phase], end: &End) {
+    let (l, blocks) = (&plan.limits, plan.params.in_load);
     let Some(p) = out.need(BLOCKING, probes(dir, asks, SETTLE)) else {
         return;
     };
-    probe_logs(out, &p, l, end);
+    probe_logs(out, &p, l, blocks, end);
+    if blocks > 0 {
+        in_a_load(out, &p, blocks, phases);
+    }
     let Probes {
         live,
         rows,
@@ -624,6 +636,59 @@ fn blocking(out: &mut Out, dir: &Path, l: &Limits, asks: &[Ask], phases: &[Phase
             &bad,
         );
     }
+}
+
+/// The blocks made while a load was being sent. How soon they take effect is
+/// the router's doing as well, and is reported, not limited; that each does,
+/// and then holds, is judged.
+fn in_a_load(out: &mut Out, p: &Probes, blocks: usize, phases: &[Phase]) {
+    let mut bad = Vec::new();
+    let (mut first, mut later) = (Vec::new(), Vec::new());
+    let mut leaked = 0;
+    for dst in (0..blocks).map(in_load) {
+        leaked += p.live.delivered_after_block(&dst);
+        for (op, n) in p.live.pending().iter().filter(|(k, _)| k.0 == dst) {
+            if *n > 0 {
+                bad.push(format!("{n} {}(s) of {dst} never decided", op.1));
+            }
+        }
+        for r in p.rows.iter().filter(|r| r.dst == dst) {
+            let Some(s) = r.latency else {
+                bad.push(format!("the {} of {dst} at {:.3} had no effect", r.op, r.t));
+                continue;
+            };
+            if r.op == "block" {
+                let cycle = phases.iter().find(|p| p.start <= r.t && r.t < p.end);
+                match cycle.map(|p| p.cycle) {
+                    Some(0) => first.push(s * 1000.0),
+                    _ => later.push(s * 1000.0),
+                }
+            }
+        }
+    }
+    if leaked > 0 {
+        bad.push(format!("{leaked} probe(s) delivered through a block"));
+    }
+    if first.is_empty() && later.is_empty() {
+        bad.push("no block during a load was judged".into());
+    }
+    let of = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        match v.last() {
+            None => "none".to_owned(),
+            Some(worst) => format!(
+                "{} blocks, median {:.0} ms, worst {worst:.0} ms",
+                v.len(),
+                super::latency::percentile(v, 0.5)
+            ),
+        }
+    };
+    let said = format!(
+        "effect on traffic (no limit): first load {}; later loads {}; {leaked} leaked",
+        of(&mut first),
+        of(&mut later)
+    );
+    out.check(BLOCKING, "blocked while a load is sent", said, &bad);
 }
 
 /// Outside every load and burst.
