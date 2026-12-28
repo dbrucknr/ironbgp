@@ -7,18 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use super::judge::{process_problems, session_problems};
 use super::logs::{Count, Reviewed};
 use super::plan::Plan;
 use super::records::{self as rec, Sample, Writer};
-use super::router::Router;
+use super::router::{COMMAND, Router};
 use crate::exec::{now, run};
 
 pub const METRICS: u16 = 9179;
@@ -179,6 +180,21 @@ pub struct Monitor {
     pub done: Arc<AtomicBool>,
     /// Fault: the sampler pauses while this is set.
     pub pause: Arc<AtomicBool>,
+    /// Diagnostics of a slow router that are still being read.
+    pub reading: Mutex<JoinSet<()>>,
+}
+
+/// Longer than the diagnostics of a router that answers none of them take.
+const DIAGNOSTICS: Duration = Duration::from_secs(6 * COMMAND.as_secs());
+
+/// Waits for `tasks` to end, and ends those that have not after `within`.
+/// Gives back how many those were.
+async fn drain(mut tasks: JoinSet<()>, within: Duration) -> usize {
+    let all = async { while tasks.join_next().await.is_some() {} };
+    let _ = tokio::time::timeout(within, all).await;
+    let left = tasks.len();
+    tasks.shutdown().await;
+    left
 }
 
 /// Writes one file of evidence.
@@ -329,6 +345,19 @@ impl Monitor {
         Ok(())
     }
 
+    /// Waits until the evidence asked for is on disk: the router and the key
+    /// to it must still be there.
+    pub async fn evidence_read(&self) {
+        let tasks = match self.reading.lock() {
+            Ok(mut reading) => std::mem::take(&mut *reading),
+            Err(_) => return,
+        };
+        let left = drain(tasks, DIAGNOSTICS).await;
+        if left > 0 {
+            eprintln!("soak: gave up on {left} reading(s) of the router's diagnostics");
+        }
+    }
+
     /// Saves what both ends say now.
     pub async fn evidence(&self, n: usize, what: &str) {
         eprintln!("soak: {what}; saving evidence");
@@ -340,13 +369,14 @@ impl Monitor {
         }
         let (router, to) = (self.router.clone(), dir.clone());
         let diagnostics = async move {
-            for (name, text) in router.diagnostics().await {
-                save(&to, name, &text);
-            }
+            router.diagnostics(|name, text| save(&to, name, text)).await;
         };
         if self.router.answers_slowly() {
-            // Not waited for: the sampler calls this, and may not pause.
-            tokio::spawn(diagnostics);
+            // Not waited for here: the sampler calls this, and may not pause.
+            // `evidence_read` does, before the lab goes.
+            if let Ok(mut reading) = self.reading.lock() {
+                reading.spawn(diagnostics);
+            }
         } else {
             diagnostics.await;
         }
@@ -370,6 +400,25 @@ mod tests {
         assert_eq!(series(text, "x_total{a=\"d\"}"), Some(2.5));
         assert_eq!(series(text, "x_total{a=\"e\"}"), None);
         assert!(metrics("x_total one\n", &["x_total"]).is_err());
+    }
+
+    /// Evidence still being read when a run ends is waited for, and one that
+    /// never ends does not hold the run up.
+    #[tokio::test(start_paused = true)]
+    async fn what_is_still_being_read_is_waited_for_up_to_a_limit() {
+        let saved = Arc::new(AtomicBool::new(false));
+        let mut tasks = JoinSet::new();
+        let to = saved.clone();
+        tasks.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(140)).await;
+            to.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(drain(tasks, DIAGNOSTICS).await, 0);
+        assert!(saved.load(Ordering::Relaxed));
+
+        let mut tasks = JoinSet::new();
+        tasks.spawn(std::future::pending());
+        assert_eq!(drain(tasks, DIAGNOSTICS).await, 1);
     }
 
     #[test]

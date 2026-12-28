@@ -20,7 +20,7 @@ use crate::judge::model::{Family, Net, SPEAKER_V4};
 use crate::judge::router::{Kind, Router as Judge};
 use crate::router::Receiver;
 
-const COMMAND: Duration = Duration::from_secs(30);
+pub(super) const COMMAND: Duration = Duration::from_secs(30);
 /// The table's dump: how long bgpd may take to write it.
 const DUMP: Duration = Duration::from_secs(300);
 
@@ -367,8 +367,9 @@ impl Router {
 
     /// The router's view, for the evidence. Not its table: at millions of
     /// routes its JSON is gigabytes, and the checkpoints have it.
-    pub async fn diagnostics(&self) -> Vec<(&'static str, String)> {
-        let mut out = Vec::new();
+    /// Each reply is given to `save` as it comes, so that a slow one after it
+    /// cannot cost it.
+    pub async fn diagnostics(&self, mut save: impl FnMut(&str, &str)) {
         if let Some(cli) = &self.judge.junos {
             for (file, cmd) in [
                 ("router-summary.txt", "show bgp summary | no-more"),
@@ -382,9 +383,9 @@ impl Router {
             ] {
                 let said = tokio::time::timeout(COMMAND, cli.raw(cmd)).await;
                 let said = said.unwrap_or_else(|_| Err(format!("no answer within {COMMAND:?}")));
-                out.push((file, said.unwrap_or_else(|e| e)));
+                save(file, &said.unwrap_or_else(|e| e));
             }
-            return out;
+            return;
         }
         for (file, cmd) in [
             ("router-summary.json", "show bgp summary json"),
@@ -392,12 +393,9 @@ impl Router {
             ("router-memory.txt", "show memory bgpd"),
             ("router-config.txt", "show running-config"),
         ] {
-            out.push((
-                file,
-                self.vtysh(&[cmd], COMMAND).await.unwrap_or_else(|e| e),
-            ));
+            let said = self.vtysh(&[cmd], COMMAND).await;
+            save(file, &said.unwrap_or_else(|e| e));
         }
-        out
     }
 
     /// Fault: one route refused from now on.
