@@ -112,6 +112,17 @@ paged `ListOriginatedRoutes`. A request may be up to 4 MiB encoded; a larger
 one is refused with `OUT_OF_RANGE` and nothing is applied. `OriginateRoutes`
 answers with the count only, whatever the batch or the number of peers.
 
+**When it cannot wait**, `OriginateUrgentRoutes` and `WithdrawUrgentRoutes` take
+the same requests, of at most 1,024 entries. Each peer is sent these changes
+ahead of what else it is owed: 3 UPDATEs of them to 1 of the rest.
+[The operator guide](../operator-guide.md#the-grpc-api-for-a-controller) says
+what to keep to.
+
+```sh
+ironbgp_grpc -d '{"routes": [{"prefix": "198.51.100.7/32", "next_hop": "192.0.2.1"}]}' \
+  127.0.0.1:50051 ironbgp.v1.OriginationService/OriginateUrgentRoutes
+```
+
 **The limit** on originated routes (`max_originated_routes_v4`/`_v6`), how many are
 originated and how many places requests in progress hold, for each family:
 

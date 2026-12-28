@@ -203,6 +203,12 @@ Four `SessionEvent` variants drive all daemon state changes:
 `RemovePeer` stops the session and then retires it. Retiring ends the session task, which closes
 the event stream and so ends the daemon's forwarding task.
 
+The tasks that serve every peer (the command processor, the event loop, the BGP listeners) never
+wait for one session to take a command (`daemon/session_queue.rs`). A command that finds the
+session's queue full waits in a task of its own, in its place in line; an inbound connection that
+does is closed. A session that takes no commands therefore holds up nobody else, but a removal of
+its peer does not complete until it ends.
+
 ---
 
 ## Management plane
@@ -282,8 +288,7 @@ See `crates/ironbgpd/README.md`, "Checking a configuration", and ADR-015.
 ## Supervision and health
 
 `crates/ironbgpd/src/supervision/` classifies failures and watches the long-lived tasks,
-except, so far, the per-session event forwarders, originated-store compaction and store
-confirmation (#532).
+except the per-session event forwarders, which have no code path that can panic (ADR-032).
 
 ### Failure classes
 
@@ -322,6 +327,7 @@ is handled as the table below says.
 | Kernel route tracking | required: exit. Optional: degraded | `kernel_fib_tracking_stopped` / `kernel_fib_tracking_unavailable` |
 | RPKI client, RPKI import re-evaluation | required: exit. Optional: degraded | `rpki_client_stopped`, `rpki_reevaluation_stopped` |
 | Metrics exporter | degraded | `metrics_exporter_down` |
+| A BMP station's task | degraded | `bmp_station_task_dead` |
 | A configured peer's session task | torn down as a lost connection and replaced after a backoff; degraded until the replacement is Established or the peer is removed (ADR-032) | `peer_session_task_dead` |
 
 Startup failures are coded `management_server_bind_failed`,

@@ -67,6 +67,9 @@ pub(crate) enum Mutant {
     Ipv4GateOff,
     /// Likewise IPv6 unicast.
     Ipv6GateOff,
+    /// Every event a `DiscardLog` or a `LogLimit` is given writes a line, as
+    /// before #651.
+    LinesUnbounded,
     /// An UPDATE with any part of a family that was not negotiated is dropped
     /// whole, its permitted parts included.
     MixedUpdateDropped,
@@ -201,8 +204,13 @@ pub(crate) enum Mutant {
     OriginationNotInterned,
 
     // daemon/outbound_queue.rs
+    /// A walk step gets nothing of a hold with one prefix left while something
+    /// is pending to send.
+    LastNeverWalks,
+    /// A walk step always gets the last prefix of a hold.
+    LastAlwaysWalks,
     /// A change ahead of the initial walk's cursor is left to the walk, which
-    /// sends it when it gets there: a block made during a dump waits for it.
+    /// sends it when it gets there: a route made during a dump waits for it.
     ChangesAheadWaitForTheWalk,
     /// End-of-RIB ignores the replay barrier (ADR-062) once
     /// `CompleteReplay` is called.
@@ -237,6 +245,22 @@ pub(crate) enum Mutant {
     /// it is offered twice in one window, as before #700 (when the item it
     /// had before it waited turned live again beside the new one).
     LaneItemTwice,
+    /// An ordinary change to a prefix pending as urgent makes it ordinary.
+    UrgentDemotedByOrdinary,
+    /// An urgent change that MRAI held back is released as an ordinary one.
+    UrgentForgottenAtMrai,
+    /// Urgent changes are ordinary: the calls that ask for them do nothing
+    /// more than the others.
+    UrgentIsOrdinary,
+    /// An urgent change to a prefix that a walk has to take over, to go before
+    /// End-of-RIB, is ordinary from then on.
+    UrgentLostToTheWalk,
+    /// Urgent changes and later ones share one rotation of which family goes
+    /// first.
+    UrgentSharesRotation,
+    /// An urgent withdrawal that waits takes its turns with the ordinary ones
+    /// that wait, and what it waits for goes in the rest's share.
+    UrgentWaitsWithTheRest,
     /// Turns of the waiting withdrawals and of the later changes share one
     /// rotation of which family goes first, and so may lock in step.
     WaitingSharesRotation,
@@ -257,6 +281,45 @@ pub(crate) enum Mutant {
     /// A second change during the walk does not start it again: a route it had
     /// passed keeps the verdict from before the second.
     OwnAddressWalkNotRestarted,
+
+    // daemon/origination.rs, daemon/pump.rs
+    /// An urgent change is given its class after the sessions were pumped, not
+    /// before: older ordinary changes take the room there was.
+    UrgentAfterThePump,
+    /// The prefixes last originated as urgent are put ahead in a new session
+    /// without being evaluated: nothing is owed for them yet.
+    RecentNotEvaluated,
+    /// Visiting them moves the initial walk, which then misses what it passed.
+    RecentMovesTheWalk,
+    /// They go before a change made urgent since the session began.
+    RecentBeforeNew,
+    /// They get no turn while changes made urgent since are pending.
+    RecentStarved,
+    /// A withdrawal leaves its prefix among them.
+    RecentKeepsWithdrawn,
+    /// The prefixes last withdrawn as urgent are not remembered: a peer that
+    /// holds one stale keeps it until End-of-RIB.
+    WithdrawnNotRemembered,
+    /// They are forgotten once a session has gone over them, though it may end
+    /// before it sends them.
+    WithdrawnVisitedOnce,
+    /// One that the table has a route for again is withdrawn all the same.
+    WithdrawnThoughInTheTable,
+    /// Those not visited when the initial walk ends are dropped, though
+    /// End-of-RIB awaits the replay.
+    WithdrawnDroppedWithTheWalk,
+    /// They are not work: with nothing else owed, no pump goes on with them.
+    WithdrawnNotWork,
+    /// Their withdrawals go with the ordinary changes.
+    WithdrawnNotUrgent,
+    /// A window of urgent changes is sent to its end, though one of its
+    /// UPDATEs was the last that End-of-RIB waited for.
+    UrgentOvertakesEndOfRib,
+    /// How much of its share each kind has had is forgotten at every wake-up:
+    /// with room for one UPDATE at a time, only urgent changes go.
+    UrgentRunForgotten,
+    /// Only urgent changes go while any are pending.
+    UrgentStarvesTheRest,
 
     // daemon/overlap.rs
     /// A change ahead of a walk is timed by the change, not by the walk.
@@ -363,6 +426,17 @@ pub(crate) enum Mutant {
     /// The prefixes of an UPDATE the flush rule holds back are taken out of
     /// the pending set as if sent: lost.
     HeldBackLost,
+    /// A pump that built more later changes than it could send does not lower
+    /// its guess of how many fit in an UPDATE: after a table that shares its
+    /// attributes, changes that share none are built by the hundred for each
+    /// one sent, in every hold.
+    ChangeEstimateKept,
+    /// The guess is lowered by any later change, also by single ones that all
+    /// went, each in an UPDATE of its own.
+    ChangeEstimateFollowsAll,
+    /// The guess, once lowered, is never raised by a pump that sent all it
+    /// built: a peer with room for one UPDATE at a time gets one prefix in each.
+    ChangeEstimateNeverRaised,
     /// Every UPDATE goes as soon as it is built: no open UPDATE of walked
     /// prefixes is held back for the prefixes the walk marks next, and a
     /// window too small to fill one is started anyway, as before ADR-068.
@@ -394,6 +468,10 @@ pub(crate) enum Mutant {
     RefusedUnbounded,
     /// Refused routes are not counted in the metric.
     RefusedUncounted,
+
+    // daemon/repeated_messages.rs
+    /// ROUTE-REFRESH requests and End-of-RIBs are not counted in their metrics.
+    MessageUncounted,
 
     // daemon/replay.rs
     /// `CompleteReplay` queues the released sessions' first-OPEN capabilities
@@ -505,6 +583,10 @@ pub(crate) enum Mutant {
     /// before #528: a panicking handler unwinds only its connection's task.
     PanicsUncaught,
 
+    // fib/failure_log.rs
+    /// A kernel route that failed is not counted in the metric.
+    FibFailureUncounted,
+
     // management/connections.rs
     /// Any number of management connections is served and may be starting,
     /// as before #624.
@@ -567,10 +649,19 @@ pub(crate) enum Mutant {
     /// removes one lets the route out, and one that adds one keeps it in.
     WellKnownJudgedAfterPolicy,
 
+    // unsent_routes.rs
+    /// A route kept from a peer is not counted in the metric.
+    UnsentUncounted,
+
     // restart_marker.rs
     /// A new restart marker's directory is not flushed, so a failure to
     /// flush it goes unreported.
     MarkerDirectoryNotFlushed,
+
+    // daemon/session_queue.rs
+    /// A command that finds a session's queue full does not take its place in
+    /// line at once: a later one can overtake it (#532).
+    PlaceInLineNotTaken,
 
     // validation/daemon.rs
     /// Validation lets `forwarding_state_after_crash` through without

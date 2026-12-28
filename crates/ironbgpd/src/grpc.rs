@@ -25,7 +25,7 @@ use ironbgp_rib::{PeerId, RouteRef};
 use ironbgp_types::{AsPathSegment, LocalPref, Med, NextHop, Origin, PeerType};
 
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, mpsc::error::TrySendError, oneshot};
 
 use ironbgp_session::{message::RouteRefreshMessage, transport::SessionCommand};
 use ironbgp_types::AfiSafi;
@@ -33,8 +33,8 @@ use ironbgp_types::AfiSafi;
 use crate::{
     DaemonState, RibSnapshot,
     daemon::{
-        AddPeerError, DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome, change_policy,
-        list_stored_policies,
+        AddPeerError, Class, DaemonCommand, PolicyChange, PolicyChangeError, ReplayOutcome,
+        change_policy, list_stored_policies,
     },
     management::{
         AccessGate, CatchPanic, Connections, CountTooLarge, InProgress, ManagementListener,
@@ -200,7 +200,7 @@ enum Key {
 }
 
 /// Entries per read-guard hold of a whole-table listing (#107).
-const LIST_CHUNK: usize = 2048;
+pub(crate) const LIST_CHUNK: usize = 2048;
 
 /// The one place a listing takes the read lock: `step` runs under
 /// successive holds, each told to read at most `chunk` entries into the
@@ -210,7 +210,7 @@ const LIST_CHUNK: usize = 2048;
 /// than `chunk` entries (#107, #424).
 ///
 /// No clone of the RIB snapshot is held across the listing. One held while a
-/// full table is read makes the next write, a block for instance, copy both
+/// full table is read makes the next write, an origination say, copy both
 /// Loc-RIBs under the write lock (`Arc::make_mut`): about 0.5 s at 3M routes.
 /// The result is grown outside the lock: at 3M routes growing it copies
 /// hundreds of MiB.
@@ -919,11 +919,17 @@ impl PeerService for PeerServiceImpl {
                 Status::failed_precondition(format!("peer {addr} session is not established"))
             })?;
 
-        tx.send(SessionCommand::RouteRefresh(RouteRefreshMessage::new(
-            afi_safi,
-        )))
-        .await
-        .map_err(|_| Status::internal("session command channel closed"))?;
+        // Without waiting for room: a session that takes no commands would
+        // hold this call's place among the management requests, and 16 such
+        // calls every other change (#532).
+        let refresh = SessionCommand::RouteRefresh(RouteRefreshMessage::new(afi_safi));
+        tx.try_send(refresh).map_err(|e| match e {
+            TrySendError::Full(_) => Status::aborted(format!(
+                "peer {addr}'s session is busy: its command queue is full, and no \
+                 ROUTE-REFRESH was queued; send it again after a pause"
+            )),
+            TrySendError::Closed(_) => Status::internal("session command channel closed"),
+        })?;
 
         Ok(Response::new(SoftResetResponse {
             persistence: proto_persistence(Persistence::NoState),
@@ -1915,6 +1921,23 @@ fn describe_unmet(
     )
 }
 
+/// The most entries an urgent batch may have. For a whole table sent as urgent
+/// by mistake, which would leave ordinary changes a quarter of every session
+/// until it had gone; not a promise of how long 1,024 take. Provisional: to be
+/// settled by measurement (#789).
+pub(crate) const URGENT_ENTRIES: usize = 1024;
+
+/// Refuses an urgent batch over [`URGENT_ENTRIES`], whole: cut short, or taken
+/// as ordinary, it would not be what the caller was told it is.
+fn refuse_long_urgent(class: Class, entries: usize, done: &str) -> Result<(), Status> {
+    if class == Class::Ordinary || entries <= URGENT_ENTRIES {
+        return Ok(());
+    }
+    Err(Status::out_of_range(format!(
+        "{entries} entries, and an urgent batch has at most {URGENT_ENTRIES}; nothing was {done}"
+    )))
+}
+
 /// Returns true if `prefix` parses as an IPv6 CIDR (contains ':').
 fn is_ipv6_prefix(prefix: &str) -> bool {
     prefix.contains(':')
@@ -1983,6 +2006,7 @@ impl OriginationServiceImpl {
 
     async fn originate_routes_unbounded(
         &self,
+        class: Class,
         request: Request<OriginateRoutesRequest>,
     ) -> Result<Response<OriginateRoutesResponse>, Status> {
         // Parsing goes on if the caller leaves, and keeps its place meanwhile.
@@ -1990,6 +2014,7 @@ impl OriginationServiceImpl {
         let request = request.into_inner();
         self.expect_this_process(request.expect_daemon_instance_id.as_deref())?;
         let routes_req = request.routes;
+        refuse_long_urgent(class, routes_req.len(), "originated")?;
         let count = u32::try_from(routes_req.len()).unwrap_or(u32::MAX);
         // Split into v4 and v6 batches; process each with its own originate call.
         // `order` keeps the request order, to name an entry by its position.
@@ -2037,7 +2062,7 @@ impl OriginationServiceImpl {
             Ok((v4, v6, order, index, logged))
         })
         .await?;
-        tracing::debug!(count, "OriginateRoutes (batch)");
+        tracing::debug!(count, ?class, "OriginateRoutes (batch)");
         // All or nothing: one entry that cannot be honoured originates none,
         // and every entry is judged before any is applied.
         refuse_unmet_in_holds(&self.state, self.holds.limits, &v4, &v6).await?;
@@ -2051,7 +2076,10 @@ impl OriginationServiceImpl {
         let claim = self.claim_in_holds(&index).await?;
         batch::apply_in_holds(
             &self.state,
-            "grpc_originate_batch",
+            match class {
+                Class::Ordinary => "grpc_originate_batch",
+                Class::Urgent => "grpc_originate_urgent",
+            },
             &self.holds,
             total,
             |state, n| {
@@ -2064,10 +2092,10 @@ impl OriginationServiceImpl {
                 // order within a run does not matter.
                 apply_claimed(claim.as_ref(), state, n, |state| {
                     if !run_v4.is_empty() {
-                        state.originate_routes(run_v4);
+                        state.originate_routes_as(class, run_v4);
                     }
                     if !run_v6.is_empty() {
-                        state.originate_routes_v6(run_v6);
+                        state.originate_routes_v6_as(class, run_v6);
                     }
                 });
             },
@@ -2126,6 +2154,7 @@ impl OriginationServiceImpl {
 
     async fn withdraw_originated_routes_unbounded(
         &self,
+        class: Class,
         request: Request<WithdrawOriginatedRoutesRequest>,
     ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
         // As for `originate_routes`.
@@ -2133,8 +2162,9 @@ impl OriginationServiceImpl {
         let request = request.into_inner();
         self.expect_this_process(request.expect_daemon_instance_id.as_deref())?;
         let prefixes = request.prefixes;
+        refuse_long_urgent(class, prefixes.len(), "withdrawn")?;
         let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
-        tracing::debug!(count, "WithdrawOriginatedRoutes (batch)");
+        tracing::debug!(count, ?class, "WithdrawOriginatedRoutes (batch)");
         // Every prefix is parsed before any is withdrawn, off the async
         // workers as `originate_routes`.
         let (v4, v6, order) = batch::off_the_runtime(move || {
@@ -2159,7 +2189,10 @@ impl OriginationServiceImpl {
         let (mut at_v4, mut at_v6, mut next) = (0, 0, 0);
         batch::apply_in_holds(
             &self.state,
-            "grpc_withdraw_batch",
+            match class {
+                Class::Ordinary => "grpc_withdraw_batch",
+                Class::Urgent => "grpc_withdraw_urgent",
+            },
             &self.holds,
             total,
             |state, n| {
@@ -2168,10 +2201,10 @@ impl OriginationServiceImpl {
                 let in_v4 = run.iter().filter(|f| **f == Family::V4).count();
                 let in_v6 = n - in_v4;
                 if in_v4 > 0 {
-                    state.withdraw_originated_routes(&v4[at_v4..at_v4 + in_v4]);
+                    state.withdraw_originated_routes_as(class, &v4[at_v4..at_v4 + in_v4]);
                 }
                 if in_v6 > 0 {
-                    state.withdraw_originated_routes_v6(&v6[at_v6..at_v6 + in_v6]);
+                    state.withdraw_originated_routes_v6_as(class, &v6[at_v6..at_v6 + in_v6]);
                 }
                 at_v4 += in_v4;
                 at_v6 += in_v6;
@@ -2213,7 +2246,25 @@ impl OriginationService for OriginationServiceImpl {
         &self,
         request: Request<OriginateRoutesRequest>,
     ) -> Result<Response<OriginateRoutesResponse>, Status> {
-        self.originate_routes_unbounded(request)
+        self.originate_routes_unbounded(Class::Ordinary, request)
+            .await
+            .map_err(batch::bounded)
+    }
+
+    async fn originate_urgent_routes(
+        &self,
+        request: Request<OriginateRoutesRequest>,
+    ) -> Result<Response<OriginateRoutesResponse>, Status> {
+        self.originate_routes_unbounded(Class::Urgent, request)
+            .await
+            .map_err(batch::bounded)
+    }
+
+    async fn withdraw_urgent_routes(
+        &self,
+        request: Request<WithdrawOriginatedRoutesRequest>,
+    ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
+        self.withdraw_originated_routes_unbounded(Class::Urgent, request)
             .await
             .map_err(batch::bounded)
     }
@@ -2231,7 +2282,7 @@ impl OriginationService for OriginationServiceImpl {
         &self,
         request: Request<WithdrawOriginatedRoutesRequest>,
     ) -> Result<Response<WithdrawOriginatedRoutesResponse>, Status> {
-        self.withdraw_originated_routes_unbounded(request)
+        self.withdraw_originated_routes_unbounded(Class::Ordinary, request)
             .await
             .map_err(batch::bounded)
     }
@@ -2736,7 +2787,7 @@ pub(crate) async fn serve_on(
         // Outermost, so that a panic anywhere in a request is caught
         // (ADR-087).
         .layer(CatchPanic::new(panics))
-        .layer(CountTooLarge)
+        .layer(CountTooLarge::default())
         .layer(AccessGate::new(policy, listener.lifecycle.clone()))
         // After the gate, so that a call that is not allowed takes no place.
         .layer(RequestLimits::new())
@@ -2761,6 +2812,10 @@ pub(crate) mod batch;
 mod peer_settings;
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "grpc_urgent_tests.rs"]
+mod urgent_tests;
 
 #[cfg(test)]
 #[path = "grpc_batch_tests.rs"]
@@ -3131,7 +3186,7 @@ pub(crate) mod tests {
         assert_eq!((accepted(&s, a1), accepted(&s, a2)), (2, 0));
 
         // Session teardown flushes the peer's routes from the Loc-RIB.
-        s.on_terminated(IpAddr::V4(a1), TerminationReason::OperatorStop, false);
+        s.on_terminated(IpAddr::V4(a1), TerminationReason::OperatorStop(None), false);
         assert_eq!((accepted(&s, a1), accepted(&s, a2)), (0, 0));
     }
 

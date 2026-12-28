@@ -4,11 +4,13 @@
 //! it arrives, then what it is decoded into, about ten times that for a batch
 //! (an estimate from the code). [`Lane`]s bound how many do so at once.
 //!
-//! Past a lane's limit a request is **refused** with `ABORTED`, before its
-//! message is read, so nothing of it was applied and it can be sent again as
-//! it is. It is not made to wait: a waiting request's message would fill its
-//! connection's flow-control window, and a withdrawal sent on the same
-//! connection could then not arrive. `ABORTED` from this API always means
+//! Past a lane's limit a request is **refused** with `ABORTED`. Its message is
+//! thrown away as it arrives and never decoded, so nothing of it was applied
+//! and it can be sent again as it is. It is not made to wait for a place: a
+//! waiting request's message would fill its connection's flow-control window,
+//! and a withdrawal sent on the same connection could then not arrive. The
+//! message is not simply left unread either (see [`discard`]).
+//! `ABORTED` from this API always means
 //! "nothing was applied; send it again" (`GetExportStatus` uses it so too).
 //! `RESOURCE_EXHAUSTED` is the limit on originated routes (ADR-093), which
 //! sending again does not cure, and `UNAVAILABLE` can be a batch stopped part
@@ -20,11 +22,18 @@
 //!   their places.
 //! - All the other lanes together have fewer places than one connection has
 //!   streams ([`MAX_STREAMS`], checked when this is compiled), and a refused
-//!   request gives its stream back at once. So other requests can never hold
-//!   every stream of a connection, and a withdrawal sent on a connection busy
-//!   with originations has at least [`WITHDRAWAL_STREAMS`] to use.
+//!   request gives its stream back when its message has arrived, or after
+//!   [`DISCARD_TIMEOUT`]. So other requests can never hold every stream of a
+//!   connection for longer than that, and a withdrawal sent on a connection
+//!   busy with originations has at least [`WITHDRAWAL_STREAMS`] to use.
 //! - Once both are running, the state lock is what they share, and a
 //!   withdrawal waits for one hold of a batch (ADR-064).
+//!
+//! # An urgent batch is not refused for an ordinary one
+//!
+//! The urgent calls (#789, ADR-122) have lanes of their own, so ordinary
+//! batches at their limit do not keep them out. An urgent withdrawal is a
+//! withdrawal in every rule here.
 //!
 //! # How long a place is held
 //!
@@ -41,7 +50,7 @@
 //! [`ARRIVAL_TIMEOUT`] to arrive.
 
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, ready},
@@ -73,6 +82,63 @@ const REFLECTION: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionI
 /// How long a request's message may take to arrive: 4 MiB at 70 kB/s.
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a refusal waits for the message of the request it refuses. The
+/// message of a single change comes right behind its headers, unless the
+/// segment that carries it was lost: then after a retransmission timeout, which
+/// is commonly 200 ms and SHOULD be at least 1 s (RFC 6298 §2.4).
+///
+/// Nothing else on the connection pays for a wait that a loss causes: what was
+/// sent behind the message cannot arrive before it does. Only a client that
+/// itself holds messages back has streams that wait this long.
+pub(crate) const DISCARD_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for [`DISCARD_TIMEOUT`], so that how a busy machine schedules
+    /// a test does not decide its verdict.
+    pub(crate) static DISCARD_TIMEOUT_IN_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn discard_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        DISCARD_TIMEOUT_IN_TEST.get().unwrap_or(DISCARD_TIMEOUT)
+    }
+    #[cfg(not(test))]
+    {
+        DISCARD_TIMEOUT
+    }
+}
+
+/// How much of a refused request's message is thrown away before the refusal
+/// is sent. More than a single change has; a larger message is a batch, which
+/// need not be received to be refused.
+const DISCARD_AT_MOST: usize = 16 << 10;
+
+/// Reads the message of a request that is refused, and drops it.
+///
+/// If the refusal went out first, the message would arrive on a stream that
+/// nobody reads any more. The HTTP/2 library (h2, from 0.4.16) charges each
+/// small DATA frame that does so to the connection, never gives that back, and
+/// closes the connection when the sum passes a limit: after some 2,300 refused
+/// changes, with every other call on it (`too_many_data_frames`). A frame that
+/// is read here is given back. One that comes after [`DISCARD_TIMEOUT`] is not:
+/// a client that is refused thousands of times on one connection and is that
+/// late each time still loses it.
+async fn discard(mut body: Body) {
+    let mut seen = 0;
+    let all = async {
+        while seen < DISCARD_AT_MOST
+            && let Some(Ok(frame)) =
+                poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
+        {
+            seen += frame.data_ref().map_or(0, Bytes::len);
+        }
+    };
+    let _ = tokio::time::timeout(discard_timeout(), all).await;
+}
+
 /// A kind of request, with a limit of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
@@ -80,6 +146,9 @@ pub(crate) enum Lane {
     OriginateBatch,
     Withdraw,
     WithdrawBatch,
+    /// Of its own, so that ordinary batches cannot take an urgent one's place.
+    OriginateUrgent,
+    WithdrawUrgent,
     /// Every other change, such as `CompleteReplay`.
     OtherWrite,
     Read,
@@ -91,11 +160,13 @@ pub(crate) enum Lane {
 }
 
 impl Lane {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Originate,
         Self::OriginateBatch,
         Self::Withdraw,
         Self::WithdrawBatch,
+        Self::OriginateUrgent,
+        Self::WithdrawUrgent,
         Self::OtherWrite,
         Self::Read,
         Self::Watch,
@@ -110,6 +181,8 @@ impl Lane {
             "/ironbgp.v1.OriginationService/OriginateRoutes" => Self::OriginateBatch,
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute" => Self::Withdraw,
             "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes" => Self::WithdrawBatch,
+            "/ironbgp.v1.OriginationService/OriginateUrgentRoutes" => Self::OriginateUrgent,
+            "/ironbgp.v1.OriginationService/WithdrawUrgentRoutes" => Self::WithdrawUrgent,
             "/ironbgp.v1.RibService/WatchRoutes" => Self::WatchRoutes,
             "/ironbgp.v1.PeerService/WatchPeers" | REFLECTION => Self::Watch,
             other => match required_access(other) {
@@ -128,7 +201,7 @@ impl Lane {
             Self::Originate | Self::Withdraw => 64,
             Self::OtherWrite | Self::Watch => 16,
             Self::Read => 48,
-            Self::WatchRoutes => 8,
+            Self::OriginateUrgent | Self::WithdrawUrgent | Self::WatchRoutes => 8,
         }
     }
 
@@ -139,6 +212,8 @@ impl Lane {
             Self::OriginateBatch => "originate_batch",
             Self::Withdraw => "withdraw",
             Self::WithdrawBatch => "withdraw_batch",
+            Self::OriginateUrgent => "originate_urgent",
+            Self::WithdrawUrgent => "withdraw_urgent",
             Self::OtherWrite => "other_write",
             Self::Read => "read",
             Self::Watch => "watch",
@@ -149,7 +224,16 @@ impl Lane {
     /// Whether the place is held until the response has been sent ("How long a
     /// place is held", above).
     fn holds_response(self) -> bool {
-        !matches!(self, Self::Withdraw | Self::WithdrawBatch)
+        !self.is_withdrawal()
+    }
+
+    /// Whether its requests are withdrawals, which no other lane may keep out
+    /// ("A withdrawal is never refused for an origination", above).
+    const fn is_withdrawal(self) -> bool {
+        matches!(
+            self,
+            Self::Withdraw | Self::WithdrawBatch | Self::WithdrawUrgent
+        )
     }
 }
 
@@ -158,7 +242,7 @@ pub(crate) const OTHER_PLACES: usize = {
     let mut others = 0;
     let mut i = 0;
     while i < Lane::ALL.len() {
-        if !matches!(Lane::ALL[i], Lane::Withdraw | Lane::WithdrawBatch) {
+        if !Lane::ALL[i].is_withdrawal() {
             others += Lane::ALL[i].places();
         }
         i += 1;
@@ -211,6 +295,7 @@ impl RequestLimits {
             }
             Lane::Withdraw => Lane::Originate,
             Lane::WithdrawBatch => Lane::OriginateBatch,
+            Lane::WithdrawUrgent => Lane::OriginateUrgent,
             lane => lane,
         };
         let place = Arc::clone(&self.0.places[lane as usize])
@@ -282,7 +367,10 @@ where
         let reflection = path == REFLECTION;
         let Some(place) = self.limits.enter(lane) else {
             let status = self.limits.refuse(lane, path);
-            return Box::pin(async move { Ok(status.into_http()) });
+            return Box::pin(async move {
+                discard(request.into_body()).await;
+                Ok(status.into_http())
+            });
         };
         request.extensions_mut().insert(place.clone());
         // A client of the reflection stream sends for as long as it likes.

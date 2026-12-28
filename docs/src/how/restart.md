@@ -186,7 +186,7 @@ controller calls `CompleteReplay`, or the timeout passes
   ([ADR-062](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-062--end-of-rib-waits-for-completereplay-the-replay-timeout-only-starts-the-sessions)).
   This is the invariant that makes F = 1 safe: a router keeping our routes
   until End-of-RIB removes exactly what the controller did not replay, never
-  a block it has yet to send.
+  a route it has yet to send.
 - A controller that never calls `CompleteReplay` gets no End-of-RIB from this
   process. A router that kept our routes then keeps them until its stale timer
   removes them. The state is loud: a WARN at the timeout,
@@ -273,7 +273,7 @@ they are spawned: they are spawned with F = 0 and given F = 1 just before
 they start, if `CompleteReplay` released them. If the replay timeout releases
 them instead, F stays 0 for every session of the process, a peer added later
 included, and the router removes what it kept as the session returns; End-of-RIB
-still waits for `CompleteReplay`. The worst case: a block the
+still waits for `CompleteReplay`. The worst case: a route the
 controller withdrew while the daemon was down stays at the router until our
 End-of-RIB, or until the router's stale timer if the controller never calls
 `CompleteReplay`.
@@ -288,7 +288,7 @@ End-of-RIB, or until the router's stale timer if the controller never calls
   by a later start. The start reports it, and an operator must delete the
   record before the next start (ADR-027, The accepted limitation).
 - **The F-bit claim is about this speaker**, not about the next hops the
-  routes name. Where the advertised next hops are this host, or a block's
+  routes name. Where the advertised next hops are this host, or a route's
   meaning depends on anything that runs only with the daemon, the claim is
   false and no check here can detect it (ADR-027).
 - **Routers differ.** GoBGP 4.5.0 kept stale routes until End-of-RIB with

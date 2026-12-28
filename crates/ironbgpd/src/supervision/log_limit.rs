@@ -26,6 +26,10 @@ impl LogLimit {
     /// Counts an event. `Some`, with the events since the last line, when a
     /// line is due: the caller writes it.
     pub(crate) fn event(&self) -> Option<u64> {
+        #[cfg(test)]
+        if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::LinesUnbounded) {
+            return Some(1);
+        }
         let now = Instant::now();
         // Whole before anything can panic.
         let mut since = self.0.lock().unwrap_or_else(PoisonError::into_inner);

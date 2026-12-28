@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use ironbgp_policy::{BgpRoute, Decision, Policy};
 use ironbgp_rib::{
@@ -19,13 +20,14 @@ use ironbgp_session::message::{
     encode_attributes, nlri_encoded_len, nlri_v6_encoded_len,
 };
 use ironbgp_types::{
-    AfiSafi, Aggregator, As4Path, Asn, IpAddress, LocalPref, NextHop, Nlri, PartialBits, PeerType,
-    UnknownAttribute,
+    AfiSafi, Aggregator, As4Path, AsPath, Asn, IpAddress, LocalPref, NextHop, Nlri, PartialBits,
+    PeerType, UnknownAttribute,
 };
 #[cfg(test)]
 use tokio::sync::mpsc;
 
-use crate::egress;
+use crate::egress::{self, EgressBlock};
+use crate::unsent_routes::{Detail, Reason, Unsent};
 
 /// BGP UPDATE wire overhead: 19-byte header + 2-byte withdrawn-len + 2-byte
 /// attr-len field.
@@ -210,25 +212,6 @@ fn unknown_attrs_to_path_attributes(
     })
 }
 
-/// Whether `route`, as transformed for `peer`, may be advertised at all
-/// ([`egress`]). A refusal is logged: it means something other than a peer put
-/// a prohibited route in the Loc-RIB or the export policy created one.
-fn permitted_on_wire<A: IpAddress>(route: &Route<A>, peer: PeerId) -> bool {
-    match egress::check_as_path(&route.as_path) {
-        None => true,
-        Some(block) => {
-            tracing::warn!(
-                peer = %peer,
-                prefix = %route.nlri,
-                as_path = %route.as_path,
-                "not advertising route: {}",
-                block.describe()
-            );
-            false
-        }
-    }
-}
-
 /// Keeps a peer's own address out of the `NEXT_HOP` of a route this speaker
 /// originated and is sending it ([`egress::originated_next_hop`]), using `own`
 /// in its place. Any other route is left unchanged.
@@ -247,13 +230,7 @@ fn keep_peer_out_of_next_hop<A: IpAddress>(
         return true;
     };
     let Some(next_hop) = egress::originated_next_hop(chosen, own, peer.ip()) else {
-        tracing::warn!(
-            peer = %peer,
-            prefix = %route.nlri,
-            "not advertising route: its NEXT_HOP is the peer's own address (RFC 4271 \
-             section 5.1.3) and there is no local address, other than the peer's, to use \
-             instead"
-        );
+        // Logged where the verdict is applied (`apply_verdict`).
         return false;
     };
     if next_hop != chosen {
@@ -270,12 +247,18 @@ fn keep_peer_out_of_next_hop<A: IpAddress>(
 
 /// Why a route is not advertised to a peer, short of a route-reflection or
 /// Adj-RIB-Out rule.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NotSent {
     /// The export policy rejected it, or it was received with a well-known
-    /// community that forbids it ([`received_restriction_applies`]), or it may
-    /// not go on the wire at all.
+    /// community that forbids it ([`received_restriction_applies`]).
     Policy,
+    /// Its AS_PATH, once transformed for the peer, may not go on the wire at
+    /// all ([`egress::check_as_path`]): something other than a peer put a
+    /// prohibited route in the Loc-RIB, or the export policy created one.
+    AsPath {
+        block: EgressBlock,
+        as_path: Arc<AsPath>,
+    },
     /// RFC 4271 §5.1.3: its `NEXT_HOP` is the peer's own address and there is
     /// no other address of ours to use.
     PeersOwnAddress,
@@ -346,12 +329,18 @@ fn finish_export<A: IpAddress>(
         return Export::NotSent(NotSent::Policy);
     }
     match export_policy.evaluate(&mut route) {
-        Decision::Accept
-            if permitted_on_wire(&route, peer)
-                && !mutated_well_known_check(best, &route, peer_type) => {}
-        Decision::Accept | Decision::Reject | Decision::Next => {
-            return Export::NotSent(NotSent::Policy);
+        Decision::Accept => {
+            if let Some(block) = egress::check_as_path(&route.as_path) {
+                return Export::NotSent(NotSent::AsPath {
+                    block,
+                    as_path: Arc::clone(&route.as_path),
+                });
+            }
+            if mutated_well_known_check(best, &route, peer_type) {
+                return Export::NotSent(NotSent::Policy);
+            }
         }
+        Decision::Reject | Decision::Next => return Export::NotSent(NotSent::Policy),
     }
     if let Some(otc) =
         confederation.and_then(|confederation| member_as_otc(best, &route, &confederation))
@@ -727,7 +716,7 @@ fn excluded_by_reflection<A: IpAddress>(
 
 /// Why a peer is not to hold a route for a prefix: every rule of the send
 /// path that keeps one out of its Adj-RIB-Out. See [`Verdict`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum WithheldBy {
     /// RFC 4724 §4.1: the family's selection-deferral gate is closed, and
     /// nothing is decided until it opens. Unlike the others, the Adj-RIB-Out
@@ -815,30 +804,7 @@ pub(crate) fn apply_verdict<A: IpAddress>(
     match verdict {
         Verdict::Withheld(WithheldBy::Deferred) => Applied::NoChange,
         Verdict::Withheld(why) => {
-            match why {
-                WithheldBy::Export(NotSent::NextHopRequired { instead }) => tracing::warn!(
-                    peer = %adj_rib_out.peer(),
-                    prefix = %nlri,
-                    instead = ?instead,
-                    "not advertising route: it was originated with a required NEXT_HOP, and \
-                     this peer would be sent another (set originated_next_hop = \"preserve\" \
-                     for the peer's address family, or originate without \
-                     NEXT_HOP_REQUIREMENT_EXACT)"
-                ),
-                WithheldBy::Export(NotSent::OtcMemberAs { otc }) => crate::otc_drops::report(
-                    adj_rib_out.peer().ip(),
-                    if A::BITS == 32 { "ipv4" } else { "ipv6" },
-                    crate::otc_drops::OtcDrop::MemberAs,
-                    &nlri,
-                    Some(otc),
-                ),
-                WithheldBy::OriginatorUnknown => tracing::error!(
-                    peer = %adj_rib_out.peer(),
-                    prefix = %nlri,
-                    "not reflecting route: the source peer's BGP Identifier is unknown"
-                ),
-                _ => {}
-            }
+            report_unsent(adj_rib_out.peer().ip(), nlri, &why);
             withdraw(adj_rib_out)
         }
         Verdict::Send(route) => {
@@ -854,6 +820,37 @@ pub(crate) fn apply_verdict<A: IpAddress>(
             apply_send(nlri, route, adj_rib_out)
         }
     }
+}
+
+/// Counts and logs that `nlri` is not sent to `peer`, if `why` is something an
+/// operator should know of.
+fn report_unsent<A: IpAddress>(peer: IpAddr, nlri: Nlri<A>, why: &WithheldBy) {
+    let afi = afi::<A>();
+    let (reason, detail) = match why {
+        WithheldBy::Export(NotSent::OtcMemberAs { otc }) => {
+            let rule = crate::otc_drops::OtcDrop::MemberAs;
+            crate::otc_drops::report(peer, afi, rule, &nlri, Some(*otc));
+            return;
+        }
+        WithheldBy::Export(NotSent::AsPath { block, as_path }) => {
+            (Reason::from(*block), Detail::AsPath(as_path))
+        }
+        WithheldBy::Export(NotSent::PeersOwnAddress) => (Reason::PeersOwnAddress, Detail::None),
+        WithheldBy::Export(NotSent::NextHopRequired { instead }) => {
+            (Reason::NextHopRequired, Detail::Instead(*instead))
+        }
+        WithheldBy::OriginatorUnknown => (Reason::OriginatorUnknown, Detail::None),
+        _ => return,
+    };
+    Unsent {
+        peer,
+        afi,
+        reason,
+        routes: 1,
+        prefix: &nlri,
+        detail,
+    }
+    .report();
 }
 
 /// [`apply_verdict`] for a route the peer is to hold.
@@ -1223,15 +1220,23 @@ fn session_asn_width(peer_four_byte: bool) -> AsnWidth {
 /// RFC 4271 §9.2: a route that does not fit is not advertised, and the speaker
 /// "MAY choose to log an error locally"; RFC 8654 §4 asks operators to watch
 /// for routes dropped this way.
-fn warn_withheld(peer: IpAddr, family: &str, prefixes: usize, max_len: usize) {
-    tracing::warn!(
-        %peer,
-        family,
-        prefixes,
-        max_len,
-        "routes too large for one UPDATE: not advertised, and withdrawn if the peer holds an older \
-         version (RFC 4271 §9.2)"
-    );
+fn report_withheld<A: IpAddress>(peer: IpAddr, withheld: &[Nlri<A>], max_len: usize) {
+    if let Some(first) = withheld.first() {
+        Unsent {
+            peer,
+            afi: afi::<A>(),
+            reason: Reason::TooLarge,
+            routes: withheld.len(),
+            prefix: first,
+            detail: Detail::MaxLen(max_len),
+        }
+        .report();
+    }
+}
+
+/// The metrics' `afi`.
+const fn afi<A: IpAddress>() -> &'static str {
+    if A::BITS == 32 { "ipv4" } else { "ipv6" }
 }
 
 /// One UPDATE built by [`UpdatePacker`], with the prefixes it announces or
@@ -1324,6 +1329,19 @@ impl<D: OutboundDecision, G> UpdatePacker<D, G> {
                 .as_mut()
                 .is_none_or(|(_, nlris)| nlris.peek().is_none())
             && self.groups.len() == 0
+    }
+
+    /// Packs to `len` octets, less than the packer was made for: a route that
+    /// needs more gets a longer UPDATE to itself, for a reader that takes both
+    /// (BMP).
+    pub(crate) fn preferring(mut self, len: usize) -> Self {
+        self.max_len = len;
+        self
+    }
+
+    /// [`into_withheld`](Self::into_withheld), before the UPDATEs are taken.
+    pub(crate) fn take_withheld(&mut self) -> Withheld<D::Addr> {
+        Withheld(std::mem::take(&mut self.withheld))
     }
 
     /// The prefixes whose route does not fit one UPDATE. None is in any UPDATE.
@@ -1685,7 +1703,7 @@ impl Grouping for GroupingV4 {
 
     fn finish(mut self) -> UpdatePackerV4 {
         if !self.withheld.is_empty() {
-            warn_withheld(self.peer_ip, "IPv4", self.withheld.len(), self.max_len);
+            report_withheld(self.peer_ip, &self.withheld, self.max_len);
             if cost_mutant(CostMutant::TooLargeWithdrawnAtOnce) {
                 self.withdrawals.extend_from_slice(&self.withheld);
             }
@@ -2192,7 +2210,7 @@ impl Grouping for GroupingV6 {
 
     fn finish(mut self) -> UpdatePackerV6 {
         if !self.withheld.is_empty() {
-            warn_withheld(self.peer_ip, "IPv6", self.withheld.len(), self.max_len);
+            report_withheld(self.peer_ip, &self.withheld, self.max_len);
             if cost_mutant(CostMutant::TooLargeWithdrawnAtOnce) {
                 self.withdrawals.extend_from_slice(&self.withheld);
             }
@@ -2297,7 +2315,7 @@ fn mp_reach_v6(
 }
 
 /// An UPDATE withdrawing `nlris` in MP_UNREACH_NLRI.
-fn mp_unreach_v6(nlris: &[Nlri<Ipv6Addr>]) -> UpdateMessage {
+pub(crate) fn mp_unreach_v6(nlris: &[Nlri<Ipv6Addr>]) -> UpdateMessage {
     UpdateMessage {
         withdrawn: vec![],
         attributes: vec![PathAttribute::MpUnreachNlri(MpUnreachNlri {

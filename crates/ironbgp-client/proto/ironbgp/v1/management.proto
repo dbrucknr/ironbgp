@@ -8,7 +8,9 @@ package ironbgp.v1;
 //     gRPC's usual default). A larger one is refused with OUT_OF_RANGE before
 //     the method runs, so nothing is applied, and is counted in
 //     ironbgpd_grpc_requests_too_large_total{method}. Split the batch.
-//     The daemon returns OUT_OF_RANGE for nothing else.
+//     The daemon returns OUT_OF_RANGE for nothing else, except an urgent batch
+//     of too many entries (OriginateUrgentRoutes, WithdrawUrgentRoutes), which
+//     is counted there too.
 //   - A response the client finds larger than its own receive limit also
 //     fails with OUT_OF_RANGE, at the client. No RPC that changes state has a
 //     response that grows with the number of peers or routes: theirs are a few
@@ -23,7 +25,7 @@ package ironbgp.v1;
 //     WithdrawOriginatedRoutes, 64 OriginateRoute, 64
 //     WithdrawOriginatedRoute, 16 other changes, 48 reads, 8 WatchRoutes
 //     streams, and 16 streams of WatchPeers and reflection together. One more
-//     is refused with ABORTED before its message is read, and is counted in
+//     is refused with ABORTED, its message thrown away, and is counted in
 //     ironbgpd_management_requests_refused_total{kind}. Withdrawals have
 //     places that no other request can take.
 //   - A request whose message does not arrive within 60 s also fails with
@@ -262,7 +264,14 @@ service PeerService {
   ///   INVALID_ARGUMENT — address is not a valid IP address, or afi_safi
   ///                      is not a recognised address family
   ///   NOT_FOUND        — address is not a configured peer
-  ///   FAILED_PRECONDITION — session is not currently established
+  ///   FAILED_PRECONDITION — session is not currently established, or the peer
+  ///                         did not negotiate Route Refresh
+  ///   ABORTED — the session's command queue is full; nothing was sent or
+  ///             queued, so send it again after a pause. A session for which
+  ///             this does not pass is stuck
+  ///
+  /// OK means that the request is queued for the session, not that the peer
+  /// has it or has answered.
   rpc SoftReset(SoftResetRequest) returns (SoftResetResponse);
 
   /// Starts a peer's BGP session that the daemon is holding down, keeping
@@ -1472,13 +1481,13 @@ service OriginationService {
   ///
   /// Overlapping routes: an UPDATE never leaves an address uncovered at a peer
   /// unless the routes this daemon had for that peer left it uncovered at some
-  /// moment since the newest route the peer held for it was made. So a block
-  /// can be replaced without a gap by originating the new routes, waiting for
+  /// moment since the newest route the peer held for it was made. So a route
+  /// can be replaced without a gap by originating the new ones, waiting for
   /// this call's answer, and only then withdrawing the old one: the daemon
   /// sends the withdrawal after the new routes, however far behind the peer is.
-  /// Not promised: that a more specific route reaches a peer before the block
+  /// Not promised: that a more specific route reaches a peer before the one
   /// around it, nor that it leaves after it; nor anything for a route the peer
-  /// is not sent (see above). Until the block is withdrawn the peer holds both,
+  /// is not sent (see above). Until the old one is withdrawn the peer holds both,
   /// which counts toward its maximum-prefix limit (ADR-101).
   ///
   /// Status codes:
@@ -1590,6 +1599,59 @@ service OriginationService {
   ///                      message says how many prefixes, from the first in
   ///                      request order, were withdrawn
   rpc WithdrawOriginatedRoutes(WithdrawOriginatedRoutesRequest)
+      returns (WithdrawOriginatedRoutesResponse);
+
+  /// Originates routes ahead of what OriginateRoute, OriginateRoutes and the
+  /// daemon's own work have waiting for each peer: for routes that should reach
+  /// peers soon, while a large batch or a table is still being sent.
+  /// Otherwise it is OriginateRoutes: the same checks, order, answer and
+  /// status codes, and as little atomic.
+  ///
+  /// While a peer is owed both, 3 of every 4 UPDATEs it is sent carry urgent
+  /// changes and 1 carries the rest, so neither stops the other. Urgent
+  /// changes are not otherwise ahead of each other.
+  ///
+  /// The class belongs to the prefix, not to one version of its route: a
+  /// prefix owed to a peer as urgent stays so until it has been sent, whatever
+  /// changes it meanwhile. The last change applied decides what is sent,
+  /// whichever call made it, so an older OriginateRoutes still being applied
+  /// can replace a newer urgent route for the same prefix: do not send both at
+  /// once. A peer whose session starts later is sent the routes last originated
+  /// with this call first: up to 10,000 for each family that were not withdrawn
+  /// since. The daemon forgets which they are when it restarts.
+  ///
+  /// Send it on a connection of its own. On one that is also carrying a large
+  /// batch, the bytes of the batch already sent arrive first.
+  ///
+  /// Status codes: as OriginateRoutes, and
+  ///   OUT_OF_RANGE — also for more than 1,024 entries; nothing was
+  ///                      originated. The limit is there so that a whole table
+  ///                      is not sent as urgent by mistake
+  ///   UNIMPLEMENTED — the daemon is too old to have this call; use
+  ///                      OriginateRoutes
+  rpc OriginateUrgentRoutes(OriginateRoutesRequest) returns (OriginateRoutesResponse);
+
+  /// Withdraws routes, however they were originated, ahead of what else waits
+  /// for each peer: WithdrawOriginatedRoutes as OriginateUrgentRoutes is
+  /// OriginateRoutes.
+  ///
+  /// A withdrawal still goes after the overlapping routes that took over
+  /// before it was made (see OriginateRoute). Those a peer has not been sent
+  /// yet go with the urgent changes then, whichever call originated them.
+  ///
+  /// A peer whose session is down may keep the route (Graceful Restart, RFC
+  /// 4724). The last 10,000 prefixes of each family withdrawn with this call
+  /// are withdrawn there early in the next session, unless the daemon has a
+  /// route for them again; those of WithdrawOriginatedRoutes go at End-of-RIB.
+  ///
+  /// Status codes: as WithdrawOriginatedRoutes, and
+  ///   OUT_OF_RANGE — also for more than 1,024 prefixes; nothing was
+  ///                      withdrawn
+  ///   ABORTED — originations in progress, urgent or not, are never the
+  ///                      reason
+  ///   UNIMPLEMENTED — the daemon is too old to have this call; use
+  ///                      WithdrawOriginatedRoutes
+  rpc WithdrawUrgentRoutes(WithdrawOriginatedRoutesRequest)
       returns (WithdrawOriginatedRoutesResponse);
 
   /// Returns the originated routes, optionally a page at a time.

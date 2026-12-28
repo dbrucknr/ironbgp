@@ -2,7 +2,7 @@
 //! the checks every scenario makes of them.
 
 use std::{
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     ops::Range,
     path::Path,
     sync::{Arc, atomic::Ordering},
@@ -19,7 +19,7 @@ use crate::{
     ledger::{Difference, Found, Ledger, Outcome, Request, Set, Want},
     receiver::{self, Faults, Reading, Receiver, SessionChange, Target},
     report::{Blame, Check, Evidence, Watch, blame},
-    urgent::{Latency, Plan, Sample, Urgent, latency},
+    urgent::{self, Latency, Plan, Sample, Urgent, latency},
     wire,
     workload::cidr,
 };
@@ -36,7 +36,7 @@ const MIN_SPAN: Duration = Duration::from_secs(1);
 /// How often a wait looks at the daemon and the memory guard.
 const LOOK: Duration = Duration::from_millis(250);
 
-const RECEIVER_ASN: u32 = 65_101;
+pub const RECEIVER_ASN: u32 = 65_101;
 
 pub struct Rig<'a> {
     pub options: &'a Options,
@@ -89,6 +89,20 @@ impl<'a> Rig<'a> {
         memory_cap_mib: Option<u32>,
         sabotage: Sabotage,
     ) -> Result<Self, String> {
+        Self::start_beside(options, guard, dir, limit, memory_cap_mib, sabotage, None).await
+    }
+
+    /// The same, with a second peer in the daemon's configuration: the caller's
+    /// own receiver, which listens there already.
+    pub async fn start_beside(
+        options: &'a Options,
+        guard: &'a Guard,
+        dir: &Path,
+        limit: Option<u32>,
+        memory_cap_mib: Option<u32>,
+        sabotage: Sabotage,
+        second: Option<SocketAddr>,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let dir = std::fs::canonicalize(dir).map_err(|e| e.to_string())?;
         let address = receiver::loopback(2, 1791);
@@ -106,6 +120,7 @@ impl<'a> Rig<'a> {
             afi: options.family,
             peer: address,
             peer_asn: RECEIVER_ASN,
+            second,
             limit: limit.filter(|_| !sabotage.no_limit),
             memory_cap_mib,
             extra: &options.daemon_setting,
@@ -210,8 +225,10 @@ impl<'a> Rig<'a> {
     pub async fn stop_urgent(&mut self) {
         if let Some(u) = self.urgent.take() {
             let (samples, next) = u.finish().await;
+            let (pass, detail) = urgent::answers(&samples);
             self.samples.extend(samples);
             self.urgent_next = next;
+            self.check("urgent-requests", "urgent blocks", pass, detail);
         }
     }
 
@@ -406,12 +423,14 @@ impl<'a> Rig<'a> {
     }
 
     fn compare(&mut self) -> Difference {
-        let receiver = Arc::clone(&self.receiver);
-        let state = receiver.state();
-        let variants = self.variant_of(&state);
-        let d = self
-            .ledger
-            .compare(&state.table, |a| variants[usize::from(a)]);
+        // Compared as a copy. The receiver needs the lock for its KEEPALIVEs,
+        // and comparing tens of millions of routes takes longer than the Hold
+        // Time: ironbgpd then ended the session, rightly (RFC 4271 §6.5).
+        let (table, variants) = {
+            let state = self.receiver.state();
+            (state.table.clone(), self.variant_of(&state))
+        };
+        let d = self.ledger.compare(&table, |a| variants[usize::from(a)]);
         self.held = d.held;
         d
     }
@@ -571,6 +590,20 @@ impl<'a> Rig<'a> {
             latency(&self.samples, true, span, &outages),
             latency(&self.samples, false, span, &outages),
         )
+    }
+
+    /// The urgent blocks due in any of `spans`, which do not overlap, as one.
+    pub fn latency_over(&self, spans: &[(Instant, Instant)]) -> Latency {
+        let within = |s: &&Sample| spans.iter().any(|(a, b)| s.due >= *a && s.due <= *b);
+        let samples: Vec<Sample> = self.samples.iter().filter(within).cloned().collect();
+        let ends = (
+            spans.iter().map(|s| s.0).min(),
+            spans.iter().map(|s| s.1).max(),
+        );
+        let (Some(from), Some(to)) = ends else {
+            return Latency::default();
+        };
+        latency(&samples, true, (from, to), &self.outages())
     }
 
     /// Checks the urgent blocks due in `span` against `limit_ms`, if there is

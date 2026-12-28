@@ -165,9 +165,9 @@ label an export policy adds is sent too; and an export policy that removes
 
 Two more rules that no policy can override, in `finish_export`:
 
-- `permitted_on_wire` asks `egress::check_as_path`
+- `egress::check_as_path`
   ([`crates/ironbgpd/src/egress.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/egress.rs))
-  to refuse an AS_PATH holding AS 0 (RFC 7607 §2) or an AS_SET (RFC 9774 §3).
+  refuses an AS_PATH holding AS 0 (RFC 7607 §2) or an AS_SET (RFC 9774 §3).
 - `keep_peer_out_of_next_hop`: a route we originated must not be sent to a
   peer with that peer's own address as next hop (RFC 4271 §5.1.3, "SHALL NOT");
   our own address is used instead, or the route is not sent.
@@ -230,9 +230,10 @@ Extended Message capability (RFC 8654). It is recorded per session in
 
 **A route too big for one UPDATE**, even alone (a huge AS_PATH or community
 list), cannot be announced. `GroupingV4::push` sets it aside, and
-`GroupingV4::finish` turns it into a *withdrawal* and logs a warning
-(`warn_withheld`). The peer then holds no stale copy, and the export readback
-shows it as eligible but `NOT_ADVERTISED`.
+`GroupingV4::finish` counts and logs it (`report_withheld`); it leaves the
+Adj-RIB-Out, which owes a *withdrawal* if the peer holds an older version. The
+peer then holds no stale copy, and the export readback shows it as eligible but
+`NOT_ADVERTISED`.
 
 IPv6 goes through `GroupingV6`, which packs prefixes into the
 `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes (RFC 4760) instead of the
@@ -270,6 +271,9 @@ every stage:
 Why so small? So the backlog stays in the daemon, where an urgent change can
 **take turns** with a big table dump, instead of in a first-in-first-out
 queue it cannot pass. The comment on `UPDATE_CHANNEL` records the reasoning.
+The queue counts messages, not octets: with Extended Messages 16 UPDATEs can be
+far more than 64 KiB
+([#786](https://github.com/dbrucknr/ironbgp/issues/786)).
 
 A full queue never ends a session. A peer that stops reading altogether is
 closed by the session's `SendHoldTimer` (RFC 9687), in

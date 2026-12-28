@@ -47,9 +47,10 @@
 //! never less than
 //! [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use bytes::Bytes;
 use ironbgp_types::{AfiSafi, PeerType, ReservedAsZero, Role, SpeakerAsn};
 
 mod idle_hold;
@@ -68,6 +69,9 @@ mod required_capability_tests;
 mod role_correctness_tests;
 mod route_refresh;
 mod send_hold;
+mod updates_written;
+#[cfg(test)]
+mod updates_written_tests;
 
 pub(crate) use idle_hold::Damping;
 pub use idle_hold::{DAMPING_RESET_AFTER, IdleHoldPolicy, MIN_IDLE_HOLD_TIME, refuses_retry};
@@ -77,6 +81,7 @@ pub use recovery::UpdateRecovery;
 pub(crate) use recovery::make_treat_as_withdraw;
 pub use required_capability::RequiredCapability;
 pub use send_hold::{InvalidSendHoldTime, SendHoldTime};
+pub use updates_written::UpdatesWritten;
 
 use crate::message::{
     BgpMessage, Capability, CeaseError, DecodeFailure, DecodeFailureClass, MessageType,
@@ -449,11 +454,41 @@ pub struct SessionInfo {
     /// Carries the full address family (v4 or v6, matching the session's own
     /// transport) — the daemon decides how to use it per address family.
     pub local_addr: Option<IpAddr>,
-    /// Where to queue the UPDATEs to send on this session, and only this one.
+    /// Where to queue the UPDATEs to send on this session, and only this one,
+    /// and how many of them have been written.
     ///
     /// Set by the transport layer, like `local_addr`; `None` from the FSM
     /// itself and from test doubles that have no queue. See [`UpdateSender`].
-    pub updates: Option<UpdateSender>,
+    pub updates: Option<SessionUpdates>,
+    /// The connection the session runs on, for an observer such as a BMP
+    /// station. Set by the transport layer, like `local_addr`; `None` from
+    /// the FSM itself and from a transport that does not keep it.
+    pub connection: Option<ConnectionRecord>,
+}
+
+/// The connection of an Established session as RFC 7854 §4.10 (BMP Peer Up)
+/// describes it: its two ends, and the OPENs exchanged on it as they were on
+/// the wire, headers included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionRecord {
+    /// This end's address and port.
+    pub local: SocketAddr,
+    /// The peer's address and port.
+    pub remote: SocketAddr,
+    /// "The full OPEN message transmitted by the monitored router to its peer."
+    pub sent_open: Bytes,
+    /// "The full OPEN message received by the monitored router from its peer."
+    pub received_open: Bytes,
+}
+
+/// One Established session's outbound UPDATEs: the queue that takes them, and
+/// how many of those it took have been written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionUpdates {
+    /// Where to queue them.
+    pub sender: UpdateSender,
+    /// How many have been written to the connection in full.
+    pub written: UpdatesWritten,
 }
 
 /// The sending end of one session's outbound UPDATE queue.
@@ -551,7 +586,8 @@ pub struct Fsm {
     has_been_established: bool,
     /// What the next OPEN carries (RFC 5492 §3, see `open_retry`).
     next_open: open_retry::NextOpen,
-    /// Whether the last OPEN sent carried the Capabilities parameter.
+    /// What the last OPEN sent carried in its Capabilities parameter, if it
+    /// had one. Before the first, the configured set.
     open_form: open_retry::OpenForm,
     /// Whether a session has been Established, since the last `ManualStart`,
     /// by an OPEN of ours that carried the Capabilities parameter.
@@ -579,6 +615,7 @@ impl Fsm {
     pub fn new(config: FsmConfig) -> Self {
         Self {
             state: State::Idle,
+            open_form: open_retry::OpenForm::Full(config.capabilities.clone()),
             config,
             peer_open: None,
             negotiated_hold_time: 0,
@@ -586,7 +623,6 @@ impl Fsm {
             reconnect_capabilities: None,
             has_been_established: false,
             next_open: open_retry::NextOpen::default(),
-            open_form: open_retry::OpenForm::default(),
             capabilities_accepted: false,
             last_established: Negotiated::default(),
         }
@@ -617,6 +653,9 @@ impl Fsm {
     pub(crate) fn set_first_capabilities(&mut self, caps: Vec<Capability>) -> bool {
         if self.state != State::Idle || self.has_been_established {
             return false;
+        }
+        if let open_retry::OpenForm::Full(current) = &mut self.open_form {
+            current.clone_from(&caps);
         }
         self.config.capabilities = caps;
         true
@@ -716,9 +755,8 @@ impl Fsm {
     ///
     /// The transport sends this same OPEN on a second connection it tracks
     /// for RFC 4271 §6.8 collision detection. If that connection is adopted,
-    /// [`FsmInput::TcpConnected`] builds the same message again: the capability
-    /// set was fixed when this OPEN was built, and
-    /// [`Self::next_open_was_sent`] says whether it was sent.
+    /// [`FsmInput::TcpConnected`] builds the same message again:
+    /// [`Self::next_open_was_sent`] gives it the capabilities that were sent.
     #[must_use]
     pub(crate) fn current_open(&self) -> Option<OpenMessage> {
         if !matches!(self.state, State::OpenSent | State::OpenConfirm) {
@@ -750,7 +788,7 @@ impl Fsm {
     /// capability cannot be used."
     #[must_use]
     pub fn peer_has_graceful_restart(&self) -> bool {
-        self.open_form == open_retry::OpenForm::Full
+        self.open_form != open_retry::OpenForm::WithoutCapabilities
             && self
                 .peer_open
                 .as_ref()
@@ -1281,6 +1319,8 @@ impl Fsm {
                 Outcome::TreatAsWithdraw(update) | Outcome::AttributeDiscard(update) => {
                     self.accept_update(update)
                 }
+                // Still Event 27, so the HoldTimer restarts.
+                Outcome::NothingLeft => self.reset_hold_if_active(),
             },
             FsmInput::MessageReceived(BgpMessage::Notification(_)) | FsmInput::TcpFailed => {
                 self.end_without_notification()
@@ -1719,13 +1759,14 @@ impl Fsm {
             // RFC 5492 §3: "a given capability can be used on a peering if
             // that capability has been advertised by both peers."
             peer_capabilities: match self.open_form {
-                open_retry::OpenForm::Full => peer.capabilities.clone(),
+                open_retry::OpenForm::Full(_) => peer.capabilities.clone(),
                 open_retry::OpenForm::WithoutCapabilities => Vec::new(),
             },
             without_capabilities: self.open_form == open_retry::OpenForm::WithoutCapabilities,
             peer_type,
             local_addr: None,
             updates: None,
+            connection: None,
         })
     }
 }

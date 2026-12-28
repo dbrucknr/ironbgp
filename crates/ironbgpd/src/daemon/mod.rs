@@ -5,7 +5,7 @@
 //! | Layer | Modules |
 //! |---|---|
 //! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules`, `stale_timer` |
-//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `originated_limit`, `gr`, `deferral`, `startup_gate`, `replay`, `outbound_queue`, `pump`, `export_status` |
+//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `originated_limit`, `recent_urgent`, `gr`, `deferral`, `startup_gate`, `replay`, `outbound_queue`, `pump`, `export_status` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
 //!
@@ -79,7 +79,7 @@ mod deferral;
 mod displaced;
 pub(in crate::daemon) mod event_loop;
 pub(crate) mod export_status;
-mod family_gate;
+pub(crate) mod family_gate;
 mod fib;
 mod gr;
 mod gr_local;
@@ -106,7 +106,9 @@ mod policy_store;
 mod prefix_restart_tests;
 mod prefix_restarts;
 mod pump;
+pub(crate) mod recent_urgent;
 mod refused_routes;
+mod repeated_messages;
 mod replay;
 mod rib_snapshot;
 mod route;
@@ -114,6 +116,7 @@ mod route_refresh;
 pub(crate) mod route_watch;
 mod rpki_feed;
 mod session_log;
+mod session_queue;
 mod session_restarts;
 mod shutdown;
 mod stale_timer;
@@ -124,6 +127,7 @@ mod state;
 mod unqueued_stops;
 mod walk;
 
+pub(crate) use origination::Class;
 pub(crate) use outbound_queue::{HoldBudget, HoldLimits, TIME_CHECK};
 pub(crate) use start_peer::StartPeerError;
 pub(crate) use startup_gate::ReplayOutcome;
@@ -153,6 +157,8 @@ mod ingress_drop_tests;
 mod ipv4_afi_gate_tests;
 #[cfg(test)]
 mod refused_routes_tests;
+#[cfg(test)]
+mod repeated_messages_tests;
 // ADR-057: routes of a family the session did not negotiate are discarded.
 #[cfg(test)]
 mod last_feasible_tests;
@@ -185,6 +191,8 @@ mod originated_peer_next_hop_tests;
 mod session_next_hop_tests;
 #[cfg(test)]
 mod unnegotiated_family_tests;
+#[cfg(test)]
+mod urgent_tests;
 // ADR-025: originated routes share equal attribute sets; the wire is unchanged.
 #[cfg(test)]
 mod origination_interning_tests;
@@ -274,6 +282,9 @@ mod closing_session_tests;
 // A peer whose queue is full gets the change once there is room, unreset (#281).
 #[cfg(test)]
 mod stalled_peer_tests;
+// Issue #532: a session that takes no commands holds up no other peer.
+#[cfg(test)]
+mod stuck_session_tests;
 // A session over its prefix limit leaves nothing behind.
 #[cfg(test)]
 mod max_prefix_teardown_tests;

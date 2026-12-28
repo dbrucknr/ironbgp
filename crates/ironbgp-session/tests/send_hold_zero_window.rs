@@ -119,7 +119,11 @@ async fn establish(listener: TcpListener) -> Established {
         handle,
         reader,
         keepalives,
-        updates: info.updates.expect("a spawned session has a queue").0,
+        updates: info
+            .updates
+            .expect("a spawned session has a queue")
+            .sender
+            .0,
     }
 }
 

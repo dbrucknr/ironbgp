@@ -56,9 +56,13 @@ The exit status is 0 only for a pass. The run directory is printed first; its
 deployed, and the results at the end. SIGINT or SIGTERM ends a run early: it
 is torn down and reported as incomplete, never as a pass.
 
-`just lab-soak-dashboard RUN_DIR` shows a running soak in Grafana: the
-daemon and host dashboard, and the [flow diagram](FLOW-DIAGRAM.md). It is
-optional. No verdict reads it.
+`just lab-soak-dashboard RUN_DIR` shows a running soak in Grafana. Start with
+**overview** (is it healthy, is anything waiting, does memory grow, are the
+BMP stations connected) and **a block's journey** (which stage a change waits
+in): each panel says what it shows and what is normal. The soak has no BMP
+station, so its panels say "none configured". The daemon and host dashboard
+and the [flow diagram](FLOW-DIAGRAM.md) have the detail. It is optional. No
+verdict reads it.
 
 `ironbgp-lab soak-judge --dir RUN_DIR` judges the records again.
 
@@ -129,7 +133,8 @@ At least one block is always made at rest: when the router is late or
 `--steady` is short, the phase lasts longer than planned.
 
 The single changes go on through load, steady and burst, by the API's
-single-change calls: only those go ahead of a batch's backlog (ADR-082). They are sent on
+single-change calls, which go ahead of a batch's backlog (ADR-082), or with `--urgent` by
+the urgent calls (ADR-122). They are sent on
 time whatever ironbgpd is doing, so that a stall shows in every change it
 delays. `--seed` fixes which addresses and in what order. At the end every
 route is withdrawn, and ironbgpd is stopped.

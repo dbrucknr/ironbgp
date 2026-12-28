@@ -43,6 +43,9 @@
 //!   WITHDRAWN ROUTES field (or in the `MP_UNREACH_NLRI` attribute if
 //!   appropriate)"; attribute discard: "the malformed attribute MUST be
 //!   discarded and the UPDATE message continues to be processed".
+//! * RFC 4724 §2: an End-of-RIB marker is an UPDATE "with the minimum length",
+//!   or one that "contains only the `MP_UNREACH_NLRI` attribute". An UPDATE
+//!   that has this form only because an attribute was discarded is neither.
 
 use crate::message::{
     AttributeDecodeError, AttributeErrorPolicy, MalformedUpdate, MpUnreachNlri, NotificationError,
@@ -70,6 +73,10 @@ pub(super) enum Outcome {
     /// RFC 7606 attribute discard: process this cleaned UPDATE as an ordinary
     /// Event 27 UPDATE.
     AttributeDiscard(UpdateMessage),
+    /// RFC 7606 attribute discard left nothing to process. The UPDATE was
+    /// received (Event 27), but there is no route, withdrawal or End-of-RIB
+    /// marker in it to pass on.
+    NothingLeft,
 }
 
 impl UpdateRecovery {
@@ -110,6 +117,8 @@ impl UpdateRecovery {
             Outcome::SessionReset(malformed_attribute_list())
         } else if m.treat_as_withdraw {
             Outcome::TreatAsWithdraw(make_treat_as_withdraw(m.update))
+        } else if looks_like_end_of_rib(&m.update) {
+            Outcome::NothingLeft
         } else {
             Outcome::AttributeDiscard(m.update)
         };
@@ -187,6 +196,24 @@ fn is_nlri_less_with_attributes(update: &UpdateMessage, errors: &[AttributeDecod
         .iter()
         .any(|a| !matches!(a, PathAttribute::MpUnreachNlri(_)))
         || errors.iter().any(|e| e.type_code != ATTR_MP_UNREACH_NLRI)
+}
+
+/// Whether what is left of an UPDATE after an attribute was discarded has the
+/// form of an End-of-RIB marker.
+///
+/// It is not one. RFC 4724 §2: the IPv4 unicast marker is "an UPDATE message
+/// with the minimum length", and any other family's "contains only the
+/// `MP_UNREACH_NLRI` attribute"; the message received was longer, or held
+/// another attribute. Acting on it would remove the peer's stale routes
+/// (RFC 4724 §4.2) before it had sent them again. RFC 7606 §5.2 asks for no
+/// session reset when every error is an attribute discard.
+fn looks_like_end_of_rib(update: &UpdateMessage) -> bool {
+    update.withdrawn.is_empty()
+        && update.announced.is_empty()
+        && update
+            .attributes
+            .iter()
+            .all(|a| matches!(a, PathAttribute::MpUnreachNlri(mp) if mp.prefixes.is_empty()))
 }
 
 /// Convert an UPDATE with treat-as-withdraw errors into a withdrawal-only UPDATE.

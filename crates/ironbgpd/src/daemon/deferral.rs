@@ -928,8 +928,18 @@ impl DaemonState {
         // The walk adds the table to the Adj-RIB-Out a few prefixes per hold.
         // The table grows a segment at a time (ADR-071), so no hold pays for
         // moving it, and it needs no room reserved up front.
-        if let Some(queue) = self.peer_queue(peer_ip) {
-            queue.v4.start_initial_walk(end);
+        let recent = self.recent_urgent.all();
+        // Only a peer that may hold our routes stale has any use for these.
+        let withdrawn = self
+            .adj_ribs_out
+            .get(&peer_ip)
+            .filter(|adj| adj.stale_window())
+            .map_or(0..0, |_| self.recent_withdrawn.all());
+        if let Some(queue) = self.peer_queue(peer_ip)
+            && queue.v4.start_initial_walk(end)
+        {
+            queue.v4.recent = recent;
+            queue.v4.recent_withdrawn = withdrawn;
         }
         self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);
@@ -947,8 +957,18 @@ impl DaemonState {
         // The walk adds the table to the Adj-RIB-Out a few prefixes per hold.
         // The table grows a segment at a time (ADR-071), so no hold pays for
         // moving it, and it needs no room reserved up front.
-        if let Some(queue) = self.peer_queue(peer_ip) {
-            queue.v6.start_initial_walk(end);
+        let recent = self.recent_urgent_v6.all();
+        // Only a peer that may hold our routes stale has any use for these.
+        let withdrawn = self
+            .adj_ribs_out_v6
+            .get(&peer_ip)
+            .filter(|adj| adj.stale_window())
+            .map_or(0..0, |_| self.recent_withdrawn_v6.all());
+        if let Some(queue) = self.peer_queue(peer_ip)
+            && queue.v6.start_initial_walk(end)
+        {
+            queue.v6.recent = recent;
+            queue.v6.recent_withdrawn = withdrawn;
         }
         self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);

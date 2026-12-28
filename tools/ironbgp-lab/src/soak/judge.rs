@@ -1342,11 +1342,12 @@ fn samples_gap(out: &mut Out, l: &Limits, samples: &[&Sample], end: &End) -> f64
 #[must_use]
 pub fn render_plan(plan: &Plan) -> String {
     let (p, l) = (&plan.params, &plan.limits);
+    let by = if p.urgent { " by the urgent calls" } else { "" };
     let mut o = String::from("# Origination soak\n\n");
     let _ = writeln!(
         o,
-        "{} IPv4 routes; cycles for {} s, each a full load, {} s of {} single changes a second, {} s of bursts of {:?}, and {} s of quiet. Seed {}.\n",
-        p.routes, p.duration, p.steady, p.rate, p.burst, p.burst_sizes, p.quiet, p.seed
+        "{} IPv4 routes; cycles for {} s, each a full load, {} s of {} single changes a second{}, {} s of bursts of {:?}, and {} s of quiet. Seed {}.\n",
+        p.routes, p.duration, p.steady, p.rate, by, p.burst, p.burst_sizes, p.quiet, p.seed
     );
     let _ = writeln!(
         o,

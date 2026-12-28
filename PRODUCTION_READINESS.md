@@ -116,8 +116,10 @@ named in both is a warning, and the file wins.
 
 ### PR-5: Supervise required background tasks and expose meaningful readiness
 
-**Open:** [#532](https://github.com/dbrucknr/ironbgp/issues/532) (some
-long-lived tasks are not watched). Detection, readiness and recovery of a dead
+**Open:** [#532](https://github.com/dbrucknr/ironbgp/issues/532) (a
+peer without a maximum-prefix limit gets no warning, and whether the queue of
+kernel route notifications can grow without bound is not measured). The
+per-session event forwarders are not watched, by decision (ADR-032). Detection, readiness and recovery of a dead
 session task are implemented; failures were injected in process only, never on a
 deployed daemon. Plan around:
 
@@ -232,8 +234,8 @@ and builds from base images pinned by digest (ADR-115). The first image was
 published and checked on 2026-12-24; the gate still needs one release published by
 it and checked with the
 [documented commands](docs/src/deploy/index.md#verifying-what-you-downloaded). The
-image already runs as a non-root user (ADR-102); whether `no-new-privileges`
-withholds its file capabilities is not settled, and the e2e tests and labs still
+image already runs as a non-root user (ADR-102), also with `no-new-privileges` as
+long as the daemon is the container's own command. Most e2e tests and the labs still
 run the daemon as root.
 
 ### PR-10: Reconcile observed and actual kernel forwarding state
@@ -256,6 +258,22 @@ Closes when each decode failure a peer can cause has a tested outcome, with the
 NOTIFICATION checked on the wire, and it is documented which failed negotiations
 are retried.
 
+### PR-14: Send BMP to the operator's collector
+
+**Open:** [#335](https://github.com/dbrucknr/ironbgp/issues/335), designed in
+[ADR-121](DECISIONS.md). Sessions and the Loc-RIB are reported; what each peer was sent is not yet. Owner decision, 2026-12-26: required before
+production, not for lab work.
+
+Closes when, on a release build:
+
+- the operator's collector, or pmacct in its place, decodes every message type
+  sent, and shows the routes that an independent peer received;
+- a station that is slow, stopped or reconnecting does not delay a block to the
+  peer, measured at the deployment's route count with every view it uses;
+- the memory of a stopped station is measured at that count, and within the
+  documented bound;
+- a soak has run with a station connected.
+
 ## Accepted for the pilot: blocks can lapse while the session recovers
 
 Owner decision, 2026-12-15, for the single-peer pilot. Reconnect delays are not
@@ -268,8 +286,8 @@ acceptable restoration time is _not yet set_. Conditions and failure modes: the
 ## Not implemented
 
 Treat one of these as a blocking gate if your deployment needs it: ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), dynamic
-neighbors and peer groups, AS-path regular expressions, sending BMP
-([#335](https://github.com/dbrucknr/ironbgp/issues/335)), full confederation
+neighbors and peer groups, AS-path regular expressions, sending
+Adj-RIB-Out and Adj-RIB-In over BMP (PR-14), full confederation
 membership, route flap damping. Two-byte-only peers (RFC 6793) are implemented
 but not tested against a real one.
 

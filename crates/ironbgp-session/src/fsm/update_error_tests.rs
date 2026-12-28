@@ -466,6 +466,31 @@ fn rfc7606_3_h_session_reset_beats_weaker_errors_in_the_same_update() {
     assert!(no_route_update(&out));
 }
 
+/// RFC 4271 §8.2.2, Event 27: a received UPDATE "restarts its HoldTimer", also
+/// when attribute discard (RFC 7606 §2) leaves nothing of it. What is left is
+/// not the End-of-RIB marker of RFC 4724 §2, so no route event follows.
+#[test]
+fn an_update_emptied_by_attribute_discard_restarts_the_hold_timer_only() {
+    let mut fsm = fsm_in(State::Established);
+    let out = fsm.process(malformed(MalformedUpdate {
+        update: UpdateMessage {
+            withdrawn: vec![],
+            attributes: vec![],
+            announced: vec![],
+        },
+        errors: vec![AttributeDecodeError {
+            type_code: 6,
+            policy: AttributeErrorPolicy::AttributeDiscard,
+            detail: "bad ATOMIC_AGGREGATE length",
+        }],
+        treat_as_withdraw: false,
+        session_reset: false,
+        wire: vec![],
+    }));
+    assert_eq!(fsm.state(), State::Established);
+    assert!(matches!(out[..], [FsmOutput::StartHoldTimer(_)]), "{out:?}");
+}
+
 // ── Cross-cutting invariants ─────────────────────────────────────────────────
 
 /// RFC 4271 §8.2.2: only Established may process an UPDATE. Over every state

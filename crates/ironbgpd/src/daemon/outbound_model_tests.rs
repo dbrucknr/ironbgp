@@ -63,9 +63,9 @@ use tokio::sync::mpsc;
 
 use std::time::Duration;
 
-use super::DaemonState;
 use super::mutants::{self, Mutant};
 use super::outbound_queue::{HoldLimits, WalkMode};
+use super::{Class, DaemonState};
 use crate::config;
 
 const LOCAL_AS: u32 = 65001;
@@ -104,6 +104,11 @@ enum Step {
     /// is the same: only the order between prefixes may differ.
     SingleAnnounce(u8, u32),
     SingleWithdraw(u8),
+    /// As `Announce` and `Withdraw`, asked for as urgent
+    /// (`OriginateUrgentRoutes`, `WithdrawUrgentRoutes`, #789): again only the
+    /// order between prefixes may differ.
+    UrgentAnnounce(u8, u32),
+    UrgentWithdraw(u8),
     /// The peer reads up to this many messages, and the event loop is told
     /// there is room.
     Room(usize),
@@ -123,6 +128,8 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (0..PREFIXES).prop_map(Step::Withdraw),
         2 => (0..PREFIXES, 1..1000u32).prop_map(|(i, m)| Step::SingleAnnounce(i, m)),
         1 => (0..PREFIXES).prop_map(Step::SingleWithdraw),
+        2 => (0..PREFIXES, 1..1000u32).prop_map(|(i, m)| Step::UrgentAnnounce(i, m)),
+        1 => (0..PREFIXES).prop_map(Step::UrgentWithdraw),
         5 => (0..=QUEUE).prop_map(Step::Room),
         1 => Just(Step::Refresh),
         1 => Just(Step::Heartbeat),
@@ -257,6 +264,10 @@ struct World {
     originated: Table,
     /// Every prefix ever originated.
     known: BTreeSet<Nlri<Ipv4Addr>>,
+    /// Those originated as urgent and not withdrawn since; and what they were
+    /// when the session began, which it is sent ahead of the initial walk.
+    urgent: BTreeSet<Nlri<Ipv4Addr>>,
+    sent_early: BTreeSet<Nlri<Ipv4Addr>>,
     /// The prefixes the last ROUTE-REFRESH has been counted as a change to.
     /// Prefixes whose send by the refresh pass now under way (or about to
     /// start) is already counted as a change, and the same for the follow-up
@@ -308,6 +319,8 @@ impl World {
             queue,
             originated: initial.clone(),
             known: initial.keys().copied().collect(),
+            urgent: BTreeSet::new(),
+            sent_early: BTreeSet::new(),
             refresh_counted: BTreeSet::new(),
             follow_up_counted: BTreeSet::new(),
             follow_up_seen: false,
@@ -369,8 +382,13 @@ impl World {
         // A change ahead of the initial walk is a change like any other: it
         // must not wait for the walk, nor be sent again by it. A prefix
         // withdrawn before the walk reached it, and not sent, is not part
-        // of the initial update.
-        if self.ahead_of_initial_walk(p) && !exported && !self.peer.sends.contains_key(&p) {
+        // of the initial update. One that goes ahead of the walk may have been
+        // sent, and not read yet.
+        if self.ahead_of_initial_walk(p)
+            && !exported
+            && !self.peer.sends.contains_key(&p)
+            && !self.sent_early.contains(&p)
+        {
             self.peer.initial.remove(&p);
         }
         self.peer.changed(p);
@@ -441,6 +459,7 @@ impl World {
                 self.change(prefix(i), false);
                 self.state.withdraw_originated_routes(&[prefix(i)]);
                 self.originated.remove(&prefix(i));
+                self.urgent.remove(&prefix(i));
             }
             Step::SingleAnnounce(i, med) => {
                 self.change(prefix(i), self.exporting);
@@ -452,6 +471,22 @@ impl World {
                 self.change(prefix(i), false);
                 self.state.withdraw_originated_route(prefix(i));
                 self.originated.remove(&prefix(i));
+                self.urgent.remove(&prefix(i));
+            }
+            Step::UrgentAnnounce(i, med) => {
+                self.change(prefix(i), self.exporting);
+                self.known.insert(prefix(i));
+                self.state
+                    .originate_routes_as(Class::Urgent, vec![route(i, med)]);
+                self.urgent.insert(prefix(i));
+                self.originated.insert(prefix(i), med);
+            }
+            Step::UrgentWithdraw(i) => {
+                self.change(prefix(i), false);
+                self.state
+                    .withdraw_originated_routes_as(Class::Urgent, &[prefix(i)]);
+                self.originated.remove(&prefix(i));
+                self.urgent.remove(&prefix(i));
             }
             Step::Room(n) => {
                 self.peer.read(n);
@@ -484,6 +519,7 @@ impl World {
                 let (tx, rx) = mpsc::channel(self.queue);
                 self.state.update_senders.insert(PEER, tx);
                 self.peer = ModelPeer::new(rx, &self.expected());
+                self.sent_early = self.urgent.clone();
                 self.refresh_counted.clear();
                 self.follow_up_counted.clear();
                 self.follow_up_seen = false;
@@ -635,6 +671,78 @@ proptest! {
     }
 }
 
+/// After any history, a session comes back, and from then on more is made urgent
+/// than the peer reads: that never pauses, so the peer is never up to date. End-of-RIB
+/// must come all the same (RFC 4724 §4), after every prefix of the initial update,
+/// which [`ModelPeer::read`] checks.
+fn end_of_rib_comes_under_load(
+    initial: &Table,
+    hold: usize,
+    steps: &[Step],
+) -> Result<(), TestCaseError> {
+    let mut world = World::with_hold(QUEUE, initial, hold);
+    for step in steps {
+        world.apply(step);
+    }
+    world.apply(&Step::Reconnect);
+    // From the shares (ADR-122), for each prefix of the table: 1 UPDATE in 4 if
+    // the walk sends it; if it is sent early, 1 in 4 of the urgent 3 in 4. Two
+    // turns of the rest go to the end of a pass over each family's table, and
+    // what is in the session's queue goes first.
+    let table = usize::from(PREFIXES);
+    let most = table * 4 + (table * 16).div_ceil(3) + 2 * 4 + QUEUE;
+    let mut read = 0;
+    let mut live = 0..u32::MAX;
+    for _ in 0..10_000 {
+        // Prefixes outside the table, each version with its own attributes.
+        for i in live.by_ref().take(2) {
+            let other = 100 + u8::try_from(i % 100).expect("below 100");
+            world.apply(&Step::UrgentAnnounce(other, 2_000 + i));
+        }
+        read += world.peer.read(1);
+        world.room();
+        if let Some(violation) = &world.peer.violation {
+            return Err(TestCaseError::fail(violation.clone()));
+        }
+        if world.peer.end_of_ribs == 1 {
+            return Ok(());
+        }
+        prop_assert!(read <= most, "no End-of-RIB in {read} messages");
+    }
+    Err(TestCaseError::fail("the session stopped sending"))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(model_cases()))]
+
+    #[test]
+    fn urgent_changes_that_never_pause_do_not_keep_end_of_rib_back(
+        (initial, hold, steps) in case()
+    ) {
+        end_of_rib_comes_under_load(&initial, hold, &steps)?;
+    }
+}
+
+/// Negative control: a walk that gets nothing of a hold with one prefix left
+/// never moves while changes come. (That the prefixes sent early have their
+/// turns is checked in `urgent_tests`: here the walk sends the same ones.)
+#[test]
+fn the_model_catches_a_walk_that_never_gets_the_last_prefix() {
+    let _on = mutants::activate(Mutant::LastNeverWalks);
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 4096,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let failure = runner
+        .run(&case(), |(initial, hold, steps)| {
+            end_of_rib_comes_under_load(&initial, hold, &steps)
+        })
+        .expect_err("the model passed")
+        .to_string();
+    assert!(failure.contains("no End-of-RIB"), "{failure}");
+}
+
 /// Runs [`converges`] with `mutant` on, and returns the failure it finds.
 fn finds_a_failure_with(mutant: Mutant) -> String {
     let _on = mutants::activate(mutant);
@@ -670,6 +778,19 @@ fn the_model_catches_a_refresh_that_joins_the_walk_at_its_cursor() {
     assert!(
         failure.contains("not re-advertised after the refresh"),
         "caught, but not by the refresh check: {failure}"
+    );
+}
+
+/// Negative control (#789): a window of urgent changes that carries the last
+/// prefix of the initial update must not go on ahead of End-of-RIB. Found by
+/// this model.
+#[test]
+fn the_model_catches_urgent_changes_that_overtake_end_of_rib() {
+    let failure = finds_a_failure_with(Mutant::UrgentOvertakesEndOfRib);
+    eprintln!("{failure}");
+    assert!(
+        failure.contains("ahead of a ready End-of-RIB"),
+        "caught, but not by the End-of-RIB check: {failure}"
     );
 }
 
@@ -1222,13 +1343,11 @@ proptest! {
 /// the walk ends, and the later changes wait for that with room in the
 /// session's queue. Codex's review of #386 found it; the same holds for a
 /// re-evaluation that finds routes unchanged.
-#[test]
-fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
+fn check_later_changes_pass_rejected_routes(hold: usize) {
     use ironbgp_session::message::Capability;
     use ironbgp_types::Asn;
 
     const DUMP: u16 = 2_000;
-    const HOLD: usize = 64;
     // Each walk needs DUMP / HOLD = 31 holds to reach its end; a later
     // change must not wait for that.
     const MOST_HOLDS: usize = 4;
@@ -1277,7 +1396,7 @@ fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
     );
     std::sync::Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::1".parse().unwrap());
     state.hold_limits = HoldLimits {
-        prefixes: HOLD,
+        prefixes: hold,
         time: Duration::from_secs(3600),
     };
     state.originate_routes((0..DUMP).map(rejected_v4).collect());
@@ -1327,6 +1446,25 @@ fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
         !sent.iter().any(|k| matches!(k, Kind::Initial { .. })),
         "a rejected route was sent: {sent:?}"
     );
+}
+
+#[test]
+fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
+    check_later_changes_pass_rejected_routes(64);
+}
+
+/// The same with holds of one prefix, which the walks and the changes take in
+/// turn.
+#[test]
+fn later_changes_pass_rejected_routes_in_holds_of_one() {
+    check_later_changes_pass_rejected_routes(1);
+}
+
+#[test]
+fn control_a_walk_that_always_gets_the_last_prefix_holds_changes_back() {
+    let _on = mutants::activate(Mutant::LastAlwaysWalks);
+    let failed = std::panic::catch_unwind(|| check_later_changes_pass_rejected_routes(1));
+    assert!(failed.is_err(), "the check passed with the mutant on");
 }
 
 /// The check above fails when a walk step may spend the whole hold and is
@@ -1454,7 +1592,7 @@ fn issue_700_a_prefix_is_not_pushed_twice_in_one_batch() {
 /// comes back before the withdrawal has gone: the peer must be sent it.
 #[test]
 fn issue_702_a_route_back_after_a_refresh_is_sent_again() {
-    use Step::{Announce, FlipExport, Refresh, Room, SingleAnnounce, Withdraw};
+    use Step::{Announce, FlipExport, Refresh, Room, SingleAnnounce, SingleWithdraw, Withdraw};
     let initial: Table = [(prefix(0), 2), (prefix(2), 997), (prefix(3), 1)].into();
     let steps = [
         Announce(0, 1),
@@ -1472,6 +1610,32 @@ fn issue_702_a_route_back_after_a_refresh_is_sent_again() {
         FlipExport,
     ];
     converges(&initial, 4096, &steps).unwrap();
+    // Those steps depend on how many changes a pump takes at once, and stopped
+    // reaching the defect when that changed (#286). These reach it now.
+    let initial: Table = [(prefix(0), 1), (prefix(2), 2)].into();
+    let steps = [
+        Announce(5, 1),
+        Announce(4, 2),
+        Announce(2, 1),
+        Announce(2, 3),
+        Room(0),
+        Announce(2, 3),
+        Withdraw(0),
+        Withdraw(5),
+        Announce(2, 3),
+        Room(3),
+        SingleAnnounce(6, 1),
+        FlipExport,
+        FlipExport,
+        SingleAnnounce(0, 1),
+        FlipExport,
+        SingleWithdraw(5),
+        Room(3),
+        Refresh,
+        Announce(2, 1),
+        FlipExport,
+    ];
+    converges(&initial, 4, &steps).unwrap();
 }
 
 /// The two sequences #702 was reported with, found with a generator over four

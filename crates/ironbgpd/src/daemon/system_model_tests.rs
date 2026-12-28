@@ -283,12 +283,12 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngAlgorithm, TestError, TestRng, TestRunner};
 use tokio::sync::mpsc;
 
-use super::DaemonState;
 use super::MraiInstant;
 use super::deferral::{Phase, SelectionDeferral};
 use super::mutants::{Mutant, activate};
 use super::outbound_queue::{HoldLimits, PeerQueue};
 use super::startup_gate::{ReplayOutcome, StartupGate};
+use super::{Class, DaemonState};
 use crate::blackhole::BlackholeScope;
 use crate::config;
 use crate::persistence::PerFamily;
@@ -532,6 +532,17 @@ enum Event {
         tag: bool,
     },
     WithdrawOriginated {
+        fam: Fam,
+        p: usize,
+    },
+    /// As `Originate` and `WithdrawOriginated`, by the urgent calls (#789):
+    /// the peers end with the same.
+    OriginateUrgent {
+        fam: Fam,
+        p: usize,
+        tag: bool,
+    },
+    WithdrawUrgent {
         fam: Fam,
         p: usize,
     },
@@ -1719,6 +1730,33 @@ impl<'t> Driver<'t> {
         self.flush()
     }
 
+    fn originate_urgent(&mut self, fam: Fam, p: usize, tag: bool) -> Result<(), String> {
+        self.tick();
+        self.model.desired[fam.i()].insert(p, tag);
+        self.model.originated[fam.i()].insert(p, tag);
+        match originated(fam, p, tag) {
+            (Some(r), _) => self.state.originate_routes_as(Class::Urgent, vec![r]),
+            (_, Some(r)) => self.state.originate_routes_v6_as(Class::Urgent, vec![r]),
+            _ => unreachable!(),
+        }
+        self.flush()
+    }
+
+    fn withdraw_urgent(&mut self, fam: Fam, p: usize) -> Result<(), String> {
+        self.tick();
+        self.model.desired[fam.i()].remove(&p);
+        self.model.originated[fam.i()].remove(&p);
+        match fam {
+            Fam::V4 => self
+                .state
+                .withdraw_originated_routes_as(Class::Urgent, &[prefix_v4(p)]),
+            Fam::V6 => self
+                .state
+                .withdraw_originated_routes_v6_as(Class::Urgent, &[prefix_v6(p)]),
+        }
+        self.flush()
+    }
+
     /// The controller replays, as one batch per family, what it wants and
     /// the daemon does not hold.
     fn replay(&mut self, only: impl Fn(Fam, usize) -> bool) -> Result<(), String> {
@@ -2067,6 +2105,8 @@ impl<'t> Driver<'t> {
             }
             Event::Originate { fam, p, tag } => self.originate(fam, p, tag)?,
             Event::WithdrawOriginated { fam, p } => self.withdraw_originated(fam, p)?,
+            Event::OriginateUrgent { fam, p, tag } => self.originate_urgent(fam, p, tag)?,
+            Event::WithdrawUrgent { fam, p } => self.withdraw_urgent(fam, p)?,
             Event::SetImport { peer, fam, accept } => self.set_defaults(peer, fam, accept, true)?,
             Event::SetExport { peer, fam, accept } => {
                 self.set_defaults(peer, fam, accept, false)?;
@@ -2882,6 +2922,9 @@ fn event() -> impl Strategy<Value = Event> {
         3 => (fam(), p.clone(), any::<bool>())
             .prop_map(|(fam, p, tag)| Event::Originate { fam, p, tag }),
         2 => (fam(), p.clone()).prop_map(|(fam, p)| Event::WithdrawOriginated { fam, p }),
+        2 => (fam(), p.clone(), any::<bool>())
+            .prop_map(|(fam, p, tag)| Event::OriginateUrgent { fam, p, tag }),
+        1 => (fam(), p.clone()).prop_map(|(fam, p)| Event::WithdrawUrgent { fam, p }),
         1 => (peer.clone(), fam(), any::<bool>())
             .prop_map(|(peer, fam, accept)| Event::SetImport { peer, fam, accept }),
         2 => (peer.clone(), fam(), any::<bool>())
@@ -2922,6 +2965,8 @@ impl Mix {
             Event::Withdraw { peer, p, .. } => Event::Withdraw { peer, fam: only, p },
             Event::Originate { p, tag, .. } => Event::Originate { fam: only, p, tag },
             Event::WithdrawOriginated { p, .. } => Event::WithdrawOriginated { fam: only, p },
+            Event::OriginateUrgent { p, tag, .. } => Event::OriginateUrgent { fam: only, p, tag },
+            Event::WithdrawUrgent { p, .. } => Event::WithdrawUrgent { fam: only, p },
             Event::RoaAdded { p, asn, .. } => Event::RoaAdded { fam: only, p, asn },
             other => other,
         }
@@ -2976,6 +3021,9 @@ fn replacing() -> impl Strategy<Value = (Setup, Vec<Event>)> {
         12 => (p.clone(), any::<bool>())
             .prop_map(|(p, tag)| Event::Originate { fam: Fam::V4, p, tag }),
         10 => p.clone().prop_map(|p| Event::WithdrawOriginated { fam: Fam::V4, p }),
+        5 => (p.clone(), any::<bool>())
+            .prop_map(|(p, tag)| Event::OriginateUrgent { fam: Fam::V4, p, tag }),
+        5 => p.clone().prop_map(|p| Event::WithdrawUrgent { fam: Fam::V4, p }),
         2 => (peer.clone(), p.clone()).prop_map(|(peer, p)| Event::Announce {
             peer,
             fam: Fam::V4,
@@ -3564,6 +3612,16 @@ fn negative_control_egress_local_pref_off() {
     );
 }
 
+/// #789: a route in the table again is not the list's to withdraw.
+#[test]
+fn withdrawing_a_route_that_is_in_the_table_again_is_found() {
+    expect_found(
+        Mutant::WithdrawnThoughInTheTable,
+        2000,
+        &["End-of-RIB without"],
+    );
+}
+
 #[test]
 fn negative_control_reevaluation_drops_withdrawals() {
     // A policy change's pass never sends the withdrawals it decides.
@@ -4043,16 +4101,85 @@ fn refused_after_it_was_sent_ahead_of_the_walk() -> Result<Stats, String> {
     run_case(setup, &events)
 }
 
+/// The same, refused by a ROA: found by [`replacing`], without urgent changes,
+/// with `Mutant::EarlyVisitForgotten` on.
+fn invalid_after_a_withdrawal_sent_it_ahead_of_the_walk() -> Result<Stats, String> {
+    let fam = Fam::V6;
+    let setup = Setup {
+        rov: true,
+        hold_prefixes: 2,
+        mix: Mix::OnlyV6,
+        ..PLAIN
+    };
+    let originate = || Event::Originate {
+        fam,
+        p: 0,
+        tag: false,
+    };
+    let events = [
+        Event::Down {
+            peer: 0,
+            unclean: true,
+        },
+        originate(),
+        originate(),
+        Event::Up { peer: 0 },
+        Event::WithdrawOriginated { fam, p: 1 },
+        Event::RoaAdded { fam, p: 0, asn: 2 },
+        originate(),
+        Event::CompleteReplay,
+        originate(),
+        originate(),
+    ];
+    run_case(setup, &events)
+}
+
+/// The same for a route sent ahead because it was made urgent (#789), with the
+/// daemon's own holds.
+fn invalid_after_it_was_sent_ahead_as_urgent() -> Result<Stats, String> {
+    let fam = Fam::V6;
+    let setup = Setup {
+        rov: true,
+        hold_prefixes: 4096,
+        mix: Mix::OnlyV6,
+        ..PLAIN
+    };
+    let events = [
+        Event::Down {
+            peer: 4,
+            unclean: false,
+        },
+        Event::OriginateUrgent {
+            fam,
+            p: 0,
+            tag: false,
+        },
+        Event::Announce {
+            peer: 4,
+            fam,
+            p: 1,
+            ann: plain(0),
+        },
+        Event::Up { peer: 4 },
+        Event::RoaAdded { fam, p: 0, asn: 2 },
+    ];
+    run_case(setup, &events)
+}
+
 #[test]
 fn a_route_sent_ahead_of_the_walk_is_withdrawn_once_refused() {
     refused_after_it_was_sent_ahead_of_the_walk().unwrap();
+    invalid_after_a_withdrawal_sent_it_ahead_of_the_walk().unwrap();
+    invalid_after_it_was_sent_ahead_as_urgent().unwrap();
 }
 
 #[test]
 fn negative_control_early_visit_forgotten() {
     let _on = activate(Mutant::EarlyVisitForgotten);
-    let found = refused_after_it_was_sent_ahead_of_the_walk().unwrap_err();
-    assert!(found.contains("P0 holds V4 5"), "{found}");
+    let found = invalid_after_a_withdrawal_sent_it_ahead_of_the_walk().unwrap_err();
+    assert!(found.contains("P0 holds V6 0"), "{found}");
+    let found = invalid_after_it_was_sent_ahead_as_urgent().unwrap_err();
+    assert!(found.contains("P4 holds V6 0"), "{found}");
 }
 
 // The limits are several times the cases that it takes to find each.

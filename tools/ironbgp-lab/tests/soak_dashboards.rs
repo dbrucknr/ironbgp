@@ -1,6 +1,7 @@
 //! The soak dashboard's provisioned Grafana dashboards (`lab/soak/grafana/`)
-//! are valid JSON, use the provisioned datasource, and the flow diagram's
-//! canvas refers only to fields its own queries produce. Each of those
+//! are valid JSON, use the provisioned datasource, and query only metrics,
+//! labels and label values that the source emits. The flow diagram's canvas
+//! refers only to fields its own queries produce. Each of those
 //! queries appears, verbatim, in `lab/soak/FLOW-DIAGRAM.md`'s mapping
 //! table, so the document cannot drift from what the panel shows. That
 //! Grafana renders the panels is checked in the lab itself (FLOW-DIAGRAM.md,
@@ -44,8 +45,14 @@ fn provisioned_datasource_uid() -> String {
     uids[0].to_owned()
 }
 
+/// Every panel, those of a collapsed row included.
 fn panels(dash: &Value) -> Vec<&Value> {
-    dash["panels"].as_array().unwrap().iter().collect()
+    let mut all = Vec::new();
+    for p in dash["panels"].as_array().unwrap() {
+        all.push(p);
+        all.extend(p["panels"].as_array().into_iter().flatten());
+    }
+    all
 }
 
 #[test]
@@ -328,4 +335,355 @@ fn flow_diagram_doc_lists_every_query_verbatim() {
     }
     let extra: Vec<_> = documented.keys().filter(|k| !seen.contains(*k)).collect();
     assert!(extra.is_empty(), "documented but not queried: {extra:?}");
+}
+
+/// What the source emits: each metric with its labels, and the text it was
+/// read from. A metric is what a `counter!`, `gauge!` or `histogram!` call
+/// names, so documentation that has gone stale does not count.
+struct Emitted {
+    metrics: BTreeMap<String, BTreeSet<String>>,
+    /// The `kind`s of the state lock's timings: what the calls that take the
+    /// lock name.
+    lock_kinds: BTreeSet<String>,
+    /// The lab's own exporters. They build their label sets at run time, so
+    /// only the names can be read.
+    lab: String,
+}
+
+impl Emitted {
+    fn read() -> Self {
+        let root = soak().join("../..");
+        let mut daemon = String::new();
+        shipped_source(&root.join("crates"), &mut daemon);
+        let lab = [
+            "lab/common/hosts/procmon.py",
+            "tools/ironbgp-lab/src/exporter.rs",
+            "tools/ironbgp-lab/src/live.rs",
+        ]
+        .map(|f| std::fs::read_to_string(root.join(f)).unwrap())
+        .concat();
+        let mut metrics: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (kind, suffixes) in [
+            ("counter!(", &[""][..]),
+            ("gauge!(", &[""]),
+            ("histogram!(", &["_bucket", "_sum", "_count"]),
+        ] {
+            for call in daemon.split(kind).skip(1) {
+                let args = in_parentheses(call);
+                let name = args.split(',').next().unwrap().trim();
+                let name = match name.strip_prefix('"') {
+                    Some(literal) => literal.trim_end_matches('"'),
+                    None => match constant(&daemon, name) {
+                        Some(value) => value,
+                        // A name passed as an argument. A dashboard that uses
+                        // it fails here unless another call spells it out.
+                        None => continue,
+                    },
+                };
+                let mut labels: Vec<&str> = args.split("=>").collect();
+                labels.pop(); // after the last `=>` is a value
+                for suffix in suffixes {
+                    let known = metrics.entry(format!("{name}{suffix}")).or_default();
+                    known.extend(labels.iter().map(|before| {
+                        let label = before.rsplit(',').next().unwrap();
+                        label.trim().trim_matches('"').to_owned()
+                    }));
+                    if *suffix == "_bucket" {
+                        known.insert("le".to_owned());
+                    }
+                }
+            }
+        }
+        let mut lock_kinds = BTreeSet::new();
+        for call in ["write_timed(", "read_timed(", "apply_in_holds("] {
+            for call in daemon.split(call).skip(1) {
+                if let Some(kind) = in_parentheses(call).split('"').nth(1) {
+                    lock_kinds.insert(kind.to_owned());
+                }
+            }
+        }
+        Self {
+            metrics,
+            lock_kinds,
+            lab,
+        }
+    }
+
+    /// The values `metric` can have for `label`, or `None` if this check does
+    /// not know them.
+    fn values(&self, metric: &str, label: &str) -> Option<&BTreeSet<String>> {
+        (metric.starts_with("ironbgpd_state_lock_") && label == "kind").then_some(&self.lock_kinds)
+    }
+
+    /// Whether the lab's exporters have `metric`, as a whole word.
+    fn in_lab(&self, metric: &str) -> bool {
+        metric.starts_with("ironbgp_lab_")
+            && self
+                .lab
+                .split(|c: char| !is_name(c))
+                .any(|word| word == metric)
+    }
+}
+
+/// The Rust source under `dir` without its tests and comments.
+fn shipped_source(dir: &Path, out: &mut String) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !matches!(name.as_str(), "tests" | "benches" | "examples" | "target") {
+                shipped_source(&path, out);
+            }
+        } else if path.extension().is_some_and(|e| e == "rs") && !name.ends_with("tests.rs") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Up to the test module, if it is written out in the file: a
+            // `mod name;` near the top has the shipped code after it.
+            let inline_tests = text
+                .match_indices("\n#[cfg(test)]\nmod ")
+                .find(|(at, _)| text[at + 1..].lines().nth(1).unwrap().ends_with('{'));
+            let shipped = &text[..inline_tests.map_or(text.len(), |(at, _)| at)];
+            for line in shipped
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+            {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+}
+
+/// `text` up to the parenthesis that closes the one before it.
+fn in_parentheses(text: &str) -> &str {
+    let mut depth = 1;
+    let end = text.find(|c| {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        depth == 0
+    });
+    &text[..end.expect("a closing parenthesis")]
+}
+
+/// The value of the string constant `name`.
+fn constant<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = source.split_once(&format!("const {name}: &str = \""))?;
+    rest.split('"').next()
+}
+
+fn is_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The parts of a `PromQL` query that name something.
+#[derive(Default)]
+struct Query {
+    metrics: Vec<String>,
+    /// (metric, label, value) of each matcher.
+    matchers: Vec<(String, String, String)>,
+    /// The labels of `by (...)` and the like.
+    grouped: BTreeSet<String>,
+    aggregated: bool,
+}
+
+fn parse(expr: &str) -> Query {
+    let mut query = Query::default();
+    let mut rest = expr;
+    while let Some(c) = rest.chars().next() {
+        if c == '[' {
+            rest = rest.split_once(']').unwrap().1;
+        } else if c == '{' {
+            let (matchers, after) = rest[1..].split_once('}').unwrap();
+            let metric = query.metrics.last().expect("a metric before {").clone();
+            // No value used here holds a quote or a brace.
+            let parts: Vec<&str> = matchers.split('"').collect();
+            for [before, value] in parts.as_chunks::<2>().0 {
+                let label = before.trim_matches(|c| !is_name(c));
+                query
+                    .matchers
+                    .push((metric.clone(), label.to_owned(), (*value).to_owned()));
+            }
+            rest = after;
+        } else if is_name(c) {
+            let end = rest.find(|c| !is_name(c)).unwrap_or(rest.len());
+            let (word, after) = rest.split_at(end);
+            rest = after;
+            let argument = after.trim_start().strip_prefix('(');
+            match (word, argument) {
+                ("by" | "on" | "ignoring" | "group_left" | "group_right", Some(list)) => {
+                    let list = in_parentheses(list);
+                    query
+                        .grouped
+                        .extend(list.split(',').map(|l| l.trim().to_owned()));
+                    rest = &after.trim_start()[list.len() + 2..];
+                }
+                ("sum" | "max" | "min" | "avg" | "count", _) => query.aggregated = true,
+                ("and" | "or" | "unless" | "bool", _) | (_, Some(_)) => {}
+                _ if c.is_ascii_digit() => {}
+                _ => query.metrics.push(word.to_owned()),
+            }
+        } else {
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    query
+}
+
+/// What is wrong with a query and its legend.
+fn faults(emitted: &Emitted, expr: &str, legend: &str) -> Vec<String> {
+    let query = parse(expr);
+    let mut faults = Vec::new();
+    // Prometheus's scrape configuration adds these to every series.
+    let mut carried = BTreeSet::from(["job", "instance", "node"]);
+    let mut readable = true;
+    if query.metrics.is_empty() {
+        faults.push("no metric".to_owned());
+    }
+    for metric in &query.metrics {
+        if let Some(labels) = emitted.metrics.get(metric) {
+            carried.extend(labels.iter().map(String::as_str));
+        } else if emitted.in_lab(metric) {
+            readable = false;
+        } else if metric.starts_with("gnmic_") {
+            // The router's figures in the flow diagram, from a lab that is
+            // retired: FLOW-DIAGRAM.md says that they stay empty.
+            readable = false;
+        } else if !matches!(metric.as_str(), "up" | "scrape_duration_seconds") {
+            faults.push(format!("nothing emits {metric}"));
+            readable = false;
+        }
+    }
+    for (metric, label, value) in &query.matchers {
+        let Some(labels) = emitted.metrics.get(metric) else {
+            continue;
+        };
+        if !labels.contains(label) {
+            faults.push(format!("{metric} has no label {label}"));
+            continue;
+        }
+        if label == "le" {
+            continue;
+        }
+        // Not guessed from the rest of the source: a value that some other
+        // label has would pass, and leave the panel empty.
+        let Some(known) = emitted.values(metric, label) else {
+            faults.push(format!("add the values of {metric}'s {label} to `values`"));
+            continue;
+        };
+        for one in value.split('|') {
+            let found = match one.strip_suffix(".*") {
+                Some(start) => known.iter().any(|k| k.starts_with(start)),
+                None => known.contains(one),
+            };
+            if !found {
+                faults.push(format!("{metric} never has {label}=\"{one}\""));
+            }
+        }
+    }
+    for label in &query.grouped {
+        if readable && !carried.contains(label.as_str()) {
+            faults.push(format!("grouped by {label}, which no metric here has"));
+        }
+    }
+    for label in legend.split("{{").skip(1) {
+        let label = label.split("}}").next().unwrap().trim();
+        let shown = if query.aggregated {
+            query.grouped.contains(label)
+        } else {
+            !readable || carried.contains(label)
+        };
+        if !shown {
+            faults.push(format!("the legend's {label} is not in the result"));
+        }
+    }
+    faults
+}
+
+/// A renamed metric or label leaves an empty panel, which looks like one with
+/// nothing to report.
+#[test]
+fn queries_use_only_metrics_and_labels_the_source_emits() {
+    let emitted = Emitted::read();
+    let mut wrong = Vec::new();
+    for (file, dash) in &dashboards() {
+        for p in panels(dash) {
+            for t in p["targets"].as_array().into_iter().flatten() {
+                let expr = t["expr"].as_str().unwrap();
+                let legend = t["legendFormat"].as_str().unwrap_or_default();
+                for fault in faults(&emitted, expr, legend) {
+                    wrong.push(format!("{file}, panel {}: {fault}: {expr}", p["id"]));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The check above finds each kind of mistake, and passes the correct query.
+#[test]
+fn the_query_check_finds_each_kind_of_mistake() {
+    let emitted = Emitted::read();
+    for (expr, legend, fault) in [
+        ("ironbgpd_bgp_session_up", "{{peer}}", None),
+        ("ironbgpd_bgp_sessions_up", "", Some("nothing emits")),
+        ("ironbgp_lab_host_loads", "", Some("nothing emits")),
+        // A histogram has no series of its bare name.
+        (
+            "ironbgpd_state_lock_wait_seconds",
+            "",
+            Some("nothing emits"),
+        ),
+        (
+            "ironbgpd_bgp_session_up{afi=\"ipv4\"}",
+            "",
+            Some("has no label afi"),
+        ),
+        (
+            "rate(ironbgpd_state_lock_wait_seconds_count{kind=~\"event_batch|no_such_kind\"}[5s])",
+            "",
+            Some("never has kind=\"no_such_kind\""),
+        ),
+        // A value that only another metric's label has.
+        (
+            "ironbgpd_state_lock_wait_seconds_count{kind=\"ipv4\"}",
+            "",
+            Some("never has kind=\"ipv4\""),
+        ),
+        (
+            "ironbgpd_state_lock_wait_seconds_count{kind=~\"no_such.*\"}",
+            "",
+            Some("never has kind=\"no_such.*\""),
+        ),
+        (
+            "ironbgpd_bgp_session_up{peer=\"ipv4\"}",
+            "",
+            Some("add the values of"),
+        ),
+        (
+            "sum by (reason) (ironbgpd_bgp_session_up)",
+            "",
+            Some("grouped by reason"),
+        ),
+        (
+            "ironbgpd_bgp_session_up",
+            "{{afi}}",
+            Some("legend's afi is not"),
+        ),
+        (
+            "sum(ironbgpd_bgp_session_up)",
+            "{{peer}}",
+            Some("legend's peer is not"),
+        ),
+    ] {
+        let found = faults(&emitted, expr, legend);
+        match fault {
+            None => assert!(found.is_empty(), "{expr}: {found:?}"),
+            Some(fault) => assert!(
+                found.len() == 1 && found[0].contains(fault),
+                "{expr}: {found:?}"
+            ),
+        }
+    }
 }

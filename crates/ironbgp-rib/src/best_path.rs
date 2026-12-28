@@ -118,9 +118,18 @@ fn ip_addr<A: IpAddress>(address: A) -> IpAddr {
 /// [`is_resolvable_for`](NextHopOracle::is_resolvable_for) with the route's
 /// own prefix. The one check selection makes, for a reader that must say why
 /// a route is not selected.
+///
+/// An originated route ([`PeerType::Local`]) is only asked to have a reachable
+/// `NEXT_HOP` ([`is_reachable`](NextHopOracle::is_reachable)), and may cover
+/// it. §9.1.2.1 excludes routes "that would become unresolvable if they were
+/// installed in the Routing Table"; the daemon never installs an originated
+/// one, so it cannot take its own next hop's resolution over.
 #[must_use]
 pub fn next_hop_resolves<A: IpAddress>(route: RouteRef<'_, A>, oracle: &dyn NextHopOracle) -> bool {
     route.next_hop().is_none_or(|nh| {
+        if route.peer_type() == PeerType::Local {
+            return oracle.is_reachable(&nh);
+        }
         let nlri = route.nlri();
         oracle.is_resolvable_for(&nh, ip_addr(nlri.prefix().ip()), nlri.prefix_len())
     })
@@ -1875,6 +1884,58 @@ mod oracle_tests {
         let own = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0));
         assert!(select_best_with_oracle(&candidates, &NotFor(own, 24)).is_none());
         assert!(select_best_with_oracle(&candidates, &NotFor(own, 25)).is_some());
+    }
+
+    /// RFC 4271 §9.1.2.1 is about routes "that would become unresolvable if
+    /// they were installed in the Routing Table". An originated route is not
+    /// installed, so covering its own `NEXT_HOP` does not exclude it, in either
+    /// family; an unreachable one still does. A learned route is excluded.
+    #[test]
+    fn an_originated_route_may_cover_its_own_next_hop() {
+        use std::net::Ipv6Addr;
+
+        use ironbgp_types::{IpAddress, PeerType};
+
+        use crate::best_path::next_hop_resolves;
+
+        /// Every next hop resolves, unless the route for it were installed.
+        struct TakenOver {
+            reachable: bool,
+        }
+        impl NextHopOracle for TakenOver {
+            fn is_reachable(&self, _: &NextHop) -> bool {
+                self.reachable
+            }
+            fn is_resolvable_for(&self, _: &NextHop, _: IpAddr, _: u8) -> bool {
+                false
+            }
+            fn igp_metric(&self, _: &NextHop) -> Option<u32> {
+                None
+            }
+        }
+        fn check<A: IpAddress>(nlri: Nlri<A>, next_hop: NextHop) {
+            for (peer_type, reachable, selected) in [
+                (PeerType::Local, true, true),
+                (PeerType::Local, false, false),
+                (PeerType::External, true, false),
+                (PeerType::Internal, true, false),
+            ] {
+                let route = RouteBuilder::new(nlri, Origin::Igp, AsPath::new())
+                    .next_hop(next_hop)
+                    .peer_type(peer_type)
+                    .build();
+                assert_eq!(
+                    next_hop_resolves(route.view(), &TakenOver { reachable }),
+                    selected,
+                    "{nlri} {peer_type:?} reachable={reachable}"
+                );
+            }
+        }
+        check::<Ipv4Addr>("192.0.2.0/24".parse().unwrap(), nh(192, 0, 2, 1));
+        check::<Ipv6Addr>(
+            "2001:db8::/32".parse().unwrap(),
+            NextHop::V6("2001:db8::1".parse().unwrap()),
+        );
     }
 
     /// Step 1: when all candidates have unreachable next-hops, no route is

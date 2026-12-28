@@ -19,6 +19,7 @@
 //! warning, not an error.
 
 mod asn;
+mod bmp;
 mod daemon;
 mod graceful_restart;
 mod host;
@@ -54,6 +55,7 @@ impl Config {
         }
         peer::check_unique(&self.peers, &mut report);
         listeners::check(&self.daemon, &mut report);
+        bmp::check(&self.bmp_stations, &mut report);
         graceful_restart::check(self, &mut report);
         report
     }

@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use ironbgp_session::message::{PathAttribute, UpdateMessage};
 use ironbgp_session::transport::{
-    SessionCommand, SessionConfig, SessionEvent, SessionHandle, TerminationReason, UpdateSender,
+    SessionCommand, SessionConfig, SessionEvent, SessionHandle, SessionUpdates, TerminationReason,
+    UpdateSender, UpdatesWritten,
 };
 use ironbgp_types::{AsPath, Asn, Origin, PeerType};
 use tokio::sync::mpsc;
@@ -40,8 +41,10 @@ impl SessionHandle for MockSessionHandle {
     async fn next_event(&mut self) -> Option<SessionEvent> {
         let mut event = self.event_rx.recv().await?;
         if let SessionEvent::Established(info) = &mut event {
-            info.updates
-                .get_or_insert_with(|| UpdateSender(self.update_tx.clone()));
+            info.updates.get_or_insert_with(|| SessionUpdates {
+                sender: UpdateSender(self.update_tx.clone()),
+                written: UpdatesWritten::default(),
+            });
         }
         Some(event)
     }
@@ -164,6 +167,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
                 blackhole_authorized_prefixes: None,
             })
             .collect(),
+        bmp_stations: vec![],
         sidecar_path: None,
         restored: Default::default(),
         planned_restart_record: None,
@@ -719,6 +723,7 @@ fn established_info_for_peer(peer_as: u32) -> SessionEvent {
         )),
         without_capabilities: false,
         updates: None,
+        connection: None,
     })
 }
 

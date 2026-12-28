@@ -70,6 +70,9 @@ pub struct Args {
     /// Addresses the single changes take turns over.
     #[arg(long, default_value_t = 2000)]
     pub pool: usize,
+    /// Send them by the urgent calls, not the single-change ones.
+    #[arg(long)]
+    pub urgent: bool,
     /// Routes withdrawn and announced again by each burst, taken in turn.
     #[arg(long, value_delimiter = ',', default_value = "100,1000,10000,100000")]
     pub burst_sizes: Vec<usize>,
@@ -121,6 +124,7 @@ impl Args {
             settle: self.settle,
             rate: self.rate,
             pool: self.pool,
+            urgent: self.urgent,
             burst_sizes: self.burst_sizes.clone(),
             burst_gap: self.burst_gap,
             batch: self.batch,

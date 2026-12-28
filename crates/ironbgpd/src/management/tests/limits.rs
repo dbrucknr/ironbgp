@@ -23,14 +23,19 @@ use crate::{
     daemon::mutants::{Mutant, activate},
     management::{
         CatchPanic, Connections, HandlerPanics, InProgress, RequestLimits,
-        connections::MAX_STARTING, request_limits::Lane,
+        connections::MAX_STARTING,
+        request_limits::{DISCARD_TIMEOUT, DISCARD_TIMEOUT_IN_TEST, Lane},
     },
     proto,
 };
 
 const WAIT: Duration = Duration::from_secs(20);
 const ORIGINATE: &str = "/ironbgp.v1.OriginationService/OriginateRoute";
+const WITHDRAW: &str = "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute";
 const ORIGINATE_BATCH: &str = "/ironbgp.v1.OriginationService/OriginateRoutes";
+const ORIGINATE_URGENT: &str = "/ironbgp.v1.OriginationService/OriginateUrgentRoutes";
+const WITHDRAW_BATCH: &str = "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes";
+const WITHDRAW_URGENT: &str = "/ironbgp.v1.OriginationService/WithdrawUrgentRoutes";
 
 fn plaintext(max_connections: usize) -> Daemon {
     Daemon::start(
@@ -486,8 +491,9 @@ async fn until_refused(channel: &Channel, path: &'static str) -> Status {
     let deadline = Instant::now() + WAIT;
     loop {
         let mut call = stalled(channel, path);
-        // One that is refused is answered at once; one that is not never is.
-        if let Ok(status) = tokio::time::timeout(Duration::from_millis(200), &mut call).await {
+        // One that is refused is answered once the daemon has stopped waiting
+        // for its message; one that is not never is.
+        if let Ok(status) = tokio::time::timeout(2 * DISCARD_TIMEOUT, &mut call).await {
             return status.unwrap();
         }
         call.abort();
@@ -496,9 +502,9 @@ async fn until_refused(channel: &Channel, path: &'static str) -> Status {
 }
 
 /// Every lane but the withdrawals' filled over **one** connection. A
-/// withdrawal sent on that same connection, single or `batch`, is accepted; an
+/// withdrawal sent on that same connection, single or by `batch`, is accepted; an
 /// origination is refused with a status of its own and changes nothing.
-async fn a_withdrawal_gets_through(batch: bool) {
+async fn a_withdrawal_gets_through(batch: Option<&'static str>) {
     let metrics = metrics();
     let daemon = plaintext(2);
     let busy = channel(&daemon).await;
@@ -506,6 +512,7 @@ async fn a_withdrawal_gets_through(batch: bool) {
     for (path, lane) in [
         (ORIGINATE, Lane::Originate),
         (ORIGINATE_BATCH, Lane::OriginateBatch),
+        (ORIGINATE_URGENT, Lane::OriginateUrgent),
         ("/ironbgp.v1.PeerService/CompleteReplay", Lane::OtherWrite),
         ("/ironbgp.v1.RibService/ListRoutes", Lane::Read),
         ("/ironbgp.v1.PeerService/WatchPeers", Lane::Watch),
@@ -516,6 +523,7 @@ async fn a_withdrawal_gets_through(batch: bool) {
     for (path, kind) in [
         (ORIGINATE, "originate"),
         (ORIGINATE_BATCH, "originate_batch"),
+        (ORIGINATE_URGENT, "originate_urgent"),
     ] {
         let status = until_refused(&busy, path).await;
         assert_eq!(status.code(), Code::Aborted, "{status:?}");
@@ -541,10 +549,10 @@ async fn a_withdrawal_gets_through(batch: bool) {
     assert_eq!(refused.code(), Code::Aborted, "{refused:?}");
     assert_eq!(daemon.routing().await.originated, [ORIGINATED]);
 
-    if batch {
+    if let Some(batch) = batch {
         unary::<_, proto::WithdrawOriginatedRoutesResponse>(
             &busy,
-            "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
+            batch,
             proto::WithdrawOriginatedRoutesRequest {
                 prefixes: vec![ORIGINATED.to_owned()],
                 expect_daemon_instance_id: None,
@@ -573,26 +581,64 @@ async fn a_withdrawal_gets_through(batch: bool) {
 
 #[tokio::test]
 async fn a_withdrawal_gets_through_while_everything_else_is_at_its_limit() {
-    a_withdrawal_gets_through(false).await;
+    a_withdrawal_gets_through(None).await;
 }
 
 #[tokio::test]
 async fn a_batch_of_withdrawals_gets_through_while_everything_else_is_at_its_limit() {
-    a_withdrawal_gets_through(true).await;
+    a_withdrawal_gets_through(Some(WITHDRAW_BATCH)).await;
+}
+
+#[tokio::test]
+async fn an_urgent_withdrawal_gets_through_while_everything_else_is_at_its_limit() {
+    a_withdrawal_gets_through(Some(WITHDRAW_URGENT)).await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "a batch of withdrawals is accepted")]
+async fn control_urgent_withdrawals_share_the_originations_places() {
+    let _mutant = activate(Mutant::WithdrawalsShareLanes);
+    a_withdrawal_gets_through(Some(WITHDRAW_URGENT)).await;
+}
+
+/// Ordinary batches, of both kinds, do not take the places of urgent ones.
+#[tokio::test]
+async fn an_urgent_batch_gets_through_while_ordinary_batches_are_at_their_limit() {
+    let daemon = plaintext(2);
+    let busy = channel(&daemon).await;
+    let mut calls = Vec::new();
+    for (path, lane) in [
+        (ORIGINATE_BATCH, Lane::OriginateBatch),
+        (WITHDRAW_BATCH, Lane::WithdrawBatch),
+    ] {
+        calls.extend((0..lane.places()).map(|_| stalled(&busy, path)));
+        assert_eq!(until_refused(&busy, path).await.code(), Code::Aborted);
+    }
+    let mut client = daemon.client();
+    let originated = client
+        .originate_urgent_routes(batch(["192.0.2.0/24".to_owned()]))
+        .await
+        .expect("an urgent batch is accepted");
+    assert_eq!(originated.count, 1);
+    client
+        .withdraw_urgent_routes(vec!["192.0.2.0/24".to_owned()])
+        .await
+        .expect("an urgent withdrawal is accepted");
+    assert!(calls.iter().all(|call| !call.is_finished()));
 }
 
 #[tokio::test]
 #[should_panic(expected = "a withdrawal is accepted")]
 async fn control_withdrawals_share_the_originations_places() {
     let _mutant = activate(Mutant::WithdrawalsShareLanes);
-    a_withdrawal_gets_through(false).await;
+    a_withdrawal_gets_through(None).await;
 }
 
 #[tokio::test]
 #[should_panic(expected = "a batch of withdrawals is accepted")]
 async fn control_batches_of_withdrawals_share_the_originations_places() {
     let _mutant = activate(Mutant::WithdrawalsShareLanes);
-    a_withdrawal_gets_through(true).await;
+    a_withdrawal_gets_through(Some(WITHDRAW_BATCH)).await;
 }
 
 /// #656: with every place for originations taken, on the same connection, a
@@ -737,6 +783,167 @@ async fn a_client_at_the_limit_is_never_refused() {
     for caller in callers.collect::<Vec<_>>() {
         caller.await.unwrap();
     }
+}
+
+/// One HTTP/2 frame (RFC 9113 §4.1).
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(payload.len()).unwrap().to_be_bytes();
+    let mut out = vec![len[1], len[2], len[3], kind, flags];
+    out.extend(stream.to_be_bytes());
+    out.extend(payload);
+    out
+}
+
+/// The header block of a gRPC call to `path`: literals without indexing, with
+/// the names written out (RFC 7541 §6.2.2).
+fn header_block(path: &str) -> Vec<u8> {
+    let fields = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", path),
+        (":authority", "localhost"),
+        ("content-type", "application/grpc"),
+        ("te", "trailers"),
+    ];
+    let mut out = Vec::new();
+    for (name, value) in fields {
+        out.push(0);
+        for text in [name, value] {
+            out.push(u8::try_from(text.len()).unwrap());
+            out.extend(text.as_bytes());
+        }
+    }
+    out
+}
+
+/// Reads frames until the answer to a PING, and returns how many calls were
+/// answered before it. Panics if the daemon ends the connection.
+async fn answers_until_pong(stream: &mut TcpStream) -> usize {
+    const HEADERS: u8 = 1;
+    const PING: u8 = 6;
+    const GOAWAY: u8 = 7;
+    let mut answers = 0;
+    loop {
+        let mut head = [0; 9];
+        stream
+            .read_exact(&mut head)
+            .await
+            .expect("the daemon closed the connection");
+        let len = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+        let mut payload = vec![0; len as usize];
+        stream.read_exact(&mut payload).await.unwrap();
+        match head[3] {
+            HEADERS => answers += 1,
+            PING if head[4] == 1 => return answers,
+            GOAWAY => panic!(
+                "the daemon closed the connection: {}",
+                String::from_utf8_lossy(&payload[8..])
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// A client whose changes are refused may send them again for as long as it
+/// takes: its connection, and every other call on it, stays. A refusal can
+/// overtake the message of the request it answers. The HTTP/2 library counts
+/// small DATA frames that nobody reads against the connection, and closes it
+/// after some 2,300.
+///
+/// The frames are written by hand, because a client library sends the message
+/// right behind the headers and which of the two the daemon acts on first is
+/// chance. Here the messages are sent once the daemon has counted the refusals,
+/// which it does as soon as it has a request's headers.
+#[tokio::test]
+async fn a_client_refused_thousands_of_times_keeps_its_connection() {
+    const CALLS: u32 = 100;
+    const REFUSALS: &str = "ironbgpd_management_requests_refused_total";
+    let metrics = metrics();
+    let daemon = plaintext(4);
+    let holder = channel(&daemon).await;
+    let held: Vec<_> = (0..Lane::Withdraw.places())
+        .map(|_| stalled(&holder, WITHDRAW))
+        .collect();
+    until_refused(&holder, WITHDRAW).await;
+    // The messages always come, so only a busy machine could reach the limit.
+    DISCARD_TIMEOUT_IN_TEST.set(Some(WAIT));
+    // Every place is taken, and what was refused before is counted.
+    metrics.read(REFUSALS, Some("withdraw"));
+
+    let mut stream = daemon.dial().await;
+    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    hello.extend(frame(4, 0, 0, &[]));
+    stream.write_all(&hello).await.unwrap();
+    let headers = header_block(WITHDRAW);
+    // A gRPC message (not compressed, 14 octets) with field 1, the prefix.
+    let mut message = vec![0, 0, 0, 0, 14, 0x0a, 12];
+    message.extend(b"192.0.2.0/24");
+
+    let mut answers = 0;
+    for wave in 0..40 {
+        let ids = (0..CALLS).map(|i| 1 + 2 * (wave * CALLS + i));
+        let first: Vec<u8> = ids
+            .clone()
+            .flat_map(|id| frame(1, 4, id, &headers))
+            .collect();
+        stream.write_all(&first).await.unwrap();
+        // The daemon has acted on all the headers, and has nothing else.
+        let deadline = Instant::now() + WAIT;
+        let mut refused = 0.0;
+        while refused < f64::from(CALLS) {
+            assert!(Instant::now() < deadline, "only {refused} were refused");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            refused += metrics.read(REFUSALS, Some("withdraw")).unwrap_or(0.0);
+        }
+        let mut then: Vec<u8> = ids
+            .flat_map(|id| [frame(0, 0, id, &message), frame(0, 1, id, &[])].concat())
+            .collect();
+        then.extend(frame(6, 0, 0, &[0; 8]));
+        stream.write_all(&then).await.unwrap();
+        answers += tokio::time::timeout(WAIT, answers_until_pong(&mut stream))
+            .await
+            .expect("the daemon answers");
+    }
+    // The answers to the last wave may come after its PING's.
+    let deadline = Instant::now() + WAIT;
+    while answers < 40 * CALLS as usize {
+        assert!(Instant::now() < deadline, "only {answers} answers");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        stream.write_all(&frame(6, 0, 0, &[0; 8])).await.unwrap();
+        answers += answers_until_pong(&mut stream).await;
+    }
+    for call in held {
+        call.abort();
+    }
+}
+
+/// A refusal waits for the message of its request, but not for ever: the
+/// client is told, and has its stream back, when the time is up.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_does_not_wait_for_ever_for_the_message() {
+    let limits = RequestLimits::new();
+    let mut service = limits.layer(Handler(|_| std::future::pending()));
+    let held: Vec<_> = (0..Lane::Withdraw.places())
+        .map(|_| service.call(request(WITHDRAW, Body::new(Never))))
+        .collect();
+    assert_eq!(limits.free(Lane::Withdraw), 0);
+
+    let began = Instant::now();
+    let call = service.call(request(WITHDRAW, Body::new(Never)));
+    let response = tokio::time::timeout(Duration::from_secs(3600), call)
+        .await
+        .expect("the refusal waits for ever")
+        .unwrap();
+    assert_eq!(began.elapsed(), Duration::from_secs(1));
+    let status = Status::from_header_map(response.headers()).unwrap();
+    assert_eq!(status.code(), Code::Aborted, "{status:?}");
+
+    // Nor does it wait when there is nothing to wait for.
+    let began = Instant::now();
+    let message = Body::new("message".to_owned());
+    service.call(request(WITHDRAW, message)).await.unwrap();
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    drop(held);
 }
 
 /// A batch of the largest size is refused with the same status: the answer
@@ -991,7 +1198,11 @@ async fn places_are_held_for_as_long_as_the_request_holds_memory() {
         assert_eq!(limits.free(lane), all - 1, "{path}");
         let response = call.as_mut().await.unwrap();
         drop(call);
-        let held = usize::from(!matches!(lane, Lane::Withdraw | Lane::WithdrawBatch));
+        let withdrawal = matches!(
+            lane,
+            Lane::Withdraw | Lane::WithdrawBatch | Lane::WithdrawUrgent
+        );
+        let held = usize::from(!withdrawal);
         assert_eq!(limits.free(lane), all - held, "{path}: response unread");
         drop(response);
         assert_eq!(limits.free(lane), all, "{path}: response read");
@@ -1140,6 +1351,8 @@ fn the_lanes_have_the_places_that_are_documented() {
             ("originate_batch", 4),
             ("withdraw", 64),
             ("withdraw_batch", 4),
+            ("originate_urgent", 8),
+            ("withdraw_urgent", 8),
             ("other_write", 16),
             ("read", 48),
             ("watch", 16),
@@ -1148,7 +1361,7 @@ fn the_lanes_have_the_places_that_are_documented() {
     );
     assert_eq!(
         crate::management::request_limits::OTHER_PLACES,
-        64 + 4 + 16 + 48 + 16 + 8
+        64 + 4 + 8 + 16 + 48 + 16 + 8
     );
 }
 
@@ -1162,6 +1375,8 @@ fn every_rpc_has_the_lane_it_should() {
             "OriginateRoutes" => Lane::OriginateBatch,
             "WithdrawOriginatedRoute" => Lane::Withdraw,
             "WithdrawOriginatedRoutes" => Lane::WithdrawBatch,
+            "OriginateUrgentRoutes" => Lane::OriginateUrgent,
+            "WithdrawUrgentRoutes" => Lane::WithdrawUrgent,
             "WatchRoutes" => Lane::WatchRoutes,
             "WatchPeers" | "ServerReflectionInfo" => Lane::Watch,
             _ if access == RpcAccess::Read => Lane::Read,

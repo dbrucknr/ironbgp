@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::io;
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::codec::Encoder;
 
@@ -107,26 +107,31 @@ impl<W: AsyncWrite + Unpin + Send> MessageSink<W> {
         self.codec.set_asn_width(width);
     }
 
+    /// See [`super::BgpWriter::sent_open`].
+    pub(super) fn sent_open(&self) -> Option<Bytes> {
+        self.codec.sent_open()
+    }
+
     pub(super) fn set_send_limit(&mut self, limit: MessageSizeLimit) {
         self.codec.set_send_limit(limit);
     }
 
     /// See [`super::BgpWriter::queue`].
     pub(super) fn queue(&mut self, msg: BgpMessage) -> io::Result<usize> {
+        let before = self.buf.len();
         // The lab judge's negative controls: the same UPDATE twice, or a
-        // KEEPALIVE in place of a withdrawal (`crate::lab_mutant`).
+        // KEEPALIVE in place of a withdrawal (`crate::lab_mutant`). A
+        // duplicate is accounted for as part of its original, since the
+        // caller counts one message for each call.
         #[cfg(feature = "lab-mutants")]
         let msg = {
             let mut out = crate::lab_mutant::apply(msg);
             let last = out.pop().expect("apply returns at least one message");
             for extra in out {
-                let before = self.buf.len();
                 self.codec.encode(extra, &mut self.buf)?;
-                self.unwritten.push_back(self.buf.len() - before);
             }
             last
         };
-        let before = self.buf.len();
         self.codec.encode(msg, &mut self.buf)?;
         let added = self.buf.len() - before;
         self.unwritten.push_back(added);

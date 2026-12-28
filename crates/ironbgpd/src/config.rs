@@ -40,6 +40,9 @@ pub struct Config {
     pub daemon: DaemonConfig,
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
+    /// The BMP stations this daemon reports to, one `[[bmp_station]]` each.
+    #[serde(default, rename = "bmp_station")]
+    pub bmp_stations: Vec<BmpStationConfig>,
     /// Path to the dynamic-peer sidecar file.  Not present in TOML — set by
     /// the caller (e.g. `main`) after parsing so the daemon can persist peers
     /// added via `add_peer` across restarts.
@@ -835,6 +838,69 @@ fn default_management_connections() -> NonZeroU16 {
 
 fn default_management_address() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+/// One `[[bmp_station]]`: a monitoring station the daemon connects to and
+/// sends BMP (RFC 7854). Read at startup only.
+///
+/// ```toml
+/// [[bmp_station]]
+/// address = "192.0.2.10"
+/// port    = 1790
+/// ```
+///
+/// BMP has neither authentication nor encryption: whoever can read the
+/// connection sees what the station is sent, and the station is whoever answers
+/// at the address (RFC 7854 §11). Keep it on a trusted network.
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BmpStationConfig {
+    pub address: IpAddr,
+    /// The station's TCP port. There is no default: no port is assigned to
+    /// BMP, and collectors differ.
+    pub port: u16,
+    /// What the station is told is this router's name (the sysName of RFC 7854
+    /// §4.4). The host's name if unset.
+    #[serde(default)]
+    pub system_name: Option<String>,
+    /// The tables it is sent. None if unset: only the sessions, which every
+    /// station is told of.
+    #[serde(default)]
+    pub views: Vec<BmpView>,
+}
+
+/// A table a BMP station can be sent (ADR-121).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BmpView {
+    /// The routes selected as best, whichever peer or client they came from
+    /// (RFC 9069).
+    LocRib,
+}
+
+impl BmpStationConfig {
+    /// The most characters a sysName may have (RFC 1213, `sysName`: "SIZE
+    /// (0..255)").
+    pub const MAX_SYSTEM_NAME: usize = 255;
+
+    /// Whether `name` can be sent as a sysName: printable ASCII, not empty, and
+    /// not too long.
+    #[must_use]
+    pub fn is_system_name(name: &str) -> bool {
+        (1..=Self::MAX_SYSTEM_NAME).contains(&name.len())
+            && name.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+    }
+
+    /// The configured name, or the host's. RFC 7854 §4.3 requires one, so a
+    /// host whose name can't be read or sent is "ironbgpd".
+    #[must_use]
+    pub fn reported_name(&self) -> String {
+        self.system_name
+            .clone()
+            .or_else(|| nix::unistd::gethostname().ok()?.into_string().ok())
+            .filter(|name| Self::is_system_name(name))
+            .unwrap_or_else(|| "ironbgpd".to_owned())
+    }
 }
 
 /// RTR server connection settings for RPKI Route Origin Validation.
@@ -1796,6 +1862,7 @@ const KNOWN_TABLES: &[(&[&str], &str)] = &[
     (&["daemon", "management"], "[daemon.management]"),
     (&["daemon", "management", "tls"], "[daemon.management.tls]"),
     (&["peers", "[]"], "[[peers]]"),
+    (&["bmp_station", "[]"], "[[bmp_station]]"),
 ];
 
 /// For serde's "unknown field `k`, expected …" about the key at byte

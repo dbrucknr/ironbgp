@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 
 use super::DaemonState;
 use super::mutants::{self, Mutant};
-use super::outbound_queue::{HoldLimits, HoldUnit, hold_trace};
+use super::outbound_queue::{FamilyQueue, HOLD_PREFIXES, HoldLimits, HoldUnit, Work, hold_trace};
 use crate::config;
 
 const LOCAL_AS: u32 = 65001;
@@ -67,13 +67,24 @@ fn session(
     limits: HoldLimits,
     extended: bool,
 ) -> (DaemonState, mpsc::Receiver<UpdateMessage>) {
+    session_with_room(table, limits, extended, QUEUE)
+}
+
+/// As [`session`], with room for `queue` UPDATEs at a time: 1 is a peer so
+/// slow that the pump runs for one UPDATE after another.
+fn session_with_room(
+    table: &BTreeMap<Nlri<Ipv4Addr>, u32>,
+    limits: HoldLimits,
+    extended: bool,
+    queue: usize,
+) -> (DaemonState, mpsc::Receiver<UpdateMessage>) {
     let cfg: config::Config = toml::from_str(&format!(
         "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
          [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
          import_default = \"accept\"\nexport_default = \"accept\"\n"
     ))
     .unwrap();
-    let (tx, rx) = mpsc::channel(QUEUE);
+    let (tx, rx) = mpsc::channel(queue);
     let mut state = DaemonState::new(
         LOCAL_AS,
         LOCAL_ID,
@@ -883,4 +894,253 @@ fn the_single_change_count_fails_with_a_withdrawal_first_or_a_resend() {
         let names: Vec<&str> = wrong.iter().map(|w| w.split(':').next().unwrap()).collect();
         assert_eq!(names, failing, "{mutant:?}: {wrong:?}");
     }
+}
+
+// ── Counted cost: decisions built per change ─────────────────────────────
+
+/// Decisions built to send `k` changes that each have their own attributes,
+/// so that each takes an UPDATE of its own, made at once after a table whose
+/// routes share theirs. Checks that all of them arrive.
+fn decisions_for_distinct_changes(k: u32) -> usize {
+    let (mut state, mut rx, mut peer) = idle_session(&base_table(20_000));
+    // The table's own later changes, which share theirs too.
+    let shared = (0..20_000).map(|i| route(base_prefix(i), 1)).collect();
+    state.originate_routes(shared);
+    per_pump(&mut state, &mut rx, &mut peer);
+    hold_trace::take_total();
+    let distinct = (0..k).map(|i| route(base_prefix(i), 1_000 + i)).collect();
+    state.originate_routes(distinct);
+    let pumps = per_pump(&mut state, &mut rx, &mut peer);
+    let sent: usize = pumps.iter().map(Vec::len).sum();
+    assert_eq!(sent, k as usize, "one UPDATE for each");
+    for i in 0..k {
+        assert_eq!(peer.table[&base_prefix(i)], 1_000 + i);
+    }
+    hold_trace::take_total()[HoldUnit::Decided as usize]
+}
+
+/// The work of a hold is proportional to what it sends: a window's prefixes
+/// left unsent are at most what was sent (`pump_family`), so there are at most
+/// two decisions for each change, and one hold's worth more in the first pump,
+/// which still has the table's guess.
+///
+/// Found by pausing a router (#286): with the table's guess kept, a release
+/// build took 21 s to send 160,000 such changes, and takes 0.5 s without.
+const fn most_decisions(k: usize) -> usize {
+    2 * k + super::outbound_queue::HOLD_PREFIXES
+}
+
+#[test]
+fn changes_that_share_nothing_are_built_about_once_each() {
+    let built = decisions_for_distinct_changes(20_000);
+    assert!(
+        built <= most_decisions(20_000),
+        "{built} decisions built to send 20,000 changes"
+    );
+}
+
+/// Negative control: with the guess kept as it was, the check above fails.
+#[test]
+fn the_decision_count_fails_when_the_estimate_is_kept() {
+    let _on = mutants::activate(Mutant::ChangeEstimateKept);
+    let built = decisions_for_distinct_changes(20_000);
+    assert!(
+        built > most_decisions(20_000),
+        "only {built} decisions with the estimate kept"
+    );
+}
+
+/// UPDATEs that 20,000 changes with shared attributes take, right after a
+/// single change that went alone; and the fewest they can take.
+fn updates_for_a_batch_after_a_single_change() -> (usize, usize) {
+    let (mut state, mut rx, mut peer) = idle_session(&BTreeMap::new());
+    state.originate_route(route(change_prefix(50_000), 9));
+    per_pump(&mut state, &mut rx, &mut peer);
+    let batch: Vec<_> = (0..20_000).map(change_prefix).collect();
+    let mut updates = 0;
+    for run in batch.chunks(super::outbound_queue::HOLD_PREFIXES) {
+        state.originate_routes(run.iter().map(|&p| route(p, 100)).collect());
+        let pumps = per_pump(&mut state, &mut rx, &mut peer);
+        updates += pumps.iter().map(Vec::len).sum::<usize>();
+        state.originate_route(route(change_prefix(50_000), 10));
+        per_pump(&mut state, &mut rx, &mut peer);
+    }
+    let fewest = batch
+        .chunks(super::outbound_queue::HOLD_PREFIXES)
+        .map(|run| fewest_updates(run, peer.attributes_len.unwrap(), MAX_LEN))
+        .sum();
+    (updates, fewest)
+}
+
+/// A single change goes alone because it is alone. It says nothing of how
+/// many prefixes fit, so the batch after it is packed as full as ever.
+#[test]
+fn a_single_change_does_not_loosen_the_packing_of_the_next_batch() {
+    let (updates, fewest) = updates_for_a_batch_after_a_single_change();
+    assert_eq!(updates, fewest);
+}
+
+/// Negative control: with the guess lowered by every change, it isn't.
+#[test]
+fn the_packing_check_fails_when_a_single_change_lowers_the_estimate() {
+    let _on = mutants::activate(Mutant::ChangeEstimateFollowsAll);
+    let (updates, fewest) = updates_for_a_batch_after_a_single_change();
+    assert!(updates > fewest, "{updates} UPDATEs, the fewest");
+}
+
+/// To a peer with room for one UPDATE at a time: 500 changes that share
+/// nothing, then 20,000 that share their attributes. The UPDATEs of the
+/// second batch, and the fewest it can take.
+fn updates_for_a_shared_batch_after_distinct_ones() -> (usize, usize) {
+    let limits = HoldLimits {
+        time: Duration::from_secs(3600),
+        ..HoldLimits::DAEMON
+    };
+    let (mut state, mut rx) = session_with_room(&base_table(2_000), limits, false, 1);
+    let mut peer = Peer::new(MAX_LEN);
+    run(&mut state, &mut rx, &mut peer, |_, _| {});
+    state.originate_routes((0..500).map(|i| route(base_prefix(i), 1_000 + i)).collect());
+    per_pump(&mut state, &mut rx, &mut peer);
+    let batch: Vec<_> = (0..20_000).map(change_prefix).collect();
+    state.originate_routes(batch.iter().map(|&p| route(p, 100)).collect());
+    let pumps = per_pump(&mut state, &mut rx, &mut peer);
+    assert!(batch.iter().all(|p| peer.table.get(p) == Some(&100)));
+    let fewest = fewest_updates(&batch, peer.attributes_len.unwrap(), MAX_LEN);
+    (pumps.iter().map(Vec::len).sum(), fewest)
+}
+
+/// The guess rises again once all that was built goes: doubled each time, so
+/// from 1 to the 810 prefixes a full UPDATE holds here in ten UPDATEs.
+const RAMP: usize = 10;
+
+#[test]
+fn a_slow_peer_gets_full_updates_again_after_changes_that_share_nothing() {
+    let (updates, fewest) = updates_for_a_shared_batch_after_distinct_ones();
+    assert!(
+        updates <= fewest + RAMP,
+        "{updates} UPDATEs, where {fewest} suffice"
+    );
+}
+
+/// Negative control: with the guess never raised, each UPDATE has one prefix.
+#[test]
+fn the_slow_peer_check_fails_when_the_estimate_is_never_raised() {
+    let _on = mutants::activate(Mutant::ChangeEstimateNeverRaised);
+    let (updates, fewest) = updates_for_a_shared_batch_after_distinct_ones();
+    assert!(updates > fewest + RAMP, "only {updates} UPDATEs");
+}
+
+/// To a peer with room for one UPDATE at a time: 2,000 /32s are replaced by the
+/// /16 that covers them, so their withdrawals wait for it (ADR-101) and then
+/// are all that is left. Before that, blocks replaced by halves that share
+/// nothing. The UPDATEs that withdraw the /32s, and the fewest that can.
+fn updates_that_withdraw_what_an_aggregate_replaces() -> (usize, usize) {
+    let limits = HoldLimits {
+        time: Duration::from_secs(3600),
+        ..HoldLimits::DAEMON
+    };
+    let block = |i: u32, half: u32, len: u8| {
+        Nlri::new(Ipv4Addr::from(0x0c00_0000 + (i << 8) + (half << 7)), len).unwrap()
+    };
+    let hosts: Vec<_> = (0..2_000).map(change_prefix).collect();
+    let table = (0..50)
+        .map(|i| block(i, 0, 24))
+        .chain(hosts.iter().copied());
+    let table = table.map(|p| (p, BASE_MED)).collect();
+    let (mut state, mut rx) = session_with_room(&table, limits, false, 1);
+    let mut peer = Peer::new(MAX_LEN);
+    run(&mut state, &mut rx, &mut peer, |_, _| {});
+
+    // Takes the room, so that all that follows is pending together.
+    state.originate_routes(vec![route(change_prefix(60_000), 1)]);
+    // What is withdrawn below has a change pending from before the routes that
+    // replace it, so its turn comes before theirs, and it waits.
+    let blocks: Vec<_> = (0..50).map(|i| block(i, 0, 24)).collect();
+    let changed = blocks.iter().chain(&hosts).map(|&p| route(p, 2));
+    state.originate_routes(changed.collect());
+    let halves = (0..50).flat_map(|i| [(i, 0), (i, 1)]);
+    let halves = halves.map(|(i, half)| route(block(i, half, 25), 1_000 + 2 * i + half));
+    state.originate_routes(halves.collect());
+    state.withdraw_originated_routes(&blocks);
+    let aggregate = Nlri::new(Ipv4Addr::from(0x6440_0000), 16).unwrap();
+    state.originate_routes(vec![route(aggregate, BASE_MED)]);
+    state.withdraw_originated_routes(&hosts);
+    let pumps = per_pump(&mut state, &mut rx, &mut peer);
+
+    assert!(hosts.iter().all(|p| !peer.table.contains_key(p)));
+    assert!(peer.table.contains_key(&aggregate));
+    let withdrawing = pumps.iter().flatten();
+    let withdrawing = withdrawing.filter(|(w, _)| w.iter().any(|p| p.prefix_len() == 32));
+    // RFC 4271 §4.3: withdrawn routes take the same octets as NLRI, and an
+    // UPDATE that only withdraws has no attributes.
+    (withdrawing.count(), fewest_updates(&hosts, 0, MAX_LEN))
+}
+
+#[test]
+fn a_slow_peer_gets_full_updates_of_what_an_aggregate_replaces() {
+    let (updates, fewest) = updates_that_withdraw_what_an_aggregate_replaces();
+    assert!(
+        updates <= fewest + RAMP,
+        "{updates} UPDATEs, where {fewest} suffice"
+    );
+}
+
+/// The rules of [`FamilyQueue::learn_packing`], one by one, from a guess of 100
+/// (`changes_per_update`'s documentation).
+#[test]
+fn what_a_pump_teaches_of_how_many_prefixes_fit() {
+    // most_full, prefixes, updates, left unsent, more waits; then the guess of
+    // changes, and of walked prefixes.
+    let cases = [
+        (
+            "a full UPDATE says how many fit",
+            (810, 900, 3, true, true),
+            810,
+            810,
+        ),
+        ("too many were built", (0, 30, 10, true, true), 3, 3),
+        ("all went, more waits", (0, 100, 1, false, true), 200, 100),
+        ("all went, nothing waits", (0, 1, 1, false, false), 100, 1),
+        ("no room or time", (0, 0, 0, false, true), 100, 100),
+        ("built, and nothing sent", (0, 0, 0, true, true), 100, 100),
+    ];
+    for (what, (most_full, prefixes, updates, unsent, more), changes, walked) in cases {
+        for (work, expected) in [
+            (Work::Later, changes),
+            (Work::Waiting, changes),
+            (Work::Urgent, changes),
+            (Work::UrgentWaiting, changes),
+            (Work::Walk, walked),
+        ] {
+            let mut queue = FamilyQueue::<Ipv4Addr>::default();
+            *queue.per_update(work) = 100;
+            if more {
+                match work {
+                    Work::Walk => queue.mark_walked(change_prefix(1), false),
+                    Work::Later => queue.mark_change(change_prefix(1)),
+                    Work::Waiting => queue.wait(change_prefix(1)),
+                    Work::Urgent => {
+                        queue.mark_change(change_prefix(1));
+                        queue.make_urgent(change_prefix(1), false);
+                    }
+                    Work::UrgentWaiting => {
+                        queue.mark_change(change_prefix(1));
+                        queue.make_urgent(change_prefix(1), false);
+                        queue.wait(change_prefix(1));
+                    }
+                }
+            }
+            queue.learn_packing(work, most_full, prefixes, updates, unsent);
+            assert_eq!(*queue.per_update(work), expected, "{what}: {work:?}");
+        }
+    }
+    let mut queue = FamilyQueue::<Ipv4Addr>::default();
+    *queue.per_update(Work::Waiting) = HOLD_PREFIXES;
+    queue.wait(change_prefix(1));
+    queue.learn_packing(Work::Waiting, 0, 9, 1, false);
+    assert_eq!(
+        *queue.per_update(Work::Waiting),
+        HOLD_PREFIXES,
+        "a hold's worth at most"
+    );
 }

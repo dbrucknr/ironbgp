@@ -80,7 +80,7 @@ The session is Established, but the router lacks routes: `ADV` in
 |---|---|---|
 | `ADV` is 0 for an eBGP peer | `export_default` is `reject`, the RFC 8212 default for eBGP: nothing is sent unless policy allows it | `export_default = "accept"` (or `ironbgp policy set-export <peer> accept`, which is saved and overrides the file across restarts) |
 | `ironbgp route list-originated` shows the route; `ironbgp route best <prefix>` does not, or names another peer | The originated route is held but not selected. Its next hop must resolve in `next_hop_table`; one that does not resolve is not advertised | Give the host a route to the next hop (connected, static or default). A `blackhole` route covering the next hop makes it unresolvable ([Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables)) |
-| Log: `route not selected: installed, it would take over the resolution of its own next hop` | The route would resolve its own next hop: a self-recursive route, excluded from selection ([ADR-007](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-007--self-recursive-routes-are-excluded-from-selection)) | Originate it with a next hop outside the prefix, or install routes in a `fib_table` apart from `next_hop_table` |
+| Log: `route not selected: installed, it would take over the resolution of its own next hop` | The route would resolve its own next hop: a self-recursive route, excluded from selection ([ADR-007](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-007--self-recursive-routes-are-excluded-from-selection)). Only learned routes are: an originated one may cover its next hop | Have the peer send it with a next hop outside the prefix, or install routes in a `fib_table` apart from `next_hop_table` |
 | The router has the route but with our address as next hop, not the one the controller gave | `originated_next_hop_v4`/`_v6 = "rewrite"`, the default: an eBGP peer is sent the session's own address (RFC 4271 §5.1.3). `route originate` prints the peers that are sent something else | Set the peer to `"preserve"` if it should receive the requested next hop ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)) |
 | `OriginateRoute` fails with `FAILED_PRECONDITION` | `--exact-next-hop` (in the API, `next_hop_requirement = NEXT_HOP_REQUIREMENT_EXACT`) was asked for, and some established peer would be sent a different next hop; nothing was originated | As above: `"preserve"` toward that peer, or drop the exact requirement |
 | IPv6 routes reach iBGP but not eBGP peers | The session runs over IPv4 and `local_ipv6` is unset, so it has no IPv6 next hop (a WARN at session up; `ironbgpd_bgp_ipv6_next_hop_missing{peer}` is 1) | Set `local_ipv6`, or peer over IPv6 |
@@ -94,7 +94,7 @@ Only with `fib_install = true` on Linux.
 
 | Confirm | Cause | Fix |
 |---|---|---|
-| `ironbgpd_bgp_fib_write_failures_total` rising; log `not installed, though selected and advertised: <error>` | The kernel refused the write. `EPERM` means the daemon lacks `CAP_NET_ADMIN` | Grant `CAP_NET_ADMIN`, or set `fib_install = false` if this host should not forward on the routes. The route is still advertised meanwhile ([#317](https://github.com/dbrucknr/ironbgp/issues/317)) |
+| `ironbgpd_bgp_fib_write_failures_total` rising; log `FIB install failed; the route is selected and advertised but not installed: <error>` | The kernel refused the write. `EPERM` means the daemon lacks `CAP_NET_ADMIN` | Grant `CAP_NET_ADMIN`, or set `fib_install = false` if this host should not forward on the routes. The route is still advertised meanwhile ([#317](https://github.com/dbrucknr/ironbgp/issues/317)) |
 | `ironbgpd_bgp_fib_routes_blocked` > 0; `/readyz` lists `kernel_fib_routes_not_applied` | Another route (static, IGP, connected, another speaker's) has the same prefix in the table; the daemon never replaces a route it did not add | Remove the other route if it should not be there; the BGP route is installed within 30 s after it goes ([Routes the daemon did not add](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#routes-the-daemon-did-not-add)) |
 | Log: `next hop does not resolve apart from this route; not installed` | The route's next hop resolves only through the route itself | As for self-recursive routes above |
 | `/readyz` 503 with `kernel_fib_journal_unwritable`; `ironbgpd_bgp_fib_journal_failing` is 1 | The route journal cannot be written, so **no kernel route is changed at all**, withdrawals included | Repair the storage; recovery needs no restart (the log says `the kernel route journal can be written again; applying what waited`). Treat it as a forwarding fault and move traffic away if it persists ([The route journal](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#the-route-journal)) |
@@ -166,6 +166,17 @@ signals behind, and every route change was a signal. Reconnect, and upgrade the
 daemon. A slow reader of either watch stream now catches up: it is sent each
 changed peer or prefix as it is when it reads. How far behind route watchers are
 is `ironbgpd_watch_routes_pending_prefixes`.
+
+## A removed peer stays listed
+
+`RemovePeer` answers once the removal is accepted. The peer goes, with its
+routes, when its session has ended, normally within a few seconds. Until then
+it is listed, its routes stay in use, and `AddPeer` for the address is refused
+("its removal is in progress"), so that a new session never meets the old one.
+
+| Confirm | Cause | Fix |
+|---|---|---|
+| Log `the session's command queue is full: …` (WARN) for the peer; `ironbgpd_session_command_queue_full_total{peer}` rises | The peer's session has stopped taking commands. This is a defect of ironbgpd: no peer is known to be able to cause it. Other peers are not affected | Report it, with the log. Only a restart of the daemon ends the session, and [what a restart costs](graceful-restart.md) applies to every peer. A removal that was saved stays removed after it |
 
 ## Still stuck
 

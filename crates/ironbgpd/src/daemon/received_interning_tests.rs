@@ -365,7 +365,7 @@ impl World {
                 let reason = if matches!(op, Op::LoseUnclean { .. }) {
                     TerminationReason::Unclean
                 } else {
-                    TerminationReason::OperatorStop
+                    TerminationReason::OperatorStop(None)
                 };
                 self.with(|s| s.on_terminated(ip(peer), reason, true));
                 self.up[peer] = false;

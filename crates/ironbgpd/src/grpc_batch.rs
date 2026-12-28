@@ -3,7 +3,7 @@
 //!
 //! `OriginateRoutes` and `WithdrawOriginatedRoutes` take up to 4 MiB of
 //! entries (`MAX_REQUEST_BYTES`), some 144,000 routes. Applied in one hold of
-//! the write lock, a single change (a block) waited for all of them: its
+//! the write lock, a single change waited for all of them: its
 //! latency grew with whatever batch happened to be in front of it. Here a
 //! batch is applied as consecutive runs of its entries, in request order, each
 //! in its own hold, and each hold stops after the outbound walk's limits

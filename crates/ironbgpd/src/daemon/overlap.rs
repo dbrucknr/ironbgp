@@ -5,7 +5,7 @@
 //! [`FamilyQueue::apply`] marks: all that the coalescing buffers held for the
 //! session. Each announcement owed is in [`FamilyQueue::unsent`] with the step
 //! it has been owed since; a withdrawal's time is the last step that took the
-//! route away ([`Entry::withdrawn`](super::outbound_queue::Entry::withdrawn)).
+//! route away ([`Entry::time`](super::outbound_queue::Entry::time)).
 //!
 //! # Rule 1: a removal waits
 //!
@@ -459,6 +459,10 @@ impl<A: IpAddress> WaitingStorage<A> {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    pub(super) fn append(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
 }
 
 /// See [`PeerQueue::take_waiting_spare`](super::outbound_queue::PeerQueue::take_waiting_spare).
@@ -506,12 +510,12 @@ impl<A: IpAddress> Waiting<A> {
         self.turns.values().copied().collect()
     }
 
-    fn contains(&self, nlri: &Nlri<A>) -> bool {
+    pub(super) fn contains(&self, nlri: &Nlri<A>) -> bool {
         self.entries.contains_key(nlri)
     }
 
     /// `nlri` waits, behind the others.
-    fn push(&mut self, nlri: Nlri<A>) {
+    pub(super) fn push(&mut self, nlri: Nlri<A>) {
         if self.contains(&nlri) {
             return;
         }
@@ -660,6 +664,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             }
             if kind != DecisionKind::NoChange {
                 self.mark_change(nlri);
+                self.released(nlri);
             } else if come.is_none() && !self.is_pending(&nlri) {
                 continue;
             }
@@ -751,8 +756,9 @@ impl<A: IpAddress> FamilyQueue<A> {
                 lost.extend(was.part.map(|part| (part.prefix, part.since)));
             }
         }
-        if owes != Owes::Withdrawal && self.waiting.contains(&nlri) {
+        if owes != Owes::Withdrawal && self.waits(&nlri) {
             self.waiting.remove(&nlri);
+            self.urgent_waiting.remove(&nlri);
             if fault(Fault::RestoredStaysAside) {
                 return;
             }
@@ -853,23 +859,44 @@ impl<A: IpAddress> FamilyQueue<A> {
         if fault(Fault::WithdrawalTimedFirst) && self.withdrawn(nlri) > 0 {
             return;
         }
-        self.walked.set_withdrawn(nlri, time);
-        self.changes.set_withdrawn(nlri, time);
+        self.walked.set_time(nlri, time);
+        self.changes.set_time(nlri, time);
     }
 
     /// When the pending withdrawal of `nlri` was made.
     fn withdrawn(&self, nlri: &Nlri<A>) -> u64 {
-        self.pending_entry(nlri).map_or(0, |(_, e)| e.withdrawn)
+        self.pending_entry(nlri).map_or(0, |(_, e)| e.time)
     }
 
     /// The withdrawal of `nlri`, which is pending, waits.
     pub(super) fn wait(&mut self, nlri: Nlri<A>) {
         self.walked.set_aside(&nlri);
         self.changes.set_aside(&nlri);
-        self.waiting.push(nlri);
+        let urgent = self
+            .pending_entry(&nlri)
+            .is_some_and(|(_, e)| e.is_urgent());
+        #[cfg(test)]
+        let urgent =
+            urgent && !super::mutants::active(super::mutants::Mutant::UrgentWaitsWithTheRest);
+        self.lane(urgent).push(nlri);
     }
 
-    /// A turn of the withdrawals that wait: up to `most` prefixes to send now.
+    /// The withdrawals that wait, the urgent ones or the others.
+    fn lane(&mut self, urgent: bool) -> &mut Waiting<A> {
+        if urgent {
+            &mut self.urgent_waiting
+        } else {
+            &mut self.waiting
+        }
+    }
+
+    /// Whether `nlri` is a withdrawal that waits, urgent or not.
+    fn waits(&self, nlri: &Nlri<A>) -> bool {
+        self.waiting.contains(nlri) || self.urgent_waiting.contains(nlri)
+    }
+
+    /// A turn of the withdrawals that wait, of the urgent ones if `urgent` and
+    /// else of the others: up to `most` prefixes to send now.
     /// Either withdrawals, of those that need not wait any more; or
     /// announcements, those that the first in turn waits for before any
     /// others'. While there are both, turns alternate.
@@ -877,6 +904,7 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// The caller sends them, and then says so ([`waiting_served`](Self::waiting_served)).
     pub(super) fn waiting_turn(
         &mut self,
+        urgent: bool,
         adj: &mut AdjRibOut<A>,
         table: &mut Table<'_, A>,
         most: usize,
@@ -888,7 +916,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         let mut needed_by = None;
         let (mut after, mut blocked) = (None, 0);
         while free.len() < most && blocked < WAITING_CHECKS {
-            let Some((ticket, nlri)) = self.waiting.next_after(after) else {
+            let Some((ticket, nlri)) = self.lane(urgent).next_after(after) else {
                 break;
             };
             if self.withdrawn(&nlri) < self.policy_at
@@ -902,7 +930,7 @@ impl<A: IpAddress> FamilyQueue<A> {
             }
             after = Some(ticket);
             let time = self.withdrawn(&nlri);
-            let looked = self.look(adj, table, nlri, time, most, budget);
+            let looked = self.look(urgent, adj, table, nlri, time, most, budget);
             let mut waits = false;
             for unsent in self.unsent.index(&self.walked).blocking(nlri, time) {
                 waits = true;
@@ -926,7 +954,7 @@ impl<A: IpAddress> FamilyQueue<A> {
                 break;
             }
         }
-        if free.is_empty() || (self.waiting.needed_next && !needed.is_empty()) {
+        if free.is_empty() || (self.lane(urgent).needed_next && !needed.is_empty()) {
             WaitingTurn {
                 prefixes: needed,
                 needed_by,
@@ -953,15 +981,16 @@ impl<A: IpAddress> FamilyQueue<A> {
         let come = self.passes().unvisited_since(nlri);
         let since = come.map_or(self.policy_at, |come| come.min(self.policy_at));
         self.track(adj, nlri, since, &mut Vec::new(), false);
-        !self.waiting.contains(&nlri)
+        !self.waits(&nlri)
     }
 
-    /// Some of `turn`'s prefixes were sent. The pump says so after each UPDATE;
+    /// Some of the prefixes of `turn`, an `urgent` one or not, were sent. The pump says so after each UPDATE;
     /// the withdrawal whose turn it was goes to the back after the first only.
-    pub(super) fn waiting_served(&mut self, turn: &WaitingTurn<A>) {
-        self.waiting.needed_next = turn.needed_by.is_none();
+    pub(super) fn waiting_served(&mut self, urgent: bool, turn: &WaitingTurn<A>) {
+        let lane = self.lane(urgent);
+        lane.needed_next = turn.needed_by.is_none();
         if let Some((nlri, ticket)) = turn.needed_by {
-            self.waiting.rotate(&nlri, ticket);
+            lane.rotate(&nlri, ticket);
         }
     }
 
@@ -970,8 +999,10 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// does not hold: from where it last looked, until `most` are found owed,
     /// `budget` is spent, or something it has to wait for is known. Returns
     /// whether it has looked at them all.
+    #[allow(clippy::too_many_arguments)]
     fn look(
         &mut self,
+        urgent: bool,
         adj: &mut AdjRibOut<A>,
         table: &mut Table<'_, A>,
         nlri: Nlri<A>,
@@ -983,7 +1014,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         if !passes.may_overlap(nlri, time) {
             return true;
         }
-        let Some(&(mut look)) = self.waiting.entries.get(&nlri) else {
+        let Some(&(mut look)) = self.lane(urgent).entries.get(&nlri) else {
             return true;
         };
         if (look.time, look.passes) != (time, self.passes_seen)
@@ -1038,10 +1069,113 @@ impl<A: IpAddress> FamilyQueue<A> {
             look.after = Some(next);
             budget.pace(1);
         }
-        if let Some(entry) = self.waiting.entries.get_mut(&nlri) {
+        if let Some(entry) = self.lane(urgent).entries.get_mut(&nlri) {
             *entry = look;
         }
         look.done
+    }
+
+    /// Visits the prefixes last originated as urgent, before the initial walk
+    /// comes to their place in the table (#789): once fewer than `per_update` of
+    /// them are pending, `want` more, unless the list ends or `budget` is spent.
+    /// Changes made urgent in the session do not count, or they would keep the
+    /// list from being visited.
+    ///
+    /// The walk itself does not move. Coming to a prefix visited here, it finds
+    /// that the peer holds the route, or that it is pending, and does not send
+    /// it again; and End-of-RIB waits for it as for any prefix of the walk.
+    pub(super) fn visit_recent(
+        &mut self,
+        recent: &super::recent_urgent::RecentUrgent<A>,
+        adj: &mut AdjRibOut<A>,
+        table: &mut Table<'_, A>,
+        (want, per_update): (usize, usize),
+        budget: &mut HoldBudget,
+    ) {
+        if self.recent.is_empty() || self.recent_offers(per_update) {
+            return;
+        }
+        for _ in 0..want {
+            if budget.spent() {
+                return;
+            }
+            let Some(walk) = self
+                .walk
+                .filter(|walk| walk.mode == super::outbound_queue::WalkMode::Initial)
+            else {
+                return;
+            };
+            let Some(nlri) = recent.visit(&mut self.recent) else {
+                return;
+            };
+            #[cfg(test)]
+            let evaluated = !super::mutants::active(super::mutants::Mutant::RecentNotEvaluated);
+            #[cfg(not(test))]
+            let evaluated = true;
+            // A change made in this session has dealt with it already.
+            if walk.is_ahead(nlri) && !self.changed_ahead.contains_key(&nlri) && evaluated {
+                self.visit_early(adj, table, nlri, walk.since, budget);
+            }
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::RecentMovesTheWalk)
+                && let Some(walk) = self.walk.as_mut()
+            {
+                walk.cursor = walk.cursor.max(Some(nlri));
+            }
+            self.make_recent_urgent(nlri);
+            budget.pace(1);
+        }
+    }
+
+    /// Visits the prefixes last withdrawn as urgent, which `peer` may hold stale
+    /// from the last session (RFC 4724 §4.2), after those last originated as
+    /// urgent: an UPDATE's worth, once fewer than that are pending. One that the
+    /// table has a route for is the walk's. Each of the others is owed its
+    /// withdrawal as if it were withdrawn now ([`stale_window`]), and so waits
+    /// for the routes that replace it (ADR-101).
+    ///
+    /// [`stale_window`]: super::stale_window
+    pub(super) fn visit_recent_withdrawn<D: OutboundDecision<Addr = A>>(
+        &mut self,
+        peer: std::net::IpAddr,
+        withdrawn: &super::recent_urgent::RecentUrgent<A>,
+        adj: &mut AdjRibOut<A>,
+        loc_rib: &LocRib<A>,
+        budget: &mut HoldBudget,
+    ) {
+        let per_update = self.urgent_per_update.max(1);
+        if self.recent_withdrawn.is_empty()
+            || !self.recent.is_empty()
+            || self.recent_offers(per_update)
+        {
+            return;
+        }
+        let mut owed = Vec::new();
+        for _ in 0..per_update {
+            if budget.spent() {
+                break;
+            }
+            let Some(nlri) = withdrawn.visit(&mut self.recent_withdrawn) else {
+                break;
+            };
+            hold_work(HoldUnit::Visited, 1);
+            budget.spend(1);
+            let in_table = loc_rib.best(&nlri).is_some();
+            #[cfg(test)]
+            let in_table = in_table
+                && !super::mutants::active(super::mutants::Mutant::WithdrawnThoughInTheTable);
+            if !in_table && super::stale_window::owe(peer, adj, &nlri) {
+                owed.push(D::withdraw(nlri));
+            }
+        }
+        self.apply(adj, loc_rib, &owed, Instant::now());
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::WithdrawnNotUrgent) {
+            return;
+        }
+        for decision in &owed {
+            self.make_recent_urgent(decision.prefix());
+        }
     }
 
     /// Visits `nlri`, which is in the table, ahead of a pass asked for at `come`

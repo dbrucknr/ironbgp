@@ -19,7 +19,7 @@ use std::{
 
 use ironbgp_client::{DaemonClient, IronbgpClient, types::AddPeerParams};
 use ironbgp_session::{
-    fsm::{SessionInfo, UpdateSender},
+    fsm::{SessionInfo, SessionUpdates, UpdateSender, UpdatesWritten},
     message::{
         Capability, CeaseError, NotificationError, NotificationMessage, PathAttribute,
         RouteRefreshMessage, UpdateMessage, decode_shutdown_message,
@@ -90,8 +90,10 @@ impl SessionHandle for MockSession {
     async fn next_event(&mut self) -> Option<SessionEvent> {
         let mut event = self.events.recv().await?;
         if let SessionEvent::Established(info) = &mut event {
-            info.updates
-                .get_or_insert_with(|| UpdateSender(self.updates.clone()));
+            info.updates.get_or_insert_with(|| SessionUpdates {
+                sender: UpdateSender(self.updates.clone()),
+                written: UpdatesWritten::default(),
+            });
         }
         Some(event)
     }
@@ -228,6 +230,7 @@ fn established() -> SessionEvent {
         )),
         without_capabilities: false,
         updates: None,
+        connection: None,
     })
 }
 
@@ -1605,7 +1608,10 @@ async fn learn(daemon: &Daemon, routes: &[(&str, &str)]) -> Arc<Mutex<Vec<Update
         Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
     ]);
     let (updates, mut queued) = mpsc::channel(8);
-    info.updates = Some(UpdateSender(updates));
+    info.updates = Some(SessionUpdates {
+        sender: UpdateSender(updates),
+        written: UpdatesWritten::default(),
+    });
     let sent = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&sent);
     tokio::spawn(async move {

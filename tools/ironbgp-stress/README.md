@@ -285,6 +285,7 @@ Linux only, no Docker. It writes `target/limits/results.md`.
 | `limits climb` | Takes one table size after another (`--steps`, then on by `--beyond` until something gives) through: load, replace, withdraw some, lose the session and reload, run into the route limit, withdraw all. Each step has a daemon of its own. Stops at the first that fails and says which component gave out; late urgent blocks fail a step too, but the climb goes on |
 | `limits exhaust --memory-cap-mib N` | No route limit, and the daemon alone under a memory cap (a systemd user scope, no swap). Reports what happens when it runs out, or that it did not by `--exhaust-max` routes; what ironbgpd does is not judged. Fails if the run shows neither: the host's memory guard or the receiver stopped it, or ironbgpd ended for another reason |
 | `limits bursts` | On a full table, bursts of 1k to 1M routes: announce, withdraw, announce with other attributes, withdraw, announce again, withdraw half, with no pause, on one connection, on several with routes of their own, and on several changing the same routes |
+| `limits peers` | Two receivers. Urgent blocks to the first are timed while the second is well, is sent the whole table, or has stopped reading, in `--rounds` rounds at each of `--sizes` |
 | `limits controls` | The negative controls, below |
 
 `--readers` sets what the receiver does during a burst:
@@ -315,6 +316,7 @@ allowed; on one connection, only one is.
 | Check | Fails when |
 |---|---|
 | `requests` | a request got no clear answer |
+| `urgent-requests` | an urgent block or unblock failed. One refused with `ABORTED` is sent again, as the API asks, and the time counts as its delay |
 | `settled` | the receiver does not hold the last requested state within `--settle-secs` |
 | `missing-routes`, `stale-routes`, `wrong-attributes` | it then lacks a route, has one too many, or has one with any attribute that differs |
 | `session` | a session ended that the scenario did not end, or one did not end that had to |
@@ -322,14 +324,17 @@ allowed; on one connection, only one is.
 | `limit` | a request past `max_originated_routes_*` is accepted, or one that fits is refused (ADR-093). The route checks then show that a refused request changed nothing |
 | `refusals-reported` | the daemon counted other refusals than the client was told of |
 | `block-latency` | the p99 of urgent blocks, one every 20 ms, is over 500 ms during a load or burst, or 100 ms at rest, from when each was due to its arrival. Reported, not judged, while the receiver is slow or stopped |
-| `memory` | after a burst, RSS is not back within 5 % plus 16 MiB of its level before. Growth smaller than that goes unseen here, and is the soak's to find |
+| `memory` | after a burst, RSS is not back within 5 % plus 16 MiB of its level before. Growth smaller than that goes unseen here, and is the soak's to find. A burst that takes the table past a size at which its hash tables double (about 3.67 million routes, for one) fails this once, without a leak: start from a `--base` beyond it to tell the two apart |
 | `daemon-log` | ironbgpd logged an error or a panic |
+| `second-table` | `peers`: the two receivers do not end with the same routes and attributes |
+| `second-session` | `peers`: the second receiver's session ended when the scenario did not end it |
+| `second-stuck` | `peers`: the second receiver held the whole table when it was to have stopped reading |
 
 Each has a negative control, run by `limits controls`: a lost route, a stale
 one, a wrong attribute, late blocks, memory still in use, a session reset nobody
 reported, one that comes in place of the Hold Timer's, a limit that does not
-refuse, a refusal not reported, an error in the
-daemon's log, a receiver that never reads again, and a killed daemon. A control
+refuse, a refusal not reported, a second receiver whose session ends once more
+than the scenario counts, an error in the daemon's log, a receiver that never reads again, and a killed daemon. A control
 passes only if the checks named for it fail and no other does. It also runs
 `exhaust` to each of its ends, and confirms that a run that shows nothing fails
 and says why.
@@ -348,6 +353,10 @@ including much lower ironbgpd memory use.
 
 ### Time to add routes
 
+The GoBGP times in this table stop when `AddPathStream` returns, which GoBGP
+does before it has applied the paths, and this harness never checks GoBGP's
+table; `capacity` waits for the table.
+
 | Phase | ironbgpd | GoBGP 4.5.0 | Ratio (ironbgpd/gobgp) |
 |---|---|---|---|
 | 10k  | 0.03 s | 0.05 s | 0.48× |
@@ -358,22 +367,21 @@ ironbgpd added routes ~2× faster than GoBGP in all three phases.
 
 ### Peak RSS
 
+**This no longer holds: ironbgpd now uses less memory than GoBGP.** The
+`capacity` harness (above) measured about 0.56 KB per originated route for
+ironbgpd and 0.87–0.92 KB for GoBGP 4.12 at 1–4M routes (Linux, 2026-12). The
+table and the explanation below it describe the 2026-06-17 versions only.
+
 | Phase | ironbgpd | GoBGP 4.5.0 |
 |---|---|---|
 | 10k  | 33.9 MB  | 50.7 MB  |
 | 100k | 265.1 MB | 121.3 MB |
 | 500k | 1.4 GB   | 451.8 MB |
 
-ironbgpd uses ~3× more memory than GoBGP at 500k routes (~2.6 KB/route vs
-~0.9 KB/route).  The gap is attributed to per-route attribute cloning rather
-than attribute interning — every route stores its own copy of next-hop, local-
-pref, and origin even when thousands of routes share the same values.
-
-This no longer holds. The `capacity` harness (above) measured about 0.56 KB
-per originated route for ironbgpd and 0.87–0.92 KB for GoBGP 4.12 at 1–4M
-routes (Linux, 2026-12). The GoBGP times in this table also stop when
-`AddPathStream` returns, which GoBGP does before it has applied the paths, and
-this harness never checks GoBGP's table; `capacity` waits for the table.
+ironbgpd used ~3× more memory than GoBGP at 500k routes (~2.6 KB/route vs
+~0.9 KB/route).  The gap was attributed to per-route attribute cloning rather
+than attribute interning — every route stored its own copy of next-hop, local-
+pref, and origin even when thousands of routes shared the same values.
 
 ---
 

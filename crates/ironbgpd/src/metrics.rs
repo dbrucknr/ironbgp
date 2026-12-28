@@ -76,9 +76,22 @@
 //                                                                      subscribers, summed over them (ADR-083): the backlog
 //                                                                      of slow watch clients. Each is bounded by twice the
 //                                                                      table, however fast it changes
+//     ironbgpd_bmp_station_connected{station}                    — 1 while the daemon is connected to that BMP station
+//                                                                      (ADR-121). No series without a `[[bmp_station]]`
+//     ironbgpd_bmp_station_dump_complete{station}                — 1 once the station has been sent all there was when it
+//                                                                      connected, End-of-RIB included; 0 while it is not
+//                                                                      connected or still being sent it (ADR-121)
+//     ironbgpd_bmp_station_pending_prefixes{station}             — prefixes changed and not yet sent to that station:
+//                                                                      at most twice the table, however fast it changes
 //     ironbgpd_log_queue_bytes                                   — log lines waiting to be written to standard output, in
 //                                                                      bytes (ADR-094): stays up while nobody reads it.
 //                                                                      Refreshed each heartbeat
+//     ironbgpd_memory_allocated_bytes                            — memory the daemon has allocated and not freed. Growth
+//                                                                      at rest is a leak. Refreshed each heartbeat; no
+//                                                                      series in a heap-profiling build
+//     ironbgpd_memory_resident_bytes                             — physical memory the process holds (VmRSS): what is in
+//                                                                      use, freed memory the allocator has kept, code and
+//                                                                      stacks. Refreshed each heartbeat; Linux only
 //     ironbgpd_bgp_outbound_walk_prefixes_walked{peer, afi}       — prefixes the session's current pass over the table
 //                                                                      (initial update, refresh, re-evaluation) has visited
 //     ironbgpd_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
@@ -92,7 +105,8 @@
 //                                                                       outbound_heartbeat|grpc_* writes|grpc_read_* reads);
 //                                                                      buckets from 50 µs to 30 s, finer around a few ms.
 //                                                                      A management batch is one sample per hold
-//                                                                      (grpc_originate_batch, grpc_withdraw_batch, and
+//                                                                      (grpc_originate_batch, grpc_withdraw_batch,
+//                                                                      grpc_originate_urgent, grpc_withdraw_urgent, and
 //                                                                      grpc_originate_batch_check reads; ADR-064), so the
 //                                                                      count is its holds and each sample one hold's time
 //     ironbgpd_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
@@ -138,6 +152,11 @@
 //                                                                      §4.2) left to End-of-RIB: the session's family owed
 //                                                                      STALE_WITHDRAWALS_MOST already (#703, ADR-103)
 //     ironbgpd_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
+//     ironbgpd_bgp_fib_failures_total{afi, reason}               — routes that started to fail in the kernel, one for each
+//                                                                      event the log tells of (#651), where write_failures
+//                                                                      counts attempts; reason: blocked|refused|unresolved|
+//                                                                      this_host|blackhole|withdraw|withdraw_blackhole|
+//                                                                      shutdown|left_behind
 //     ironbgpd_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
 //     ironbgpd_bgp_unnegotiated_family_discarded_total{peer, family, kind}
 //                                                                    — parts of received UPDATEs discarded because their
@@ -156,6 +175,16 @@
 //                                                                      blackhole_denied. Import policy, RFC 4456 loops and
 //                                                                      ignored prefixes are not among them. No series until
 //                                                                      the first
+//     ironbgpd_bgp_routes_not_sent_total{peer, afi, reason}      — routes a rule of the send path kept from the peer, per
+//                                                                      applied decision (#651); reason: as_zero|as_set|
+//                                                                      peers_own_address|next_hop_required|
+//                                                                      originator_unknown|too_large. Export policy and split
+//                                                                      horizon are not among them. No series until the first
+//     ironbgpd_bgp_route_refresh_requests_total{peer, family}    — ROUTE-REFRESH requests answered (RFC 2918); requests
+//                                                                      that come during a pass share the next one. family:
+//                                                                      ipv4_unicast|ipv6_unicast
+//     ironbgpd_bgp_end_of_rib_received_total{peer, family}       — End-of-RIBs received for a negotiated family, repeats
+//                                                                      included
 //     ironbgpd_bgp_otc_leak_rejected_total{peer, afi}            — routes from the peer made ineligible as RFC 9234 §5 leaks
 //                                                                      (ingress 1 and 2), counted per decision (`otc_drops`)
 //     ironbgpd_bgp_otc_egress_blocked_total{peer, afi, reason}   — routes RFC 9234 §5 kept from the peer, per applied export
@@ -180,6 +209,9 @@
 //                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
 //                                                                      RPC's path, e.g. /ironbgp.v1.OriginationService/
 //                                                                      OriginateRoutes. No series until one is refused
+//     ironbgpd_management_requests_denied_total{reason}         — management requests refused for who sent them; reason:
+//                                                                      no_certificate|unknown_client|read_only. No series
+//                                                                      until the first
 //     ironbgpd_management_connections_refused_total{reason}     — management connections closed before they were served
 //                                                                      (ADR-096); reason: max_connections (that many are
 //                                                                      open)|displaced (by a newer one, while starting)|
@@ -195,10 +227,22 @@
 //     ironbgpd_management_requests_refused_total{kind}           — management requests refused with ABORTED because as many
 //                                                                      of the kind as the daemon works on at once were in
 //                                                                      progress (ADR-096); kind: originate|originate_batch|
-//                                                                      withdraw|withdraw_batch|other_write|read|watch|
-//                                                                      watch_routes
+//                                                                      originate_urgent|withdraw|withdraw_batch|
+//                                                                      withdraw_urgent|other_write|read|watch|watch_routes
 //     ironbgpd_http_connections_refused_total{listener}          — connections over the 16 that /metrics or /livez and
 //                                                                      /readyz serve at once; listener: metrics|health
+//     ironbgpd_bmp_station_connections_ended_total{station, reason}
+//                                                                    — connections to a BMP station that ended, or could not
+//                                                                      be made (ADR-121); reason: connect_failed|
+//                                                                      closed_by_station|failed|stalled (it took nothing for
+//                                                                      5 minutes)|behind (over 1 MiB of Peer Up and Peer Down
+//                                                                      waited for it). station: its address and port
+//     ironbgpd_session_command_queue_full_total{peer}            — times the daemon found a session's command queue full
+//                                                                      and left the command to wait for it (#532). More than
+//                                                                      a rare one means the session is stuck. No series
+//                                                                      until one is
+//     ironbgpd_bgp_inbound_connections_dropped_total{peer}       — inbound connections closed because the session's command
+//                                                                      queue was full (#532). No series until one is
 //     ironbgpd_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
@@ -415,6 +459,59 @@ pub(crate) fn on_bgp_accept_error(family: ListenerFamily) {
     metrics::counter!(BGP_ACCEPT_ERRORS, "afi" => family.afi()).increment(1);
 }
 
+/// Counts a command that found `peer`'s session's queue full and waits.
+pub(crate) fn on_session_command_queue_full(peer: IpAddr) {
+    metrics::counter!("ironbgpd_session_command_queue_full_total", "peer" => peer.to_string())
+        .increment(1);
+}
+
+/// Counts an inbound connection closed because its session's queue was full.
+pub(crate) fn on_inbound_connection_dropped(peer: IpAddr) {
+    metrics::counter!("ironbgpd_bgp_inbound_connections_dropped_total", "peer" => peer.to_string())
+        .increment(1);
+}
+
+const BMP_CONNECTED: &str = "ironbgpd_bmp_station_connected";
+const BMP_DUMPED: &str = "ironbgpd_bmp_station_dump_complete";
+const BMP_PENDING: &str = "ironbgpd_bmp_station_pending_prefixes";
+const BMP_ENDED: &str = "ironbgpd_bmp_station_connections_ended_total";
+
+/// Creates a BMP station's series: not connected, nothing owed, and nothing
+/// ended for any of `reasons` yet. `station` is its address and port.
+pub(crate) fn init_bmp_station(station: &str, reasons: &[&'static str]) {
+    set_bmp_station_connected(station, false);
+    set_bmp_station_dumped(station, false);
+    bmp_station_pending(station).set(0.0);
+    for &reason in reasons {
+        metrics::counter!(BMP_ENDED, "station" => station.to_owned(), "reason" => reason)
+            .increment(0);
+    }
+}
+
+pub(crate) fn set_bmp_station_connected(station: &str, connected: bool) {
+    metrics::gauge!(BMP_CONNECTED, "station" => station.to_owned()).set(if connected {
+        1.0
+    } else {
+        0.0
+    });
+}
+
+/// Whether the station has been sent all there was when it connected.
+pub(crate) fn set_bmp_station_dumped(station: &str, dumped: bool) {
+    metrics::gauge!(BMP_DUMPED, "station" => station.to_owned()).set(f64::from(u8::from(dumped)));
+}
+
+/// The gauge of the prefixes changed and not yet sent to a station. The caller
+/// keeps it: looking it up for each change would cost more than the change.
+pub(crate) fn bmp_station_pending(station: &str) -> metrics::Gauge {
+    metrics::gauge!(BMP_PENDING, "station" => station.to_owned())
+}
+
+/// Counts a connection to a BMP station that ended, or could not be made.
+pub(crate) fn on_bmp_station_ended(station: &str, reason: &'static str) {
+    metrics::counter!(BMP_ENDED, "station" => station.to_owned(), "reason" => reason).increment(1);
+}
+
 /// Counts the loss of a long-lived task.
 pub fn on_task_failure(task: Task) {
     metrics::counter!("ironbgpd_task_failures_total", "task" => task.label()).increment(1);
@@ -527,6 +624,18 @@ pub fn set_log_queue(usage: crate::log_queue::Usage) {
     ] {
         metrics::counter!("ironbgpd_log_lines_dropped_total", "reason" => reason).absolute(lines);
     }
+}
+
+/// Publishes how much memory the daemon has allocated and not freed.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_memory_allocated(bytes: usize) {
+    metrics::gauge!("ironbgpd_memory_allocated_bytes").set(bytes as f64);
+}
+
+/// Publishes how much physical memory the process holds.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_memory_resident(bytes: usize) {
+    metrics::gauge!("ironbgpd_memory_resident_bytes").set(bytes as f64);
 }
 
 /// Panics since the daemon started (ADR-098).
@@ -740,7 +849,7 @@ pub fn termination_reason_label(reason: &TerminationReason) -> &'static str {
         TerminationReason::Unclean => "unclean",
         TerminationReason::Notification(_) => "notification",
         TerminationReason::NotificationSent(_) => "notification_sent",
-        TerminationReason::OperatorStop => "operator_stop",
+        TerminationReason::OperatorStop(_) => "operator_stop",
         // RFC 9687 §7: report the reason in operational state.
         TerminationReason::SendHoldTimerExpired => "send_hold_timer_expired",
     }
@@ -1023,12 +1132,29 @@ pub fn set_fib_snapshot_counts(
     }
 }
 
+/// Counts a management request refused for who sent it. `reason` comes from a
+/// closed set (`management::gate`).
+pub fn on_management_request_denied(reason: &'static str) {
+    metrics::counter!("ironbgpd_management_requests_denied_total", "reason" => reason).increment(1);
+}
+
 /// Counts a kernel FIB write that failed.
 pub fn on_fib_write_failed(afi: &'static str, op: FibOp) {
     metrics::counter!(
         "ironbgpd_bgp_fib_write_failures_total",
         "afi" => afi,
         "op" => op.label()
+    )
+    .increment(1);
+}
+
+/// Counts a route the kernel could not be given, or could not be rid of, as it
+/// starts to fail. `reason` comes from a closed set (`fib::failure_log`).
+pub fn on_fib_failure(afi: &'static str, reason: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_fib_failures_total",
+        "afi" => afi,
+        "reason" => reason
     )
     .increment(1);
 }
@@ -1093,6 +1219,40 @@ pub fn on_routes_refused(peer: IpAddr, reason: &'static str, count: usize) {
         )
         .increment(count as u64);
     }
+}
+
+/// Increment `ironbgpd_bgp_routes_not_sent_total` for `count` routes kept from
+/// `peer`. `reason` comes from a closed set (`unsent_routes::Reason`).
+pub fn on_routes_not_sent(peer: IpAddr, afi: &'static str, reason: &'static str, count: usize) {
+    metrics::counter!(
+        "ironbgpd_bgp_routes_not_sent_total",
+        "peer" => peer.to_string(),
+        "afi" => afi,
+        "reason" => reason
+    )
+    .increment(count as u64);
+}
+
+/// Count one ROUTE-REFRESH from `peer` that is answered. `family` comes from a
+/// closed set (`family_gate::FamilyLabel`).
+pub fn on_route_refresh(peer: IpAddr, family: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_route_refresh_requests_total",
+        "peer" => peer.to_string(),
+        "family" => family
+    )
+    .increment(1);
+}
+
+/// Count one End-of-RIB from `peer` for a negotiated family (`family` as in
+/// [`on_route_refresh`]).
+pub fn on_end_of_rib_received(peer: IpAddr, family: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_end_of_rib_received_total",
+        "peer" => peer.to_string(),
+        "family" => family
+    )
+    .increment(1);
 }
 
 /// Increment `ironbgpd_bgp_otc_leak_rejected_total` for one route from `peer`
@@ -1227,7 +1387,7 @@ mod tests {
 
         for (reason, expected_label) in [
             (TerminationReason::Unclean, "unclean"),
-            (TerminationReason::OperatorStop, "operator_stop"),
+            (TerminationReason::OperatorStop(None), "operator_stop"),
             (
                 TerminationReason::NotificationSent(NotificationMessage {
                     error: NotificationError::HoldTimerExpired,
@@ -1388,6 +1548,24 @@ mod tests {
             snap.get(&("ironbgpd_rib_attribute_records".to_string(), vec![])),
             Some(&DebugValue::Gauge(3.0.into()))
         );
+    }
+
+    #[test]
+    fn memory_in_use_and_memory_held_are_published_apart() {
+        let snap = capture(|| {
+            set_memory_allocated(3);
+            set_memory_resident(5);
+        });
+        for (name, value) in [
+            ("ironbgpd_memory_allocated_bytes", 3.0),
+            ("ironbgpd_memory_resident_bytes", 5.0),
+        ] {
+            assert_eq!(
+                snap.get(&(name.to_string(), vec![])),
+                Some(&DebugValue::Gauge(value.into())),
+                "{name}"
+            );
+        }
     }
 
     #[test]

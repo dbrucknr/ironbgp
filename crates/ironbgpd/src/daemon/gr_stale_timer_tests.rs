@@ -560,6 +560,7 @@ impl Loop {
             )),
             without_capabilities: false,
             updates: None,
+            connection: None,
         }))
         .await;
     }

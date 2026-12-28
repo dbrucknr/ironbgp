@@ -440,6 +440,20 @@ impl OriginationService for MockOrigination {
         }))
     }
 
+    async fn originate_urgent_routes(
+        &self,
+        request: Request<proto::OriginateRoutesRequest>,
+    ) -> Result<Response<proto::OriginateRoutesResponse>, Status> {
+        self.originate_routes(request).await
+    }
+
+    async fn withdraw_urgent_routes(
+        &self,
+        request: Request<proto::WithdrawOriginatedRoutesRequest>,
+    ) -> Result<Response<proto::WithdrawOriginatedRoutesResponse>, Status> {
+        self.withdraw_originated_routes(request).await
+    }
+
     async fn list_originated_routes(
         &self,
         _req: Request<proto::ListOriginatedRoutesRequest>,
@@ -925,6 +939,31 @@ async fn withdraw_originated_routes_inherent_returns_count() {
         .await
         .expect("withdraw_originated_routes");
     assert_eq!(count, 2);
+}
+
+/// The urgent batches, through the client and through its trait.
+#[tokio::test]
+async fn urgent_batches_return_their_counts() {
+    let addr = start_server().await;
+    let mut client = client_for(addr);
+    let prefixes = || vec!["192.0.2.0/24".to_owned(), "198.51.100.0/24".to_owned()];
+    let routes = || {
+        prefixes()
+            .iter()
+            .map(|p| make_params(p))
+            .collect::<Vec<_>>()
+    };
+    let originated = client.originate_urgent_routes(routes()).await.unwrap();
+    assert_eq!(originated.count, 2);
+    assert_eq!(client.withdraw_urgent_routes(prefixes()).await.unwrap(), 2);
+    let originated = DaemonClient::originate_urgent_routes(&mut client, routes())
+        .await
+        .unwrap();
+    assert_eq!(originated.count, 2);
+    let withdrawn = DaemonClient::withdraw_urgent_routes(&mut client, prefixes())
+        .await
+        .unwrap();
+    assert_eq!(withdrawn, 2);
 }
 
 #[tokio::test]

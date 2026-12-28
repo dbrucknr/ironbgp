@@ -334,6 +334,76 @@ async fn established_attribute_discard_announces_route_and_session_stays_up() {
     ));
 }
 
+/// An UPDATE of these path attributes, with no route or withdrawal.
+fn attributes_only(attrs: &[u8]) -> Vec<u8> {
+    let mut body = vec![0, 0];
+    body.extend_from_slice(&u16::try_from(attrs.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(attrs);
+    frame_of(2, &body)
+}
+
+/// RFC 4724 §2: "For the IPv4 unicast address family, the End-of-RIB marker is
+/// an UPDATE message with the minimum length. For any other address family, it
+/// is an UPDATE message that contains only the MP_UNREACH_NLRI attribute with
+/// no withdrawn routes for that <AFI, SAFI>." An UPDATE that was longer, or
+/// held another attribute, is not a marker once that attribute is discarded,
+/// and there is nothing else in it. The genuine markers are the control.
+#[tokio::test]
+async fn established_an_update_emptied_by_attribute_discard_is_no_end_of_rib() {
+    // RFC 7606 §7.6: ATOMIC_AGGREGATE of a length other than 0 → discard.
+    const ATOMIC_AGGREGATE_BAD_LEN: [u8; 4] = [0x40, 0x06, 0x01, 0x00];
+    // RFC 6793 §4.1: AS4_PATH (AS_SEQUENCE of 65002) from a four-octet speaker
+    // → discard, though it is well formed.
+    const AS4_PATH: [u8; 9] = [0xC0, 0x11, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfd, 0xea];
+    // MP_UNREACH_NLRI for <2, 1> with no prefix.
+    const EMPTY_V6_UNREACH: [u8; 6] = [0x80, 0x0F, 0x03, 0x00, 0x02, 0x01];
+
+    let (listener, addr) = bind().await;
+    let mut handle = spawn(config(addr, 90, Duration::from_secs(120)));
+    handle.start().await;
+    let mut peer = accept_to_open_sent(&listener).await;
+    advance_to_established(&mut peer).await;
+    expect_established(&mut handle).await;
+
+    for (label, attrs) in [
+        ("IPv4", ATOMIC_AGGREGATE_BAD_LEN.to_vec()),
+        ("AS4_PATH", AS4_PATH.to_vec()),
+        (
+            "IPv6",
+            [&EMPTY_V6_UNREACH[..], &ATOMIC_AGGREGATE_BAD_LEN].concat(),
+        ),
+    ] {
+        peer.write_all(&attributes_only(&attrs)).await.unwrap();
+        // The next event is the route sent after it: the session is still up,
+        // and nothing was reported for the emptied UPDATE.
+        peer.write_all(&update_frame(Payload::Normal))
+            .await
+            .unwrap();
+        match next_event(&mut handle, Duration::from_secs(5)).await {
+            Some(SessionEvent::RouteUpdate(u)) => assert_eq!(
+                u.announced,
+                vec![nlri()],
+                "{label}: the emptied UPDATE was passed on: {u:?}"
+            ),
+            other => panic!("{label}: expected the following route, got {other:?}"),
+        }
+    }
+
+    for (label, attrs) in [("IPv4", &[][..]), ("IPv6", &EMPTY_V6_UNREACH[..])] {
+        peer.write_all(&attributes_only(attrs)).await.unwrap();
+        match next_event(&mut handle, Duration::from_secs(5)).await {
+            Some(SessionEvent::RouteUpdate(u)) => {
+                assert!(
+                    u.announced.is_empty() && u.withdrawn.is_empty(),
+                    "{label}: {u:?}"
+                );
+                assert_eq!(u.attributes.len(), usize::from(!attrs.is_empty()));
+            }
+            other => panic!("{label}: a genuine End-of-RIB must be passed on, got {other:?}"),
+        }
+    }
+}
+
 /// RFC 7606 §7.5: "if the LOCAL_PREF attribute is received from an external
 /// neighbor, it SHALL be discarded using the approach of 'attribute
 /// discard'; or if received from an internal neighbor, it SHALL be

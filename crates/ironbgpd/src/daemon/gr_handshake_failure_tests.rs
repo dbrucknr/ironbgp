@@ -85,7 +85,7 @@ fn terminated_during_the_restart_window_keeps_routes_and_deadline() {
             data: vec![],
         }),
         TerminationReason::SendHoldTimerExpired,
-        TerminationReason::OperatorStop,
+        TerminationReason::OperatorStop(None),
     ];
     for reason in reasons {
         let (mut state, mut receivers, fib) = established_gr();
