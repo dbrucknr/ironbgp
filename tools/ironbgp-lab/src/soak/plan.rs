@@ -49,6 +49,10 @@ pub struct Params {
     /// plan from before there were any has no such field.
     #[serde(default)]
     pub in_load: usize,
+    /// The most routes a second a load is sent at; 0 for as fast as they are
+    /// taken, as in every plan from before there was a choice.
+    #[serde(default)]
+    pub load_rate: f64,
 }
 
 /// What each verdict is judged by.
@@ -241,6 +245,7 @@ mod tests {
             probe_rate: 20.0,
             toggle: 2.0,
             in_load: 2,
+            load_rate: 0.0,
         }
     }
 
@@ -293,6 +298,15 @@ mod tests {
         assert!(json.as_object_mut().unwrap().remove("in_load").is_some());
         let read: Params = serde_json::from_value(json).unwrap();
         assert_eq!(read.in_load, 0);
+    }
+
+    /// One made before `--load-rate` sent its loads as fast as it could.
+    #[test]
+    fn a_plan_without_a_load_rate_had_none() {
+        let mut json = serde_json::to_value(params()).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("load_rate").is_some());
+        let read: Params = serde_json::from_value(json).unwrap();
+        assert!(read.load_rate.abs() < f64::EPSILON);
     }
 
     /// A run made before `--urgent` can still be judged: it used the

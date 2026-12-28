@@ -39,6 +39,7 @@ fn params() -> Params {
         probe_rate: 10.0,
         toggle: 2.0,
         in_load: 2,
+        load_rate: 0.0,
     }
 }
 
