@@ -92,7 +92,7 @@
 //!   ..., based on its outbound route filtering policy"). Re-evaluate: what
 //!   re-evaluation changed, announcement or withdrawal.
 //! - **Changes during an initial walk.** Every change is marked, ahead of
-//!   the cursor or behind it, so it does not wait for the walk: a block made
+//!   the cursor or behind it, so it does not wait for the walk: a route made
 //!   during a dump sorts anywhere in the table, and would otherwise wait for
 //!   the walk to reach it, most of a dump (measured: 2.6 s at 1M routes).
 //!   A change ahead of the cursor is also recorded (`changed_ahead`), so the
@@ -541,17 +541,21 @@ impl HoldBudget {
 
     /// Half of what is left of this hold, prefixes and time, for a walk step
     /// that must leave the rest for sending: a step can visit nothing it need
-    /// send and would otherwise spend the whole hold. Hand it back with
-    /// [`absorb`](Self::absorb).
-    pub(crate) fn half(&self) -> Self {
+    /// send and would otherwise spend the whole hold. One prefix cannot be
+    /// halved: the step gets it if `odd`, and nothing if not. Hand it back
+    /// with [`absorb`](Self::absorb).
+    pub(crate) fn half(&self, odd: bool) -> Self {
         let now = hold_now();
-        let left = self.left();
+        let left = match self.left() {
+            1 => usize::from(odd),
+            left => left / 2,
+        };
         let deadline = now + self.deadline.saturating_duration_since(now) / 2;
         Self {
             deadline,
-            left: left / 2,
+            left,
             since_check: 0,
-            spent: left / 2 == 0 || now + self.stretch >= deadline,
+            spent: left == 0 || now + self.stretch >= deadline,
             read_at: now,
             stretch: self.stretch,
         }
@@ -1725,7 +1729,7 @@ impl<A: IpAddress> FamilyQueue<A> {
 
     /// Marks `nlri`, changed outside a walk, as owed, unless a walk already
     /// has it pending. A change ahead of the initial walk's cursor is marked
-    /// too, so that it does not wait for the walk (a block made during a
+    /// too, so that it does not wait for the walk (a route made during a
     /// dump), and recorded in `changed_ahead`, so that the walk does not
     /// send it a second time.
     pub(crate) fn mark_change(&mut self, nlri: Nlri<A>) {
@@ -2319,6 +2323,11 @@ pub(crate) struct PeerQueue {
     /// next UPDATE once this reaches [`WALK_RUN`]; while none are pending it
     /// stays there, so the first change after a quiet spell goes next.
     pub(crate) walk_run: usize,
+    /// Whether a walk step gets the next hold that has one prefix left while
+    /// something is pending to send. They take turns, sending first: if sending
+    /// always got it, the walk and End-of-RIB would wait for as long as changes
+    /// come, and if the walk did, the changes would wait for the walk.
+    pub(crate) walk_has_last: bool,
     /// The session's queue was found closed: the session is over, and what it
     /// was owed has been dropped.
     pub(crate) closed: bool,
@@ -2327,6 +2336,21 @@ pub(crate) struct PeerQueue {
 }
 
 impl PeerQueue {
+    /// Whether the walk step about to be made gets the last prefix of its hold
+    /// ([`walk_has_last`](Self::walk_has_last)), and passes the turn on.
+    pub(crate) fn take_last(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            use super::mutants::{Mutant, active};
+            if active(Mutant::LastNeverWalks) || active(Mutant::LastAlwaysWalks) {
+                return active(Mutant::LastAlwaysWalks);
+            }
+        }
+        let had = self.walk_has_last;
+        self.walk_has_last = !had;
+        had
+    }
+
     pub(crate) fn new(generation: u64, established_at: Instant, peer: IpAddr) -> Self {
         Self {
             gauges: crate::metrics::OutboundGauges::new(peer),
@@ -2341,6 +2365,7 @@ impl PeerQueue {
             urgent_run: 0,
             rest_tried: false,
             walk_run: WALK_RUN,
+            walk_has_last: false,
             closed: false,
         }
     }
@@ -3274,7 +3299,7 @@ mod tests {
     }
 
     /// A change the initial walk has yet to reach is a change like any
-    /// other: marked at once, so a block made during a dump does not wait
+    /// other: marked at once, so a route made during a dump does not wait
     /// for the walk. When the walk reaches it, it does not send it again: if
     /// the change's UPDATE is still pending it moves to the walk's set, to go
     /// before End-of-RIB; if it has gone, the walk skips it. A change the

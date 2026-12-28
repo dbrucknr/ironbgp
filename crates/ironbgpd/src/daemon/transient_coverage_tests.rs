@@ -1222,6 +1222,8 @@ fn no_gap_when_a_later_walk_sends_what_takes_over() {
 fn the_route_to_come_changes_after_the_withdrawal() -> Vec<String> {
     each_nest((false, true), |nest, world| {
         world.originate(nest.outer, 5);
+        // Where the walk is when the peer has `outer`.
+        world.originate(&nest.between(1), 1);
         world.originate(nest.inner, 6);
         world.originate_batch(nest.fam, &nest.backlog());
         world.drain();

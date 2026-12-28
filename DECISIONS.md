@@ -10032,13 +10032,13 @@ implemented. Early withdrawals (below) are not
 
 ### Context
 
-A block made because an attack has just started must not wait behind work that is large and not urgent.
+A route that has to reach peers soon must not wait behind work that is large and not urgent.
 At a peer that reads slowly it could, in two ways: later changes get one UPDATE in four while a table is
-sent (ADR-022), and all later changes share that one UPDATE, so a block made in a batch waits behind a
+sent (ADR-022), and all later changes share that one UPDATE, so a route made in a batch waits behind a
 long list applied before it. A single change goes ahead of other later changes (ADR-082), but only one
 at a time, and the newest first.
 
-The daemon can't tell which routes matter: a block and an entry of a list look the same. The caller can.
+The daemon can't tell which routes are urgent, and should not guess. The caller can say so.
 
 ### Decision
 
@@ -10074,7 +10074,7 @@ The daemon can't tell which routes matter: a block and an entry of a list look t
    - Each is evaluated as the walk would, a few UPDATEs' worth ahead. The walk doesn't move, and doesn't
      send it again. End-of-RIB still follows the whole table.
    - Changes made urgent since the session began go before what is left of the list, 3 UPDATEs to 1 while
-     both are pending. Always before would let changes made without a pause, as in an attack, keep the
+     both are pending. Always before would let changes made without a pause keep the
      list from the peer, and End-of-RIB, which waits for what was visited, for good.
 
 ### What it doesn't do
@@ -10085,7 +10085,7 @@ The daemon can't tell which routes matter: a block and an entry of a list look t
   second connection.
 - **The list is not kept over a restart of the daemon.** The caller's replay fills it again, if it
   replays those routes with the urgent call.
-- **A block withdrawn while a session was down** needs no UPDATE in the new one, but a peer that kept the
+- **A route withdrawn while a session was down** needs no UPDATE in the new one, but a peer that kept the
   old routes (RFC 4724) drops it only at End-of-RIB. Next: withdrawals that need not wait for that.
 - What is already in the session's own queue and the kernel is ahead, as for any change (ADR-022).
 

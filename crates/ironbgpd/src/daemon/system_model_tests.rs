@@ -4091,16 +4091,85 @@ fn refused_after_it_was_sent_ahead_of_the_walk() -> Result<Stats, String> {
     run_case(setup, &events)
 }
 
+/// The same, refused by a ROA: found by [`replacing`], without urgent changes,
+/// with `Mutant::EarlyVisitForgotten` on.
+fn invalid_after_a_withdrawal_sent_it_ahead_of_the_walk() -> Result<Stats, String> {
+    let fam = Fam::V6;
+    let setup = Setup {
+        rov: true,
+        hold_prefixes: 2,
+        mix: Mix::OnlyV6,
+        ..PLAIN
+    };
+    let originate = || Event::Originate {
+        fam,
+        p: 0,
+        tag: false,
+    };
+    let events = [
+        Event::Down {
+            peer: 0,
+            unclean: true,
+        },
+        originate(),
+        originate(),
+        Event::Up { peer: 0 },
+        Event::WithdrawOriginated { fam, p: 1 },
+        Event::RoaAdded { fam, p: 0, asn: 2 },
+        originate(),
+        Event::CompleteReplay,
+        originate(),
+        originate(),
+    ];
+    run_case(setup, &events)
+}
+
+/// The same for a route sent ahead because it was made urgent (#789), with the
+/// daemon's own holds.
+fn invalid_after_it_was_sent_ahead_as_urgent() -> Result<Stats, String> {
+    let fam = Fam::V6;
+    let setup = Setup {
+        rov: true,
+        hold_prefixes: 4096,
+        mix: Mix::OnlyV6,
+        ..PLAIN
+    };
+    let events = [
+        Event::Down {
+            peer: 4,
+            unclean: false,
+        },
+        Event::OriginateUrgent {
+            fam,
+            p: 0,
+            tag: false,
+        },
+        Event::Announce {
+            peer: 4,
+            fam,
+            p: 1,
+            ann: plain(0),
+        },
+        Event::Up { peer: 4 },
+        Event::RoaAdded { fam, p: 0, asn: 2 },
+    ];
+    run_case(setup, &events)
+}
+
 #[test]
 fn a_route_sent_ahead_of_the_walk_is_withdrawn_once_refused() {
     refused_after_it_was_sent_ahead_of_the_walk().unwrap();
+    invalid_after_a_withdrawal_sent_it_ahead_of_the_walk().unwrap();
+    invalid_after_it_was_sent_ahead_as_urgent().unwrap();
 }
 
 #[test]
 fn negative_control_early_visit_forgotten() {
     let _on = activate(Mutant::EarlyVisitForgotten);
-    let found = refused_after_it_was_sent_ahead_of_the_walk().unwrap_err();
-    assert!(found.contains("P0 holds V4 5"), "{found}");
+    let found = invalid_after_a_withdrawal_sent_it_ahead_of_the_walk().unwrap_err();
+    assert!(found.contains("P0 holds V6 0"), "{found}");
+    let found = invalid_after_it_was_sent_ahead_as_urgent().unwrap_err();
+    assert!(found.contains("P4 holds V6 0"), "{found}");
 }
 
 // The limits are several times the cases that it takes to find each.

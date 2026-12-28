@@ -1,6 +1,6 @@
 ## 2026-12-27 (ironbgpd: a new session is sent the last urgent routes first — issue #789)
 
-After a session came back, blocks made as urgent went in address order with the rest of the table.
+After a session came back, routes made as urgent went in address order with the rest of the table.
 
 - The daemon remembers the prefixes last originated with `OriginateUrgentRoutes`, up to 10,000 for each
   family, until they are withdrawn. A new session is sent them first: 3 UPDATEs of them, then 1 of the rest

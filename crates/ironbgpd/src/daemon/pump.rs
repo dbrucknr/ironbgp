@@ -874,6 +874,9 @@ impl DaemonState {
         // Keep each walk's pending prefixes up to what its next share of the
         // room can carry.
         let mut stepped_any = false;
+        // One turn for both families: if each took its own, one of them would
+        // have it every time, and sending never.
+        let mut walk_has_last = None;
         for v6 in [false, true] {
             if later_owed {
                 break;
@@ -952,7 +955,13 @@ impl DaemonState {
                     .any(|&work| q.v4.has(work) || q.v6.has(work))
             });
             let mut part = if sendable && !starved {
-                Some(budget.half())
+                let odd = budget.left() == 1
+                    && *walk_has_last.get_or_insert_with(|| {
+                        self.outbound
+                            .get_mut(&peer_ip)
+                            .is_some_and(PeerQueue::take_last)
+                    });
+                Some(budget.half(odd))
             } else {
                 None
             };

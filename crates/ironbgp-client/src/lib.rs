@@ -496,7 +496,7 @@ impl IronbgpClient {
     }
 
     /// Originate up to 1,024 routes ahead of what else waits for each peer:
-    /// for blocks that have to take effect now, while a large batch or a table
+    /// for routes that should reach peers soon, while a large batch or a table
     /// is still being sent. Otherwise as
     /// [`originate_routes`](Self::originate_routes).
     ///
