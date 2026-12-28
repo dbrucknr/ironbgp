@@ -1,0 +1,359 @@
+//! A session with a `send_rate_limit` (ADR-123), through the daemon's state.
+//!
+//! The clock stands still but for what the tests advance it by: the waits the
+//! pump asks for. So when an UPDATE goes is exact. Each route has attributes, and
+//! so an UPDATE, of its own (see `urgent_tests`). What is expected is the ADR's
+//! decisions: bulk at the limit, 20 ms of it at once, a quarter of it always.
+
+use std::time::{Duration, Instant};
+
+use super::Class;
+use super::mutants::Mutant;
+use super::outbound_queue::{hold_now, hold_trace};
+use super::pump::Until;
+use super::urgent_tests::{Net, PEER, Update, bulk, fails_under, names, routes, urgent};
+
+/// Prefixes a second. 20 ms of it are 20 prefixes.
+const RATE: u32 = 1_000;
+const SAVED: usize = 20;
+
+struct Timed {
+    net: Net,
+    _frozen: hold_trace::Frozen,
+    start: Instant,
+}
+
+impl Timed {
+    fn new(table: &[(&str, u32)]) -> Self {
+        let frozen = hold_trace::freeze();
+        let start = hold_now();
+        // A queue with room for everything: only the limit holds anything back.
+        let net = Net::configured(
+            10_000,
+            table,
+            usize::MAX,
+            &format!("send_rate_limit = {RATE}"),
+        );
+        Self {
+            net,
+            _frozen: frozen,
+            start,
+        }
+    }
+
+    /// What can be read with no time passing.
+    fn read_now(&mut self) -> Vec<Update> {
+        let mut read = Vec::new();
+        for _ in 0..10_000 {
+            if let Some(update) = self.net.take() {
+                read.push(update);
+                continue;
+            }
+            let (due, later): (Vec<_>, Vec<_>) = self
+                .net
+                .state
+                .room
+                .take()
+                .into_iter()
+                .partition(|r| matches!(r.until, Until::Room(_)));
+            for request in later {
+                self.net.state.room.push(request);
+            }
+            if due.is_empty() {
+                return read;
+            }
+            for request in due {
+                self.net.state.on_room(request.wake());
+            }
+        }
+        panic!("busy: the pump keeps asking for a turn it cannot use");
+    }
+
+    /// Passes the time the pump asked to wait, and wakes it. Whether it had.
+    fn wait(&mut self) -> bool {
+        let requests = self.net.state.room.take();
+        for request in &requests {
+            if let Until::Limit(time) = request.until {
+                assert!(!time.is_zero(), "a wait of no time is a busy loop");
+                hold_trace::advance(time);
+            }
+        }
+        for request in &requests {
+            self.net.state.on_room(request.wake());
+        }
+        !requests.is_empty()
+    }
+
+    fn since(&self) -> Duration {
+        hold_now() - self.start
+    }
+
+    /// Reads until nothing is owed: each UPDATE and when it came.
+    fn read_all(&mut self) -> Vec<(Duration, Update)> {
+        let mut read = Vec::new();
+        for _ in 0..100_000 {
+            let at = self.since();
+            read.extend(self.read_now().into_iter().map(|u| (at, u)));
+            if !self.wait() {
+                assert!(!self.net.state.has_outbound_work(), "owed, with no wake-up");
+                return read;
+            }
+        }
+        panic!("never finished");
+    }
+}
+
+fn table(n: u32) -> Vec<String> {
+    names(n, bulk)
+}
+
+fn check_rate() {
+    let table = table(2_000);
+    let mut peer = Timed::new(&routes(&table, 1));
+    let read: Vec<_> = peer
+        .read_all()
+        .into_iter()
+        .filter(|(_, u)| !u.is_end_of_rib())
+        .collect();
+    assert_eq!(read.len(), 2_000, "each route once");
+    // Over any interval: the limit's worth, 20 ms' worth, and one UPDATE.
+    for from in (0..read.len()).step_by(7) {
+        for to in (from..read.len()).step_by(13) {
+            let most = (read[to].0 - read[from].0).as_secs_f64() * f64::from(RATE);
+            assert!(
+                (to - from + 1) as f64 <= most + SAVED as f64 + 1.0 + 1e-6,
+                "{} UPDATEs in {:?}",
+                to - from + 1,
+                read[to].0 - read[from].0
+            );
+        }
+    }
+    let took = read.last().unwrap().0.as_secs_f64();
+    assert!(
+        (1.9..=2.0).contains(&took),
+        "2,000 at 1,000 a second: {took} s"
+    );
+    assert_eq!(peer.net.end_of_ribs, 2);
+    assert_eq!(peer.net.table.len(), 2_000);
+}
+
+#[test]
+fn a_table_is_sent_at_the_limit() {
+    check_rate();
+}
+
+fn check_idle() {
+    let mut peer = Timed::new(&[]);
+    peer.read_all();
+    hold_trace::advance(Duration::from_secs(60));
+    let changes = table(200);
+    peer.net.originate(Class::Ordinary, &routes(&changes, 1));
+    assert_eq!(peer.read_now().len(), SAVED);
+}
+
+/// A minute without anything to send does not let a batch go at once.
+#[test]
+fn an_idle_session_does_not_start_with_a_burst() {
+    check_idle();
+}
+
+/// Bulk is held back and nothing is in the queue.
+fn held_back() -> Timed {
+    let table = table(500);
+    let mut peer = Timed::new(&routes(&table, 1_000));
+    peer.read_now();
+    assert!(peer.read_now().is_empty());
+    peer
+}
+
+/// Urgent routes and withdrawals go with no time passing, though bulk waits.
+#[test]
+fn urgent_changes_do_not_wait() {
+    let mut peer = held_back();
+    let blocks = names(50, urgent);
+    peer.net.originate(Class::Urgent, &routes(&blocks, 1));
+    let read = peer.read_now();
+    assert_eq!(read.len(), 50);
+    assert!(read.iter().all(|u| u.prefix().starts_with("198.18.")));
+    peer.net.withdraw(Class::Urgent, &blocks[0]);
+    assert_eq!(peer.read_now()[0].withdrawn, [blocks[0].clone()]);
+}
+
+fn check_single() {
+    let mut peer = held_back();
+    let prefix = urgent(1);
+    let route = Net::route_v4(&prefix, 7);
+    peer.net.state.originate_route(route);
+    // As the event loop does after a management request.
+    peer.net.state.flush_pending();
+    let read = peer.read_now();
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read[0].announced, [(prefix.clone(), 7)]);
+    peer.net
+        .state
+        .withdraw_originated_route(prefix.parse().unwrap());
+    peer.net.state.flush_pending();
+    let read = peer.read_now();
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read[0].withdrawn, [prefix]);
+}
+
+#[test]
+fn a_single_change_does_not_wait() {
+    check_single();
+}
+
+/// Prefixes sent urgent are bulk's loss, by up to three quarters.
+fn check_share(urgent_each_ms: u32, expected: std::ops::RangeInclusive<usize>) {
+    let table = table(3_000);
+    let mut peer = Timed::new(&routes(&table, 10_000));
+    peer.read_now();
+    let from = peer.since();
+    let (mut next, mut bulk_sent) = (0, 0);
+    let mut ms = 0;
+    while ms < 1_000 {
+        let blocks = names(urgent_each_ms, |i| urgent(next + i));
+        next += urgent_each_ms;
+        peer.net.originate(Class::Urgent, &routes(&blocks, 1));
+        for update in peer.read_now() {
+            bulk_sent += usize::from(update.prefix().starts_with("100.64."));
+        }
+        hold_trace::advance(Duration::from_millis(1));
+        ms += 1;
+        // The wake-ups there are, with no more time passing.
+        let requests = peer.net.state.room.take();
+        for request in requests {
+            peer.net.state.on_room(request.wake());
+        }
+    }
+    assert_eq!(peer.since() - from, Duration::from_secs(1));
+    assert!(expected.contains(&bulk_sent), "{bulk_sent} of bulk");
+}
+
+fn check_flood() {
+    // 5,000 a second pass a limit of 1,000: bulk has 250.
+    check_share(5, 245..=275);
+}
+
+#[test]
+fn bulk_keeps_a_quarter_under_a_flood_of_urgent_changes() {
+    check_flood();
+}
+
+/// The initial update ends, though urgent changes never pause.
+fn check_end_of_rib_under_flood() {
+    let table = table(100);
+    let mut peer = Timed::new(&routes(&table, 10_000));
+    for ms in 0..1_000 {
+        let blocks = names(5, |i| urgent(ms * 5 + i));
+        peer.net.originate(Class::Urgent, &routes(&blocks, 1));
+        peer.read_now();
+        hold_trace::advance(Duration::from_millis(1));
+        for request in peer.net.state.room.take() {
+            peer.net.state.on_room(request.wake());
+        }
+    }
+    peer.read_now();
+    assert_eq!(peer.net.end_of_ribs, 2);
+}
+
+#[test]
+fn end_of_rib_arrives_under_a_flood_of_urgent_changes() {
+    check_end_of_rib_under_flood();
+}
+
+/// End-of-RIB comes with the last prefix of the table, not a wait later.
+fn check_end_of_rib() {
+    let table = table(100);
+    let mut peer = Timed::new(&routes(&table, 1));
+    let read = peer.read_all();
+    let last = read.iter().rfind(|(_, u)| !u.is_end_of_rib()).unwrap().0;
+    let end = read.iter().rfind(|(_, u)| u.is_end_of_rib()).unwrap().0;
+    assert_eq!(end, last);
+    assert!(read.last().unwrap().1.is_end_of_rib(), "and after it");
+}
+
+#[test]
+fn end_of_rib_does_not_wait() {
+    check_end_of_rib();
+}
+
+/// A prefix changed three times while it waits is sent once, as it then is, and
+/// one withdrawn unsent is not sent at all.
+#[test]
+fn what_changes_while_held_back_is_sent_once() {
+    let mut peer = Timed::new(&[]);
+    peer.read_all();
+    let changes = table(100);
+    for med in [1_000, 2_000, 3_000] {
+        peer.net.originate(Class::Ordinary, &routes(&changes, med));
+    }
+    peer.net.withdraw(Class::Ordinary, &changes[99]);
+    let read = peer.read_all();
+    let last = |name: &str| {
+        read.iter()
+            .filter(|(_, u)| u.prefix() == name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(last(&changes[98]).len(), 1);
+    assert_eq!(last(&changes[98])[0].1.announced[0].1, 3_098);
+    assert!(last(&changes[99]).is_empty());
+    assert_eq!(peer.net.table.len(), 99);
+}
+
+/// A wait of a session that ended does nothing to the next, which has an
+/// allowance, and waits, of its own.
+#[test]
+fn the_next_session_starts_anew() {
+    let mut peer = held_back();
+    let stale = peer.net.state.room.take();
+    assert_eq!(stale.len(), 1);
+    peer.net.reconnect(10_000);
+    let sent = peer.read_now();
+    assert_eq!(sent.iter().filter(|u| !u.is_end_of_rib()).count(), SAVED);
+    for request in stale {
+        peer.net.state.on_room(request.wake());
+    }
+    assert!(peer.read_now().is_empty(), "the old wake-up sent something");
+    peer.read_all();
+    assert_eq!(peer.net.table.len(), 500);
+}
+
+/// Without the setting nothing waits for a limit, and all goes at once.
+#[test]
+fn without_a_limit_nothing_waits() {
+    let table = table(2_000);
+    let _frozen = hold_trace::freeze();
+    let mut net = Net::configured(10_000, &routes(&table, 1), usize::MAX, "");
+    let mut read = 0;
+    loop {
+        while net.take().is_some() {
+            read += 1;
+        }
+        let requests = net.state.room.take();
+        if requests.is_empty() {
+            break;
+        }
+        for request in requests {
+            assert!(matches!(request.until, Until::Room(_)));
+            net.state.on_room(request.wake());
+        }
+    }
+    assert_eq!(read, 2_002, "2,000 routes and two End-of-RIBs");
+    assert!(net.state.outbound[&PEER].limit.is_none());
+}
+
+#[test]
+fn controls() {
+    for (mutant, check) in [
+        (Mutant::SingleWaitsForLimit, check_single as fn()),
+        (Mutant::PassedNotCounted, check_flood),
+        (Mutant::PassedTakesAll, check_flood),
+        (Mutant::PassedTakesAll, check_end_of_rib_under_flood),
+        (Mutant::UnusedRateSaved, check_idle),
+        (Mutant::LimitWakeLost, check_rate),
+        (Mutant::WalkWaitsForLimit, check_end_of_rib),
+    ] {
+        assert!(fails_under(mutant, check), "{mutant:?}");
+    }
+}

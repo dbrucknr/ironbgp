@@ -181,7 +181,7 @@ pub(crate) struct RoomRequests {
 }
 
 impl RoomRequests {
-    fn push(&self, request: RoomRequest) {
+    pub(super) fn push(&self, request: RoomRequest) {
         self.wanted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -424,6 +424,9 @@ impl DaemonState {
             // With a limit, what is ahead of the other later changes still waits
             // for it with them; urgent changes do not (ADR-123).
             let limited = queue.limit.is_some();
+            #[cfg(test)]
+            let limited =
+                limited && !super::mutants::active(super::mutants::Mutant::SingleWaitsForLimit);
             for nlri in nlris {
                 if limited {
                     let held = self.mrai.is_pending(peer_ip, nlri);
@@ -654,6 +657,10 @@ impl DaemonState {
     /// Asks the event loop to pump `peer_ip` again once its limit lets bulk go,
     /// unless such a wait is registered.
     fn ask_for_limit(&mut self, peer_ip: IpAddr) {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::LimitWakeLost) {
+            return;
+        }
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return;
         };
@@ -1008,6 +1015,10 @@ impl DaemonState {
         #[cfg(not(test))]
         let starved = false;
         let later_owed = later_owed && !starved && may_send;
+        #[cfg(test)]
+        if !may_send && super::mutants::active(super::mutants::Mutant::WalkWaitsForLimit) {
+            return Ok((Turn::Stop, 0));
+        }
 
         // Keep each walk's pending prefixes up to what its next share of the
         // room can carry.

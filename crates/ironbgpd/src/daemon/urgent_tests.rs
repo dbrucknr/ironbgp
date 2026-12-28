@@ -28,16 +28,16 @@ use crate::config;
 const LOCAL_AS: u32 = 65001;
 const LOCAL_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const PEER_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
-const PEER: IpAddr = IpAddr::V4(PEER_ID);
+pub(super) const PEER: IpAddr = IpAddr::V4(PEER_ID);
 
 /// A prefix of either family, as written.
-type Name = String;
+pub(super) type Name = String;
 
 /// One UPDATE as the peer reads it.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Update {
-    announced: Vec<(Name, u32)>,
-    withdrawn: Vec<Name>,
+pub(super) struct Update {
+    pub(super) announced: Vec<(Name, u32)>,
+    pub(super) withdrawn: Vec<Name>,
 }
 
 fn name(prefix: &Prefix) -> Name {
@@ -48,7 +48,7 @@ fn name(prefix: &Prefix) -> Name {
 }
 
 impl Update {
-    fn read(message: &UpdateMessage) -> Self {
+    pub(super) fn read(message: &UpdateMessage) -> Self {
         let med = message.attributes.iter().find_map(|a| match a {
             PathAttribute::Med(m) => Some(*m),
             _ => None,
@@ -80,12 +80,12 @@ impl Update {
     }
 
     /// Whether it is an End-of-RIB (RFC 4724 §2).
-    fn is_end_of_rib(&self) -> bool {
+    pub(super) fn is_end_of_rib(&self) -> bool {
         self.announced.is_empty() && self.withdrawn.is_empty()
     }
 
     /// The prefix it carries, which must be one.
-    fn prefix(&self) -> &str {
+    pub(super) fn prefix(&self) -> &str {
         let names: Vec<_> = self
             .announced
             .iter()
@@ -98,28 +98,38 @@ impl Update {
 }
 
 /// The daemon, and its one peer, which reads when it is told to.
-struct Net {
-    state: DaemonState,
+pub(super) struct Net {
+    pub(super) state: DaemonState,
     rx: mpsc::Receiver<UpdateMessage>,
     /// What the peer holds after the UPDATEs read.
-    table: BTreeMap<Name, u32>,
-    end_of_ribs: usize,
+    pub(super) table: BTreeMap<Name, u32>,
+    pub(super) end_of_ribs: usize,
 }
 
 impl Net {
     /// A session with room for `queue` UPDATEs, whose initial update is
     /// `table`, in the order of the table. Nothing has been read.
-    fn new(queue: usize, table: &[(&str, u32)]) -> Self {
+    pub(super) fn new(queue: usize, table: &[(&str, u32)]) -> Self {
         Self::with_holds(queue, table, usize::MAX)
     }
 
     /// [`new`](Self::new), each hold of the state lock handling at most
     /// `prefixes`.
     fn with_holds(queue: usize, table: &[(&str, u32)], prefixes: usize) -> Self {
+        Self::configured(queue, table, prefixes, "")
+    }
+
+    /// [`with_holds`](Self::with_holds), the peer with `setting` as well.
+    pub(super) fn configured(
+        queue: usize,
+        table: &[(&str, u32)],
+        prefixes: usize,
+        setting: &str,
+    ) -> Self {
         let cfg: config::Config = toml::from_str(&format!(
             "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
              [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
-             import_default = \"accept\"\nexport_default = \"accept\"\n"
+             import_default = \"accept\"\nexport_default = \"accept\"\n{setting}\n"
         ))
         .unwrap();
         let (tx, rx) = mpsc::channel(queue);
@@ -167,7 +177,7 @@ impl Net {
 
     /// The session ends, and the next is Established, with room for `queue`
     /// UPDATEs. The peer holds nothing then (RFC 4271 §3.1).
-    fn reconnect(&mut self, queue: usize) {
+    pub(super) fn reconnect(&mut self, queue: usize) {
         self.state.on_terminated(
             PEER,
             ironbgp_session::transport::TerminationReason::Unclean,
@@ -193,7 +203,7 @@ impl Net {
     }
 
     /// One batch, as the management API applies it: a hold for each family.
-    fn originate(&mut self, class: Class, routes: &[(&str, u32)]) {
+    pub(super) fn originate(&mut self, class: Class, routes: &[(&str, u32)]) {
         let (v6, v4): (Vec<_>, Vec<_>) = routes.iter().partition(|(p, _)| p.contains(':'));
         if !v4.is_empty() {
             let v4 = v4.into_iter().map(|&(p, med)| {
@@ -224,14 +234,27 @@ impl Net {
         }
     }
 
-    fn withdraw(&mut self, class: Class, prefix: &str) {
+    /// An originated IPv4 route, for the single-change calls.
+    pub(super) fn route_v4(prefix: &str, med: u32) -> ironbgp_rib::Route<Ipv4Addr> {
+        RouteBuilder::new(
+            prefix.parse::<Nlri<Ipv4Addr>>().unwrap(),
+            Origin::Igp,
+            AsPath::from_sequence(vec![]),
+        )
+        .next_hop(NextHop::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        .med(med.into())
+        .peer_type(PeerType::Local)
+        .build()
+    }
+
+    pub(super) fn withdraw(&mut self, class: Class, prefix: &str) {
         self.state
             .withdraw_originated_routes_as(class, &[prefix.parse().unwrap()]);
     }
 
     /// Takes one UPDATE from the queue, if there is one, without waking the
     /// pump.
-    fn take(&mut self) -> Option<Update> {
+    pub(super) fn take(&mut self) -> Option<Update> {
         let update = Update::read(&self.rx.try_recv().ok()?);
         if update.is_end_of_rib() {
             self.end_of_ribs += 1;
@@ -281,11 +304,11 @@ impl Net {
     }
 }
 
-fn urgent(i: u32) -> Name {
+pub(super) fn urgent(i: u32) -> Name {
     format!("198.18.{}.{}/32", i / 256, i % 256)
 }
 
-fn bulk(i: u32) -> Name {
+pub(super) fn bulk(i: u32) -> Name {
     format!("100.64.{}.{}/32", i / 256, i % 256)
 }
 
@@ -293,12 +316,12 @@ fn is_urgent(update: &Update) -> bool {
     update.prefix().starts_with("198.18.")
 }
 
-fn routes(names: &[Name], first_med: u32) -> Vec<(&str, u32)> {
+pub(super) fn routes(names: &[Name], first_med: u32) -> Vec<(&str, u32)> {
     names.iter().map(String::as_str).zip(first_med..).collect()
 }
 
 /// `n` prefixes named by `name`.
-fn names(n: u32, name: impl Fn(u32) -> Name) -> Vec<Name> {
+pub(super) fn names(n: u32, name: impl Fn(u32) -> Name) -> Vec<Name> {
     (0..n).map(name).collect()
 }
 
@@ -344,7 +367,7 @@ fn behind_a_backlog(count: u32) -> String {
 }
 
 /// Whether `check` fails under `mutant`.
-fn fails_under(mutant: Mutant, check: fn()) -> bool {
+pub(super) fn fails_under(mutant: Mutant, check: fn()) -> bool {
     let _on = mutants::activate(mutant);
     std::panic::catch_unwind(check).is_err()
 }

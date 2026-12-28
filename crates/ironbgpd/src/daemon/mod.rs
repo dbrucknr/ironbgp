@@ -189,6 +189,8 @@ mod originated_next_hop_setting_tests;
 #[cfg(test)]
 mod originated_peer_next_hop_tests;
 #[cfg(test)]
+mod send_limit_tests;
+#[cfg(test)]
 mod session_next_hop_tests;
 #[cfg(test)]
 mod unnegotiated_family_tests;

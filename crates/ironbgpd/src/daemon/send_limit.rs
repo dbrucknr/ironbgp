@@ -22,6 +22,9 @@
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use super::mutants::{Mutant, active};
+
 /// The most unused rate that is kept: a session that was idle does not start
 /// with a burst. Provisional until measured (ADR-123).
 pub(crate) const MOST_SAVED: Duration = Duration::from_millis(20);
@@ -68,9 +71,23 @@ impl SendLimit {
         let grown = self.growth(now.saturating_duration_since(self.grown_at));
         // An earlier `now` changes nothing, and is not counted twice later.
         self.grown_at = self.grown_at.max(now);
-        let paid = self.debt.min(grown / 4 * 3);
+        let share = grown / 4 * 3;
+        #[cfg(test)]
+        let share = if active(Mutant::PassedTakesAll) {
+            grown
+        } else {
+            share
+        };
+        let paid = self.debt.min(share);
         self.debt -= paid;
-        self.allowance = self.allowance.saturating_add(grown - paid).min(self.most());
+        let most = self.most();
+        #[cfg(test)]
+        let most = if active(Mutant::UnusedRateSaved) {
+            i128::MAX
+        } else {
+            most
+        };
+        self.allowance = self.allowance.saturating_add(grown - paid).min(most);
     }
 
     /// Whether an UPDATE of bulk may go at `now`.
@@ -86,6 +103,10 @@ impl SendLimit {
 
     /// An UPDATE of what passes the limit, with `prefixes`, went.
     pub(crate) fn passed(&mut self, prefixes: usize) {
+        #[cfg(test)]
+        if active(Mutant::PassedNotCounted) {
+            return;
+        }
         self.debt = self.debt.saturating_add(amount(prefixes));
     }
 
