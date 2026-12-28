@@ -645,6 +645,9 @@ pub struct Neighbor {
     pub flaps: usize,
     /// Seconds since it last came up or went down.
     pub since: u64,
+    /// The TCP connection's ports, Junos's side and the speaker's, while
+    /// there is one.
+    pub ports: Option<(u16, u16)>,
 }
 
 /// Parses the neighbour's JSON. `None` when Junos lists no such neighbour.
@@ -671,6 +674,9 @@ pub fn parse_neighbor(text: &str) -> Result<Option<Neighbor>, String> {
         if addr.split('+').next() != Some(&SPEAKER_V4.to_string()) {
             continue;
         }
+        // "198.51.100.1+179", the port only while connected.
+        let port =
+            |k: &str| -> Option<u16> { text(p, k)?.split_once('+').and_then(|x| x.1.parse().ok()) };
         let state = text(p, "peer-state").ok_or("show bgp neighbor: no peer-state")?;
         let on_session = text(p, "nlri-type-session").unwrap_or_default();
         let mut accepted = BTreeMap::new();
@@ -700,6 +706,7 @@ pub fn parse_neighbor(text: &str) -> Result<Option<Neighbor>, String> {
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse().ok())
                 .ok_or("show bgp neighbor: no elapsed-time")?,
+            ports: port("local-address").zip(port("peer-address")),
             state,
         };
         // While two connections collide Junos can list both.
@@ -746,6 +753,43 @@ pub fn forwarding_command(f: Family) -> String {
 #[must_use]
 pub fn forwarding_summary_command(f: Family) -> String {
     format!("{} summary", forwarding_command(f))
+}
+
+/// The command [`discards`] reads: the forwarding table's entries within `p`.
+#[must_use]
+pub fn discards_command(p: &Net) -> String {
+    format!("{} matching {p}", forwarding_command(p.family()))
+}
+
+/// Whether the forwarding table holds a route from the routing process (type
+/// `user`) for exactly `p`, with a discard next hop. The reply has no count
+/// to check it by, so only a route that is there is evidence: a reply without
+/// it says `false`.
+///
+/// # Errors
+///
+/// When the text is not that JSON, as a refused command's is not.
+pub fn discards(text: &str, p: &Net) -> Result<bool, String> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|e| format!("forwarding table: not one JSON reply: {e}"))?;
+    let info = v
+        .pointer("/forwarding-table-information/0")
+        .ok_or("forwarding table: no forwarding-table-information")?;
+    let is = |v: &Value, at: &str, want: &str| v.pointer(at).and_then(Value::as_str) == Some(want);
+    let (table, net) = (format!("default.{}", inet(p.family())), p.to_string());
+    Ok(info
+        .get("route-table")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|t| is(t, "/table-name/0/data", &table))
+        .filter_map(|t| t.get("rt-entry").and_then(Value::as_array))
+        .flatten()
+        .any(|e| {
+            is(e, "/rt-destination/0/data", &net)
+                && is(e, "/destination-type/0/data", "user")
+                && is(e, "/nh/0/nh-type/0/data", "dscd")
+        }))
 }
 
 /// The forwarding table's routes from the routing process (type `user`)
@@ -1362,8 +1406,11 @@ mod tests {
                 hold: Some(90.0),
                 flaps: 0,
                 since: 1,
+                ports: Some((179, 35106)),
             }
         );
+        let unconnected = text.replace("198.51.100.2+35106", "198.51.100.2");
+        assert_eq!(parse_neighbor(&unconnected).unwrap().unwrap().ports, None);
         // A session without IPv6 has no IPv6 entry, so it is not up in both.
         let v4 = edit(&text, |v| {
             v["bgp-information"][0]["bgp-peer"][0]["nlri-type-session"][0]["data"] =
@@ -1456,6 +1503,40 @@ mod tests {
             };
             assert!(installed(other, &accepted, &t, &s).is_err());
         }
+    }
+
+    #[test]
+    fn one_address_is_discarded_only_by_its_own_discard_route() {
+        let t = fixture("forwarding-ipv4.json");
+        let says = |text: &str, p: &str| discards(text, &n(p)).unwrap();
+        assert!(says(&t, "198.18.0.0/32"));
+        for (p, why) in [
+            ("198.18.1.1/32", "only its /24 is there"),
+            ("203.0.113.10/32", "a neighbour's address, resolved"),
+            ("0.0.0.0/32", "discarded by Junos itself, by no route"),
+            ("198.18.0.9/32", "absent"),
+        ] {
+            assert!(!says(&t, p), "{p}: {why}");
+        }
+        let forwards = t.replace("\"dscd\"", "\"ucst\"");
+        assert!(!says(&forwards, "198.18.0.0/32"));
+        // Another table's answer; and none, which holds no such route.
+        let other = t.replace("default.inet", "other.inet");
+        assert!(!says(&other, "198.18.0.0/32"));
+        let none = r#"{"forwarding-table-information":[{"attributes":{}}]}"#;
+        assert!(!says(none, "198.18.0.0/32"));
+        for bad in [
+            &t[..t.trim_end().len() - 1],
+            "error: syntax error",
+            "{}",
+            "",
+        ] {
+            assert!(discards(bad, &n("198.18.0.0/32")).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            discards_command(&n("203.0.113.10/32")),
+            "show route forwarding-table family inet table default matching 203.0.113.10/32"
+        );
     }
 
     fn control_net(f: Family) -> Net {

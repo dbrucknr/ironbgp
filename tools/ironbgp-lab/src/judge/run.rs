@@ -526,7 +526,7 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     });
     dir.write_json("run.json", &facts);
     let what = what(opts, &name);
-    let identity = record::identify(&opts.repo, &opts.lab_dir, &opts.speaker_image, what).await?;
+    let identity = record::identify(&opts.repo, &topology, &opts.speaker_image, what).await?;
     dir.write_json(record::IDENTITY, &identity);
     println!(
         "run {name}: scenario {}, mutant {:?}, evidence in {}",

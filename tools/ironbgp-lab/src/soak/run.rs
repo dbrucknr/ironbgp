@@ -17,12 +17,14 @@ use super::model::{BULK_MAX, HELD, HELD_CONTROL, POOL_MAX, TOGGLE, TOGGLE_CONTRO
 use super::monitor::{METRICS, Monitor, PROCMON, watched};
 use super::plan::{self, Limits, Params, Plan};
 use super::records::{self as rec, End, ProcessEvent};
-use super::router::Router;
+use super::router::{self, Router};
 use super::workload::{Shared, complete_replay};
 use crate::catalogue::{Category, SOAK, Suite, router_name};
 use crate::evidence::{RunDir, first_line};
 use crate::exec::{docker_exec, now, run};
+use crate::judge::junos::Cli;
 use crate::judge::router::Kind;
+use crate::judge::run::junos_router_config;
 use crate::lab::{Helper, Lab};
 use crate::record::{self, What};
 use crate::verdict::Failure;
@@ -34,13 +36,17 @@ pub struct Args {
     /// The ironbgpd image to test, a release build, uniquely tagged.
     #[arg(long, env = "IRONBGP_LAB_SPEAKER_IMAGE")]
     pub speaker_image: String,
-    /// The receiving router. Only `frr` so far.
+    /// The receiving router: `frr`, or `vjunos` with --router-image.
     #[arg(long, value_enum, default_value = "frr")]
     pub router: Kind,
+    /// The router's image. vJunos: the tag of the one you built, which is
+    /// Juniper's and never pushed or committed (lab/vjunos-judge/README.md).
+    #[arg(long, env = "IRONBGP_LAB_ROUTER_IMAGE")]
+    pub router_image: Option<String>,
     /// Where run directories are created; must be outside the repository.
     #[arg(long, env = "IRONBGP_LAB_OUT")]
     pub out: Option<PathBuf>,
-    /// IPv4 routes of the full table, up to 4,194,304.
+    /// IPv4 routes of the full table, up to 4,194,304 (vJunos: 150,000).
     #[arg(long, default_value_t = 1_000_000)]
     pub routes: usize,
     /// Seconds of cycles; the one under way at the end is completed.
@@ -184,6 +190,17 @@ impl Args {
                 self.toggle <= self.limits().traffic_secs,
                 "--toggle: above the limit on a change's effect on traffic (2 s)".into(),
             ),
+            (
+                self.router == Kind::Vjunos && self.router_image.is_none(),
+                "--router vjunos needs --router-image: the vJunos-router image you built (lab/vjunos-judge/README.md)".into(),
+            ),
+            (
+                self.router == Kind::Vjunos && self.routes > router::JUNOS_ROUTES,
+                format!(
+                    "--routes: at most {} with vjunos, whose table is read as JSON",
+                    router::JUNOS_ROUTES
+                ),
+            ),
         ] {
             if bad {
                 return Err(why);
@@ -204,6 +221,18 @@ fn speaker_config(template: &str, p: &Params) -> Result<String, String> {
     Ok(template.replace(key, &most.to_string()))
 }
 
+/// The private half of the key made for the run, in the run directory until
+/// the lab is destroyed: vJunos's CLI is reached with it.
+const SSH_KEY: &str = "ssh-key";
+
+/// vJunos: makes the run's key and writes the router's configuration with it.
+async fn junos_config(lab_dir: &Path, dir: &RunDir) -> Result<(), String> {
+    let (from, to) = (lab_dir.join("router/vjunos.conf"), dir.path("vjunos.conf"));
+    let conf = std::fs::read_to_string(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+    let conf = junos_router_config(&conf, &Cli::make_key(&dir.path(SSH_KEY)).await?)?;
+    std::fs::write(&to, conf).map_err(|e| format!("{}: {e}", to.display()))
+}
+
 /// What the optional dashboard scrapes (`lab/soak/dashboard.clab.yml`): the
 /// same two endpoints as the sampler.
 fn dashboard_targets(speaker: &str) -> String {
@@ -221,13 +250,17 @@ async fn facts(a: &Args, repo: &Path) -> serde_json::Value {
     let image = |name: String| async move {
         first_line("docker", &["inspect", "-f", "{{.Id}}", &name]).await
     };
-    json!({
+    let mut facts = json!({
         "revision of the harness": first_line("git", &["-C", &repo, "describe", "--always", "--dirty", "--abbrev=40", "--exclude=*"]).await,
         "ironbgpd image": format!("{} {}", a.speaker_image, image(a.speaker_image.clone()).await),
         "kernel": first_line("uname", &["-sr"]).await,
         "processors": first_line("nproc", &["--all"]).await,
         "memory": first_line("grep", &["MemTotal", "/proc/meminfo"]).await,
-    })
+    });
+    if let Some(i) = &a.router_image {
+        facts["router image"] = format!("{i} {}", image(i.clone()).await).into();
+    }
+    facts
 }
 
 /// Runs one soak and judges it.
@@ -249,6 +282,7 @@ pub async fn soak(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let name = format!("ironbgp-soak-{}-{}", now() as u64, std::process::id());
     let lab_dir = repo.join("lab/soak");
+    let topology = lab_dir.join(router::topology(a.router));
     let mut dir = RunDir::create(&out.join(&name), repo)?;
     for d in ["state", "logs", "tables", "capture", "probes"] {
         let path = dir.path(d);
@@ -258,7 +292,7 @@ pub async fn soak(
             .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     let params = a.params();
-    let disk = plan::disk(&params);
+    let disk = plan::disk(&params, router::table_route(a.router));
     let expected: u64 = disk.iter().map(|d| d.bytes).sum();
     let plan = Plan {
         schema: plan::SCHEMA.into(),
@@ -279,12 +313,12 @@ pub async fn soak(
     dir.write("ironbgpd.toml", config);
     let mut lab = Lab::new(
         name.clone(),
-        lab_dir.join("topology.clab.yml"),
+        topology.clone(),
         environment(a, &name, &dir.root, fault == Some(Fault::LogLoss)),
     );
     dir.write(
         "prometheus.yml",
-        dashboard_targets(&lab.container("speaker")),
+        dashboard_targets(&lab.container(router::speaker_node(a.router))),
     );
     dir.write_json(rec::PLAN, &plan);
     dir.write(
@@ -296,14 +330,19 @@ pub async fn soak(
     }
     // Found out now: a run that could not have a record is not started.
     let what = what(a, &plan, &name);
-    let identity = record::identify(repo, &lab_dir, &a.speaker_image, what).await?;
+    let identity = record::identify(repo, &topology, &a.speaker_image, what).await?;
     dir.write_json(record::IDENTITY, &identity);
     free_space(&dir.root, plan.disk_limit).await?;
+    if a.router == Kind::Vjunos {
+        junos_config(&lab_dir, &dir).await?;
+    }
     eprintln!("soak: run directory {}", dir.root.display());
 
     let plan = Arc::new(plan);
-    let ended = deployed(&mut lab, &dir, &plan, fault, reviewed).await;
+    let ended = deployed(&mut lab, &dir, &plan, a.router, fault, reviewed).await;
     let destroyed = lab.destroy().await;
+    // Of no use once the router is gone; there is none with FRR.
+    let _ = std::fs::remove_file(dir.path(SSH_KEY));
     if let Err(e) = &ended {
         // No end.json: the judge reports a run that did not get to its end.
         eprintln!("soak: {e}");
@@ -373,7 +412,7 @@ async fn describe(lab: &Lab, router: &Router, dir: &RunDir) -> Result<(), String
 /// What the topology file reads. `stall` is the log-loss fault's.
 fn environment(a: &Args, name: &str, run: &Path, stall: bool) -> Vec<(String, String)> {
     let run = run.display().to_string();
-    [
+    let mut env = [
         ("IRONBGP_LAB_NAME", name),
         ("IRONBGP_LAB_SPEAKER_IMAGE", &a.speaker_image),
         ("IRONBGP_SOAK_RUN", &run),
@@ -385,7 +424,11 @@ fn environment(a: &Args, name: &str, run: &Path, stall: bool) -> Vec<(String, St
         ("IRONBGP_SOAK_STALL_LOG", if stall { "1" } else { "" }),
     ]
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
-    .to_vec()
+    .to_vec();
+    if let Some(i) = &a.router_image {
+        env.push(("IRONBGP_LAB_ROUTER_IMAGE".to_owned(), i.clone()));
+    }
+    env
 }
 
 async fn free_space(dir: &Path, want: u64) -> Result<(), String> {
@@ -414,6 +457,22 @@ async fn signalled() -> String {
     }
 }
 
+/// vJunos: waits until the router forwards from the source to the sink. The
+/// session can be up before it does, and the probes must be seen to arrive
+/// before the first block.
+async fn path_open(source: &str) -> Result<(), String> {
+    let give_up = now() + 60.0;
+    let to = HELD_CONTROL.to_string();
+    let ping = ["ping", "-c", "1", "-W", "1", &to];
+    while let Err(e) = docker_exec(source, &ping, Duration::from_secs(10)).await {
+        if now() > give_up {
+            return Err(format!("no path through the router in 60 s: {e}"));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(())
+}
+
 /// Deploys the lab, runs the workload and stops everything in order, so that
 /// `end.json` is the last record written.
 #[allow(clippy::too_many_lines)]
@@ -421,6 +480,7 @@ async fn deployed(
     lab: &mut Lab,
     dir: &RunDir,
     plan: &Arc<Plan>,
+    kind: Kind,
     fault: Option<Fault>,
     reviewed: Vec<super::logs::Reviewed>,
 ) -> Result<(), String> {
@@ -434,10 +494,12 @@ async fn deployed(
         })
     };
     lab.deploy().await?;
-    let ip = lab.mgmt_ipv4("speaker").await?;
-    let router = Arc::new(Router {
-        container: lab.container("router"),
-    });
+    let ip = lab.mgmt_ipv4(router::speaker_node(kind)).await?;
+    let junos = match kind {
+        Kind::Vjunos => Some(Cli::new(lab.mgmt_ipv4("router").await?, dir.path(SSH_KEY))),
+        _ => None,
+    };
+    let router = Arc::new(Router::new(lab.container("router"), junos));
     let (done, pause) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
@@ -453,12 +515,21 @@ async fn deployed(
     )?);
     let mut client = shared.client()?;
     complete_replay(&mut client).await?;
-    let give_up = now() + 120.0;
-    while router.session().await.state != "Established" {
+    let within = router::starts_within(kind);
+    let give_up = now() + within;
+    while let Err(e) = router.ready().await {
         if now() > give_up {
-            return Err("the session was not established in 120 s".into());
+            return Err(format!(
+                "the session was not established in {within} s: {e}"
+            ));
+        }
+        if let Some(why) = stop.borrow().clone() {
+            return Err(format!("stopped before the session was up: {why}"));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if kind == Kind::Vjunos {
+        path_open(&lab.container("source")).await?;
     }
 
     describe(lab, &router, dir).await?;
@@ -487,26 +558,29 @@ async fn deployed(
     tokio::time::sleep(Duration::from_secs(1)).await;
     shared.hold(true).await?;
 
+    let mut nodes = vec![
+        "speaker",
+        "procmon",
+        "heartbeat",
+        "router",
+        "capture",
+        "source",
+        "sink",
+    ];
+    if !nodes.contains(&router::speaker_node(kind)) {
+        nodes.push(router::speaker_node(kind));
+    }
     let monitor = Arc::new(Monitor {
         plan: plan.clone(),
         dir: dir.root.clone(),
         ip,
         router,
-        containers: [
-            "speaker",
-            "procmon",
-            "heartbeat",
-            "router",
-            "capture",
-            "source",
-            "sink",
-        ]
-        .map(|n| lab.container(n))
-        .to_vec(),
+        containers: nodes.into_iter().map(|n| lab.container(n)).collect(),
         reviewed,
         stop: stop.clone(),
         done: done.clone(),
         pause,
+        reading: std::sync::Mutex::default(),
     });
     let tasks = [
         tokio::spawn(watched("samples", stop.clone(), monitor.clone().samples())),
@@ -526,6 +600,7 @@ async fn deployed(
             problems.push(e);
         }
     }
+    monitor.evidence_read().await;
     on_signal.abort();
     // The probes go on until the fate of those around the last unblock is
     // final, which takes a probe received that long after it. Then the
@@ -710,6 +785,29 @@ mod tests {
         ] {
             assert!(args(&bad).check().is_err(), "{bad:?}");
         }
+    }
+
+    /// vJunos: with an image, and no more routes than its table can be read
+    /// at.
+    #[test]
+    fn a_vjunos_run_needs_its_image_and_a_table_that_can_be_read() {
+        let with = |routes: &str, image: Option<&str>| {
+            let mut a = args(&["--router", "vjunos", "--routes", routes]);
+            // Not what the environment may hold.
+            a.router_image = image.map(str::to_owned);
+            a.check()
+        };
+        with("100000", Some("i")).unwrap();
+        with("150000", Some("i")).unwrap();
+        assert!(with("150001", Some("i")).unwrap_err().contains("--routes"));
+        assert!(with("100000", None).unwrap_err().contains("--router-image"));
+    }
+
+    #[test]
+    fn the_run_key_goes_into_the_junos_configuration() {
+        let conf = include_str!("../../../../lab/soak/router/vjunos.conf");
+        let out = junos_router_config(conf, "ssh-ed25519 AAAAtest lab").unwrap();
+        assert!(out.contains("ssh-ed25519 \"ssh-ed25519 AAAAtest lab\";"));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use super::records::{Ask, Checkpoint, Set};
 use crate::judge::model::{
-    Attrs, Family, Net, Origin, PeerRoute, SPEAKER_AS, community, peer_route,
+    Attrs, Family, Net, Origin, PeerRoute, SPEAKER_AS, SPEAKER_V4, community, peer_route,
 };
 
 /// The full table: /32s from 100.64.0.0/10 (RFC 6598), which holds
@@ -155,11 +155,12 @@ impl List {
     }
 }
 
-/// The route the router must hold for an address of `set` at `version`.
-fn wanted(set: Set, version: u16) -> PeerRoute {
+/// The route the router must hold for an address of `set` at `version`, a
+/// block of a probe address having `probe_hop` as its next hop.
+fn wanted(set: Set, version: u16, probe_hop: Ipv4Addr) -> PeerRoute {
     let mut r = peer_route(Family::Ipv4, &attrs(version));
     if matches!(set, Set::Held | Set::Toggle) {
-        r.next_hop = IpAddr::V4(DISCARD);
+        r.next_hop = IpAddr::V4(probe_hop);
     }
     r
 }
@@ -169,6 +170,7 @@ pub struct Comparison<'a> {
     list: &'a List,
     seen: HashMap<Set, Vec<bool>>,
     wanted: HashMap<(bool, u16), PeerRoute>,
+    probe_hop: Ipv4Addr,
     out: Checkpoint,
 }
 
@@ -184,10 +186,21 @@ impl<'a> Comparison<'a> {
                 .map(|s| (s, vec![false; list.set(s).len()]))
                 .collect(),
             wanted: HashMap::new(),
+            probe_hop: DISCARD,
             out: Checkpoint {
                 expected: list.len(),
                 ..Checkpoint::default()
             },
+        }
+    }
+
+    /// For a reader that gives every route the next hop it was received with
+    /// and says apart whether the router discards by it (`judge::junos`).
+    #[must_use]
+    pub fn as_received(list: &'a List) -> Self {
+        Comparison {
+            probe_hop: SPEAKER_V4,
+            ..Self::new(list)
         }
     }
 
@@ -216,15 +229,24 @@ impl<'a> Comparison<'a> {
             self.example(|| format!("{net}: held twice"));
             return;
         }
+        let hop = self.probe_hop;
         let want = self
             .wanted
             .entry((matches!(set, Set::Held | Set::Toggle), version))
-            .or_insert_with(|| wanted(set, version));
+            .or_insert_with(|| wanted(set, version, hop));
         if want != got {
             let text = format!("{net}: want {want:?}, got {got:?}");
             self.out.wrong_attributes += 1;
             self.example(|| text);
         }
+    }
+
+    /// A route the router holds and does not use. Nobody asked for such a
+    /// state; if the route is on the list, it is missing as well.
+    pub fn unused(&mut self, what: &str) {
+        self.out.held += 1;
+        self.out.extra += 1;
+        self.example(|| format!("{what}: held, not used"));
     }
 
     /// The comparison, with the routes the router did not hold.

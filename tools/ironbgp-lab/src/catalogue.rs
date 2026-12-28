@@ -197,6 +197,7 @@ pub fn cells() -> Vec<Cell> {
         cell(Category::Enforcement, crate::scenario::SCENARIO, "frr"),
         cell(Category::Enforcement, crate::scenario::SCENARIO, "ceos"),
         cell(Category::SustainedLoad, SOAK, "frr"),
+        cell(Category::SustainedLoad, SOAK, "vjunos"),
     ];
     for s in Scenario::value_variants() {
         for kind in Kind::value_variants() {

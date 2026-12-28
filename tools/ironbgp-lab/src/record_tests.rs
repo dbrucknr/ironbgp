@@ -419,7 +419,8 @@ fn a_topology_is_known_by_its_files_but_not_its_text() {
     ] {
         d.put(f, "x");
     }
-    let of = || topology(&d.0.join("repo"), &d.0.join("repo/lab/a")).unwrap();
+    let read = |file: &str| topology(&d.0.join("repo"), &d.0.join(file));
+    let of = || read("repo/lab/a/topology.clab.yml").unwrap();
     let first = of();
     assert_eq!(first.directory.as_deref(), Some("lab/a"));
     assert_eq!(first.topology_sha256, X);
@@ -429,9 +430,14 @@ fn a_topology_is_known_by_its_files_but_not_its_text() {
     assert_ne!(of().configuration_sha256, first.configuration_sha256);
     // Another directory than the repository's is not named.
     d.put("mine/topology.clab.yml", "x");
-    let other = topology(&d.0.join("repo"), &d.0.join("mine")).unwrap();
+    let other = read("mine/topology.clab.yml").unwrap();
     assert_eq!(other.directory, None);
-    assert!(topology(&d.0.join("repo"), &d.0.join("repo/lab/common")).is_err());
+    assert!(read("repo/lab/common/topology.clab.yml").is_err());
+    // A directory's second topology is known by its own file.
+    std::fs::write(d.0.join("repo/lab/a/b.clab.yml"), "another").unwrap();
+    let second = read("repo/lab/a/b.clab.yml").unwrap();
+    assert_ne!(second.topology_sha256, first.topology_sha256);
+    assert_eq!(of().topology_sha256, first.topology_sha256);
 }
 
 #[test]

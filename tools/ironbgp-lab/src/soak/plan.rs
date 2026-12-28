@@ -153,9 +153,10 @@ pub const FAILED_TABLES_KEPT: u64 = 3;
 /// Sizes per item are upper bounds of the formats: a captured single-route
 /// UPDATE is 16 (pcap) + 66 (Ethernet, IP, TCP) + under 70 octets, and its
 /// ACK 82; a /32 in a full message is 5 octets, withdrawn or announced, and
-/// doubling that covers headers, attributes and ACKs.
+/// doubling that covers headers, attributes and ACKs. `table_route`: the
+/// octets a route takes in the router's table as kept.
 #[must_use]
-pub fn disk(p: &Params) -> Vec<DiskItem> {
+pub fn disk(p: &Params, table_route: f64) -> Vec<DiskItem> {
     let cycle = (p.steady + p.burst + p.quiet).max(1.0);
     let cycles = (p.duration / cycle).ceil() + 1.0;
     // Loads and checkpoints lengthen a cycle, so this counts too many cycles.
@@ -190,7 +191,7 @@ pub fn disk(p: &Params) -> Vec<DiskItem> {
         ("ironbgpd's log", 1.0e6 + secs * 60.0),
         (
             "router tables kept",
-            (2 + FAILED_TABLES_KEPT) as f64 * (routes + p.pool as f64) * 110.0,
+            (2 + FAILED_TABLES_KEPT) as f64 * (routes + p.pool as f64) * table_route,
         ),
     ];
     items
@@ -263,7 +264,7 @@ mod tests {
 
     #[test]
     fn the_disk_estimate_grows_with_duration_and_routes() {
-        let total = |p: &Params| disk(p).iter().map(|d| d.bytes).sum::<u64>();
+        let total = |p: &Params| disk(p, 110.0).iter().map(|d| d.bytes).sum::<u64>();
         let small = params();
         let long = Params {
             duration: 1000.0,
@@ -275,6 +276,9 @@ mod tests {
         };
         assert!(total(&long) > 4 * total(&small));
         assert!(total(&big) > 100 * total(&small));
+        // Five tables of 1,100 routes, 1,000 octets a route more.
+        let more: u64 = disk(&small, 1110.0).iter().map(|d| d.bytes).sum();
+        assert_eq!(more - total(&small), 5_500_000);
     }
 
     /// A run made before `--urgent` can still be judged: it used the
