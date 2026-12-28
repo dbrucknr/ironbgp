@@ -171,14 +171,24 @@ impl Second {
     }
 }
 
-/// A receiver's table, each route with its attributes.
-fn table(r: &Receiver) -> HashMap<Prefix, Attributes> {
+/// A receiver's table, and the attributes its routes' indices stand for.
+type Snapshot = (HashMap<Prefix, u16>, Vec<Attributes>);
+
+/// A copy, to compare without the receiver's lock: it needs that for its
+/// KEEPALIVEs, and comparing millions of routes can outlast the Hold Time.
+fn snapshot(r: &Receiver) -> Snapshot {
     let state = r.state();
-    let attributes: Vec<_> = state.attributes().cloned().collect();
-    let routes = state.table.iter();
-    routes
-        .map(|(p, a)| (*p, attributes[usize::from(*a)].clone()))
-        .collect()
+    (state.table.clone(), state.attributes().cloned().collect())
+}
+
+/// Whether both hold the same routes with the same attributes. The two number
+/// their attributes each in its own order.
+fn same((a, a_sets): &Snapshot, (b, b_sets): &Snapshot) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(p, &i)| {
+            b.get(p)
+                .is_some_and(|&j| a_sets[usize::from(i)] == b_sets[usize::from(j)])
+        })
 }
 
 async fn phases(
@@ -260,7 +270,7 @@ async fn phases(
         ),
     );
     // The first receiver's table has been judged by the client's record.
-    let same = table(&second.receiver) == table(&rig.receiver);
+    let same = same(&snapshot(&second.receiver), &snapshot(&rig.receiver));
     let detail = format!(
         "{} routes at the second receiver, {} at the first{}",
         second.held(),
@@ -334,4 +344,36 @@ fn judge(
             l.client_late
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::*;
+    use crate::wire::Attribute;
+
+    /// MULTI_EXIT_DISC (RFC 4271 §5.1.4).
+    fn med(value: u8) -> Attributes {
+        vec![Attribute {
+            flags: 0x80,
+            code: 4,
+            value: vec![0, 0, 0, value],
+        }]
+    }
+
+    #[test]
+    fn tables_are_the_same_by_attributes_not_by_their_numbers() {
+        let [p, q, r] = [0, 1, 2].map(|i| (IpAddr::from([198, 51, 100, i]), 32));
+        let (x, y) = (med(1), med(2));
+        let a = (HashMap::from([(p, 0), (q, 1)]), vec![x.clone(), y.clone()]);
+        let renumbered = (HashMap::from([(p, 1), (q, 0)]), vec![y, x]);
+        assert!(same(&a, &renumbered));
+        let swapped = (HashMap::from([(p, 0), (q, 1)]), renumbered.1.clone());
+        assert!(!same(&a, &swapped), "other attributes");
+        let short = (HashMap::from([(p, 0)]), a.1.clone());
+        assert!(!same(&a, &short) && !same(&short, &a), "one route short");
+        let other = (HashMap::from([(p, 0), (r, 1)]), a.1.clone());
+        assert!(!same(&a, &other), "another route");
+    }
 }
