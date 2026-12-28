@@ -204,8 +204,13 @@ pub(crate) enum Mutant {
     OriginationNotInterned,
 
     // daemon/outbound_queue.rs
+    /// A walk step gets nothing of a hold with one prefix left while something
+    /// is pending to send.
+    LastNeverWalks,
+    /// A walk step always gets the last prefix of a hold.
+    LastAlwaysWalks,
     /// A change ahead of the initial walk's cursor is left to the walk, which
-    /// sends it when it gets there: a block made during a dump waits for it.
+    /// sends it when it gets there: a route made during a dump waits for it.
     ChangesAheadWaitForTheWalk,
     /// End-of-RIB ignores the replay barrier (ADR-062) once
     /// `CompleteReplay` is called.

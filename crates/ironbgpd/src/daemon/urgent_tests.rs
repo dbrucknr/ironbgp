@@ -793,8 +793,7 @@ fn check_reconnect() {
     assert_eq!(net.end_of_ribs, 2);
 }
 
-/// Routes with the same attributes, as the blocks of an attack have, fill one
-/// UPDATE: the first of the session.
+/// Routes with the same attributes fill one UPDATE: the first of the session.
 #[test]
 fn the_last_urgent_routes_share_updates() {
     let blocks = names(500, urgent);

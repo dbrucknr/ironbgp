@@ -210,7 +210,7 @@ pub(crate) const LIST_CHUNK: usize = 2048;
 /// than `chunk` entries (#107, #424).
 ///
 /// No clone of the RIB snapshot is held across the listing. One held while a
-/// full table is read makes the next write, a block for instance, copy both
+/// full table is read makes the next write, an origination say, copy both
 /// Loc-RIBs under the write lock (`Arc::make_mut`): about 0.5 s at 3M routes.
 /// The result is grown outside the lock: at 3M routes growing it copies
 /// hundreds of MiB.

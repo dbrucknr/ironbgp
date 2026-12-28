@@ -1481,13 +1481,13 @@ service OriginationService {
   ///
   /// Overlapping routes: an UPDATE never leaves an address uncovered at a peer
   /// unless the routes this daemon had for that peer left it uncovered at some
-  /// moment since the newest route the peer held for it was made. So a block
-  /// can be replaced without a gap by originating the new routes, waiting for
+  /// moment since the newest route the peer held for it was made. So a route
+  /// can be replaced without a gap by originating the new ones, waiting for
   /// this call's answer, and only then withdrawing the old one: the daemon
   /// sends the withdrawal after the new routes, however far behind the peer is.
-  /// Not promised: that a more specific route reaches a peer before the block
+  /// Not promised: that a more specific route reaches a peer before the one
   /// around it, nor that it leaves after it; nor anything for a route the peer
-  /// is not sent (see above). Until the block is withdrawn the peer holds both,
+  /// is not sent (see above). Until the old one is withdrawn the peer holds both,
   /// which counts toward its maximum-prefix limit (ADR-101).
   ///
   /// Status codes:
@@ -1602,8 +1602,8 @@ service OriginationService {
       returns (WithdrawOriginatedRoutesResponse);
 
   /// Originates routes ahead of what OriginateRoute, OriginateRoutes and the
-  /// daemon's own work have waiting for each peer: for a block that has to
-  /// take effect now, while a large batch or a table is still being sent.
+  /// daemon's own work have waiting for each peer: for routes that should reach
+  /// peers soon, while a large batch or a table is still being sent.
   /// Otherwise it is OriginateRoutes: the same checks, order, answer and
   /// status codes, and as little atomic.
   ///

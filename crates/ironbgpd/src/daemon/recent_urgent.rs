@@ -1,6 +1,6 @@
 //! The prefixes last originated as urgent (#789, ADR-122): what a new session
-//! is sent first in its initial update, so that the blocks of an attack do not
-//! go in address order with the rest of a large table.
+//! is sent first in its initial update, so that what a caller marked as urgent
+//! does not go in address order with the rest of a large table.
 //!
 //! - An urgent origination puts its prefix last. An ordinary one changes
 //!   nothing here. Any withdrawal takes the prefix out, so the list holds only

@@ -912,8 +912,8 @@ The rules a controller has to build on:
   is applied, so split large sets. Responses are a few bytes, whatever the
   batch size.
 - **Urgent changes.** `OriginateUrgentRoutes` and `WithdrawUrgentRoutes` are for
-  the blocks of an attack that has just started, while the peers may still be
-  taking a large list. While a peer is owed urgent changes and others, it is sent
+  routes that should reach peers soon, while they may still be taking a large
+  batch or table. While a peer is owed urgent changes and others, it is sent
   3 UPDATEs of urgent changes, then 1 of everything else. They take at most
   **1,024 entries**; a longer batch is refused whole with `OUT_OF_RANGE`. In
   everything else they are the batch calls. Four things to keep to:

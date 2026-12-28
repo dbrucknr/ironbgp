@@ -671,6 +671,78 @@ proptest! {
     }
 }
 
+/// After any history, a session comes back, and from then on more is made urgent
+/// than the peer reads: that never pauses, so the peer is never up to date. End-of-RIB
+/// must come all the same (RFC 4724 §4), after every prefix of the initial update,
+/// which [`ModelPeer::read`] checks.
+fn end_of_rib_comes_under_load(
+    initial: &Table,
+    hold: usize,
+    steps: &[Step],
+) -> Result<(), TestCaseError> {
+    let mut world = World::with_hold(QUEUE, initial, hold);
+    for step in steps {
+        world.apply(step);
+    }
+    world.apply(&Step::Reconnect);
+    // From the shares (ADR-122), for each prefix of the table: 1 UPDATE in 4 if
+    // the walk sends it; if it is sent early, 1 in 4 of the urgent 3 in 4. Two
+    // turns of the rest go to the end of a pass over each family's table, and
+    // what is in the session's queue goes first.
+    let table = usize::from(PREFIXES);
+    let most = table * 4 + (table * 16).div_ceil(3) + 2 * 4 + QUEUE;
+    let mut read = 0;
+    let mut live = 0..u32::MAX;
+    for _ in 0..10_000 {
+        // Prefixes outside the table, each version with its own attributes.
+        for i in live.by_ref().take(2) {
+            let other = 100 + u8::try_from(i % 100).expect("below 100");
+            world.apply(&Step::UrgentAnnounce(other, 2_000 + i));
+        }
+        read += world.peer.read(1);
+        world.room();
+        if let Some(violation) = &world.peer.violation {
+            return Err(TestCaseError::fail(violation.clone()));
+        }
+        if world.peer.end_of_ribs == 1 {
+            return Ok(());
+        }
+        prop_assert!(read <= most, "no End-of-RIB in {read} messages");
+    }
+    Err(TestCaseError::fail("the session stopped sending"))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(model_cases()))]
+
+    #[test]
+    fn urgent_changes_that_never_pause_do_not_keep_end_of_rib_back(
+        (initial, hold, steps) in case()
+    ) {
+        end_of_rib_comes_under_load(&initial, hold, &steps)?;
+    }
+}
+
+/// Negative control: a walk that gets nothing of a hold with one prefix left
+/// never moves while changes come. (That the prefixes sent early have their
+/// turns is checked in `urgent_tests`: here the walk sends the same ones.)
+#[test]
+fn the_model_catches_a_walk_that_never_gets_the_last_prefix() {
+    let _on = mutants::activate(Mutant::LastNeverWalks);
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 4096,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let failure = runner
+        .run(&case(), |(initial, hold, steps)| {
+            end_of_rib_comes_under_load(&initial, hold, &steps)
+        })
+        .expect_err("the model passed")
+        .to_string();
+    assert!(failure.contains("no End-of-RIB"), "{failure}");
+}
+
 /// Runs [`converges`] with `mutant` on, and returns the failure it finds.
 fn finds_a_failure_with(mutant: Mutant) -> String {
     let _on = mutants::activate(mutant);
@@ -1271,13 +1343,11 @@ proptest! {
 /// the walk ends, and the later changes wait for that with room in the
 /// session's queue. Codex's review of #386 found it; the same holds for a
 /// re-evaluation that finds routes unchanged.
-#[test]
-fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
+fn check_later_changes_pass_rejected_routes(hold: usize) {
     use ironbgp_session::message::Capability;
     use ironbgp_types::Asn;
 
     const DUMP: u16 = 2_000;
-    const HOLD: usize = 64;
     // Each walk needs DUMP / HOLD = 31 holds to reach its end; a later
     // change must not wait for that.
     const MOST_HOLDS: usize = 4;
@@ -1326,7 +1396,7 @@ fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
     );
     std::sync::Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::1".parse().unwrap());
     state.hold_limits = HoldLimits {
-        prefixes: HOLD,
+        prefixes: hold,
         time: Duration::from_secs(3600),
     };
     state.originate_routes((0..DUMP).map(rejected_v4).collect());
@@ -1376,6 +1446,25 @@ fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
         !sent.iter().any(|k| matches!(k, Kind::Initial { .. })),
         "a rejected route was sent: {sent:?}"
     );
+}
+
+#[test]
+fn later_changes_are_sent_while_the_walks_visit_only_rejected_routes() {
+    check_later_changes_pass_rejected_routes(64);
+}
+
+/// The same with holds of one prefix, which the walks and the changes take in
+/// turn.
+#[test]
+fn later_changes_pass_rejected_routes_in_holds_of_one() {
+    check_later_changes_pass_rejected_routes(1);
+}
+
+#[test]
+fn control_a_walk_that_always_gets_the_last_prefix_holds_changes_back() {
+    let _on = mutants::activate(Mutant::LastAlwaysWalks);
+    let failed = std::panic::catch_unwind(|| check_later_changes_pass_rejected_routes(1));
+    assert!(failed.is_err(), "the check passed with the mutant on");
 }
 
 /// The check above fails when a walk step may spend the whole hold and is

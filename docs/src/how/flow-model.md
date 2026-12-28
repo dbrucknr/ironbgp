@@ -110,7 +110,7 @@ The 2026-12-04 figures are from one host, on loopback, with one receiver;
 their run context is on the [results page](../gen/results/2026-12-04-capacity-ipv4-ipv6.md).
 The UPDATE channel and the kernel's unsent limit were sized by measurement:
 [ADR-022's amendment](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#amendment-2026-12-04-what-may-wait-ahead-of-a-change-outside-the-daemon)
-records how a block's delay to the wire changed with them.
+records how a change's delay to the wire changed with them.
 
 ### Measured 2026-12-06
 
@@ -199,7 +199,7 @@ Work of different urgency should not wait in one queue. Today:
   take turns with input, so a flood of UPDATEs cannot delay a KEEPALIVE or a
   stop. In the outbound queue, later changes and a table walk are separate
   sets: while both are pending, one UPDATE in four carries later changes, so a
-  block made during a full send does not wait for the whole send
+  route made during a full send does not wait for the whole send
   ([ADR-022](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-022--whole-table-outbound-work-is-a-paced-walk-in-prefix-order-with-bounded-lock-holds)).
   A large `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is applied in
   holds of at most 4,096 entries or 2 ms, and the lock is first come, first

@@ -1,6 +1,6 @@
 ## 2026-12-27 (ironbgpd, ironbgp-client: urgent changes go ahead of a large list or table — issue #789)
 
-At a peer that reads slowly, a block made in a batch waited behind every change made before it, and while a
+At a peer that reads slowly, a route made in a batch waited behind every change made before it, and while a
 table was being sent all of those shared one UPDATE in four.
 
 - **New calls, `OriginateUrgentRoutes` and `WithdrawUrgentRoutes`:** the batch calls, for up to 1,024 entries
