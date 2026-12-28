@@ -10218,6 +10218,21 @@ each destination, so it does nothing for a table in which each prefix is sent on
   whom some of them cannot wait says so with the urgent calls.
 - It does not limit how fast an urgent caller sends, and thousands of urgent changes can build a backlog too.
 
+### What other implementations have
+
+Read 2026-12-28, from their documentation and, for ExaBGP and GoBGP, their source.
+
+- **ExaBGP** has the closest: `rate-limit` on a neighbor, in messages a second. It counts what is sent and what
+  is read alike, and has no class of changes that pass it.
+- **Junos** shares the sending work between prioritized output queues, by tokens. That sets the order and the
+  shares, as ADR-122 does here, and is not a rate.
+- **FRR** sets how many messages one write carries (`write-quanta`), and can wait until its own forwarding table
+  has a route before it announces it (`bgp suppress-fib-pending`). Neither is a rate for a peer.
+- **GoBGP:** no such setting found.
+- **MinRouteAdvertisementIntervalTimer** (RFC 4271 §9.2.1.1), as in most routers, is for each destination.
+
+So a limit for each neighbor has a precedent, and one in prefixes that lets urgent changes pass was not found.
+
 ### Options considered
 
 - **A built-in rate, or a default.** Routers differ, and a wrong one is either useless or makes every load
