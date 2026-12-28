@@ -168,7 +168,14 @@ pub fn disk(p: &Params, table_route: f64) -> Vec<DiskItem> {
     let cycle = (p.steady + p.burst + p.quiet).max(1.0);
     let cycles = (p.duration / cycle).ceil() + 1.0;
     // Loads and checkpoints lengthen a cycle, so this counts too many cycles.
-    let secs = p.duration + 2.0 * cycle;
+    // But the last one is finished after the duration, its load included, which
+    // at a low rate can take longer than all the rest.
+    let load = if p.load_rate > 0.0 {
+        p.routes as f64 / p.load_rate
+    } else {
+        0.0
+    };
+    let secs = p.duration + 2.0 * (cycle + load);
     let mean_burst = p.burst_sizes.iter().sum::<usize>() as f64 / p.burst_sizes.len().max(1) as f64;
     let bursts = cycles * (p.burst / p.burst_gap.max(0.1) + 1.0);
     let singles = p.rate * secs;
@@ -286,6 +293,14 @@ mod tests {
         };
         assert!(total(&long) > 4 * total(&small));
         assert!(total(&big) > 100 * total(&small));
+        // At 1 route a second the load alone outlasts the run several times, and
+        // probes and samples go on through it.
+        let slow = Params {
+            load_rate: 1.0,
+            ..small.clone()
+        };
+        let evidence = |p: &Params| disk(p, 110.0)[1].bytes;
+        assert!(evidence(&slow) > 4 * evidence(&small));
         // Five tables of 1,100 routes, 1,000 octets a route more.
         let more: u64 = disk(&small, 1110.0).iter().map(|d| d.bytes).sum();
         assert_eq!(more - total(&small), 5_500_000);

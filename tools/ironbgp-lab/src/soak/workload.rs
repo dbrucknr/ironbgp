@@ -316,8 +316,7 @@ impl Shared {
         for k in 0..requests {
             let wait = due(k * batch, self.plan.params.load_rate) - (now() - start);
             if wait > 0.0 {
-                self.stopped()?;
-                tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                self.pause(wait).await?;
             }
             // As the single changes: not waiting for an answer, nor making
             // the load wait for one.
