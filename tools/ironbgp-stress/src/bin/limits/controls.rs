@@ -12,6 +12,7 @@ use crate::{
     exhaust::{self, Cut},
     host::Guard,
     ledger::Set,
+    peers,
     receiver::Faults,
     report::{self, Case},
     rig::Sabotage,
@@ -19,10 +20,14 @@ use crate::{
 
 const BASE: u32 = 20_000;
 const BURST: u32 = 80_000;
+/// For the cases with two receivers: sending it again must take long enough for
+/// urgent blocks to fall due meanwhile.
+const PEERS_BASE: u32 = 500_000;
 
 enum Scenario {
     Climb,
     Bursts(Reader, Interference),
+    Peers(peers::Fault),
 }
 
 struct Control {
@@ -133,6 +138,33 @@ fn all(o: &Options) -> Vec<Control> {
                 ..none
             },
             &["missing-routes", "refusals-reported", "settled"],
+        ),
+        control(
+            "nothing (two receivers)",
+            Scenario::Peers(peers::Fault::None),
+            none,
+            &[],
+        ),
+        control(
+            "late blocks beside a second receiver",
+            Scenario::Peers(peers::Fault::None),
+            Sabotage {
+                hold_back: Some(Duration::from_secs(1)),
+                ..none
+            },
+            &["block-latency"],
+        ),
+        control(
+            "a route lost at the second receiver",
+            Scenario::Peers(peers::Fault::LoseAtSecond),
+            none,
+            &["second-table"],
+        ),
+        control(
+            "a second receiver that reads when it should not",
+            Scenario::Peers(peers::Fault::NeverStops),
+            none,
+            &["second-stuck"],
         ),
         Control {
             name: "a receiver that never reads again",
@@ -262,6 +294,13 @@ pub async fn run(o: &Options, guard: &Guard, context: &str) -> ExitCode {
             Scenario::Climb => vec![climb::step(&small, guard, &dir, BASE, c.sabotage).await],
             Scenario::Bursts(reader, i) => {
                 bursts::reader(&small, guard, &dir, reader, c.sabotage, i).await
+            }
+            Scenario::Peers(fault) => {
+                let plan = peers::Plan {
+                    rounds: 1,
+                    span: Duration::from_secs(3),
+                };
+                vec![peers::run(&small, guard, &dir, PEERS_BASE, plan, c.sabotage, fault).await]
             }
         };
         let mut failed: Vec<&str> = ran.iter().flat_map(Case::failed).collect();
