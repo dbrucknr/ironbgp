@@ -10210,6 +10210,25 @@ each destination, so it does nothing for a table in which each prefix is sent on
   say how to find it: load a table at several rates, and at each time a change made during the load by its
   effect on the router, not by when it was sent.
 
+### Side effects
+
+- **Ordinary changes from other peers wait too.** At a router that passes on routes it received, a withdrawal
+  can wait behind a full table, and traffic goes on to a path that is gone. The limit suits a peer that is
+  mostly sent originated routes. The guide has to say so for a transit peer.
+- **A session that is lost during the load starts the table again.** If it keeps being lost sooner than the
+  limited load takes, the table and its End-of-RIB never complete. At full speed they might have.
+- **Without Graceful Restart the router has no routes until they are sent again,** so a limit well below what it
+  installs directly lengthens the time without them.
+- **Peers with different limits differ for longer** in what they hold during a load.
+- **More waits in the daemon and less at the router.** Memory stays bounded by one entry for each prefix, but
+  the entries stay longer. What `ironbgpd_bgp_outbound_pending_prefixes` and the export status report as not
+  sent is then nearer to what the router still lacks.
+- **The documented alert on `ironbgpd_bgp_outbound_oldest_pending_seconds` above 5 fires during any limited load
+  whose changes wait longer.** Its rule and the health guide change with this setting, so that waiting for the
+  limit can be told from a peer that does not read.
+- **The right number changes** with the router's software, hardware, table size and other work. It needs a
+  margin, and to be measured again after an upgrade.
+
 ### What it doesn't do
 
 - It does not find the rate itself, or notice that a router has fallen behind.
@@ -10269,8 +10288,7 @@ rate is saved up; the wake-up is lost; one allowance is shared by all peers.
 Then the soak at the lab's routers, with the limit and without: changes made during a load take effect sooner,
 the table is complete, and End-of-RIB arrives within the router's stale timer.
 
-### For the owner to confirm
+### Confirmed by the owner, 2026-12-28
 
-- The name, `send_rate_limit`.
-- Decision 4: a quarter always kept for bulk, so that the limit is not a hard ceiling.
-- Decision 2: ordinary batches, withdrawals included, are held back. Only the single and urgent calls pass.
+The name; a quarter always kept for bulk, so that the limit is not a hard ceiling (decision 4); and that
+ordinary batches, withdrawals included, are held back (decision 2). The side effects were added after that.
