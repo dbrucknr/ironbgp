@@ -587,6 +587,7 @@ async fn deployed(
         stop: stop.clone(),
         done: done.clone(),
         pause,
+        reading: std::sync::Mutex::default(),
     });
     let tasks = [
         tokio::spawn(watched("samples", stop.clone(), monitor.clone().samples())),
@@ -606,6 +607,7 @@ async fn deployed(
             problems.push(e);
         }
     }
+    monitor.evidence_read().await;
     on_signal.abort();
     // The probes go on until the fate of those around the last unblock is
     // final, which takes a probe received that long after it. Then the
