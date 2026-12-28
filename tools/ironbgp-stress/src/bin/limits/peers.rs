@@ -353,7 +353,7 @@ mod tests {
     use super::*;
     use crate::wire::Attribute;
 
-    /// MULTI_EXIT_DISC (RFC 4271 §5.1.4).
+    /// `MULTI_EXIT_DISC` (RFC 4271 §5.1.4).
     fn med(value: u8) -> Attributes {
         vec![Attribute {
             flags: 0x80,
@@ -364,16 +364,22 @@ mod tests {
 
     #[test]
     fn tables_are_the_same_by_attributes_not_by_their_numbers() {
-        let [p, q, r] = [0, 1, 2].map(|i| (IpAddr::from([198, 51, 100, i]), 32));
-        let (x, y) = (med(1), med(2));
-        let a = (HashMap::from([(p, 0), (q, 1)]), vec![x.clone(), y.clone()]);
-        let renumbered = (HashMap::from([(p, 1), (q, 0)]), vec![y, x]);
-        assert!(same(&a, &renumbered));
-        let swapped = (HashMap::from([(p, 0), (q, 1)]), renumbered.1.clone());
-        assert!(!same(&a, &swapped), "other attributes");
-        let short = (HashMap::from([(p, 0)]), a.1.clone());
-        assert!(!same(&a, &short) && !same(&short, &a), "one route short");
-        let other = (HashMap::from([(p, 0), (r, 1)]), a.1.clone());
-        assert!(!same(&a, &other), "another route");
+        let [one, two, three] = [0, 1, 2].map(|i| (IpAddr::from([198, 51, 100, i]), 32));
+        let (low, high) = (med(1), med(2));
+        let table = (
+            HashMap::from([(one, 0), (two, 1)]),
+            vec![low.clone(), high.clone()],
+        );
+        let renumbered = (HashMap::from([(one, 1), (two, 0)]), vec![high, low]);
+        assert!(same(&table, &renumbered));
+        let swapped = (HashMap::from([(one, 0), (two, 1)]), renumbered.1.clone());
+        assert!(!same(&table, &swapped), "other attributes");
+        let short = (HashMap::from([(one, 0)]), table.1.clone());
+        assert!(
+            !same(&table, &short) && !same(&short, &table),
+            "one route short"
+        );
+        let other = (HashMap::from([(one, 0), (three, 1)]), table.1.clone());
+        assert!(!same(&table, &other), "another route");
     }
 }
