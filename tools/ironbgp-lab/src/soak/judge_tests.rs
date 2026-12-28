@@ -556,6 +556,24 @@ fn a_block_during_a_load_that_leaks_or_does_nothing_fails_blocking() {
     fails_only("in-load-nothing", &nothing, judge::BLOCKING);
 }
 
+/// The unblock is made at rest, so it has the limit of 2 s: here it takes 3 s,
+/// from 1024.05, while every other address goes on as it should.
+#[test]
+fn a_slow_unblock_of_a_block_made_during_a_load_fails_blocking() {
+    let slow = Change {
+        delivered: Some(|dst, t| {
+            (1024.1..1027.0).contains(&t)
+                && match dst {
+                    "203.0.113.20" | "203.0.113.32" => false,
+                    "203.0.113.10" => t < 1026.05,
+                    _ => true,
+                }
+        }),
+        ..Change::default()
+    };
+    fails_only("in-load-slow-unblock", &slow, judge::BLOCKING);
+}
+
 /// A run from before there were such blocks: no row, and no failure for it.
 #[test]
 fn a_run_without_blocks_during_a_load_is_judged_without_them() {

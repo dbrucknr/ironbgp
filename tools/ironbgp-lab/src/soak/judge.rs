@@ -565,7 +565,7 @@ fn blocking(out: &mut Out, dir: &Path, plan: &Plan, asks: &[Ask], phases: &[Phas
     };
     probe_logs(out, &p, l, blocks, end);
     if blocks > 0 {
-        in_a_load(out, &p, blocks, phases);
+        in_a_load(out, &p, l, blocks, phases);
     }
     let Probes {
         live,
@@ -640,8 +640,9 @@ fn blocking(out: &mut Out, dir: &Path, plan: &Plan, asks: &[Ask], phases: &[Phas
 
 /// The blocks made while a load was being sent. How soon they take effect is
 /// the router's doing as well, and is reported, not limited; that each does,
-/// and then holds, is judged.
-fn in_a_load(out: &mut Out, p: &Probes, blocks: usize, phases: &[Phase]) {
+/// and then holds, is judged. Their unblocks are made once the router has
+/// caught up, so they have the limit of any change at rest.
+fn in_a_load(out: &mut Out, p: &Probes, l: &Limits, blocks: usize, phases: &[Phase]) {
     let mut bad = Vec::new();
     let (mut first, mut later) = (Vec::new(), Vec::new());
     let mut leaked = 0;
@@ -663,6 +664,11 @@ fn in_a_load(out: &mut Out, p: &Probes, blocks: usize, phases: &[Phase]) {
                     Some(0) => first.push(s * 1000.0),
                     _ => later.push(s * 1000.0),
                 }
+            } else if s > l.traffic_secs && at_rest(r.t, phases) {
+                bad.push(format!(
+                    "the {} of {dst} at {:.3} took {s:.2} s to affect traffic",
+                    r.op, r.t
+                ));
             }
         }
     }
