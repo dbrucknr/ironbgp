@@ -2841,15 +2841,34 @@ fn a_stale_block_replaced_while_the_session_was_down_goes_after_its_halves() {
     passes(replaced_by_its_halves_while_down);
 }
 
-/// The table is short, so the walk ends before the list does, and End-of-RIB
-/// awaits a replay that does not complete (ADR-062): all of it is withdrawn.
+/// `n` prefixes, withdrawn as urgent.
+fn many(fam: Fam, n: u32) -> Vec<(String, u32)> {
+    (0..n)
+        .map(|i| match fam {
+            Fam::V4 => (format!("198.18.{}.{}/32", i >> 8, i & 255), 5),
+            Fam::V6 => (format!("2001:db8:e::{i:x}/128"), 5),
+        })
+        .collect()
+}
+
+/// The table is empty, so the walk ends before the list does, and End-of-RIB
+/// awaits a replay that does not complete (ADR-062): all of it is withdrawn. In
+/// holds of a few prefixes, and in ones that fill the session's queue with
+/// whole UPDATEs and leave nothing pending.
 fn the_replay_does_not_complete() -> Vec<String> {
     let mut failed = vec![];
-    for fam in [Fam::V4, Fam::V6] {
-        let targets: Vec<_> = (0..200).map(|i| (beside(fam, false, i), 5)).collect();
+    for (fam, n) in [
+        (Fam::V4, 200),
+        (Fam::V6, 200),
+        (Fam::V4, 5_000),
+        (Fam::V6, 5_000),
+    ] {
+        let targets = many(fam, n);
         let names: Vec<&str> = targets.iter().map(|(p, _)| p.as_str()).collect();
         let mut world = World::graceful(2);
-        short_holds(&mut world);
+        if n == 200 {
+            short_holds(&mut world);
+        }
         world.originate_batch(fam, &targets);
         world.drain();
         world.lose(true);
@@ -2863,7 +2882,7 @@ fn the_replay_does_not_complete() -> Vec<String> {
             .filter(|p| world.holds_both(p) != (false, false))
             .count();
         if left > 0 {
-            failed.push(format!("{fam:?}: {left} still held"));
+            failed.push(format!("{fam:?}: {left} of {n} still held"));
         }
     }
     failed
@@ -2879,12 +2898,7 @@ fn urgent_withdrawals_go_though_end_of_rib_awaits_the_replay() {
 fn a_long_list_goes_in_the_urgent_share() -> Vec<String> {
     let mut failed = vec![];
     for fam in [Fam::V4, Fam::V6] {
-        let targets: Vec<_> = (0..2_000)
-            .map(|i| match fam {
-                Fam::V4 => (format!("198.18.{}.{}/32", i >> 8, i & 255), 5),
-                Fam::V6 => (format!("2001:db8:e::{i:x}/128"), 5),
-            })
-            .collect();
+        let targets = many(fam, 2_000);
         let names: Vec<&str> = targets.iter().map(|(p, _)| p.as_str()).collect();
         let mut world = World::graceful(2);
         world.originate_batch(fam, &table_before(fam, 300));
@@ -2994,6 +3008,11 @@ const CONTROLS: &[(Mutant, Scenario, &str)] = &[
         Mutant::WithdrawnDroppedWithTheWalk,
         the_replay_does_not_complete,
         "still held",
+    ),
+    (
+        Mutant::WithdrawnNotWork,
+        the_replay_does_not_complete,
+        "of 5000 still held",
     ),
     (
         Mutant::WithdrawnNotUrgent,

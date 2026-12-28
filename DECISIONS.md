@@ -10130,5 +10130,6 @@ The last was a defect in the first version, found by the model.
 
 For early withdrawals the receiver keeps routes as RFC 4724 §4.2 says. The mutants: they are not remembered;
 they are forgotten once a session has gone over them; one that is in the table again is withdrawn; those left
-when the walk ends are dropped, though End-of-RIB awaits the replay (ADR-062); they go with the ordinary
+when the walk ends are dropped, though End-of-RIB awaits the replay (ADR-062); a pump doesn't go on for
+them alone; they go with the ordinary
 changes; a block's withdrawal doesn't wait for its halves.

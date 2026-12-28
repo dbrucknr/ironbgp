@@ -2254,12 +2254,20 @@ impl<A: IpAddress> FamilyQueue<A> {
         self.walked.len() + self.changes.len()
     }
 
+    fn withdrawn_to_visit(&self) -> bool {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::WithdrawnNotWork) {
+            return false;
+        }
+        !self.recent_withdrawn.is_empty()
+    }
+
     /// Whether anything can be sent: a prefix, a walk, what was last withdrawn
     /// as urgent, or an End-of-RIB that does not await the replay.
     pub(crate) fn has_work(&self) -> bool {
         self.pending() > 0
             || self.walk.is_some()
-            || !self.recent_withdrawn.is_empty()
+            || self.withdrawn_to_visit()
             || (matches!(self.end_of_rib, EndOfRib::Due { .. }) && !self.awaiting_replay)
     }
 

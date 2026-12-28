@@ -308,6 +308,8 @@ pub(crate) enum Mutant {
     /// Those not visited when the initial walk ends are dropped, though
     /// End-of-RIB awaits the replay.
     WithdrawnDroppedWithTheWalk,
+    /// They are not work: with nothing else owed, no pump goes on with them.
+    WithdrawnNotWork,
     /// Their withdrawals go with the ordinary changes.
     WithdrawnNotUrgent,
     /// A window of urgent changes is sent to its end, though one of its
