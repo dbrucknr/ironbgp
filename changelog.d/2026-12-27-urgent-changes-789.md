@@ -15,5 +15,4 @@ table was being sent all of those shared one UPDATE in four.
 - `ironbgp-client`: `originate_urgent_routes` and `withdraw_urgent_routes`, also on the `DaemonClient` trait.
   On an older daemon they return `ClientError::Unsupported`.
 
-After a session comes back, urgent changes made before have no precedence in the table it is sent. That is
-the next step of #789. ADR-122 has the rules and their limits.
+ADR-122 has the rules and their limits.

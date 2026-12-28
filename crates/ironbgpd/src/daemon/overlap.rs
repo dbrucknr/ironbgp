@@ -1075,6 +1075,58 @@ impl<A: IpAddress> FamilyQueue<A> {
         look.done
     }
 
+    /// Visits the prefixes last originated as urgent, before the initial walk
+    /// comes to their place in the table (#789): once fewer than `per_update` of
+    /// them are pending, `want` more, unless the list ends or `budget` is spent.
+    /// Changes made urgent in the session do not count, or they would keep the
+    /// list from being visited.
+    ///
+    /// The walk itself does not move. Coming to a prefix visited here, it finds
+    /// that the peer holds the route, or that it is pending, and does not send
+    /// it again; and End-of-RIB waits for it as for any prefix of the walk.
+    pub(super) fn visit_recent(
+        &mut self,
+        recent: &super::recent_urgent::RecentUrgent<A>,
+        adj: &mut AdjRibOut<A>,
+        table: &mut Table<'_, A>,
+        (want, per_update): (usize, usize),
+        budget: &mut HoldBudget,
+    ) {
+        if self.recent.is_empty() || self.recent_offers(per_update) {
+            return;
+        }
+        for _ in 0..want {
+            if budget.spent() {
+                return;
+            }
+            let Some(walk) = self
+                .walk
+                .filter(|walk| walk.mode == super::outbound_queue::WalkMode::Initial)
+            else {
+                return;
+            };
+            let Some(nlri) = recent.visit(&mut self.recent) else {
+                return;
+            };
+            #[cfg(test)]
+            let evaluated = !super::mutants::active(super::mutants::Mutant::RecentNotEvaluated);
+            #[cfg(not(test))]
+            let evaluated = true;
+            // A change made in this session has dealt with it already.
+            if walk.is_ahead(nlri) && !self.changed_ahead.contains_key(&nlri) && evaluated {
+                self.visit_early(adj, table, nlri, walk.since, budget);
+            }
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::RecentMovesTheWalk)
+                && let Some(walk) = self.walk.as_mut()
+            {
+                walk.cursor = walk.cursor.max(Some(nlri));
+            }
+            self.make_recent_urgent(nlri);
+            budget.pace(1);
+        }
+    }
+
     /// Visits `nlri`, which is in the table, ahead of a pass asked for at `come`
     /// that has yet to reach it, unless the peer holds a route for it or is
     /// owed one already. Returns how many announcements that found owed.

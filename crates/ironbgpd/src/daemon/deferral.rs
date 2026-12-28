@@ -928,8 +928,11 @@ impl DaemonState {
         // The walk adds the table to the Adj-RIB-Out a few prefixes per hold.
         // The table grows a segment at a time (ADR-071), so no hold pays for
         // moving it, and it needs no room reserved up front.
-        if let Some(queue) = self.peer_queue(peer_ip) {
-            queue.v4.start_initial_walk(end);
+        let recent = self.recent_urgent.all();
+        if let Some(queue) = self.peer_queue(peer_ip)
+            && queue.v4.start_initial_walk(end)
+        {
+            queue.v4.recent = recent;
         }
         self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);
@@ -947,8 +950,11 @@ impl DaemonState {
         // The walk adds the table to the Adj-RIB-Out a few prefixes per hold.
         // The table grows a segment at a time (ADR-071), so no hold pays for
         // moving it, and it needs no room reserved up front.
-        if let Some(queue) = self.peer_queue(peer_ip) {
-            queue.v6.start_initial_walk(end);
+        let recent = self.recent_urgent_v6.all();
+        if let Some(queue) = self.peer_queue(peer_ip)
+            && queue.v6.start_initial_walk(end)
+        {
+            queue.v6.recent = recent;
         }
         self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);

@@ -10027,8 +10027,8 @@ stays in `PRODUCTION_READINESS.md`.
 ## ADR-122 — Urgent changes are a class the caller asks for, with three quarters of a session while they last
 
 **Date:** 2026-12-27  
-**Status:** Accepted (#789). The calls, the class and the shares are implemented. The list for a reconnect
-and early withdrawals (below) are not
+**Status:** Accepted (#789). The calls, the class, the shares and the list for a new session are
+implemented. Early withdrawals (below) are not
 
 ### Context
 
@@ -10065,6 +10065,17 @@ The daemon can't tell which routes matter: a block and an entry of a list look t
    overlapping routes (ADR-101) brings them along in the urgent share.
 7. **Places of their own** among the requests in progress (ADR-096), so that ordinary batches at their
    limit don't keep urgent ones out.
+8. **A new session is sent the prefixes last originated as urgent first,** in the urgent share of its
+   initial update, oldest first.
+   - The daemon remembers up to 10,000 for each family, one list for all peers. An urgent origination
+     adds its prefix, any withdrawal takes it out, and past the limit the oldest are forgotten: those go
+     in their place in the table. The limit is provisional until measured. It decides when a prefix is
+     sent, never whether.
+   - Each is evaluated as the walk would, a few UPDATEs' worth ahead. The walk doesn't move, and doesn't
+     send it again. End-of-RIB still follows the whole table.
+   - Changes made urgent since the session began go before what is left of the list, 3 UPDATEs to 1 while
+     both are pending. Always before would let changes made without a pause, as in an attack, keep the
+     list from the peer, and End-of-RIB, which waits for what was visited, for good.
 
 ### What it doesn't do
 
@@ -10072,9 +10083,10 @@ The daemon can't tell which routes matter: a block and an entry of a list look t
   caller must not send both at once.
 - **Bytes already on a gRPC connection are ahead** of an urgent call sent on it. The caller should keep a
   second connection.
-- **A session that is down has no class.** After it comes back, everything is part of its initial
-  update. Next is a list of the prefixes last originated as urgent, sent first in that update; after it,
-  withdrawals that need not wait for End-of-RIB.
+- **The list is not kept over a restart of the daemon.** The caller's replay fills it again, if it
+  replays those routes with the urgent call.
+- **A block withdrawn while a session was down** needs no UPDATE in the new one, but a peer that kept the
+  old routes (RFC 4724) drops it only at End-of-RIB. Next: withdrawals that need not wait for that.
 - What is already in the session's own queue and the kernel is ahead, as for any change (ADR-022).
 
 ### Options considered
@@ -10094,5 +10106,7 @@ Expected orders are written from decision 5, and the tables from the calls. The 
 and of the whole daemon make urgent calls among all their other steps. Each rule has a mutant that must
 fail its test: ordinary changes demote; MRAI's release forgets; the walk takes the class; the class is set
 after the pump; urgent changes share the rest's rotation of families; an urgent withdrawal waits with the
-rest; the count starts again at every wake-up; the rest gets nothing; an urgent UPDATE overtakes End-of-RIB.
+rest; the count starts again at every wake-up; the rest gets nothing; an urgent UPDATE overtakes End-of-RIB;
+the list is put ahead without being evaluated, moves the walk, keeps a withdrawn prefix, goes before a new
+urgent change, or gets no turn while there are new ones.
 The last was a defect in the first version, found by the model.
