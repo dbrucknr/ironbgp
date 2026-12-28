@@ -30,6 +30,8 @@ pub struct Settings<'a> {
     pub afi: Afi,
     pub peer: SocketAddr,
     pub peer_asn: u32,
+    /// A second peer, of the same AS.
+    pub second: Option<SocketAddr>,
     /// `max_originated_routes_v4` or `_v6`.
     pub limit: Option<u32>,
     /// Runs it in a cgroup with this much memory and no swap.
@@ -66,14 +68,16 @@ impl Settings<'_> {
         }
         // The bursts lose sessions on purpose. Damping would double the wait
         // before each new one, up to a minute, and the runs with it.
-        line(&format!(
-            "\n[[peers]]\naddress = \"{}\"\nport = {}\nremote_as = {}\n\
-             import_default = \"reject\"\nexport_default = \"accept\"\n\
-             connect_retry_time = 5\nmax_idle_hold_time = 5",
-            self.peer.ip(),
-            self.peer.port(),
-            self.peer_asn
-        ));
+        for peer in std::iter::once(self.peer).chain(self.second) {
+            line(&format!(
+                "\n[[peers]]\naddress = \"{}\"\nport = {}\nremote_as = {}\n\
+                 import_default = \"reject\"\nexport_default = \"accept\"\n\
+                 connect_retry_time = 5\nmax_idle_hold_time = 5",
+                peer.ip(),
+                peer.port(),
+                self.peer_asn
+            ));
+        }
         s
     }
 }

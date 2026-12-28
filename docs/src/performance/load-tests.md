@@ -72,6 +72,13 @@ It passes if the router ends with exactly the last state asked for, memory
 returns to near where it was, an urgent block still arrives within its limit,
 and nothing is dropped without the controller being told.
 
+## Two routers: does one hold up the other?
+
+One ironbgpd often serves two routers. Urgent changes to the first are timed
+while the second is well, then while it is sent the whole table after losing its
+session, then while it has stopped reading. At the end both must hold the same
+table.
+
 ## How a run is judged
 
 - **The router's word, not ironbgpd's.** The controller keeps its own list of
@@ -102,6 +109,43 @@ method and whether a run passed, and no figures.
 
 ## Results
 
-None yet. Each run will add its date, the exact build, the machine, the commands
-to repeat it, the verdicts, and an issue for every failure. A limit is never
-moved to turn a failure into a pass.
+Each run adds its date, the exact build, the machine, the commands to repeat it,
+the verdicts, and an issue for every failure. A limit is never moved to turn a
+failure into a pass. The soak and the ceiling have no published run yet.
+
+### Two routers, 2026-12-27
+
+An urgent change reached the first router in 11 ms or less, whatever the second
+was doing, with up to 6 million routes. The limits are a p99 of 100 ms at rest
+and 500 ms under load.
+
+| IPv4 routes | Second router | Changes timed | Median ms | p99 ms | Worst ms |
+|---|---|---|---|---|---|
+| 100,000 | well | 40,045 | 1.2, 1.7 | 1.6, 2.2 | 2.6 |
+| 100,000 | sent the table | 2,039 | 4.6, 5.1 | 9.4, 8.9 | 10.8 |
+| 100,000 | not reading | 40,045 | 1.2, 1.7 | 4.9, 5.5 | 10.2 |
+| 3,000,000 | well | 16,005 | 1.0, 0.9 | 1.6, 1.4 | 2.0 |
+| 3,000,000 | sent the table | 6,389 | 2.8, 2.7 | 4.7, 4.8 | 8.9 |
+| 3,000,000 | not reading | 16,003 | 1.0, 0.9 | 1.8, 1.5 | 9.7 |
+| 6,000,000 | well | 5,002 | 0.9 | 1.5 | 1.8 |
+| 6,000,000 | sent the table | 4,513 | 2.9 | 5.4 | 10.7 |
+| 6,000,000 | not reading | 5,001 | 0.9 | 1.7 | 8.4 |
+
+Two values are two runs; the worst is of both. There was one run with 6,000,000.
+
+- **What is timed:** from when a change was due to when its UPDATE had been read
+  by the first router. Up to 2 ms of that is the test's own timer.
+- **The routers are the test's own**, on the same machine, and read as fast as
+  they can. This shows what one peer costs another inside ironbgpd. It doesn't
+  show how fast a real router acts on a change.
+- **A small table that isn't read** may fit in the socket buffers, so the rows
+  with 100,000 routes say less about a router that is stuck.
+- **Build and machine:** commit `cb17b627`, release build; Core i9-13900K, governor
+  `performance`; nothing else running.
+
+```bash
+cargo build --release -p ironbgpd -p ironbgp-stress
+./target/release/limits peers --sizes 100000 --rounds 40 --span-secs 1 --urgent-interval-ms 2
+./target/release/limits peers --sizes 3000000 --rounds 8 --urgent-interval-ms 5
+./target/release/limits peers --sizes 6000000 --rounds 5 --urgent-interval-ms 5
+```

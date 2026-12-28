@@ -254,6 +254,46 @@ fn with_every_capability_dropped_the_daemon_starts_with_none() {
     assert_every_thread(&daemon.0, &options, 0);
 }
 
+/// The capabilities the daemon holds, wherever it is among the container's
+/// processes: its permitted and effective sets.
+fn daemon_sets(container: &str) -> (u64, u64) {
+    let status = docker_output(
+        container,
+        &[
+            "sh",
+            "-c",
+            "for p in /proc/[0-9]*; do
+                 [ \"$(cat $p/comm)\" = ironbgpd ] && cat $p/status && exit
+             done; exit 1",
+        ],
+    );
+    (
+        capability_set(&status, "CapPrm:"),
+        capability_set(&status, "CapEff:"),
+    )
+}
+
+/// With `no-new-privileges`, a process keeps a file capability at execve(2)
+/// only if the process that started it held it (Linux `security/commoncap.c`,
+/// `cap_bprm_creds_from_file`: `cap_intersect(new->cap_permitted,
+/// old->cap_permitted)`). The container runtime does, so the daemon as the
+/// container's own command holds both. A process of the image's user in the
+/// container holds none, so behind an init the daemon has none: what the deploy
+/// guide warns of. Without the option, the init makes no difference.
+#[test]
+fn no_new_privileges_withholds_the_capabilities_only_behind_another_process() {
+    let both = CAP_NET_BIND_SERVICE | CAP_NET_ADMIN;
+    let nnp = "--security-opt=no-new-privileges";
+    for (options, held) in [
+        (vec!["--cap-add=NET_ADMIN", nnp], both),
+        (vec!["--cap-add=NET_ADMIN", nnp, "--init"], 0),
+        (vec!["--cap-add=NET_ADMIN", "--init"], both),
+    ] {
+        let (daemon, _config) = shipped_daemon(&options);
+        assert_eq!(daemon_sets(&daemon.0), (held, held), "{options:?}");
+    }
+}
+
 /// Where ports below 1024 are privileged, as on a host network (Docker sets
 /// `net.ipv4.ip_unprivileged_port_start = 0` only in a container's own
 /// namespace), the daemon binds 179 with `CAP_NET_BIND_SERVICE`. Without it

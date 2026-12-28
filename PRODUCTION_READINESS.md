@@ -234,8 +234,8 @@ and builds from base images pinned by digest (ADR-115). The first image was
 published and checked on 2026-12-24; the gate still needs one release published by
 it and checked with the
 [documented commands](docs/src/deploy/index.md#verifying-what-you-downloaded). The
-image already runs as a non-root user (ADR-102); whether `no-new-privileges`
-withholds its file capabilities is not settled, and the e2e tests and labs still
+image already runs as a non-root user (ADR-102), also with `no-new-privileges` as
+long as the daemon is the container's own command. Most e2e tests and the labs still
 run the daemon as root.
 
 ### PR-10: Reconcile observed and actual kernel forwarding state

@@ -8343,9 +8343,11 @@ EPERM") wherever one of its capabilities is not in the bounding set, so a contai
 - About 70 lines of `unsafe`-using code in `ironbgp-sys` (`capabilities.rs`), with its
   safety argument at each call and unit tests of the capability arithmetic and of a raise
   on the running kernel.
-- Whether `--security-opt no-new-privileges` disables the file capabilities depends on the
-  runtime and kernel: prctl(2) says it does, but the Docker used to test kept both. The
-  deploy guide says to check the INFO line.
+- With `--security-opt no-new-privileges` the file capabilities count only as far as the
+  process that calls `execve` holds them (Linux `security/commoncap.c`: the new permitted
+  set is intersected with the old). runc holds them, so the daemon keeps both as the
+  container's own command, and has neither behind `--init` or a shell. (Settled 2026-12-27
+  with Docker 29.10 and runc 1.5; this record had left it open.)
 
 ### Evidence
 
