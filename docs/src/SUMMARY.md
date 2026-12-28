@@ -69,6 +69,7 @@
 - [Deploying ironbgp](deploy/index.md)
   - [Configuration](deploy/configuration.md)
   - [Set up Graceful Restart](deploy/graceful-restart.md)
+  - [Limit how fast a peer is sent routes](deploy/send-rate-limit.md)
   - [Health and monitoring](deploy/health.md)
   - [Logging](deploy/logging.md)
   - [Pilot](deploy/pilot.md)

@@ -203,7 +203,8 @@ rate(ironbgpd_bgp_fib_write_failures_total[5m]) > 0
 # had said so. It is repaired; the log names a prefix
 increase(ironbgpd_fib_snapshot_checks_total{result="diverged"}[1h]) > 0
 
-# A peer is owed routes that have waited too long
+# A peer is owed routes that have waited too long. Also fires during a load to a
+# peer with send_rate_limit: see "Limit how fast a peer is sent routes"
 ironbgpd_bgp_outbound_oldest_pending_seconds > 5
 
 # Sessions started without the controller's replay
@@ -231,7 +232,9 @@ balancer or an operator to read. A restart withdraws every originated route, or
 leaves them to the router's Graceful Restart timers, and cures none of the
 degraded reasons. A degraded daemon answers `200`.
 
-The thresholds are starting points, not tested recommendations. Also alert on
+The thresholds are starting points, not tested recommendations. For a peer with a
+[`send_rate_limit`](send-rate-limit.md#after-you-set-it), raise the one on pending routes above the
+time a full load takes. Also alert on
 the process exiting (from your supervisor), since a required task's loss ends
 it. More queries:
 [Useful PromQL queries](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#useful-promql-queries).
