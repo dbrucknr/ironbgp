@@ -2655,6 +2655,21 @@ fn a_lost_session_drops_the_withdrawals_it_owed() {
 // ADR-122's share: 3 UPDATEs in 4 are urgent while there are any.
 
 impl World {
+    /// `OriginateUrgentRoutes`, of one route.
+    fn originate_urgent(&mut self, fam: Fam, (prefix, med): &(String, u32)) {
+        let class = super::origination::Class::Urgent;
+        match fam {
+            Fam::V4 => self.state.originate_routes_as(
+                class,
+                vec![route(prefix.parse().unwrap(), "192.0.2.1", *med)],
+            ),
+            Fam::V6 => self.state.originate_routes_v6_as(
+                class,
+                vec![route(prefix.parse().unwrap(), "2001:db8::1", *med)],
+            ),
+        }
+    }
+
     /// `WithdrawUrgentRoutes`, one request.
     fn withdraw_urgent(&mut self, fam: Fam, prefixes: &[&str]) {
         let class = super::origination::Class::Urgent;
@@ -2930,6 +2945,41 @@ fn a_long_list_goes_in_the_urgent_share() -> Vec<String> {
 #[test]
 fn a_long_list_of_urgent_withdrawals_goes_in_the_urgent_share() {
     passes(a_long_list_goes_in_the_urgent_share);
+}
+
+/// Routes last originated as urgent, and others last withdrawn as urgent: a
+/// session is sent all of the first, then the withdrawals (ADR-122, decision 9).
+#[test]
+fn the_last_urgent_routes_go_before_the_last_urgent_withdrawals() {
+    for fam in [Fam::V4, Fam::V6] {
+        // An UPDATE each, and more of them than one turn or one visit takes.
+        let blocks: Vec<_> = (0..40).map(|i| (beside(fam, false, i), 3000 + i)).collect();
+        let targets = many(fam, 50);
+        let names: Vec<&str> = targets.iter().map(|(p, _)| p.as_str()).collect();
+        let mut world = World::graceful(2);
+        short_holds(&mut world);
+        world.originate_batch(fam, &table_before(fam, 100));
+        world.originate_batch(fam, &targets);
+        for block in &blocks {
+            world.originate_urgent(fam, block);
+        }
+        world.drain();
+        world.lose(true);
+        world.withdraw_urgent(fam, &names);
+        world.reconnect(2);
+        let read = world.drain_read();
+        let first = names
+            .iter()
+            .filter_map(|p| read.withdrawal_of(p))
+            .min()
+            .expect("withdrawn early");
+        assert_eq!(
+            read.announcing_of_before(first, &blocks),
+            blocks.len(),
+            "{fam:?}: urgent routes sent before the first withdrawal"
+        );
+        assert!(Some(first) < read.end_of_rib(fam), "{fam:?}");
+    }
 }
 
 /// Past the most that are remembered, the oldest are left to End-of-RIB, which
