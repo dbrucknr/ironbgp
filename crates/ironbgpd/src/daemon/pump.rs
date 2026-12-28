@@ -616,6 +616,7 @@ impl DaemonState {
         }
 
         self.visit_recent(peer_ip, *room, budget);
+        self.visit_recent_withdrawn(peer_ip, budget);
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return Turn::Stop;
         };
@@ -742,6 +743,44 @@ impl DaemonState {
             queue
                 .v6
                 .visit_recent(&self.recent_urgent_v6, adj, &mut table, want, budget);
+        }
+    }
+
+    /// Once the prefixes last originated as urgent have been visited, those last
+    /// withdrawn as urgent, for a peer that may hold them stale
+    /// ([`FamilyQueue::visit_recent_withdrawn`]).
+    fn visit_recent_withdrawn(&mut self, peer_ip: IpAddr, budget: &mut HoldBudget) {
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return;
+        };
+        if let Some(adj) = self.adj_ribs_out.get_mut(&peer_ip) {
+            queue.v4.visit_recent_withdrawn::<PrefixDecision>(
+                peer_ip,
+                &self.recent_withdrawn,
+                adj,
+                &self.rib.loc_rib,
+                budget,
+            );
+        }
+        if let Some(adj) = self.adj_ribs_out_v6.get_mut(&peer_ip) {
+            queue.v6.visit_recent_withdrawn::<PrefixDecisionV6>(
+                peer_ip,
+                &self.recent_withdrawn_v6,
+                adj,
+                &self.rib.loc_rib_v6,
+                budget,
+            );
+        }
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::WithdrawnVisitedOnce)
+            && let Some(queue) = self.outbound.get(&peer_ip)
+        {
+            if queue.v4.recent_withdrawn.is_empty() {
+                self.recent_withdrawn.forget();
+            }
+            if queue.v6.recent_withdrawn.is_empty() {
+                self.recent_withdrawn_v6.forget();
+            }
         }
     }
 
@@ -1250,6 +1289,7 @@ where
                     queue.end_of_rib = EndOfRib::Sent;
                     // The peer holds nothing stale any more (#703).
                     super::stale_window::close(peer_ip, adj);
+                    queue.recent_withdrawn = 0..0;
                     crate::metrics::on_initial_export_complete(
                         peer_ip,
                         family.afi,

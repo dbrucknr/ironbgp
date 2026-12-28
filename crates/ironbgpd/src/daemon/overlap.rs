@@ -1127,6 +1127,57 @@ impl<A: IpAddress> FamilyQueue<A> {
         }
     }
 
+    /// Visits the prefixes last withdrawn as urgent, which `peer` may hold stale
+    /// from the last session (RFC 4724 §4.2), after those last originated as
+    /// urgent: an UPDATE's worth, once fewer than that are pending. One that the
+    /// table has a route for is the walk's. Each of the others is owed its
+    /// withdrawal as if it were withdrawn now ([`stale_window`]), and so waits
+    /// for the routes that replace it (ADR-101).
+    ///
+    /// [`stale_window`]: super::stale_window
+    pub(super) fn visit_recent_withdrawn<D: OutboundDecision<Addr = A>>(
+        &mut self,
+        peer: std::net::IpAddr,
+        withdrawn: &super::recent_urgent::RecentUrgent<A>,
+        adj: &mut AdjRibOut<A>,
+        loc_rib: &LocRib<A>,
+        budget: &mut HoldBudget,
+    ) {
+        let per_update = self.urgent_per_update.max(1);
+        if self.recent_withdrawn.is_empty()
+            || !self.recent.is_empty()
+            || self.recent_offers(per_update)
+        {
+            return;
+        }
+        let mut owed = Vec::new();
+        for _ in 0..per_update {
+            if budget.spent() {
+                break;
+            }
+            let Some(nlri) = withdrawn.visit(&mut self.recent_withdrawn) else {
+                break;
+            };
+            hold_work(HoldUnit::Visited, 1);
+            budget.spend(1);
+            let in_table = loc_rib.best(&nlri).is_some();
+            #[cfg(test)]
+            let in_table = in_table
+                && !super::mutants::active(super::mutants::Mutant::WithdrawnThoughInTheTable);
+            if !in_table && super::stale_window::owe(peer, adj, &nlri) {
+                owed.push(D::withdraw(nlri));
+            }
+        }
+        self.apply(adj, loc_rib, &owed, Instant::now());
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::WithdrawnNotUrgent) {
+            return;
+        }
+        for decision in &owed {
+            self.make_recent_urgent(decision.prefix());
+        }
+    }
+
     /// Visits `nlri`, which is in the table, ahead of a pass asked for at `come`
     /// that has yet to reach it, unless the peer holds a route for it or is
     /// owed one already. Returns how many announcements that found owed.

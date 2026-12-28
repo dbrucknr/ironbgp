@@ -1,6 +1,8 @@
 //! The prefixes last originated as urgent (#789, ADR-122): what a new session
 //! is sent first in its initial update, so that what a caller marked as urgent
-//! does not go in address order with the rest of a large table.
+//! does not go in address order with the rest of a large table. And, in a list
+//! of its own, those last withdrawn as urgent: a peer that kept the last
+//! session's routes (RFC 4724) may still hold them, and would until End-of-RIB.
 //!
 //! - An urgent origination puts its prefix last. An ordinary one changes
 //!   nothing here. Any withdrawal takes the prefix out, so the list holds only
@@ -10,6 +12,14 @@
 //!   this list does not.
 //! - One list for all peers. A session keeps its place in it as a number
 //!   ([`Unvisited`]), not a copy.
+//! - The list of withdrawn prefixes is one for all peers as well, and nothing
+//!   is taken out of it when a peer is sent one. What a peer holds stale isn't
+//!   known here: a withdrawal may have been queued and never delivered, and a
+//!   session may end before it has sent them. Each session goes over the whole
+//!   list, and withdrawing what a peer doesn't hold changes nothing there
+//!   (RFC 4271 §9). A prefix that is in the table again is skipped when the
+//!   session comes to it. So nothing depends on the list being exact: past
+//!   [`MOST`], End-of-RIB removes the rest, as it does without a list.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -45,8 +55,8 @@ impl<A: IpAddress> Default for RecentUrgent<A> {
 }
 
 impl<A: IpAddress> RecentUrgent<A> {
-    /// `nlri` has been originated as urgent: it is the latest.
-    pub(crate) fn originated(&mut self, nlri: Nlri<A>) {
+    /// `nlri` has been changed as urgent: it is the latest.
+    pub(crate) fn add(&mut self, nlri: Nlri<A>) {
         let nlri = nlri.masked();
         if let Some(old) = self.numbers.insert(nlri, self.next) {
             self.by_number.remove(&old);
@@ -60,8 +70,8 @@ impl<A: IpAddress> RecentUrgent<A> {
         }
     }
 
-    /// `nlri` is not originated any more.
-    pub(crate) fn withdrawn(&mut self, nlri: &Nlri<A>) {
+    /// `nlri` does not belong in the list any more.
+    pub(crate) fn remove(&mut self, nlri: &Nlri<A>) {
         #[cfg(test)]
         if super::mutants::active(super::mutants::Mutant::RecentKeepsWithdrawn) {
             return;
@@ -87,6 +97,13 @@ impl<A: IpAddress> RecentUrgent<A> {
         };
         unvisited.start = number + 1;
         Some(nlri)
+    }
+
+    /// Forgets all of it (`Mutant::WithdrawnVisitedOnce`).
+    #[cfg(test)]
+    pub(crate) fn forget(&mut self) {
+        self.by_number.clear();
+        self.numbers.clear();
     }
 
     #[cfg(test)]
