@@ -10135,3 +10135,127 @@ they are forgotten once a session has gone over them; one that is in the table a
 when the walk ends are dropped, though End-of-RIB awaits the replay (ADR-062); a pump doesn't go on for
 them alone; they go with the ordinary
 changes; a block's withdrawal doesn't wait for its halves.
+
+---
+
+## ADR-123 — A peer can have a limit on how many prefixes a second it is sent, and changes that cannot wait pass it
+
+**Date:** 2026-12-28  
+**Status:** Proposed (#789). Nothing of it is implemented.
+
+### Context
+
+A router can take routes from a BGP session faster than it puts them in its forwarding table. Sent a large
+table at full speed, it builds up a backlog of its own, and a change sent meanwhile takes effect only after
+what is ahead of it there. ironbgpd's order (ADR-022, ADR-082, ADR-122) decides what goes first on the
+session. It has no say once the router has read it, and TCP says nothing of it: the router has read everything
+and its window is open.
+
+In lab runs with two other vendors' routers, a table sent a little slower than the router installs it left no
+such backlog. Changes made during the load took effect several times sooner, and the table was complete about
+as soon as before. The rate at which this happens differed between the routers. These were virtual routers, so
+the runs show the effect, not the rate for a physical one.
+
+RFC 4271 §9.2.1 has the general aim: BGP "constrains the amount of routing traffic (that is, UPDATE messages),
+in order to limit both the link bandwidth needed to advertise UPDATE messages and the processing power needed
+by the Decision Process to digest the information". Its MinRouteAdvertisementIntervalTimer (§9.2.1.1) is for
+each destination, so it does nothing for a table in which each prefix is sent once.
+
+### Decision
+
+1. **One optional number for each peer:** `send_rate_limit`, in prefixes a second, both families together.
+   Announced and withdrawn prefixes count alike. Unset is no limit, as today. 0 is refused.
+
+   ```toml
+   [[peers]]
+   address = "192.0.2.1"
+   send_rate_limit = 10000   # an example, not a recommendation
+   ```
+
+   There is no default and no suggested value: it depends on the router and has to be measured there.
+2. **What it holds back:** walked prefixes (the initial update, a ROUTE-REFRESH, a new export policy) and
+   later changes, which include batches and what other peers' routes cause. This is *bulk* below.
+3. **What passes it:** a single change (ADR-082), an urgent change (ADR-122) with the prefixes a new session
+   is sent early, whatever an overlapping withdrawal among them has to wait for (ADR-101), and End-of-RIB.
+   They never wait for the limit.
+4. **What passes it still counts.** Its prefixes are taken from what bulk may send, but never more than three
+   quarters of it. So bulk always has a quarter of the rate, however many urgent changes there are, and an
+   initial update always gets to its End-of-RIB (RFC 4724 §4: it "MUST be sent"). The total can then be above
+   the limit: it is a limit on bulk, not a hard ceiling for the session.
+5. **Unused rate is not saved up.** Bulk may send while its allowance is above zero, and an UPDATE is charged
+   whole, so the allowance can go below zero by one UPDATE. It never holds more than 20 ms' worth, or one
+   prefix if that is more. A session that was idle does not start with a burst. The 20 ms is provisional
+   until measured.
+6. **The order does not change.** The limit says when the next bulk UPDATE may go, not which. What is held
+   back stays pending in the daemon, one entry for each prefix, and is built when it is sent (ADR-022), so a
+   prefix that changes while it waits is sent once, as it then is. Bulk goes oldest first within each share as
+   before. A walk is stepped only for what may be sent.
+7. **The wait is the event loop's.** A pump that stops for the limit asks to be woken when the next UPDATE may
+   go. It holds no lock and does not wake for a session with nothing else to do. The wait ends with the session.
+8. **It is a peer setting like the others** (ADR-117): the file, `AddPeer`, its feature flag, and a new sidecar
+   version for a file that has it.
+9. **It can be seen:** the setting in the peer's status, a counter of the time bulk was held back by it, and at
+   the start of an initial update one log line with the number of prefixes and the least time they take.
+
+### What an operator has to know
+
+- **A full table takes at least its size divided by the limit.** 100,000 prefixes at 10,000 a second take 10 s,
+  and 3 million take 5 minutes.
+- **That time must fit in the router's stale timer.** After a restart the router keeps our earlier routes until
+  End-of-RIB, or until its own timer for stale routes ends (RFC 4724 §4.2). If that comes first, it drops the
+  routes it has not been sent again. A router does not tell its peers how long that timer is: the capability's
+  Restart Time is the time to re-establish the session. So ironbgpd can log how long the table takes, and
+  cannot warn that it is too long.
+- **A limit above what the router installs does little; one far below only makes loads longer.** The guide will
+  say how to find it: load a table at several rates, and at each time a change made during the load by its
+  effect on the router, not by when it was sent.
+
+### What it doesn't do
+
+- It does not find the rate itself, or notice that a router has fallen behind.
+- It does not help when the router's own backlog comes from another peer's routes.
+- A batch call still returns before its routes are sent, and with a limit they take longer to go. A caller for
+  whom some of them cannot wait says so with the urgent calls.
+- It does not limit how fast an urgent caller sends, and thousands of urgent changes can build a backlog too.
+
+### Options considered
+
+- **A built-in rate, or a default.** Routers differ, and a wrong one is either useless or makes every load
+  longer without the operator having asked.
+- **Find the rate from the session.** BGP has no message that says a route is installed, and the TCP window
+  stays open while the backlog grows. It would need the router's telemetry, different for each vendor. It can be
+  added later: this setting would then be its upper bound.
+- **Octets or UPDATEs a second.** The router's work is for each route. One UPDATE carries from one to thousands.
+- **A hard limit that includes urgent changes.** They would then wait in the daemon instead of the router, for
+  no gain.
+- **Leave it to the caller,** who can send its batches slowly. That covers a load, and not the initial update,
+  a ROUTE-REFRESH or a new export policy, which no caller controls. It is also one speed for all peers.
+- **Less in the session's queue and the kernel.** Tried, with no benefit at the router: the backlog that matters
+  is behind the point where BGP has read the route.
+
+### How it will be tested
+
+Expected times and shares come from the decisions above, with a clock the test controls:
+
+- bulk is never sent faster than the limit plus the allowance of decision 5, over any interval, both families
+  together;
+- a single and an urgent change go in the next UPDATE while bulk is held back;
+- with urgent changes that never pause, bulk still has its quarter, and End-of-RIB arrives;
+- End-of-RIB goes as soon as its last prefix has, and not before;
+- a prefix changed while held back is sent once, in its last state, and a withdrawal keeps ADR-101's order;
+- a session that ends while held back leaves no wake-up, and the next starts anew; one peer's limit does not
+  slow another;
+- without the setting, what is sent is the same as before.
+
+The random models of a session and of the whole daemon get the limit as one more setting. Each rule has a mutant
+that must fail its test: single changes wait; urgent ones are not counted; they take all of the rate; unused
+rate is saved up; the wake-up is lost; one allowance is shared by all peers.
+
+Then the soak at the lab's routers, with the limit and without: changes made during a load take effect sooner,
+the table is complete, and End-of-RIB arrives within the router's stale timer.
+
+### For the owner to confirm
+
+- The name, `send_rate_limit`.
+- Decision 4: a quarter always kept for bulk, so that the limit is not a hard ceiling.
+- Decision 2: ordinary batches, withdrawals included, are held back. Only the single and urgent calls pass.
