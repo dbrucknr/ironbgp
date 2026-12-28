@@ -999,6 +999,33 @@ fn a_turn_that_also_sends_is_used_up() {
     assert_eq!(at[1] - at[0], WALK_RUN + 1 + WALK_RUN + 1, "{at:?}");
 }
 
+/// While changes made urgent in the session and prefixes of the list are both
+/// pending, 3 UPDATEs of the first go for each of the second, whether the
+/// session has room for one UPDATE or for many.
+#[test]
+fn the_list_has_one_urgent_update_in_four() {
+    for queue in [1, 8] {
+        let mut net = before_a_reconnect(60, 20);
+        net.reconnect(queue);
+        let new = names(200, |i| urgent(1_000 + i));
+        net.originate(Class::Urgent, &routes(&new, 1_000));
+        let list = names(20, urgent);
+        let sent = net.read_all();
+        let from_list: Vec<bool> = sent
+            .iter()
+            .filter(|u| is_urgent(u))
+            .map(|u| list.iter().any(|name| name == u.prefix()))
+            // The session had taken these before there was anything new.
+            .skip_while(|&of_the_list| of_the_list)
+            .collect();
+        let at: Vec<usize> = (0..from_list.len()).filter(|&i| from_list[i]).collect();
+        assert!(at.len() > 2, "queue {queue}: too few of the list: {at:?}");
+        for pair in at.windows(2) {
+            assert_eq!(pair[1] - pair[0], 4, "queue {queue}: {at:?}");
+        }
+    }
+}
+
 /// Changes made urgent without a pause, one for each UPDATE the peer reads, do
 /// not keep the list, and End-of-RIB after it, from the peer: of 4 urgent
 /// UPDATEs, at least 1 is of the list while both are pending.
