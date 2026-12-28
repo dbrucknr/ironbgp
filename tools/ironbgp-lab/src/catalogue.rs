@@ -259,6 +259,7 @@ mod tests {
             settle: 1.0,
             rate: 1.0,
             pool: 1,
+            urgent: false,
             burst_sizes: vec![1],
             burst_gap: 1.0,
             batch: 1,

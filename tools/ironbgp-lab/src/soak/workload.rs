@@ -223,10 +223,18 @@ impl Shared {
         c: Change,
         size: usize,
     ) -> Result<(), Sent> {
+        let urgent = self.plan.params.urgent && by_single_call(c);
         if c.announce {
             let routes: Vec<_> = members(ask, size)
                 .filter_map(|i| self.route(c.set, i, c.version))
                 .collect();
+            if urgent {
+                client
+                    .originate_urgent_routes(routes)
+                    .await
+                    .map_err(Sent::from)?;
+                return Ok(());
+            }
             if by_single_call(c) {
                 for route in routes {
                     client.originate_route(route).await.map_err(Sent::from)?;
@@ -242,6 +250,13 @@ impl Shared {
             let prefixes: Vec<_> = members(ask, size)
                 .map(|i| net(c.set, i).to_string())
                 .collect();
+            if urgent {
+                client
+                    .withdraw_urgent_routes(prefixes)
+                    .await
+                    .map_err(Sent::from)?;
+                return Ok(());
+            }
             if by_single_call(c) {
                 for prefix in &prefixes {
                     client
@@ -799,7 +814,8 @@ async fn steady_toggles(
 /// Whether `c` goes by `OriginateRoute` or `WithdrawOriginatedRoute`, as a
 /// controller sends one block or unblock. ironbgpd puts only those ahead of a
 /// batch's backlog, whatever the batch's size (ADR-082): one route sent as a
-/// batch waits behind the load, and its latency is not a single change's.
+/// batch waits behind the load, and its latency is not a single change's. With
+/// `--urgent` the same changes go by the urgent calls instead (ADR-122).
 fn by_single_call(c: Change) -> bool {
     c.count == 1 && c.set != Set::Bulk
 }
