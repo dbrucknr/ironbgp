@@ -263,15 +263,16 @@ fn end_of_rib_arrives_under_a_flood_of_urgent_changes() {
 /// later: also if the table goes on after it with prefixes that need no sending,
 /// here because they went early as urgent.
 fn check_end_of_rib() {
-    let table = table(100);
+    // More than the first step of the walk visits, so that the end is still ahead.
+    let table = table(2_000);
     let mut peer = Timed::new(&routes(&table, 1_000));
     peer.read_now();
     peer.net
-        .originate(Class::Urgent, &routes(&table[90..], 5_000));
+        .originate(Class::Urgent, &routes(&table[1_990..], 50_000));
     assert_eq!(peer.read_now().len(), 10);
     let read = peer.read_all();
     let last = read.iter().rfind(|(_, u)| !u.is_end_of_rib()).unwrap();
-    assert_eq!(last.1.prefix(), table[89]);
+    assert_eq!(last.1.prefix(), table[1_989]);
     let end = read.last().unwrap();
     assert!(end.1.is_end_of_rib());
     assert_eq!(end.0, last.0);

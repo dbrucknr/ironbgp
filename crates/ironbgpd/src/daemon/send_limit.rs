@@ -223,7 +223,7 @@ mod tests {
         let mut l = limit(1_000, start);
         l.sent(1_000);
         for _ in 0..100 {
-            assert!(!l.allows(start - Duration::from_secs(5)));
+            assert!(!l.allows(start.checked_sub(Duration::from_secs(5)).unwrap()));
             assert!(!l.allows(start));
         }
     }
@@ -264,7 +264,7 @@ mod tests {
             let next = l.next(now);
             prop_assert!(l.clone().allows(next + Duration::from_nanos(8)));
             if next > now + Duration::from_nanos(8) {
-                prop_assert!(!l.allows(next - Duration::from_nanos(8)));
+                prop_assert!(!l.allows(next.checked_sub(Duration::from_nanos(8)).unwrap()));
             }
         }
     }

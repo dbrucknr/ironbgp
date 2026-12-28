@@ -246,12 +246,12 @@ fn a_reader_that_predates_versions_still_finds_the_peers() {
 #[test]
 fn a_newer_version_is_refused_as_newer() {
     for text in [
-        "version = 4\npeers = []\n".to_owned(),
+        "version = 5\npeers = []\n".to_owned(),
         // Nothing about the rest of a newer file is assumed.
         "version = 7\n[neighbours]\n".to_owned(),
     ] {
         assert!(
-            matches!(refused(&text), FormatError::Newer { found } if found > 3),
+            matches!(refused(&text), FormatError::Newer { found } if found > 4),
             "{text}"
         );
     }
