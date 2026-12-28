@@ -285,6 +285,7 @@ Linux only, no Docker. It writes `target/limits/results.md`.
 | `limits climb` | Takes one table size after another (`--steps`, then on by `--beyond` until something gives) through: load, replace, withdraw some, lose the session and reload, run into the route limit, withdraw all. Each step has a daemon of its own. Stops at the first that fails and says which component gave out; late urgent blocks fail a step too, but the climb goes on |
 | `limits exhaust --memory-cap-mib N` | No route limit, and the daemon alone under a memory cap (a systemd user scope, no swap). Reports what happens when it runs out, or that it did not by `--exhaust-max` routes; what ironbgpd does is not judged. Fails if the run shows neither: the host's memory guard or the receiver stopped it, or ironbgpd ended for another reason |
 | `limits bursts` | On a full table, bursts of 1k to 1M routes: announce, withdraw, announce with other attributes, withdraw, announce again, withdraw half, with no pause, on one connection, on several with routes of their own, and on several changing the same routes |
+| `limits peers` | Two receivers. Urgent blocks to the first are timed while the second is well, is sent the whole table, or has stopped reading, in `--rounds` rounds at each of `--sizes` |
 | `limits controls` | The negative controls, below |
 
 `--readers` sets what the receiver does during a burst:
@@ -325,12 +326,15 @@ allowed; on one connection, only one is.
 | `block-latency` | the p99 of urgent blocks, one every 20 ms, is over 500 ms during a load or burst, or 100 ms at rest, from when each was due to its arrival. Reported, not judged, while the receiver is slow or stopped |
 | `memory` | after a burst, RSS is not back within 5 % plus 16 MiB of its level before. Growth smaller than that goes unseen here, and is the soak's to find. A burst that takes the table past a size at which its hash tables double (about 3.67 million routes, for one) fails this once, without a leak: start from a `--base` beyond it to tell the two apart |
 | `daemon-log` | ironbgpd logged an error or a panic |
+| `second-table` | `peers`: the two receivers do not end with the same routes and attributes |
+| `second-session` | `peers`: the second receiver's session ended when the scenario did not end it |
+| `second-stuck` | `peers`: the second receiver held the whole table when it was to have stopped reading |
 
 Each has a negative control, run by `limits controls`: a lost route, a stale
 one, a wrong attribute, late blocks, memory still in use, a session reset nobody
 reported, one that comes in place of the Hold Timer's, a limit that does not
-refuse, a refusal not reported, an error in the
-daemon's log, a receiver that never reads again, and a killed daemon. A control
+refuse, a refusal not reported, a second receiver whose session ends once more
+than the scenario counts, an error in the daemon's log, a receiver that never reads again, and a killed daemon. A control
 passes only if the checks named for it fail and no other does. It also runs
 `exhaust` to each of its ends, and confirms that a run that shows nothing fails
 and says why.

@@ -6,6 +6,8 @@
 //!   and reports what happens when it runs out;
 //! - `limits bursts` makes bursts of changes on a full table, with the
 //!   receiver reading normally, slowly or not at all;
+//! - `limits peers` times urgent blocks to one receiver while a second one is
+//!   well, is being sent the whole table, or has stopped reading;
 //! - `limits controls` breaks each thing the checks look for, one at a time,
 //!   and confirms that the right check fails.
 //!
@@ -35,6 +37,8 @@ mod exhaust;
 mod host;
 #[path = "limits/ledger.rs"]
 mod ledger;
+#[path = "limits/peers.rs"]
+mod peers;
 #[path = "limits/receiver.rs"]
 mod receiver;
 #[path = "limits/report.rs"]
@@ -94,6 +98,23 @@ enum What {
             default_value = "steady,slow,pause-short,pause-past-hold,silent-past-hold,during-load"
         )]
         readers: Vec<Reader>,
+    },
+    /// Two receivers: urgent blocks to the first, whatever the second does.
+    Peers {
+        /// Routes in the table, a daemon for each.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "100000,3000000",
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(workload::MAX_BASE))
+        )]
+        sizes: Vec<u32>,
+        /// Rounds of the three conditions at each size.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+        rounds: u32,
+        /// Seconds the second receiver is well, and does not read, in a round.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..))]
+        span_secs: u64,
     },
     /// Each fault the checks look for, made on purpose.
     Controls,
@@ -295,6 +316,25 @@ async fn main() -> ExitCode {
                     bursts::reader(&options, &guard, &dir(name), reader, none, interference).await,
                 );
                 report = write("Bursts", bursts::COLUMNS, &cases);
+            }
+            report
+        }
+        What::Peers {
+            sizes,
+            rounds,
+            span_secs,
+        } => {
+            let plan = peers::Plan {
+                rounds,
+                span: Duration::from_secs(span_secs),
+            };
+            let mut report = String::new();
+            for routes in sizes {
+                println!("{routes} routes, two receivers");
+                let dir = dir(&format!("peers-{}-{routes}", options.family.label()));
+                let fault = peers::Fault::None;
+                cases.push(peers::run(&options, &guard, &dir, routes, plan, none, fault).await);
+                report = write("Two receivers", peers::COLUMNS, &cases);
             }
             report
         }
