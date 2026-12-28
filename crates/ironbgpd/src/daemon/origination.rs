@@ -86,7 +86,7 @@ impl DaemonState {
         self.propagate_to_all_peers(&nlris);
         if class == Class::Urgent {
             for &nlri in &nlris {
-                self.recent_urgent.originated(nlri);
+                self.recent_urgent.add(nlri);
             }
         }
         self.flush_as(class, &nlris, &[]);
@@ -158,7 +158,7 @@ impl DaemonState {
 
     /// Removes the local-origin candidate for `nlri`, if there is one.
     fn remove_originated_v4(&mut self, nlri: &Nlri<Ipv4Addr>) -> BestPathChange<Ipv4Addr> {
-        self.recent_urgent.withdrawn(nlri);
+        self.recent_urgent.remove(nlri);
         let oracle = Arc::clone(&self.oracle_v4);
         let (change, removed) = self.rib_mut().loc_rib.withdraw_removing(
             &PeerId::from(LOCAL_ORIGIN_PEER),
@@ -186,7 +186,7 @@ impl DaemonState {
 
     /// Removes the local-origin candidate for `nlri`, if there is one.
     fn remove_originated_v6(&mut self, nlri: &Nlri<Ipv6Addr>) -> BestPathChange<Ipv6Addr> {
-        self.recent_urgent_v6.withdrawn(nlri);
+        self.recent_urgent_v6.remove(nlri);
         let oracle = Arc::clone(&self.oracle_v6);
         let (change, removed) = self.rib_mut().loc_rib_v6.withdraw_removing(
             &PeerId::from(LOCAL_ORIGIN_PEER),
@@ -231,7 +231,7 @@ impl DaemonState {
         self.propagate_to_all_peers_v6(&nlris);
         if class == Class::Urgent {
             for &nlri in &nlris {
-                self.recent_urgent_v6.originated(nlri);
+                self.recent_urgent_v6.add(nlri);
             }
         }
         self.flush_as(class, &[], &nlris);
@@ -282,6 +282,11 @@ impl DaemonState {
         // was not originated is a no-op and reports nothing.
         self.emit_route_events(&withdrawn);
         self.propagate_to_all_peers(&nlris);
+        if class == Class::Urgent && !withdrawn_not_remembered() {
+            for &nlri in &nlris {
+                self.recent_withdrawn.add(nlri);
+            }
+        }
         self.flush_as(class, &nlris, &[]);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
@@ -330,10 +335,23 @@ impl DaemonState {
         );
         self.emit_route_events_v6(&withdrawn);
         self.propagate_to_all_peers_v6(&nlris);
+        if class == Class::Urgent && !withdrawn_not_remembered() {
+            for &nlri in &nlris {
+                self.recent_withdrawn_v6.add(nlri);
+            }
+        }
         self.flush_as(class, &[], &nlris);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
     }
+}
+
+/// `Mutant::WithdrawnNotRemembered` (test builds only).
+fn withdrawn_not_remembered() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::WithdrawnNotRemembered);
+    #[cfg(not(test))]
+    false
 }
 
 /// `Mutant::OriginationNotInterned` (test builds only): each origination

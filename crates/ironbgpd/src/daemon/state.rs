@@ -96,6 +96,9 @@ pub(crate) struct DaemonState {
     /// first (#789).
     pub(crate) recent_urgent: super::recent_urgent::RecentUrgent<Ipv4Addr>,
     pub(crate) recent_urgent_v6: super::recent_urgent::RecentUrgent<Ipv6Addr>,
+    /// The prefixes last withdrawn as urgent, for sessions that start later.
+    pub(crate) recent_withdrawn: super::recent_urgent::RecentUrgent<Ipv4Addr>,
+    pub(crate) recent_withdrawn_v6: super::recent_urgent::RecentUrgent<Ipv6Addr>,
     /// The BMP stations, told of each session as it comes and goes (ADR-121).
     pub(crate) bmp: Arc<crate::bmp::Stations>,
     pub(crate) import_policies: PeerMap<Policy<Route<Ipv4Addr>>>,
@@ -607,6 +610,8 @@ impl DaemonState {
             originated_limit: super::originated_limit::OriginatedLimit::unlimited(),
             recent_urgent: super::recent_urgent::RecentUrgent::default(),
             recent_urgent_v6: super::recent_urgent::RecentUrgent::default(),
+            recent_withdrawn: super::recent_urgent::RecentUrgent::default(),
+            recent_withdrawn_v6: super::recent_urgent::RecentUrgent::default(),
             bmp: Arc::new(crate::bmp::Stations::new(0)),
             import_policies,
             import_policies_v6,

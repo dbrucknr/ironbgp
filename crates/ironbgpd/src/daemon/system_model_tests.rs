@@ -3612,6 +3612,16 @@ fn negative_control_egress_local_pref_off() {
     );
 }
 
+/// #789: a route in the table again is not the list's to withdraw.
+#[test]
+fn withdrawing_a_route_that_is_in_the_table_again_is_found() {
+    expect_found(
+        Mutant::WithdrawnThoughInTheTable,
+        2000,
+        &["End-of-RIB without"],
+    );
+}
+
 #[test]
 fn negative_control_reevaluation_drops_withdrawals() {
     // A policy change's pass never sends the withdrawals it decides.

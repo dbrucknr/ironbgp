@@ -297,6 +297,19 @@ pub(crate) enum Mutant {
     RecentStarved,
     /// A withdrawal leaves its prefix among them.
     RecentKeepsWithdrawn,
+    /// The prefixes last withdrawn as urgent are not remembered: a peer that
+    /// holds one stale keeps it until End-of-RIB.
+    WithdrawnNotRemembered,
+    /// They are forgotten once a session has gone over them, though it may end
+    /// before it sends them.
+    WithdrawnVisitedOnce,
+    /// One that the table has a route for again is withdrawn all the same.
+    WithdrawnThoughInTheTable,
+    /// Those not visited when the initial walk ends are dropped, though
+    /// End-of-RIB awaits the replay.
+    WithdrawnDroppedWithTheWalk,
+    /// Their withdrawals go with the ordinary changes.
+    WithdrawnNotUrgent,
     /// A window of urgent changes is sent to its end, though one of its
     /// UPDATEs was the last that End-of-RIB waited for.
     UrgentOvertakesEndOfRib,

@@ -1535,6 +1535,11 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// as urgent ([`recent_urgent`](super::recent_urgent)), which it visits
     /// before their place in the table. Empty once the walk has ended.
     pub(crate) recent: super::recent_urgent::Unvisited,
+    /// What the session has yet to visit of the prefixes last withdrawn as
+    /// urgent, which the peer may hold stale. Empty for a peer that holds none,
+    /// and once End-of-RIB is sent. Not when the walk ends: End-of-RIB may await
+    /// the replay long after (ADR-062).
+    pub(crate) recent_withdrawn: super::recent_urgent::Unvisited,
     /// UPDATEs of changes made urgent in this session, since the last with one
     /// of the prefixes sent early: after [`URGENT_RUN`], one of these is next.
     /// Without that, changes made urgent without a pause would keep them from
@@ -1600,6 +1605,7 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             next_urgent: 0,
             urgent_held: ironbgp_rib::growing::GrowingMap::new(),
             recent: 0..0,
+            recent_withdrawn: 0..0,
             recent_run: 0,
             passes_seen: 0,
             changed_ahead: ironbgp_rib::growing::GrowingMap::new(),
@@ -1926,6 +1932,10 @@ impl<A: IpAddress> FamilyQueue<A> {
         {
             // The walk has been everywhere.
             self.recent = 0..0;
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::WithdrawnDroppedWithTheWalk) {
+                self.recent_withdrawn = 0..0;
+            }
             // Withdrawn from the Loc-RIB before the walk reached them.
             self.changed_ahead.clear();
             self.end_of_rib = EndOfRib::Due {
@@ -2244,11 +2254,12 @@ impl<A: IpAddress> FamilyQueue<A> {
         self.walked.len() + self.changes.len()
     }
 
-    /// Whether anything can be sent: a prefix, a walk, or an End-of-RIB that
-    /// does not await the replay.
+    /// Whether anything can be sent: a prefix, a walk, what was last withdrawn
+    /// as urgent, or an End-of-RIB that does not await the replay.
     pub(crate) fn has_work(&self) -> bool {
         self.pending() > 0
             || self.walk.is_some()
+            || !self.recent_withdrawn.is_empty()
             || (matches!(self.end_of_rib, EndOfRib::Due { .. }) && !self.awaiting_replay)
     }
 

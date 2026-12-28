@@ -2649,6 +2649,319 @@ fn a_lost_session_drops_the_withdrawals_it_owed() {
     }
 }
 
+// ── Withdrawn as urgent before the session (#789, ADR-122) ──────────────────
+//
+// What the peer holds stale is the receiver model's (RFC 4724 §4.2). "Early" is
+// ADR-122's share: 3 UPDATEs in 4 are urgent while there are any.
+
+impl World {
+    /// `WithdrawUrgentRoutes`, one request.
+    fn withdraw_urgent(&mut self, fam: Fam, prefixes: &[&str]) {
+        let class = super::origination::Class::Urgent;
+        match fam {
+            Fam::V4 => self.state.withdraw_originated_routes_as(
+                class,
+                &prefixes
+                    .iter()
+                    .map(|p| p.parse().unwrap())
+                    .collect::<Vec<_>>(),
+            ),
+            Fam::V6 => self.state.withdraw_originated_routes_v6_as(
+                class,
+                &prefixes
+                    .iter()
+                    .map(|p| p.parse().unwrap())
+                    .collect::<Vec<_>>(),
+            ),
+        }
+    }
+
+    /// A peer with Graceful Restart that has read a table of `n` and `target`.
+    fn holding(fam: Fam, n: u32, target: &str) -> Self {
+        let mut world = Self::graceful(2);
+        short_holds(&mut world);
+        world.originate_batch(fam, &table_before(fam, n));
+        world.originate(target, 5);
+        world.drain();
+        assert_eq!(world.holds_both(target), (true, false), "{fam:?}: premise");
+        world
+    }
+}
+
+/// Judges what the peer read of a new session: `target`, which it held stale, is
+/// withdrawn, with at most the turns of the rest before it, for each family, and
+/// is gone at the end.
+fn early(world: &World, read: &Read, fam: Fam, target: &str) -> Vec<String> {
+    let mut failed = vec![];
+    if world.holds_both(target) != (false, false) {
+        failed.push(format!("{fam:?}: final state"));
+    }
+    match read.withdrawal_of(target) {
+        None => failed.push(format!("{fam:?}: no explicit withdrawal")),
+        Some(at) if read.announcing_before(at) > EARLY_AT_MOST => failed.push(format!(
+            "{fam:?}: withdrawn behind {} announcing UPDATEs",
+            read.announcing_before(at)
+        )),
+        Some(_) => {}
+    }
+    failed
+}
+
+/// The session's queue of 2, filled before the list is reached at the latest,
+/// and one turn of the rest.
+const EARLY_AT_MOST: usize = 3;
+
+/// Withdrawn while the session was down, and not asked for again.
+fn withdrawn_as_urgent_while_down() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::holding(fam, 300, &target);
+        world.lose(true);
+        world.withdraw_urgent(fam, &[&target]);
+        world.reconnect(2);
+        let read = world.drain_read();
+        failed.extend(early(&world, &read, fam, &target));
+    }
+    failed
+}
+
+#[test]
+fn a_route_withdrawn_as_urgent_while_the_session_was_down_is_withdrawn_early() {
+    passes(withdrawn_as_urgent_while_down);
+}
+
+/// Withdrawn while the session was up, toward a peer that did not read it before
+/// the session was lost: queued is not delivered.
+fn withdrawn_as_urgent_and_not_delivered() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::holding(fam, 300, &target);
+        world.withdraw_urgent(fam, &[&target]);
+        assert_eq!(
+            world.rx.len(),
+            1,
+            "{fam:?}: premise: in the session's queue"
+        );
+        world.restart(2, true);
+        assert_eq!(world.holds_both(&target), (false, true), "{fam:?}: premise");
+        let read = world.drain_read();
+        failed.extend(early(&world, &read, fam, &target));
+    }
+    failed
+}
+
+#[test]
+fn an_urgent_withdrawal_queued_and_never_delivered_is_sent_early_again() {
+    passes(withdrawn_as_urgent_and_not_delivered);
+}
+
+/// The session that was to send it is lost too, twice, before the peer reads
+/// anything.
+fn the_next_session_is_lost_too() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::holding(fam, 300, &target);
+        world.lose(true);
+        world.withdraw_urgent(fam, &[&target]);
+        world.reconnect(2);
+        world.state.pump_all();
+        world.restart(2, true);
+        world.state.pump_all();
+        world.restart(2, true);
+        let read = world.drain_read();
+        failed.extend(early(&world, &read, fam, &target));
+    }
+    failed
+}
+
+#[test]
+fn an_urgent_withdrawal_survives_sessions_that_end_before_it_is_read() {
+    passes(the_next_session_is_lost_too);
+}
+
+/// Originated again before the session is back, by either call: the peer is
+/// sent the route and never a withdrawal.
+fn originated_again_while_down() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::holding(fam, 40, &target);
+        world.lose(true);
+        world.withdraw_urgent(fam, &[&target]);
+        world.originate(&target, 6);
+        world.reconnect(2);
+        let read = world.drain_read();
+        if let Some(at) = read.withdrawal_of(&target) {
+            failed.push(format!("{fam:?}: withdrawn at UPDATE {at}"));
+        }
+        if world.holds_both(&target) != (true, false) {
+            failed.push(format!("{fam:?}: final state"));
+        }
+    }
+    failed
+}
+
+#[test]
+fn a_route_originated_again_before_the_session_is_back_is_not_withdrawn() {
+    passes(originated_again_while_down);
+}
+
+/// Replaced by its halves while the session was down: they are in the table
+/// still to be sent, and go first (ADR-101). No address is uncovered.
+fn replaced_by_its_halves_while_down() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let names = fam.names();
+        let mut world = World::holding(fam, 300, names.whole);
+        world.lose(true);
+        world.originate_batch(fam, &names.halves.map(|p| (p.to_owned(), 5)));
+        world.withdraw_urgent(fam, &[names.whole]);
+        world.watched = names.addresses.to_vec();
+        world.reconnect(2);
+        let read = world.drain_read();
+        for address in names.addresses {
+            assert!(world.peer.covers(address), "{fam:?}: final state");
+        }
+        if let Some(first) = world.gaps.first() {
+            failed.push(format!("{fam:?}: uncovered, from {first}"));
+        }
+        match (read.withdrawal_of(names.whole), read.end_of_rib(fam)) {
+            (Some(at), Some(eor)) if at < eor => {}
+            other => failed.push(format!("{fam:?}: not before End-of-RIB: {other:?}")),
+        }
+    }
+    failed
+}
+
+#[test]
+fn a_stale_block_replaced_while_the_session_was_down_goes_after_its_halves() {
+    passes(replaced_by_its_halves_while_down);
+}
+
+/// The table is short, so the walk ends before the list does, and End-of-RIB
+/// awaits a replay that does not complete (ADR-062): all of it is withdrawn.
+fn the_replay_does_not_complete() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let targets: Vec<_> = (0..200).map(|i| (beside(fam, false, i), 5)).collect();
+        let names: Vec<&str> = targets.iter().map(|(p, _)| p.as_str()).collect();
+        let mut world = World::graceful(2);
+        short_holds(&mut world);
+        world.originate_batch(fam, &targets);
+        world.drain();
+        world.lose(true);
+        world.withdraw_urgent(fam, &names);
+        world.state.startup_gate = StartupGate::new(60);
+        world.reconnect(2);
+        let read = world.drain_read();
+        assert_eq!(read.end_of_rib(fam), None, "{fam:?}: premise");
+        let left = names
+            .iter()
+            .filter(|p| world.holds_both(p) != (false, false))
+            .count();
+        if left > 0 {
+            failed.push(format!("{fam:?}: {left} still held"));
+        }
+    }
+    failed
+}
+
+#[test]
+fn urgent_withdrawals_go_though_end_of_rib_awaits_the_replay() {
+    passes(the_replay_does_not_complete);
+}
+
+/// 2,000 withdrawals take several UPDATEs, and go in the urgent share: of each
+/// 4 UPDATEs, 1 is of the table.
+fn a_long_list_goes_in_the_urgent_share() -> Vec<String> {
+    let mut failed = vec![];
+    for fam in [Fam::V4, Fam::V6] {
+        let targets: Vec<_> = (0..2_000)
+            .map(|i| match fam {
+                Fam::V4 => (format!("198.18.{}.{}/32", i >> 8, i & 255), 5),
+                Fam::V6 => (format!("2001:db8:e::{i:x}/128"), 5),
+            })
+            .collect();
+        let names: Vec<&str> = targets.iter().map(|(p, _)| p.as_str()).collect();
+        let mut world = World::graceful(2);
+        world.originate_batch(fam, &table_before(fam, 300));
+        world.originate_batch(fam, &targets);
+        world.drain();
+        world.lose(true);
+        world.withdraw_urgent(fam, &names);
+        world.reconnect(2);
+        let read = world.drain_read();
+        let withdrawing: Vec<usize> = (0..read.updates.len())
+            .filter(|&i| !read.updates[i].0.is_empty())
+            .collect();
+        assert!(withdrawing.len() >= 3, "{fam:?}: premise: {withdrawing:?}");
+        let sent: usize = read.updates.iter().map(|u| u.0.len()).sum();
+        if sent != names.len() {
+            failed.push(format!("{fam:?}: {sent} withdrawn"));
+        }
+        let last = withdrawing[withdrawing.len() - 1];
+        let most = EARLY_AT_MOST + withdrawing.len() / 3;
+        if read.announcing_before(last) > most {
+            failed.push(format!(
+                "{fam:?}: withdrawn behind the table: {withdrawing:?}"
+            ));
+        }
+    }
+    failed
+}
+
+#[test]
+fn a_long_list_of_urgent_withdrawals_goes_in_the_urgent_share() {
+    passes(a_long_list_goes_in_the_urgent_share);
+}
+
+/// Past the most that are remembered, the oldest are left to End-of-RIB, which
+/// removes them.
+#[test]
+fn an_urgent_withdrawal_that_was_forgotten_is_left_to_end_of_rib() {
+    for fam in [Fam::V4, Fam::V6] {
+        let targets: Vec<_> = (0..5).map(|i| (beside(fam, false, i), 5)).collect();
+        let names: Vec<&str> = targets.iter().map(|(p, _)| p.as_str()).collect();
+        let mut world = World::graceful(2);
+        world.state.recent_withdrawn.remember_at_most(3);
+        world.state.recent_withdrawn_v6.remember_at_most(3);
+        world.originate_batch(fam, &targets);
+        world.drain();
+        world.lose(true);
+        world.withdraw_urgent(fam, &names);
+        world.reconnect(2);
+        let read = world.drain_read();
+        let explicit: Vec<bool> = names
+            .iter()
+            .map(|p| read.withdrawal_of(p).is_some())
+            .collect();
+        assert_eq!(explicit, [false, false, true, true, true], "{fam:?}");
+        for p in &names {
+            assert_eq!(world.holds_both(p), (false, false), "{fam:?}: {p}");
+        }
+    }
+}
+
+/// A peer that keeps nothing of ours is sent no withdrawal.
+#[test]
+fn a_peer_without_graceful_restart_is_sent_no_early_withdrawal() {
+    for fam in [Fam::V4, Fam::V6] {
+        let target = beside(fam, false, 7);
+        let mut world = World::new(2);
+        world.originate(&target, 5);
+        world.drain();
+        world.lose(false);
+        world.withdraw_urgent(fam, &[&target]);
+        world.reconnect(2);
+        let read = world.drain_read();
+        assert_eq!(read.withdrawal_of(&target), None, "{fam:?}");
+        assert!(read.end_of_rib(fam).is_some(), "{fam:?}");
+    }
+}
+
 // ── Negative controls ────────────────────────────────────────────────────────
 
 /// Each part of the mechanism left out, and a scenario that then fails, with
@@ -2657,6 +2970,41 @@ fn a_lost_session_drops_the_withdrawals_it_owed() {
 type Scenario = fn() -> Vec<String>;
 
 const CONTROLS: &[(Mutant, Scenario, &str)] = &[
+    (
+        Mutant::WithdrawnNotRemembered,
+        withdrawn_as_urgent_while_down,
+        "no explicit withdrawal",
+    ),
+    (
+        Mutant::WithdrawnNotRemembered,
+        withdrawn_as_urgent_and_not_delivered,
+        "no explicit withdrawal",
+    ),
+    (
+        Mutant::WithdrawnVisitedOnce,
+        the_next_session_is_lost_too,
+        "no explicit withdrawal",
+    ),
+    (
+        Mutant::WithdrawnThoughInTheTable,
+        originated_again_while_down,
+        "withdrawn at UPDATE",
+    ),
+    (
+        Mutant::WithdrawnDroppedWithTheWalk,
+        the_replay_does_not_complete,
+        "still held",
+    ),
+    (
+        Mutant::WithdrawnNotUrgent,
+        a_long_list_goes_in_the_urgent_share,
+        "withdrawn behind",
+    ),
+    (
+        Mutant::RemovalsDoNotWait,
+        replaced_by_its_halves_while_down,
+        "uncovered",
+    ),
     // #180 with #703: a gate that held withdrawals holds this one, and the
     // walk then announces the route held back from withdrawal.
     (

@@ -34,7 +34,7 @@
 use std::net::IpAddr;
 
 use ironbgp_rib::{AdjRibOut, StaleWithdrawal};
-use ironbgp_types::IpAddress;
+use ironbgp_types::{IpAddress, Nlri};
 
 use crate::outbound::{DecisionKind, OutboundDecision};
 
@@ -71,10 +71,20 @@ pub(super) fn withdraw_if_stale<D: OutboundDecision>(
         return decision;
     }
     let nlri = decision.prefix();
-    match adj.owe_stale_withdrawal(&nlri) {
-        StaleWithdrawal::Owed => D::withdraw(nlri),
+    if owe(peer, adj, &nlri) {
+        D::withdraw(nlri)
+    } else {
+        decision
+    }
+}
+
+/// Owes `peer` the withdrawal of `nlri`, which the table has no route for, if
+/// the peer may hold it stale and there is room. Whether it is owed by this.
+pub(super) fn owe<A: IpAddress>(peer: IpAddr, adj: &mut AdjRibOut<A>, nlri: &Nlri<A>) -> bool {
+    match adj.owe_stale_withdrawal(nlri) {
+        StaleWithdrawal::Owed => true,
         StaleWithdrawal::Full(deferred) => {
-            let v6 = D::Addr::BITS == 128;
+            let v6 = A::BITS == 128;
             if deferred.counted {
                 crate::metrics::on_stale_withdrawal_deferred(peer, v6);
             }
@@ -89,9 +99,9 @@ pub(super) fn withdraw_if_stale<D: OutboundDecision>(
                      or to the peer's stale timer (ADR-103)"
                 );
             }
-            decision
+            false
         }
-        StaleWithdrawal::Unneeded | StaleWithdrawal::Closed => decision,
+        StaleWithdrawal::Unneeded | StaleWithdrawal::Closed => false,
     }
 }
 
