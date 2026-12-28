@@ -172,7 +172,7 @@ fn an_entry_with_as_zero_refuses_the_sidecar() {
 async fn an_unusable_sidecar_is_never_overwritten() {
     for original in [
         "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001 garbage\n",
-        "version = 4\npeers = []\n",
+        "version = 5\npeers = []\n",
         "",
     ] {
         let dir = tempfile::tempdir().unwrap();

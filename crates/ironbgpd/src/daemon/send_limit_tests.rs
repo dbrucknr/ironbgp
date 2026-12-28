@@ -184,15 +184,12 @@ fn check_single() {
     let prefix = urgent(1);
     let route = Net::route_v4(&prefix, 7);
     peer.net.state.originate_route(route);
-    // As the event loop does after a management request.
-    peer.net.state.flush_pending();
     let read = peer.read_now();
     assert_eq!(read.len(), 1, "{read:?}");
     assert_eq!(read[0].announced, [(prefix.clone(), 7)]);
     peer.net
         .state
         .withdraw_originated_route(prefix.parse().unwrap());
-    peer.net.state.flush_pending();
     let read = peer.read_now();
     assert_eq!(read.len(), 1, "{read:?}");
     assert_eq!(read[0].withdrawn, [prefix]);
@@ -262,15 +259,22 @@ fn end_of_rib_arrives_under_a_flood_of_urgent_changes() {
     check_end_of_rib_under_flood();
 }
 
-/// End-of-RIB comes with the last prefix of the table, not a wait later.
+/// End-of-RIB comes with the last prefix the peer is still owed, not a wait
+/// later: also if the table goes on after it with prefixes that need no sending,
+/// here because they went early as urgent.
 fn check_end_of_rib() {
     let table = table(100);
-    let mut peer = Timed::new(&routes(&table, 1));
+    let mut peer = Timed::new(&routes(&table, 1_000));
+    peer.read_now();
+    peer.net
+        .originate(Class::Urgent, &routes(&table[90..], 5_000));
+    assert_eq!(peer.read_now().len(), 10);
     let read = peer.read_all();
-    let last = read.iter().rfind(|(_, u)| !u.is_end_of_rib()).unwrap().0;
-    let end = read.iter().rfind(|(_, u)| u.is_end_of_rib()).unwrap().0;
-    assert_eq!(end, last);
-    assert!(read.last().unwrap().1.is_end_of_rib(), "and after it");
+    let last = read.iter().rfind(|(_, u)| !u.is_end_of_rib()).unwrap();
+    assert_eq!(last.1.prefix(), table[89]);
+    let end = read.last().unwrap();
+    assert!(end.1.is_end_of_rib());
+    assert_eq!(end.0, last.0);
 }
 
 #[test]

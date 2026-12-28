@@ -416,6 +416,7 @@ impl DaemonState {
         nlris_v6: &[Nlri<Ipv6Addr>],
     ) {
         let peers: Vec<IpAddr> = self.outbound.keys().copied().collect();
+        let mut limited_peers = Vec::new();
         for peer_ip in peers {
             self.mark_buffered(peer_ip);
             let Some(queue) = self.outbound.get_mut(&peer_ip) else {
@@ -427,6 +428,9 @@ impl DaemonState {
             #[cfg(test)]
             let limited =
                 limited && !super::mutants::active(super::mutants::Mutant::SingleWaitsForLimit);
+            if limited {
+                limited_peers.push(peer_ip);
+            }
             for nlri in nlris {
                 if limited {
                     let held = self.mrai.is_pending(peer_ip, nlri);
@@ -444,6 +448,10 @@ impl DaemonState {
                 }
             }
         }
+        // The change was pumped as bulk when it was made, and may have been held
+        // back: then the only wake-up there is waits for the limit.
+        limited_peers.sort_unstable();
+        self.pump_buffered(limited_peers);
     }
 
     /// Whether any session has work owed.
