@@ -13,7 +13,9 @@ use tokio::sync::watch;
 use super::fault::Fault;
 use super::judge::{self, Judged};
 use super::logs::reviewed;
-use super::model::{BULK_MAX, HELD, HELD_CONTROL, POOL_MAX, TOGGLE, TOGGLE_CONTROL};
+use super::model::{
+    BULK_MAX, HELD, HELD_CONTROL, IN_LOAD_MAX, POOL_MAX, TOGGLE, TOGGLE_CONTROL, net,
+};
 use super::monitor::{METRICS, Monitor, PROCMON, watched};
 use super::plan::{self, Limits, Params, Plan};
 use super::records::{self as rec, End, ProcessEvent};
@@ -133,6 +135,7 @@ impl Args {
             router_read: self.router_read,
             probe_rate: self.probe_rate,
             toggle: self.toggle,
+            in_load: IN_LOAD_MAX,
         }
     }
 
@@ -217,7 +220,7 @@ fn speaker_config(template: &str, p: &Params) -> Result<String, String> {
     if template.matches(key).count() != 1 {
         return Err(format!("ironbgpd.toml: want one {key}"));
     }
-    let most = (p.routes + p.pool + 2) / 2 * 3;
+    let most = (p.routes + p.pool + 2 + p.in_load) / 2 * 3;
     Ok(template.replace(key, &most.to_string()))
 }
 
@@ -535,7 +538,11 @@ async fn deployed(
     describe(lab, &router, dir).await?;
 
     let rate = plan.params.probe_rate.to_string();
-    let to = [HELD, HELD_CONTROL, TOGGLE, TOGGLE_CONTROL].map(|a| a.to_string());
+    let to: Vec<String> = [HELD, HELD_CONTROL, TOGGLE, TOGGLE_CONTROL]
+        .iter()
+        .map(ToString::to_string)
+        .chain((0..plan.params.in_load).map(|i| net(rec::Set::InLoad, i).addr.to_string()))
+        .collect();
     let probe = "/lab/probe.py";
     let mut sink = Helper::start(
         "sink",
@@ -841,11 +848,11 @@ mod tests {
     fn the_route_limit_fits_the_whole_list() {
         let p = args(&["--routes", "100", "--pool", "500"]).params();
         let c = speaker_config("a = @MAX_ROUTES_V4@\n", &p).unwrap();
-        assert_eq!(c, "a = 903\n");
+        assert_eq!(c, "a = 915\n");
         assert!(speaker_config("a = 1\n", &p).is_err());
         let lab = include_str!("../../../../lab/soak/speaker/ironbgpd.toml");
         let c = speaker_config(lab, &p).unwrap();
-        assert!(c.contains("max_originated_routes_v4     = 903\n"), "{c}");
+        assert!(c.contains("max_originated_routes_v4     = 915\n"), "{c}");
     }
 
     #[test]

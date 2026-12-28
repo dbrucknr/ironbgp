@@ -182,6 +182,7 @@ impl Shared {
             Set::Bulk => self.plan.params.routes,
             Set::Pool => self.plan.params.pool,
             Set::Held | Set::Toggle => 1,
+            Set::InLoad => self.plan.params.in_load,
         };
         // Sent again while it is refused (ADR-096): `ABORTED` means nothing of
         // it was applied. Its latency still counts from `ask.t`, so the delay
@@ -297,6 +298,43 @@ impl Shared {
             med: None,
             next_hop_requirement: NextHopRequirement::default(),
         })
+    }
+
+    /// Sends a full load, and beside it, at even points of it, a block of each
+    /// probe address kept for that.
+    async fn load(
+        self: &Arc<Self>,
+        client: &mut IronbgpClient,
+        single: &IronbgpClient,
+        whole: Change,
+    ) -> Result<(), Stopped> {
+        let (batch, blocks) = (self.plan.params.batch.max(1), self.plan.params.in_load);
+        let requests = whole.count.div_ceil(batch);
+        let mut sent: JoinSet<Result<(), Stopped>> = JoinSet::new();
+        let mut next = 0;
+        for k in 0..requests {
+            // As the single changes: not waiting for an answer, nor making
+            // the load wait for one.
+            while next < blocks && block_before(next, blocks, requests) <= k {
+                let (me, mut client) = (self.clone(), single.clone());
+                let block = Change {
+                    first: next,
+                    ..one(Set::InLoad, true)
+                };
+                sent.spawn(async move { me.request(&mut client, block).await });
+                next += 1;
+            }
+            let part = Change {
+                first: whole.first + k * batch,
+                count: batch.min(whole.count - k * batch),
+                ..whole
+            };
+            self.batches(client, part).await?;
+        }
+        while let Some(r) = sent.join_next().await {
+            r.map_err(|e| e.to_string())??;
+        }
+        Ok(())
     }
 
     /// Sends `c` in requests of at most `batch` routes.
@@ -498,7 +536,7 @@ impl Shared {
                 enough.clone(),
             ));
             let busy = async {
-                self.batches(&mut client, whole).await?;
+                self.load(&mut client, &single, whole).await?;
                 self.drained().await?;
                 // The last request of the load: behind all of it at the
                 // router, so its effect shows the router has caught up.
@@ -750,6 +788,8 @@ trait Steady {
     /// Whether the router has applied the block that ended the load.
     async fn applied(&mut self) -> Result<bool, Stopped>;
     async fn toggle(&mut self, announce: bool) -> Result<(), Stopped>;
+    /// Unblocks what was blocked while the load was being sent.
+    async fn end_blocks_in_load(&mut self) -> Result<(), Stopped>;
 }
 
 struct Running<'a> {
@@ -774,6 +814,17 @@ impl Steady for Running<'_> {
         self.shared
             .request(self.client, one(Set::Toggle, announce))
             .await
+    }
+
+    async fn end_blocks_in_load(&mut self) -> Result<(), Stopped> {
+        for first in 0..self.shared.plan.params.in_load {
+            let unblock = Change {
+                first,
+                ..one(Set::InLoad, false)
+            };
+            self.shared.request(self.client, unblock).await?;
+        }
+        Ok(())
     }
 }
 
@@ -803,6 +854,9 @@ async fn steady_toggles(
     let caught_up = run.now() - start;
     run.pause(toggle).await?;
     run.toggle(false).await?;
+    // Sent before the block that ended the load, so applied by now: an unblock
+    // cannot overtake them.
+    run.end_blocks_in_load().await?;
     loop {
         for announce in [true, false] {
             run.pause(toggle).await?;
@@ -824,6 +878,12 @@ async fn steady_toggles(
 /// `--urgent` the same changes go by the urgent calls instead (ADR-122).
 fn by_single_call(c: Change) -> bool {
     c.count == 1 && c.set != Set::Bulk
+}
+
+/// The request of a load, of `requests`, that block `i` of `blocks` is sent
+/// before: each in the middle of its own equal share of the load.
+fn block_before(i: usize, blocks: usize, requests: usize) -> usize {
+    (2 * i + 1) * requests / (2 * blocks)
 }
 
 fn gcd(a: usize, b: usize) -> usize {
@@ -866,7 +926,7 @@ mod tests {
     #[test]
     fn a_single_change_goes_by_the_single_call_and_bulk_work_by_the_batch() {
         for announce in [true, false] {
-            for set in [Set::Pool, Set::Held, Set::Toggle] {
+            for set in [Set::Pool, Set::Held, Set::Toggle, Set::InLoad] {
                 assert!(by_single_call(one(set, announce)), "{set:?}");
             }
             // The last batch of a load may hold one route; the pool goes in
@@ -888,6 +948,8 @@ mod tests {
         /// Control: says it has applied the block from the start.
         gate_open: bool,
         toggles: Vec<(f64, bool)>,
+        /// When the blocks made during the load were ended.
+        ended: Vec<f64>,
     }
 
     impl Steady for Pretend {
@@ -905,6 +967,10 @@ mod tests {
             self.toggles.push((self.clock, announce));
             Ok(())
         }
+        async fn end_blocks_in_load(&mut self) -> Result<(), Stopped> {
+            self.ended.push(self.clock);
+            Ok(())
+        }
     }
 
     /// One steady phase from t = 100, with toggles of 5 s.
@@ -918,6 +984,7 @@ mod tests {
             applies: 100.0 + applies,
             gate_open,
             toggles: vec![],
+            ended: vec![],
         };
         let r = steady_toggles(&mut run, 100.0, steady, 5.0).await;
         (run, r)
@@ -928,6 +995,9 @@ mod tests {
         let mut bad = vec![];
         if run.toggles.iter().any(|(t, _)| *t < run.applies) {
             bad.push("a change before the router had caught up");
+        }
+        if !matches!(run.ended[..], [t] if t >= run.applies) {
+            bad.push("the load's blocks not ended once, after the router caught up");
         }
         if !run.toggles.iter().any(|(_, announce)| *announce) {
             bad.push("no block at rest");
@@ -980,7 +1050,10 @@ mod tests {
         let (run, _) = pretend(45.0, 9.6, true).await;
         assert_eq!(
             wrong(&run, 45.0),
-            ["a change before the router had caught up"]
+            [
+                "a change before the router had caught up",
+                "the load's blocks not ended once, after the router caught up"
+            ]
         );
     }
 
@@ -991,6 +1064,24 @@ mod tests {
         assert!(why.contains("had not applied the block"), "{why}");
         assert!(run.toggles.is_empty());
         assert!((160.0..161.0).contains(&run.clock), "{}", run.clock);
+    }
+
+    /// Each block has an equal share of the load around it: none is sent
+    /// before the load begins, unless the load has too few requests for that.
+    #[test]
+    fn blocks_are_spread_evenly_over_a_load() {
+        let at = |blocks, requests| -> Vec<usize> {
+            (0..blocks)
+                .map(|i| block_before(i, blocks, requests))
+                .collect()
+        };
+        assert_eq!(at(8, 80), [5, 15, 25, 35, 45, 55, 65, 75]);
+        assert_eq!(at(8, 1450)[0], 90);
+        // Fewer requests than blocks: still every one, within the load.
+        for requests in 1..20 {
+            let v = at(8, requests);
+            assert!(v.is_sorted() && v[7] < requests, "{requests}: {v:?}");
+        }
     }
 
     #[test]

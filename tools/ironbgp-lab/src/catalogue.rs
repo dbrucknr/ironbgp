@@ -74,7 +74,9 @@ impl Suite {
     #[must_use]
     pub fn catalogue_version(self) -> u32 {
         match self {
-            Suite::Block | Suite::Judge | Suite::Soak => 1,
+            Suite::Block | Suite::Judge => 1,
+            // 2: blocks made while a load is being sent.
+            Suite::Soak => 2,
         }
     }
 
@@ -269,6 +271,7 @@ mod tests {
             router_read: 1.0,
             probe_rate: 1.0,
             toggle: 1.0,
+            in_load: 8,
         };
         let l = Limits::agreed(&p);
         crate::soak::judge::ALL
@@ -285,7 +288,7 @@ mod tests {
         for (suite, version, count, want) in [
             (Suite::Block, 1, 28, 0x4aa8_3bf4_e00f_c897),
             (Suite::Judge, 1, 54, 0xdb3e_2ba1_390f_fe47),
-            (Suite::Soak, 1, 10, 0x67af_a392_d0a3_f1d7),
+            (Suite::Soak, 2, 10, 0xf3f5_f831_22db_334f),
         ] {
             let mut texts = suite.assertions();
             texts.sort();

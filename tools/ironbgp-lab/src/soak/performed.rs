@@ -92,6 +92,9 @@ pub fn check(p: &Params, phases: &[Phase], requests: &[Request]) -> Performed {
                 if !of(Set::Toggle).any(|a| a.announce) {
                     say("no probe block at its end".into());
                 }
+                if let Some(what) = blocks_in_load(p, inside) {
+                    say(what);
+                }
             }
             PhaseKind::Steady => {
                 if !bulk.is_empty() {
@@ -131,6 +134,24 @@ pub fn check(p: &Params, phases: &[Phase], requests: &[Request]) -> Performed {
         summary: format!("{loads} full loads, {bursts} bursts, single changes at the planned rate"),
         problems: bad,
     }
+}
+
+/// What is wrong with the blocks made while a load was being sent: each
+/// address kept for it is blocked once.
+fn blocks_in_load(p: &Params, inside: &[&Ask]) -> Option<String> {
+    let blocked: Vec<usize> = inside
+        .iter()
+        .filter(|a| a.set == Set::InLoad && a.announce)
+        .map(|a| a.first)
+        .collect();
+    let each: BTreeSet<usize> = blocked.iter().copied().collect();
+    (each.len() != p.in_load || blocked.len() != p.in_load).then(|| {
+        format!(
+            "{} probe blocks of {} while it was being sent",
+            blocked.len(),
+            p.in_load
+        )
+    })
 }
 
 /// The bursts of one phase: each withdraws the next planned number of routes

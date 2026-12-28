@@ -45,6 +45,10 @@ pub struct Params {
     pub probe_rate: f64,
     /// Seconds the toggled probe address stays blocked, then unblocked.
     pub toggle: f64,
+    /// Probe addresses blocked one by one while each load is being sent. A
+    /// plan from before there were any has no such field.
+    #[serde(default)]
+    pub in_load: usize,
 }
 
 /// What each verdict is judged by.
@@ -175,7 +179,7 @@ pub fn disk(p: &Params, table_route: f64) -> Vec<DiskItem> {
         ),
         (
             "probe logs (sent.log, recv.log)",
-            secs * p.probe_rate * 4.0 * 190.0,
+            secs * p.probe_rate * (4 + p.in_load) as f64 * 190.0,
         ),
         (
             "samples and router reads",
@@ -236,6 +240,7 @@ mod tests {
             router_read: 5.0,
             probe_rate: 20.0,
             toggle: 2.0,
+            in_load: 2,
         }
     }
 
@@ -279,6 +284,15 @@ mod tests {
         // Five tables of 1,100 routes, 1,000 octets a route more.
         let more: u64 = disk(&small, 1110.0).iter().map(|d| d.bytes).sum();
         assert_eq!(more - total(&small), 5_500_000);
+    }
+
+    /// A run made before blocks were timed during a load can still be judged.
+    #[test]
+    fn a_plan_without_blocks_in_a_load_had_none() {
+        let mut json = serde_json::to_value(params()).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("in_load").is_some());
+        let read: Params = serde_json::from_value(json).unwrap();
+        assert_eq!(read.in_load, 0);
     }
 
     /// A run made before `--urgent` can still be judged: it used the

@@ -22,6 +22,11 @@ pub const HELD: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 20);
 pub const HELD_CONTROL: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 21);
 pub const TOGGLE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
 pub const TOGGLE_CONTROL: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 11);
+/// The probe addresses blocked while a load is being sent: this one and those
+/// after it. The toggled address's control serves them too.
+const IN_LOAD: u32 = u32::from_be_bytes([203, 0, 113, 32]);
+pub const IN_LOAD_MAX: usize = 8;
+const SETS: [Set; 5] = [Set::Bulk, Set::Pool, Set::Held, Set::Toggle, Set::InLoad];
 /// The next hop the router's import policy gives a block of a probe address:
 /// its discard route (`lab/soak/router/frr.conf`).
 pub const DISCARD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -40,6 +45,7 @@ pub fn net(set: Set, i: usize) -> Net {
         Set::Pool => Ipv4Addr::from(POOL.wrapping_add(at)),
         Set::Held => HELD,
         Set::Toggle => TOGGLE,
+        Set::InLoad => Ipv4Addr::from(IN_LOAD.wrapping_add(at)),
     };
     Net {
         addr: IpAddr::V4(addr),
@@ -60,6 +66,8 @@ pub fn locate(addr: Ipv4Addr, len: u8) -> Option<(Set, usize)> {
         Some((Set::Held, 0))
     } else if addr == TOGGLE {
         Some((Set::Toggle, 0))
+    } else if let Some(i) = within(IN_LOAD, IN_LOAD_MAX) {
+        Some((Set::InLoad, i))
     } else if let Some(i) = within(BULK, BULK_MAX) {
         Some((Set::Bulk, i))
     } else {
@@ -99,6 +107,7 @@ pub struct List {
     pool: Vec<u16>,
     held: Vec<u16>,
     toggle: Vec<u16>,
+    in_load: Vec<u16>,
 }
 
 impl List {
@@ -109,6 +118,7 @@ impl List {
             pool: vec![0; pool],
             held: vec![0],
             toggle: vec![0],
+            in_load: vec![0; IN_LOAD_MAX],
         }
     }
 
@@ -118,6 +128,7 @@ impl List {
             Set::Pool => &self.pool,
             Set::Held => &self.held,
             Set::Toggle => &self.toggle,
+            Set::InLoad => &self.in_load,
         }
     }
 
@@ -128,6 +139,7 @@ impl List {
             Set::Pool => &mut self.pool,
             Set::Held => &mut self.held,
             Set::Toggle => &mut self.toggle,
+            Set::InLoad => &mut self.in_load,
         };
         for i in members(ask, v.len()) {
             v[i] = if ask.announce { ask.version } else { 0 };
@@ -143,8 +155,7 @@ impl List {
     /// How many routes the router must hold.
     #[must_use]
     pub fn len(&self) -> usize {
-        [Set::Bulk, Set::Pool, Set::Held, Set::Toggle]
-            .iter()
+        SETS.iter()
             .map(|s| self.set(*s).iter().filter(|v| **v != 0).count())
             .sum()
     }
@@ -155,11 +166,16 @@ impl List {
     }
 }
 
+/// Whether the addresses of `set` are probed, and so discarded by when blocked.
+fn is_probe(set: Set) -> bool {
+    matches!(set, Set::Held | Set::Toggle | Set::InLoad)
+}
+
 /// The route the router must hold for an address of `set` at `version`, a
 /// block of a probe address having `probe_hop` as its next hop.
 fn wanted(set: Set, version: u16, probe_hop: Ipv4Addr) -> PeerRoute {
     let mut r = peer_route(Family::Ipv4, &attrs(version));
-    if matches!(set, Set::Held | Set::Toggle) {
+    if is_probe(set) {
         r.next_hop = IpAddr::V4(probe_hop);
     }
     r
@@ -181,7 +197,7 @@ impl<'a> Comparison<'a> {
     pub fn new(list: &'a List) -> Self {
         Comparison {
             list,
-            seen: [Set::Bulk, Set::Pool, Set::Held, Set::Toggle]
+            seen: SETS
                 .into_iter()
                 .map(|s| (s, vec![false; list.set(s).len()]))
                 .collect(),
@@ -232,7 +248,7 @@ impl<'a> Comparison<'a> {
         let hop = self.probe_hop;
         let want = self
             .wanted
-            .entry((matches!(set, Set::Held | Set::Toggle), version))
+            .entry((is_probe(set), version))
             .or_insert_with(|| wanted(set, version, hop));
         if want != got {
             let text = format!("{net}: want {want:?}, got {got:?}");
@@ -252,7 +268,7 @@ impl<'a> Comparison<'a> {
     /// The comparison, with the routes the router did not hold.
     #[must_use]
     pub fn finish(mut self) -> Checkpoint {
-        for set in [Set::Bulk, Set::Pool, Set::Held, Set::Toggle] {
+        for set in SETS {
             for i in 0..self.seen[&set].len() {
                 if !self.seen[&set][i] && self.list.version(set, i) != 0 {
                     self.out.missing += 1;
@@ -378,6 +394,8 @@ mod tests {
             (Set::Pool, 300),
             (Set::Held, 0),
             (Set::Toggle, 0),
+            (Set::InLoad, 0),
+            (Set::InLoad, IN_LOAD_MAX - 1),
         ] {
             let n = net(s, i);
             let IpAddr::V4(a) = n.addr else { panic!() };
