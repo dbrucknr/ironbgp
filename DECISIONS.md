@@ -8490,6 +8490,7 @@ initial update, and after `CompleteReplay` (ADR-062).
   speaker, so for it this record mostly accelerates removals decided after the gate opens.
 - **A session lost again before its withdrawals go.** They go with it (RFC 4271 §3.1), and the
   next session's window starts empty. A controller can ask again: the API takes unknown prefixes.
+  (Since ADR-122, decision 9, the last ones asked for as urgent are owed again in each new session.)
 - **ADD-PATH**, not implemented. With it, a prefix alone does not name the path to withdraw; this
   has to be revisited then (the owner's note on #703).
 - **Withdrawals that change nothing.** A re-import propagates every prefix of the peer's
@@ -10027,8 +10028,7 @@ stays in `PRODUCTION_READINESS.md`.
 ## ADR-122 — Urgent changes are a class the caller asks for, with three quarters of a session while they last
 
 **Date:** 2026-12-27  
-**Status:** Accepted (#789). The calls, the class, the shares and the list for a new session are
-implemented. Early withdrawals (below) are not
+**Status:** Accepted (#789)
 
 ### Context
 
@@ -10076,6 +10076,19 @@ The daemon can't tell which routes are urgent, and should not guess. The caller 
    - Changes made urgent since the session began go before what is left of the list, 3 UPDATEs to 1 while
      both are pending. Always before would let changes made without a pause keep the
      list from the peer, and End-of-RIB, which waits for what was visited, for good.
+9. **A new session is then sent the withdrawals last asked for as urgent,** if the peer may hold our routes
+   stale (ADR-103's window). RFC 4724 §4.2 has it keep them until End-of-RIB, the whole table later.
+   - The daemon remembers the last 10,000 prefixes of `WithdrawUrgentRoutes` for each family, in a list of
+     their own, so that removals don't push out routes. One list for all peers.
+   - **Nothing is taken out because it was sent.** What a peer still holds isn't known here: a withdrawal
+     queued may never have been delivered, and a session may end before it sends any. Each session goes over
+     the whole list. A withdrawal of what the peer doesn't hold has nothing to remove (RFC 4271 §9), and
+     10,000 are some 13 UPDATEs of IPv4 /32s, or 42 of IPv6 /128s.
+   - A prefix the table has a route for when the session comes to it is skipped. The others are owed as if
+     withdrawn at that moment, so ADR-103's bound and ADR-101's order hold: routes that replace a block go
+     before its withdrawal.
+   - Past the limit the oldest are forgotten, and End-of-RIB removes them, as before this decision. The list
+     decides when a stale route goes, and never lets End-of-RIB go early.
 
 ### What it doesn't do
 
@@ -10085,8 +10098,9 @@ The daemon can't tell which routes are urgent, and should not guess. The caller 
   second connection.
 - **The list is not kept over a restart of the daemon.** The caller's replay fills it again, if it
   replays those routes with the urgent call.
-- **A route withdrawn while a session was down** needs no UPDATE in the new one, but a peer that kept the
-  old routes (RFC 4724) drops it only at End-of-RIB. Next: withdrawals that need not wait for that.
+- **Early withdrawals are for the urgent call only.** A route withdrawn with an ordinary one while the
+  session was down is dropped at End-of-RIB, as is one that export policy came to reject. If the session is
+  lost before End-of-RIB, the next one starts over; ADR-103's note on a peer without a stale timer holds.
 - What is already in the session's own queue and the kernel is ahead, as for any change (ADR-022).
 
 ### Options considered
@@ -10097,6 +10111,9 @@ The daemon can't tell which routes are urgent, and should not guess. The caller 
   finishes never gets its End-of-RIB.
 - **Put them at the front, as ADR-082 does.** The newest would go first, an ordinary change to the
   prefix would lose its place, and they would still share one UPDATE in four with the walk.
+- **For early withdrawals, a record for each peer of what it may still hold.** It could leave out what a peer
+  is known not to hold, and has to be right about delivery, repeated losses and overflow for each peer. The
+  shared list needs none of that, for a few UPDATEs a session.
 - **Infer urgency from the size of the batch or from a community.** Either would be wrong without anyone
   noticing.
 
@@ -10110,3 +10127,8 @@ rest; the count starts again at every wake-up; the rest gets nothing; an urgent 
 the list is put ahead without being evaluated, moves the walk, keeps a withdrawn prefix, goes before a new
 urgent change, or gets no turn while there are new ones.
 The last was a defect in the first version, found by the model.
+
+For early withdrawals the receiver keeps routes as RFC 4724 §4.2 says. The mutants: they are not remembered;
+they are forgotten once a session has gone over them; one that is in the table again is withdrawn; those left
+when the walk ends are dropped, though End-of-RIB awaits the replay (ADR-062); they go with the ordinary
+changes; a block's withdrawal doesn't wait for its halves.

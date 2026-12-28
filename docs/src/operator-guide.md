@@ -927,6 +927,11 @@ The rules a controller has to build on:
     call first: up to 10,000 for each family, less those withdrawn since. The
     daemon doesn't keep that list over its own restart, so replay those routes
     with the urgent call too, in batches it takes.
+  - A router with Graceful Restart keeps your routes while the session is down.
+    When it is back, the last 10,000 prefixes of each family withdrawn with the
+    urgent call are withdrawn there early, unless they are originated again.
+    Any other route withdrawn meanwhile stays on the router until End-of-RIB,
+    which follows the whole table.
 
   In `ironbgp-client`: `originate_urgent_routes` and `withdraw_urgent_routes`,
   which return `ClientError::Unsupported` on an older daemon (gRPC's
