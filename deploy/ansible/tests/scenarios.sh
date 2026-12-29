@@ -14,7 +14,7 @@ inventory=$(realpath "$1") setup=$(realpath "$2") a=$(realpath "$3") b=$(realpat
 cd "$(dirname "$0")/.."
 log=$(mktemp)
 other=$(mktemp --suffix=.yml)
-trap 'rm -f "$log" "$other"' EXIT
+trap 'rm -f "$log" "$other" "$other.relative"' EXIT
 for key in health_port fib_install; do
   grep -q "^  $key:" "$setup" || { echo "the setup has no $key"; exit 2; }
 done
@@ -171,6 +171,11 @@ grep -q 'fib-journal' "$log" || fail "refused, but not for the journal"
 [ "$(state)" = "$before" ] || fail "refused the journal, but something changed"
 on_host 'rm /etc/ironbgpd/ironbgpd.toml.fib-journal'
 ok "a journal of kernel routes that the new version cannot read is found first"
+sed 's/^  fib_install:.*/&\n  fib_journal: journal/' "$other" >"$other.relative"
+if A -e "@$other.relative" -e ironbgp_restart=true; then fail "a journal in / was accepted"; fi
+grep -q 'the FIB journal' "$log" || fail "refused, but not for the relative journal"
+[ "$(state)" = "$before" ] || fail "refused the relative journal, but something changed"
+ok "a relative path is looked for where the service will look"
 capabilities() { on_host 'systemctl show -p AmbientCapabilities ironbgpd'; }
 A -e "@$other" -e ironbgp_restart=true || fail "a setup that installs kernel routes"
 capabilities | grep -q cap_net_admin || fail "the service may not change kernel routes"
