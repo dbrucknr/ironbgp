@@ -14,7 +14,7 @@ inventory=$(realpath "$1") setup=$(realpath "$2") a=$(realpath "$3") b=$(realpat
 cd "$(dirname "$0")/.."
 log=$(mktemp)
 other=$(mktemp --suffix=.yml)
-trap 'rm -f "$log" "$other" "$other.relative"' EXIT
+trap 'rm -f "$log" "$other" "$other.relative" "$other.home"' EXIT
 for key in health_port fib_install; do
   grep -q "^  $key:" "$setup" || { echo "the setup has no $key"; exit 2; }
 done
@@ -157,6 +157,16 @@ grep -q 'server.key' "$log" || fail "refused, but not for the key"
 [ "$(state)" = "$before" ] || fail "refused the key, but something changed"
 ok "a key that only root can read is refused, and the daemon goes on"
 on_host "chgrp ironbgpd $tls/server.key; chmod 640 $tls/server.key"
+# In /home, where its user could read it and the service cannot.
+on_host "mkdir -m 755 /home/scenario; cp -p $tls/server.key /home/scenario/"
+sed 's|tls/server.key|/home/scenario/server.key|' "$other" >"$other.home"
+if A -e "@$other.home" -e ironbgp_restart=true -e ironbgp_check_sessions=false; then
+  fail "a key that the service cannot see was accepted"
+fi
+grep -q '/home/scenario/server.key' "$log" || fail "refused, but not for the key in /home"
+[ "$(state)" = "$before" ] || fail "refused the key in /home, but something changed"
+on_host 'rm -r /home/scenario'
+ok "a key that the service's restrictions hide is refused"
 with_tls || fail "mutual TLS on another port"
 ok "checks the sessions over mutual TLS, on the setup's own ports"
 
