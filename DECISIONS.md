@@ -8342,9 +8342,11 @@ EPERM") wherever one of its capabilities is not in the bounding set, so a contai
    the raise fails.
 4. **As root, or with systemd's `AmbientCapabilities=`, the raise changes nothing.** A host
    install is unaffected.
-5. **The e2e harnesses and labs run the daemon as root explicitly** (`HARNESS_DAEMON_USER`,
-   `user: "0"`), because their scripts address interfaces and read owner-only temporary
-   configs. Only the image's default changes.
+5. **The e2e harnesses and labs run the daemon as the image's user too** (since
+   2026-12-29; until then as root, because their scripts address interfaces and their
+   configurations were readable by their owner only). A harness makes its configuration
+   readable and runs `ip` as root with `docker exec --user=0:0`. A lab's entrypoint
+   addresses the interfaces as root and starts the daemon with `setpriv`.
 
 ### Options considered
 
@@ -8365,6 +8367,9 @@ EPERM") wherever one of its capabilities is not in the bounding set, so a contai
   set is intersected with the old). runc holds them, so the daemon keeps both as the
   container's own command, and has neither behind `--init` or a shell. (Settled 2026-12-27
   with Docker 29.10 and runc 1.5; this record had left it open.)
+- A capability that the configuration needs and the process lacks is a WARN at startup
+  (`privileges.rs`). Before, the default log level showed nothing until the first route
+  failed to install.
 
 ### Evidence
 

@@ -23,8 +23,8 @@ use std::{net::IpAddr, time::Duration};
 
 use ironbgp_client::types::{Origin, OriginateRouteParams};
 use ironbgp_e2e::{
-    FibHarness, docker_output, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
-    wait_for_route,
+    FibHarness, docker_output, docker_output_as_root, wait_for_gobgp_rib_entry,
+    wait_for_gobgp_rib_withdrawn, wait_for_route,
 };
 
 /// Resolved only by `100.64.0.0/16`.
@@ -45,7 +45,7 @@ fn resolve_by_a_shorter_route(h: &FibHarness) {
         &["blackhole", "100.64.0.0/10"][..],
         &["100.64.0.0/16", "via", &via],
     ] {
-        let _ = docker_output(daemon, &[&["ip", "route", "add"][..], route].concat());
+        let _ = docker_output_as_root(daemon, &[&["ip", "route", "add"][..], route].concat());
     }
     let resolved = docker_output(daemon, &["ip", "route", "get", NEXT_HOP]);
     assert!(resolved.contains(&format!("via {via} ")), "{resolved}");
@@ -131,7 +131,7 @@ async fn an_originated_route_covering_its_next_hop_is_advertised_with_two_tables
 }
 
 fn ip_route(h: &FibHarness, args: &[&str]) {
-    let out = docker_output(&h.ironbgpd_id, &[&["ip", "route"][..], args].concat());
+    let out = docker_output_as_root(&h.ironbgpd_id, &[&["ip", "route"][..], args].concat());
     assert!(!out.contains("Error"), "ip route {args:?}: {out}");
 }
 

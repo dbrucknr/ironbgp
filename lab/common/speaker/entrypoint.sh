@@ -10,4 +10,7 @@ done
 ip addr add 198.51.100.2/24 dev eth1
 ip -6 addr add 2001:db8:100::2/64 dev eth1 nodad
 ip link set eth1 up
-exec ironbgpd /lab/ironbgpd.toml
+# Only this script needs root. ironbgpd runs as the image's own user (#239),
+# with the state it keeps beside its configuration file in /lab.
+chown 10179:10179 /lab
+exec setpriv --reuid=10179 --regid=10179 --clear-groups ironbgpd /lab/ironbgpd.toml

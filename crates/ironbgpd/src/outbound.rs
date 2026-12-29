@@ -180,6 +180,10 @@ fn push_as4_side_channel(
 /// the path, with no state kept for it (ADR-119).
 fn push_partial_bits(attrs: &mut Vec<PathAttribute>, stored: PartialBits, peer_type: PeerType) {
     let mut bits = stored;
+    #[cfg(test)]
+    if crate::daemon::mutants::active(crate::daemon::mutants::Mutant::PartialBitsNotSent) {
+        bits = PartialBits::NONE;
+    }
     if peer_type != PeerType::Local {
         for attr in attrs.iter() {
             match attr {

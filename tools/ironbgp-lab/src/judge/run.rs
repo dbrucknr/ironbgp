@@ -595,8 +595,8 @@ pub async fn one(opts: &Opts, tag: &str) -> Result<(Report, PathBuf), String> {
     }
     let destroyed = lab.destroy().await;
     let _ = std::fs::remove_file(&ssh_key);
-    // The speaker wrote its state directory as root: give it to the user
-    // who ran the lab, so that the run directory can be removed.
+    // The state is the daemon's user's: give it to the user who ran the lab,
+    // so that the run directory can be read and removed.
     let owned = own_state(&dir.root).await;
     match destroyed.and_then(|text| owned.map(|()| text)) {
         Ok(text) => {
@@ -720,8 +720,8 @@ fn what(opts: &Opts, run: &str) -> What {
 const HOST_LOSS: &str = "judge.host_loss";
 const RECOVERY: &str = "judge.recovery";
 
-/// Gives the speaker's state directories of the run in `root` (written as
-/// root by the containers) to the user running the lab.
+/// Gives the speaker's state directories of the run in `root` (written by the
+/// daemon as the image's user) to the user running the lab.
 async fn own_state(root: &Path) -> Result<(), String> {
     let uid = first_line("id", &["-u"]).await;
     let gid = first_line("id", &["-g"]).await;

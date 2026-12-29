@@ -235,8 +235,8 @@ published and checked on 2026-12-24; the gate still needs one release published 
 it and checked with the
 [documented commands](docs/src/deploy/index.md#verifying-what-you-downloaded). The
 image already runs as a non-root user (ADR-102), also with `no-new-privileges` as
-long as the daemon is the container's own command. Most e2e tests and the labs still
-run the daemon as root.
+long as the daemon is the container's own command. The e2e tests and the labs run
+the daemon as that user too.
 
 ### PR-10: Reconcile observed and actual kernel forwarding state
 

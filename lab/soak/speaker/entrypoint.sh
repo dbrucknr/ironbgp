@@ -16,6 +16,9 @@ done
 ip addr replace 198.51.100.2/24 dev eth1
 ip -6 addr replace 2001:db8:100::2/64 dev eth1 nodad
 ip link set eth1 up
+# Only this script needs root. ironbgpd runs as the image's own user (#239),
+# with the state it keeps beside its configuration file in /lab.
+chown 10179:10179 /lab
 export NO_COLOR=1
 event() {
     echo "{\"t\": $(date +%s.%N), \"event\": \"$1\", \"status\": $2}" >>/logs/process.jsonl
@@ -26,9 +29,9 @@ if [ "${IRONBGP_SOAK_STALL_LOG:-}" = 1 ]; then
     # The reader reads on only once /logs/resume exists.
     mkfifo /tmp/log
     (head -c 4096; while [ ! -e /logs/resume ]; do sleep 1; done; cat) </tmp/log >>/logs/ironbgpd.log &
-    ironbgpd /lab/ironbgpd.toml >/tmp/log 2>&1 &
+    setpriv --reuid=10179 --regid=10179 --clear-groups ironbgpd /lab/ironbgpd.toml >/tmp/log 2>&1 &
 else
-    ironbgpd /lab/ironbgpd.toml >>/logs/ironbgpd.log 2>&1 &
+    setpriv --reuid=10179 --regid=10179 --clear-groups ironbgpd /lab/ironbgpd.toml >>/logs/ironbgpd.log 2>&1 &
 fi
 pid=$!
 echo "$pid" >/tmp/ironbgpd.pid

@@ -13,8 +13,9 @@ use std::{
 };
 
 use ironbgp_e2e::{
-    ContainerGuard, HARNESS_DAEMON_USER, Harness, IRONBGPD_GRPC_PORT, IRONBGPD_HEALTH_PORT,
-    IRONBGPD_IMAGE, alloc_test_id, docker_run, image_reference, wait_container_healthy,
+    ContainerGuard, Harness, IMAGE_CONFIG_PATH, IRONBGPD_GRPC_PORT, IRONBGPD_HEALTH_PORT,
+    IRONBGPD_IMAGE, alloc_test_id, daemon_config_file, docker_run, image_reference,
+    wait_container_healthy,
 };
 use tempfile::NamedTempFile;
 
@@ -77,9 +78,8 @@ fn wait_for_health_status(container: &str, wanted: &str, timeout: Duration) {
 }
 
 fn run(args: &[&str]) -> ContainerGuard {
-    let user = format!("--user={HARNESS_DAEMON_USER}");
     let name = format!("--name=ironbgpd-health-{}", alloc_test_id());
-    let mut all = vec!["--network=none", &user, &name];
+    let mut all = vec!["--network=none", &name];
     all.extend(args);
     docker_run(&all)
 }
@@ -88,19 +88,19 @@ fn run(args: &[&str]) -> ContainerGuard {
 /// as the rest of its `[daemon]` table and `options` for `docker run`. Also
 /// returns the configuration file the container mounts.
 fn lone_daemon(daemon: &str, options: &[&str]) -> (ContainerGuard, NamedTempFile) {
-    let config = NamedTempFile::new().expect("config file");
+    let config = daemon_config_file();
     std::fs::write(
         config.path(),
         format!("[daemon]\nlocal_as = 65002\nbgp_id = \"10.0.0.2\"\n{daemon}\n"),
     )
     .expect("write config");
     let volume = format!(
-        "--volume={}:/etc/ironbgpd.toml",
+        "--volume={}:{IMAGE_CONFIG_PATH}",
         config.path().to_str().expect("UTF-8 path")
     );
     let image = image_reference(IRONBGPD_IMAGE);
     let mut args = options.to_vec();
-    args.extend([volume.as_str(), &image, "/etc/ironbgpd.toml"]);
+    args.extend([volume.as_str(), &image, IMAGE_CONFIG_PATH]);
     (run(&args), config)
 }
 

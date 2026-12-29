@@ -366,6 +366,55 @@ mod tests {
         );
     }
 
+    /// Every harness runs the daemon as the image's own user (#239). Two
+    /// places name a user: the command run as root in a container
+    /// ([`crate::docker_output_as_root`]), and the container that only holds
+    /// `shutdown_fib.rs`'s network namespace.
+    #[test]
+    fn no_harness_runs_the_daemon_as_another_user() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut found = Vec::new();
+        for dir in ["src", "tests"] {
+            for entry in std::fs::read_dir(root.join(dir)).expect("read the crate") {
+                let path = entry.expect("read the crate").path();
+                if path.extension().is_none_or(|e| e != "rs") || path.ends_with("images.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("read a source file");
+                let name = path.file_name().expect("a file name").to_string_lossy();
+                found.extend(named_users(&text).map(|line| format!("{name}: {line}")));
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                r#"lib.rs: docker_exec_output(&["--user=0:0", container_id], args)"#,
+                r#"shutdown_fib.rs: "--user=0:0".into(),"#,
+            ]
+        );
+    }
+
+    /// The code lines of `text` that say which user a container or a command
+    /// in one runs as, through the CLI or testcontainers.
+    fn named_users(text: &str) -> impl Iterator<Item = &str> {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .filter(|line| line.contains("\"--user") || line.contains("with_user("))
+    }
+
+    #[test]
+    fn the_named_user_check_sees_the_old_calls() {
+        for old in [
+            "            .with_user(HARNESS_DAEMON_USER)",
+            "        format!(\"--user={HARNESS_DAEMON_USER}\"),",
+            "        \"--user\".to_owned(),",
+        ] {
+            assert_eq!(named_users(old).count(), 1, "{old}");
+        }
+    }
+
     /// The code lines of `text` that name the `latest` tag.
     fn hardcoded_tags(text: &str) -> impl Iterator<Item = &str> {
         text.lines()
