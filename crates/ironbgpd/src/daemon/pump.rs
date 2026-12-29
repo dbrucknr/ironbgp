@@ -413,14 +413,21 @@ impl DaemonState {
     /// A single change through the management API (`OriginateRoute`,
     /// `WithdrawOriginatedRoute`) to `nlris`: whatever each session still
     /// owes for them goes ahead of the later changes already pending there,
-    /// such as the rest of a large batch (ADR-082). Then pumps every session, as
-    /// [`send_urgent`](Self::send_urgent) does: before that no session may be, or
-    /// those would take the room there is (#834).
+    /// such as the rest of a large batch (ADR-082). Then pumps the sessions the
+    /// change was buffered for: before that none may be, or those would take the
+    /// room there is (#834). Not the others, whose older work would only use up the
+    /// hold's budget.
     pub(crate) fn send_single(&mut self, nlris: &[Nlri<Ipv4Addr>], nlris_v6: &[Nlri<Ipv6Addr>]) {
         let mut peers: Vec<IpAddr> = self.outbound.keys().copied().collect();
         // In a fixed order, as `flush_pending`.
         peers.sort_unstable();
+        let mut concerned = Vec::new();
         for &peer_ip in &peers {
+            let v4 = self.pending_decisions.get(&peer_ip);
+            let v6 = self.pending_decisions_v6.get(&peer_ip);
+            if v4.is_some_and(|d| !d.is_empty()) || v6.is_some_and(|d| !d.is_empty()) {
+                concerned.push(peer_ip);
+            }
             self.mark_buffered(peer_ip);
             let Some(queue) = self.outbound.get_mut(&peer_ip) else {
                 continue;
@@ -448,7 +455,7 @@ impl DaemonState {
                 }
             }
         }
-        self.pump_buffered(peers);
+        self.pump_buffered(concerned);
     }
 
     /// Whether any session has work owed.
