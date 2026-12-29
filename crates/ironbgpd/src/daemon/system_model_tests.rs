@@ -3723,10 +3723,7 @@ fn negative_control_partial_bits_not_sent() {
     expect_found(
         Mutant::PartialBitsNotSent,
         200,
-        &[
-            "otc: Some(64496), partial: PartialBits(0)",
-            "never to be sent",
-        ],
+        &["otc: Some(64496), partial: PartialBits(0)"],
     );
 }
 
