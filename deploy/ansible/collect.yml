@@ -1,0 +1,11 @@
+# Copies what is needed to look into a problem from the host to this computer:
+# README.md, "Collect". Changes nothing on the host.
+- name: Collect the state of ironbgpd
+  hosts: ironbgp
+  become: true
+  gather_facts: true
+  tasks:
+    - name: Collect
+      ansible.builtin.include_role:
+        name: ironbgp
+        tasks_from: collect

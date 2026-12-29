@@ -11,6 +11,10 @@ ironbgp_management_url: >-
 ironbgp_health_url: >-
   http://{{ ironbgp_wildcards[ironbgp_health_host] | default(ironbgp_health_host)
   | regex_replace('^(.*:.*)$', '[\1]') }}:{{ ironbgp_daemon.health_port | default(0) }}
+ironbgp_metrics_host: "{{ ironbgp_daemon.metrics_address | default('127.0.0.1') }}"
+ironbgp_metrics_url: >-
+  http://{{ ironbgp_wildcards[ironbgp_metrics_host] | default(ironbgp_metrics_host)
+  | regex_replace('^(.*:.*)$', '[\1]') }}:{{ ironbgp_daemon.metrics_port | default(0) }}
 # Only what is given: `ironbgp` reads each key from IRONBGP_<KEY>.
 ironbgp_client_all: "{{ {'address': ironbgp_management_url} | combine(ironbgp_client) }}"
 ironbgp_client_environment: >-
