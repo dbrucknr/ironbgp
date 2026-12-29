@@ -4165,12 +4165,8 @@ fn a_second_withdrawal_waits_from_when_it_was_made() {
     expect_pass(PLAIN, WITHDRAWN_TWICE_UNSENT);
     let _on = activate(Mutant::WithdrawalTimedFirst);
     let failed = run_case(PLAIN, WITHDRAWN_TWICE_UNSENT)
-        .err()
-        .expect("the control: the first withdrawal's time is kept");
-    assert!(
-        failed.to_string().contains("was unblocked by the loss of"),
-        "{failed}"
-    );
+        .expect_err("the control: the first withdrawal's time is kept");
+    assert!(failed.contains("was unblocked by the loss of"), "{failed}");
 }
 
 /// #323. An originated IPv4 route never reached the FIB port
