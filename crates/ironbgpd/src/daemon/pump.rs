@@ -538,6 +538,8 @@ impl DaemonState {
         let tables = (self.rib.loc_rib.best_len(), self.rib.loc_rib_v6.best_len());
         for (&peer, queue) in &mut self.outbound {
             publish(peer, queue, tables, now);
+            self.peer_conditions
+                .waiting_since(peer, queue.hurried_since());
         }
     }
 
@@ -638,6 +640,8 @@ impl DaemonState {
                 super::peering::retire_off_lock(spare);
             }
             publish(peer_ip, queue, tables, Instant::now());
+            self.peer_conditions
+                .waiting_since(peer_ip, queue.hurried_since());
         }
         #[cfg(test)]
         self.check_unsent(peer_ip);

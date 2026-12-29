@@ -615,6 +615,10 @@ where
                 Condition::PeerNotTakingUpdates,
                 PeerCondition::NotTakingUpdates,
             ),
+            (
+                Condition::PeerUrgentChangesWaiting,
+                PeerCondition::UrgentChangesWaiting,
+            ),
         ] {
             let conditions = Arc::clone(&guard.peer_conditions);
             health.probe(condition, Need::Optional, move || {

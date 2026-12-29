@@ -28,6 +28,11 @@ pub(crate) const FLAP_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// session.
 pub(crate) const SILENT_AFTER: Duration = Duration::from_secs(10);
 
+/// A single or urgent change goes ahead of everything else and never waits for a
+/// `send_rate_limit`, so one that its session has not taken for this long is
+/// late, whatever else is being sent (ADR-126). Provisional, as [`FLAPS`].
+pub(crate) const URGENT_WITHIN: Duration = Duration::from_secs(5);
+
 /// Something wrong with one peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerCondition {
@@ -38,10 +43,18 @@ pub(crate) enum PeerCondition {
     /// It is Established and has acknowledged none of what it was sent for
     /// [`SILENT_AFTER`].
     NotTakingUpdates,
+    /// A single or urgent change has waited for [`URGENT_WITHIN`] to be handed to
+    /// its session.
+    UrgentChangesWaiting,
 }
 
 impl PeerCondition {
-    pub(crate) const ALL: [Self; 3] = [Self::Down, Self::Flapping, Self::NotTakingUpdates];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Down,
+        Self::Flapping,
+        Self::NotTakingUpdates,
+        Self::UrgentChangesWaiting,
+    ];
 
     /// The reason code of `/readyz`, and the metric's `condition`.
     pub(crate) const fn code(self) -> &'static str {
@@ -49,6 +62,7 @@ impl PeerCondition {
             Self::Down => "peer_down",
             Self::Flapping => "peer_flapping",
             Self::NotTakingUpdates => "peer_not_taking_updates",
+            Self::UrgentChangesWaiting => "peer_urgent_changes_waiting",
         }
     }
 }
@@ -61,6 +75,9 @@ struct Record {
     /// Whether its session is Established, and then whether the peer still
     /// acknowledges what it is sent on it.
     established: Option<SendProgress>,
+    /// Since when the oldest single or urgent change its session is owed has
+    /// waited, as of the last turn of the pump.
+    urgent_since: Option<Instant>,
     /// When its last sessions ended, oldest first: [`FLAPS`] at most.
     ends: VecDeque<Instant>,
     /// Since when each condition of [`PeerCondition::ALL`] has held, as last
@@ -91,6 +108,9 @@ impl Record {
                 .as_ref()?
                 .silent_since()
                 .filter(|&since| now.saturating_duration_since(since) >= SILENT_AFTER),
+            PeerCondition::UrgentChangesWaiting => self
+                .urgent_since
+                .filter(|&since| now.saturating_duration_since(since) >= URGENT_WITHIN),
         }
     }
 }
@@ -167,6 +187,17 @@ impl PeerConditions {
         }
     }
 
+    /// The oldest single or urgent change that `peer`'s session is owed waits
+    /// `since` then. Kept here, not asked of the queue, so that it can be told
+    /// while the state lock is held.
+    pub(crate) fn waiting_since(&self, peer: IpAddr, since: Option<std::time::Instant>) {
+        if let Some(record) = self.lock().peers.get_mut(&peer) {
+            record.urgent_since = since
+                .filter(|_| record.established.is_some())
+                .map(Instant::from_std);
+        }
+    }
+
     /// An Established session of `peer` ended, whoever ended it. A connection
     /// that never got there is none.
     pub(crate) fn ended(&self, peer: IpAddr) {
@@ -180,6 +211,7 @@ impl PeerConditions {
         };
         let now = Instant::now();
         record.established = None;
+        record.urgent_since = None;
         record.down_since = Some(now);
         if record.ends.len() == FLAPS {
             record.ends.pop_front();
@@ -204,6 +236,9 @@ impl PeerConditions {
                     }
                     PeerCondition::NotTakingUpdates => {
                         format!("{peer} has acknowledged nothing it was sent for {secs} s")
+                    }
+                    PeerCondition::UrgentChangesWaiting => {
+                        format!("{peer}: a single or urgent change has waited {secs} s to be sent")
                     }
                 })
             })

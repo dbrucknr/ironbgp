@@ -1,5 +1,6 @@
 //! `/readyz` and the metric for a peer that is down, whose sessions keep ending
-//! or that has stopped reading (ADR-124, ADR-125, #806), against the binary.
+//! that has stopped reading, or that urgent changes do not get out to (ADR-124,
+//! ADR-125, ADR-126, #806), against the binary.
 //!
 //! The expectations are the issue's: each is a degradation that names the peer,
 //! and the daemon stays ready with status 200, since a restart would cure
@@ -214,4 +215,102 @@ async fn a_quiet_peer_that_took_its_last_route_is_not_said_to_have_stopped() {
         assert!(!answer.contains("peer_not_taking_updates"), "{answer}");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+}
+
+/// `n` routes that need an UPDATE each: every one has a community of its own.
+fn bulk(n: u32) -> Vec<ironbgp_client::types::OriginateRouteParams> {
+    (0..n)
+        .map(|i| {
+            let mut route = route(&format!("198.18.{}.{}/32", i >> 8, i & 255));
+            route.communities = vec![i];
+            route
+        })
+        .collect()
+}
+
+async fn still_owed(daemon: &Daemon) -> f64 {
+    let series = "ironbgpd_bgp_outbound_pending_prefixes{peer=\"127.0.0.2\",afi=\"ipv4\"}";
+    metric_value(LOOPBACK, daemon.metrics_port, series)
+        .await
+        .expect("the gauge")
+}
+
+const URGENT: &str = "peer_urgent_changes_waiting";
+
+/// Behind a peer that has stopped reading, a large batch alone is not reported
+/// as changes that wait too long; one single change is, until it has gone.
+#[tokio::test]
+async fn a_single_change_that_cannot_get_out_is_reported_and_a_batch_is_not() {
+    let series = format!("ironbgpd_peer_condition{{peer=\"{ROUTE_PEER}\",condition=\"{URGENT}\"}}");
+    let peer = RoutePeer::bind().await;
+    let mut site = Site::new(peer.table("export_default = \"accept\"\nconnect_retry_time = 1\n"));
+    RoutePeer::listen_for(&mut site);
+    site.choose_metrics_port = true;
+    site.choose_health_port = true;
+    let mut daemon = site.start().await;
+    let mut session = peer.accept_with_receive_buffer(&daemon, 16 * 1024).await;
+    daemon.client.originate_routes(bulk(20_000)).await.unwrap();
+
+    let batch_only = std::time::Instant::now();
+    while batch_only.elapsed().as_secs() < 12 {
+        let answer = readyz(&daemon).await;
+        assert!(!answer.contains(URGENT), "only a batch waits: {answer}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(still_owed(&daemon).await > 0.0, "the batch does wait");
+    metric_until(&daemon, &series, 0.0).await;
+
+    let asked = std::time::Instant::now();
+    let single = "203.0.113.7/32";
+    daemon.client.originate_route(route(single)).await.unwrap();
+    let answer = readyz_until(&daemon, URGENT, true).await;
+    let after = asked.elapsed().as_secs();
+    assert!((5..18).contains(&after), "after {after} s");
+    assert!(answer.contains("\"status\":\"degraded\""), "{answer}");
+    assert!(answer.contains(&format!("{ROUTE_PEER}: a single or urgent")));
+    metric_until(&daemon, &series, 1.0).await;
+
+    let mut seen = Observed::default();
+    session
+        .observe_until_announced(&[single.to_owned()].into(), &mut seen)
+        .await;
+    readyz_until(&daemon, URGENT, false).await;
+    metric_until(&daemon, &series, 0.0).await;
+}
+
+/// A load that a `send_rate_limit` makes last far longer than the time allowed
+/// raises nothing, with single changes made all the while.
+#[tokio::test]
+async fn a_slow_load_with_single_changes_in_it_raises_nothing() {
+    let peer = RoutePeer::bind().await;
+    let mut site = Site::new(
+        peer.table("export_default = \"accept\"\nconnect_retry_time = 1\nsend_rate_limit = 200\n"),
+    );
+    RoutePeer::listen_for(&mut site);
+    site.choose_metrics_port = true;
+    site.choose_health_port = true;
+    let mut daemon = site.start().await;
+    let mut session = peer.accept(&daemon).await;
+    let reader = tokio::spawn(async move {
+        loop {
+            session.next_update().await;
+        }
+    });
+    daemon.client.originate_routes(bulk(5_000)).await.unwrap();
+    let start = std::time::Instant::now();
+    let mut n = 0;
+    while start.elapsed().as_secs() < 14 {
+        let single = format!("203.0.113.{}/32", n % 250);
+        daemon.client.originate_route(route(&single)).await.unwrap();
+        n += 1;
+        let answer = readyz(&daemon).await;
+        assert!(answer.contains("\"status\":\"ok\""), "{answer}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        still_owed(&daemon).await > 0.0,
+        "the load was still under way"
+    );
+    assert!(!reader.is_finished(), "the session stayed up");
+    reader.abort();
 }

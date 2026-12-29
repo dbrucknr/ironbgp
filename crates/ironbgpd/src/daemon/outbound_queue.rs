@@ -645,6 +645,31 @@ impl Entry {
     }
 }
 
+/// When pending prefixes were last asked for as a single or an urgent change,
+/// by the `seq` of their entries: for how long the oldest has waited (ADR-126).
+/// Apart from [`Entry`], which every prefix of a table has while it is pending.
+#[derive(Debug, Default)]
+struct Hurried {
+    since: BTreeMap<u64, Instant>,
+    oldest_first: BTreeSet<(Instant, u64)>,
+}
+
+impl Hurried {
+    /// The entry `seq` waits since `at`, unless it does already.
+    fn add(&mut self, seq: u64, at: Instant) {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.since.entry(seq) {
+            e.insert(at);
+            self.oldest_first.insert((at, seq));
+        }
+    }
+
+    fn remove(&mut self, seq: u64) -> Option<Instant> {
+        let at = self.since.remove(&seq)?;
+        self.oldest_first.remove(&(at, seq));
+        Some(at)
+    }
+}
+
 /// Notes `n` records of a [`DirtySet`] looked at, or `n` entries' room freed,
 /// under the state lock. Nothing outside test builds, where `pending_trace`
 /// counts them.
@@ -856,6 +881,9 @@ impl<A: IpAddress> SeqOrder<A> {
 /// once the set empties ([`take_spare`](Self::take_spare)).
 #[derive(Debug)]
 pub(crate) struct DirtySet<A: IpAddress> {
+    /// Since when the single and urgent changes among the entries have been
+    /// pending as such ([`hurry`](Self::hurry)).
+    hurried: Hurried,
     /// The prefixes offered in the order first marked, by `seq`: every entry
     /// neither put ahead nor set aside.
     order: SeqOrder<A>,
@@ -893,6 +921,7 @@ pub(crate) struct DirtySet<A: IpAddress> {
 impl<A: IpAddress> Default for DirtySet<A> {
     fn default() -> Self {
         Self {
+            hurried: Hurried::default(),
             order: SeqOrder::default(),
             ahead: BTreeMap::new(),
             next_ticket: 0,
@@ -951,6 +980,20 @@ impl<A: IpAddress> DirtySet<A> {
         {
             self.peak_order = self.peak_order.max(self.order.len());
         }
+    }
+
+    /// `nlri`, if it is pending, was asked for at `at` as a change that is not to
+    /// wait. Until it is taken out it counts for
+    /// [`hurried_since`](Self::hurried_since), from the first such call.
+    pub(crate) fn hurry(&mut self, nlri: &Nlri<A>, at: Instant) {
+        if let Some(entry) = self.entries.get(nlri) {
+            self.hurried.add(entry.seq, at);
+        }
+    }
+
+    /// Since when the oldest prefix that is not to wait has been pending.
+    pub(crate) fn hurried_since(&self) -> Option<Instant> {
+        self.hurried.oldest_first.first().map(|&(at, _)| at)
     }
 
     /// Moves `nlri`, if it is pending, ahead of every prefix not put ahead:
@@ -1090,6 +1133,7 @@ impl<A: IpAddress> DirtySet<A> {
     pub(crate) fn remove(&mut self, nlri: &Nlri<A>) -> Option<Entry> {
         let entry = self.entries.remove(nlri)?;
         examined(1);
+        self.hurried.remove(entry.seq);
         if entry.in_order() {
             self.order.remove(entry.seq);
         } else {
@@ -1132,6 +1176,7 @@ impl<A: IpAddress> DirtySet<A> {
         const KEEP: usize = 1024;
         debug_assert!(self.order.is_empty() && self.ahead.is_empty());
         debug_assert!(self.urgent.is_empty() && self.apart.is_empty());
+        debug_assert!(self.hurried.since.is_empty() && self.hurried.oldest_first.is_empty());
         self.marked_at.clear();
         if self.marked_at.capacity() > KEEP {
             self.marked_at = VecDeque::new();
@@ -1783,7 +1828,9 @@ impl<A: IpAddress> FamilyQueue<A> {
         if super::mutants::active(super::mutants::Mutant::SingleChangesNotAhead) {
             return;
         }
-        self.changes.put_ahead(&nlri.masked());
+        let nlri = nlri.masked();
+        self.changes.put_ahead(&nlri);
+        self.changes.hurry(&nlri, Instant::now());
     }
 
     /// The last change to `nlri` was asked for as urgent: it goes in the
@@ -1807,6 +1854,18 @@ impl<A: IpAddress> FamilyQueue<A> {
         let ticket = self.next_urgent;
         self.next_urgent += 1;
         self.put_urgent(nlri, ticket);
+        let now = Instant::now();
+        self.walked.hurry(&nlri, now);
+        self.changes.hurry(&nlri, now);
+    }
+
+    /// Since when the oldest single or urgent change has been pending, whether
+    /// or not it waits for another route (ADR-101). Not one that MRAI holds
+    /// back, nor a prefix that a new session is only sent early
+    /// ([`make_recent_urgent`](Self::make_recent_urgent)).
+    pub(crate) fn hurried_since(&self) -> Option<Instant> {
+        let (walked, changes) = (self.walked.hurried_since(), self.changes.hurried_since());
+        walked.into_iter().chain(changes).min()
     }
 
     /// `nlri`, which a new session is sent early because it was last originated
@@ -1881,9 +1940,16 @@ impl<A: IpAddress> FamilyQueue<A> {
 
     /// Moves `nlri`, if it is pending as a change, to `walked`.
     fn move_to_walked(&mut self, nlri: Nlri<A>) {
+        let since = self
+            .changes
+            .seq_of(&nlri)
+            .and_then(|seq| self.changes.hurried.since.get(&seq).copied());
         if let Some(entry) = self.changes.remove(&nlri) {
             self.walked.mark(nlri, entry.was_advertised);
             self.walked.set_time(&nlri, entry.time);
+            if let Some(since) = since {
+                self.walked.hurry(&nlri, since);
+            }
             #[cfg(test)]
             let entry = Entry {
                 urgent: entry.urgent
@@ -2367,6 +2433,13 @@ pub(crate) struct PeerQueue {
 }
 
 impl PeerQueue {
+    /// Since when the oldest single or urgent change of either family has been
+    /// pending.
+    pub(crate) fn hurried_since(&self) -> Option<Instant> {
+        let (v4, v6) = (self.v4.hurried_since(), self.v6.hurried_since());
+        v4.into_iter().chain(v6).min()
+    }
+
     /// Whether the walk step about to be made gets the last prefix of its hold
     /// ([`walk_has_last`](Self::walk_has_last)), and passes the turn on.
     pub(crate) fn take_last(&mut self) -> bool {
@@ -2584,6 +2657,49 @@ mod tests {
 
     fn names<A: IpAddress>(window: Vec<(Nlri<A>, Entry)>) -> Vec<Nlri<A>> {
         window.into_iter().map(|(n, _)| n).collect()
+    }
+
+    /// ADR-126: only single and urgent changes are timed, each from when it was
+    /// first asked for, until it has gone, wherever it is pending meanwhile.
+    #[test]
+    fn single_and_urgent_changes_are_timed_until_they_have_gone() {
+        let mut q = FamilyQueue::default();
+        for i in 1..=5 {
+            q.changes.mark(p(i), true);
+        }
+        assert_eq!(q.hurried_since(), None, "bulk is not timed");
+        q.make_recent_urgent(p(5));
+        assert_eq!(
+            q.hurried_since(),
+            None,
+            "nor what a new session is sent early"
+        );
+
+        let start = Instant::now();
+        q.put_change_ahead(p(1));
+        let first = q.hurried_since().expect("a single change is");
+        assert!(first >= start);
+        std::thread::sleep(Duration::from_millis(2));
+        q.make_urgent(p(2), false);
+        q.make_urgent(p(1), false);
+        assert_eq!(
+            q.hurried_since(),
+            Some(first),
+            "from when it was first asked for"
+        );
+
+        q.changes.set_aside(&p(1));
+        assert_eq!(q.hurried_since(), Some(first), "waiting for another route");
+        q.move_to_walked(p(1));
+        assert_eq!(q.hurried_since(), Some(first), "taken over by the walk");
+        q.walked.remove(&p(1));
+        let second = q.hurried_since().expect("the other has not gone");
+        assert!(second > first);
+        q.changes.remove(&p(2));
+        assert_eq!(q.hurried_since(), None);
+
+        q.make_urgent(p(9), true);
+        assert_eq!(q.hurried_since(), None, "held back by MRAI: not pending");
     }
 
     /// ADR-082: a prefix put ahead is offered before every prefix not put

@@ -133,11 +133,13 @@ pub(crate) enum Condition {
     PeerFlapping,
     /// A peer acknowledges nothing it is sent (ADR-125).
     PeerNotTakingUpdates,
+    /// Single or urgent changes are not handed to a peer's session (ADR-126).
+    PeerUrgentChangesWaiting,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 23] = [
+    pub(crate) const ALL: [Self; 24] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -161,6 +163,7 @@ impl Condition {
         Self::PeerDown,
         Self::PeerFlapping,
         Self::PeerNotTakingUpdates,
+        Self::PeerUrgentChangesWaiting,
     ];
 
     /// The stable, machine-readable reason code.
@@ -189,6 +192,7 @@ impl Condition {
             Self::PeerDown => PeerCondition::Down.code(),
             Self::PeerFlapping => PeerCondition::Flapping.code(),
             Self::PeerNotTakingUpdates => PeerCondition::NotTakingUpdates.code(),
+            Self::PeerUrgentChangesWaiting => PeerCondition::UrgentChangesWaiting.code(),
         }
     }
 }
