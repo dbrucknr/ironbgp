@@ -1,0 +1,76 @@
+# Deploy ironbgpd with Ansible
+
+Installs one version of `ironbgpd` on a Linux host as a systemd service, with a
+configuration from a *setup* you can name, keep and repeat. It does what the
+[operator's guide](../../docs/src/operator-guide.md) describes by hand.
+
+It never changes a router, and it never restarts a running `ironbgpd` unless you
+say so.
+
+## What you need
+
+- **The host:** Linux with systemd, SSH access and `sudo`. Tried on Rocky Linux 8.10
+  (as Red Hat Enterprise Linux 8.10), with SELinux enforcing.
+- **Your computer:** Ansible. For a host with Python 3.6, as Red Hat 8 has, use
+  ansible-core 2.16: later versions don't support it.
+- **The two programs,** `ironbgpd` and `ironbgp`, in one directory: from a release
+  ([check them first](../../docs/src/deploy/index.md#verifying-what-you-downloaded)), or
+  built statically (the `x86_64-unknown-linux-musl` target), so that the host's C library
+  doesn't matter.
+
+## First deployment
+
+1. Copy `inventories/example` to a **private** place and put your host in it. Real
+   addresses, names and passwords don't belong in this repository.
+2. Copy `setups/one-router.yml` there too, and set the AS numbers and addresses. Its
+   `ironbgp_daemon` and `ironbgp_peers` are the tables of the configuration file, so every
+   key in the [reference](../../crates/ironbgpd/README.md#configuration) works.
+3. If a peer has an `md5_password`, encrypt the file: `ansible-vault encrypt my-setup.yml`,
+   and add `--ask-vault-pass` below.
+4. Run it from this directory:
+
+   ```sh
+   ansible-playbook -i /private/hosts.yml deploy.yml -e @/private/my-setup.yml \
+     -e ironbgp_version=0.2.0 -e ironbgp_programs=/path/to/programs
+   ```
+
+It ends once `/readyz` answers and every peer's session is Established. After a start that
+can take `replay_timeout` (60 s in the example): `ironbgpd` waits that long for its
+controller to send the routes again.
+
+## Change something, or upgrade
+
+Run the same command with the changed setup or another `ironbgp_version`. The new files
+are checked by the new version before they replace the old ones, and an error leaves
+everything as it was.
+
+If `ironbgpd` is running, it goes on as before and the play says that a restart is due.
+When you are ready, add `-e ironbgp_restart=true`.
+
+> **A restart loses every originated route** until the controller sends it again. A router
+> keeps its copy meanwhile only with [Graceful Restart](../../docs/src/deploy/graceful-restart.md)
+> on at both ends. If `ironbgpd` stops for another reason first, it starts with the new
+> files then, so don't leave a restart due for long.
+
+To go back, give the earlier `ironbgp_version` and its programs, with
+`-e ironbgp_restart=true`. Each version stays in `/opt/ironbgp/<version>`. A version that
+does not know a key in the setup refuses it, and changes nothing. Going back can also be refused
+at the start for saved peers: see
+[format versions](../../crates/ironbgpd/PERSISTENCE.md).
+
+## Settings
+
+| Variable | Default | What |
+|---|---|---|
+| `ironbgp_version` | required | A name for the version. The same name always means the same programs |
+| `ironbgp_programs` | required | The directory on your computer with `ironbgpd` and `ironbgp` |
+| `ironbgp_daemon`, `ironbgp_peers` | required, none | The configuration file's tables |
+| `ironbgp_restart` | `false` | Whether a running `ironbgpd` may be restarted |
+| `ironbgp_check_sessions` | `true` | Whether to wait for every peer's session |
+| `ironbgp_session_wait` | `180` | For how many seconds |
+
+## Test it
+
+`tests/scenarios.sh` runs the play against a host that can be thrown away, and checks the
+promises above: nothing changes on a second run, a bad configuration is refused, nothing
+restarts by itself, going back works, and a password is never shown.

@@ -1,0 +1,18 @@
+# Written by Ansible (deploy/ansible): change the setup there, not this file.
+{# JSON's strings, numbers, booleans and arrays are TOML's as well. #}
+{% macro table(name, values) %}
+{{ name }}
+{% for key, value in values.items() if value is not mapping %}
+{{ key }} = {{ value | to_json(ensure_ascii=False) }}
+{% endfor %}
+{% endmacro %}
+{{ table('[daemon]', ironbgp_daemon) }}
+{% for name, values in ironbgp_daemon.items() if values is mapping %}
+{{ table('[daemon.' ~ name ~ ']', values) }}
+{% for inner, inner_values in values.items() if inner_values is mapping %}
+{{ table('[daemon.' ~ name ~ '.' ~ inner ~ ']', inner_values) }}
+{% endfor %}
+{% endfor %}
+{% for peer in ironbgp_peers %}
+{{ table('[[peers]]', peer) }}
+{% endfor %}

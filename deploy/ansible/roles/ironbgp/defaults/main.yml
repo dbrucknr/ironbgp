@@ -1,0 +1,17 @@
+# What to install: a name for the version, and the directory on this computer
+# with the two programs, `ironbgpd` and `ironbgp`. Both have to be given.
+ironbgp_version: ""
+ironbgp_programs: ""
+
+# The configuration file's tables, key for key (setups/ has examples).
+ironbgp_daemon: {}
+ironbgp_peers: []
+
+# Whether a running ironbgpd may be restarted to use what changed. Without it the
+# new files are put in place and the play says that a restart is due.
+ironbgp_restart: false
+
+# Whether to wait for every peer's session, and for how long. After a start
+# ironbgpd first waits for the controller's replay, up to `replay_timeout`.
+ironbgp_check_sessions: true
+ironbgp_session_wait: 180

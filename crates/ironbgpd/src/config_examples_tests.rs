@@ -417,6 +417,25 @@ fn every_example_configuration_in_the_repository_loads() {
     assert!(checked > 50, "only {checked} examples found");
 }
 
+/// The Ansible playbook installs the service the operator's guide shows.
+#[test]
+fn the_playbooks_service_is_the_guides() {
+    let read = |path: &str| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let guide = read("docs/src/operator-guide.md");
+    let shown = guide
+        .split("```ini\n")
+        .filter_map(|block| block.split("```").next())
+        .find(|block| block.starts_with("# /etc/systemd/system/ironbgpd.service\n"))
+        .expect("the guide shows the service");
+    assert_eq!(
+        read("deploy/ansible/roles/ironbgp/files/ironbgpd.service"),
+        shown
+    );
+}
+
 /// The settings the Graceful Restart warnings of a whole configuration name.
 fn graceful_restart_warnings(text: &str) -> Vec<String> {
     let config: Config = toml::from_str(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
