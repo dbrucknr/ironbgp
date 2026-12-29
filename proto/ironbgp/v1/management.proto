@@ -397,6 +397,9 @@ message PeerState {
   /// listed. False when the session is not Established. A daemon from before
   /// this field never sets it.
   bool opened_without_capabilities = 18;
+  /// The peer's configured send_rate_limit, in prefixes a second (ADR-123).
+  /// Absent when it has none, and from a daemon from before this field.
+  optional uint32 send_rate_limit = 19;
 }
 
 /// Event type for WatchPeers stream.

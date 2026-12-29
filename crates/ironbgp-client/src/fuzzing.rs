@@ -391,7 +391,9 @@ fn check_peer_state(wire: &proto::PeerState, p: &PeerState) {
         originated_next_hop_v4,
         originated_next_hop_v6,
         opened_without_capabilities,
+        send_rate_limit,
     } = p;
+    assert_eq!(*send_rate_limit, wire.send_rate_limit);
     assert_eq!(
         *opened_without_capabilities,
         wire.opened_without_capabilities
@@ -709,12 +711,13 @@ mod tests {
         };
         let good = PeerEvent::try_from(peer_wire.clone()).unwrap();
         check_peer_event(&peer_wire, &good);
-        let corruptions: [fn(&mut PeerState); 5] = [
+        let corruptions: [fn(&mut PeerState); 6] = [
             |p| p.address = "192.0.2.10".parse().unwrap(),
             |p| p.remote_as += 1,
             |p| p.originated_next_hop_v4 = OriginatedNextHop::Rewrite,
             |p| p.negotiated_role = None,
             |p| p.opened_without_capabilities ^= true,
+            |p| p.send_rate_limit = Some(1),
         ];
         let PeerEvent::Changed(peer) = &good else {
             panic!("{good:?}");

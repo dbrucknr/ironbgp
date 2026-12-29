@@ -348,6 +348,79 @@ fn without_a_limit_nothing_waits() {
     assert!(net.state.outbound[&PEER].limit.is_none());
 }
 
+/// The milliseconds the metric says `check` was held back.
+fn held_back_ms(check: impl FnOnce()) -> Option<u64> {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, check);
+    snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .find(|(key, ..)| key.key().name() == "ironbgpd_bgp_send_rate_limited_milliseconds_total")
+        .map(|(.., value)| match value {
+            DebugValue::Counter(ms) => ms,
+            other => panic!("{other:?}"),
+        })
+}
+
+fn check_held_back_time() {
+    let mut took = Duration::ZERO;
+    let held = held_back_ms(|| {
+        let table = table(500);
+        let mut peer = Timed::new(&routes(&table, 1));
+        let read = peer.read_all();
+        took = read.last().unwrap().0;
+        // Nothing to send is not held back, nor is what goes at once after it.
+        hold_trace::advance(Duration::from_secs(60));
+        peer.net
+            .originate(Class::Ordinary, &routes(&names(5, urgent), 1));
+        assert_eq!(peer.read_now().len(), 5);
+    });
+    // The queue has room for all, so every moment of the load was the limit's.
+    assert!(took > Duration::from_millis(400));
+    assert_eq!(held.map(u128::from), Some(took.as_millis()));
+}
+
+#[test]
+fn the_time_held_back_is_counted() {
+    check_held_back_time();
+}
+
+/// The series is there from the session's start, and only with a limit.
+#[test]
+fn only_a_limited_peer_has_the_series() {
+    assert_eq!(held_back_ms(|| drop(Timed::new(&[]))), Some(0));
+    assert_eq!(
+        held_back_ms(|| drop(Net::configured(10, &[], usize::MAX, ""))),
+        None
+    );
+}
+
+/// 2,001 prefixes at 1,000 a second take more than two seconds.
+#[test]
+fn an_initial_update_logs_the_least_time_it_takes() {
+    const MESSAGE: &str = "initial update starts under a send_rate_limit";
+    let (logged, _guard) = crate::log_capture::capture_all();
+    let table = table(2_001);
+    let _limited = Timed::new(&routes(&table, 1));
+    // One line: the IPv6 table is empty.
+    let line = logged.one(MESSAGE);
+    let peer = PEER.to_string();
+    for (field, value) in [
+        ("peer", peer.as_str()),
+        ("afi", "ipv4"),
+        ("prefixes", "2001"),
+        ("send_rate_limit", "1000"),
+        ("least_seconds", "3"),
+    ] {
+        assert_eq!(line.field(field), Some(value), "{field}");
+    }
+    drop(Net::configured(10, &routes(&table, 1), usize::MAX, ""));
+    assert_eq!(logged.with_message(MESSAGE).len(), 1, "without a limit");
+}
+
 #[test]
 fn controls() {
     for (mutant, check) in [
@@ -358,6 +431,7 @@ fn controls() {
         (Mutant::UnusedRateSaved, check_idle),
         (Mutant::LimitWakeLost, check_rate),
         (Mutant::WalkWaitsForLimit, check_end_of_rib),
+        (Mutant::IdleCountedAsHeld, check_held_back_time),
     ] {
         assert!(fails_under(mutant, check), "{mutant:?}");
     }

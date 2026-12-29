@@ -2326,6 +2326,10 @@ pub(crate) struct PeerQueue {
     /// yet. Apart from `waiting`: an urgent change that waits for room must not
     /// wait for the limit as well.
     pub(crate) paced: bool,
+    /// Since when bulk is held back by the limit, less what was counted.
+    held_since: Option<Instant>,
+    /// The part of a millisecond of that not yet counted.
+    held_rest: Duration,
     /// Per [`Work`] kind, whether its next turn serves IPv6 first: the
     /// family that was not served last in a turn of that kind. See
     /// [`PeerQueue::next_first`].
@@ -2388,6 +2392,8 @@ impl PeerQueue {
             waiting: false,
             limit: None,
             paced: false,
+            held_since: None,
+            held_rest: Duration::ZERO,
             v6_first: [false; Work::KINDS],
             waiting_next: false,
             urgent_waiting_next: false,
@@ -2405,6 +2411,22 @@ impl PeerQueue {
         self.limit
             .as_mut()
             .is_none_or(|limit| limit.allows(hold_now()))
+    }
+
+    /// The whole milliseconds bulk was held back by the limit until `now` and
+    /// that no earlier call gave, if any. It is held back from now on if `held`.
+    pub(crate) fn held_back(&mut self, held: bool, now: Instant) -> Option<u64> {
+        #[cfg(test)]
+        let held = held
+            || (self.held_since.is_some()
+                && super::mutants::active(super::mutants::Mutant::IdleCountedAsHeld));
+        if let Some(since) = self.held_since.take() {
+            self.held_rest += now.saturating_duration_since(since);
+        }
+        self.held_since = held.then_some(now);
+        let ms = u64::try_from(self.held_rest.as_millis()).unwrap_or(u64::MAX);
+        self.held_rest = self.held_rest.saturating_sub(Duration::from_millis(ms));
+        (ms > 0).then_some(ms)
     }
 
     /// Whether any urgent change can be sent now.

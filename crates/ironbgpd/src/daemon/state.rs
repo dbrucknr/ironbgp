@@ -246,9 +246,6 @@ pub(crate) struct DaemonState {
     /// §9.2.1.1). A peer with no entry has none
     /// ([`effective_interval`](super::mrai::effective_interval)).
     pub(super) advertisement_intervals: PeerMap<u16>,
-    /// Each peer's configured `send_rate_limit` (ADR-123). A peer with no entry
-    /// has none. Read when a session is Established.
-    pub(super) send_rate_limits: PeerMap<NonZeroU32>,
     /// RFC 4724 §4.2 GR state: active windows, stale-NLRI snapshots, peer families.
     ///
     /// See [`GracefulRestartState`] for field-level documentation.
@@ -603,6 +600,7 @@ impl DaemonState {
             peer_roles,
             negotiated_roles: HashMap::new(),
             opened_without_capabilities: HashSet::new(),
+            send_rate_limits,
         });
 
         let mut policy_ledger = PolicyLedger::default();
@@ -668,7 +666,6 @@ impl DaemonState {
             removal_torn_down: HashSet::new(),
             stale_route_times,
             advertisement_intervals,
-            send_rate_limits,
             gr: GracefulRestartState::new(),
             established_peers: EstablishedPeers::default(),
             selection_deferral: SelectionDeferral::disabled(),

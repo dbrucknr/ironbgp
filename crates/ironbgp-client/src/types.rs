@@ -348,6 +348,10 @@ pub struct PeerState {
     /// from a daemon that predates the field.
     #[cfg_attr(feature = "serde", serde(default))]
     pub opened_without_capabilities: bool,
+    /// The most prefixes a second this peer is sent in bulk, or [`None`] without
+    /// such a limit. Always [`None`] from a daemon that predates the field.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub send_rate_limit: Option<u32>,
 }
 
 /// A BGP route as the management API reports it.

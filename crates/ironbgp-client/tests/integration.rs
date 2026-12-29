@@ -60,6 +60,7 @@ fn proto_peer() -> ProtoPeerState {
         configured_role: String::new(),
         negotiated_role: String::new(),
         opened_without_capabilities: false,
+        send_rate_limit: None,
         originated_next_hop_v6: Default::default(),
         originated_next_hop_v4: Default::default(),
     }

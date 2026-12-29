@@ -279,10 +279,11 @@ impl DaemonState {
         let awaiting_replay = self.startup_gate.withholds_end_of_rib();
         queue.v4.awaiting_replay = awaiting_replay;
         queue.v6.awaiting_replay = awaiting_replay;
-        queue.limit = self
-            .send_rate_limits
-            .get(&peer_ip)
-            .map(|&limit| SendLimit::new(limit, hold_now()));
+        if let Some(&limit) = self.rib.send_rate_limits.get(&peer_ip) {
+            queue.limit = Some(SendLimit::new(limit, hold_now()));
+            // There from the start, so that a rate can be taken of it.
+            crate::metrics::on_send_rate_limited(peer_ip, 0);
+        }
         queue.gauges.clear();
         self.outbound.insert(peer_ip, queue);
     }
@@ -549,6 +550,7 @@ impl DaemonState {
             return;
         };
         if !self.outbound.get(&peer_ip).is_some_and(PeerQueue::has_work) {
+            self.count_held_back(peer_ip, false);
             return;
         }
         // Until a full UPDATE has gone, the session's windows are sized for
@@ -604,11 +606,13 @@ impl DaemonState {
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return;
         };
+        let mut held_back = false;
         if gone {
             // Its `Terminated` is on the way; the next session starts over.
             super::peering::retire_off_lock(queue.close());
         } else if queue.has_work() {
             if room > 0 && !budget.spent() && !queue.bulk_may_go() && !queue.urgent_can_go() {
+                held_back = true;
                 self.ask_for_limit(peer_ip);
             } else if !queue.waiting {
                 if room == 0 {
@@ -617,6 +621,7 @@ impl DaemonState {
                 self.ask_for_turn(peer_ip, true);
             }
         }
+        self.count_held_back(peer_ip, held_back);
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
             if let Some(spare) = queue.take_spare() {
                 super::peering::retire_off_lock(spare);
@@ -660,6 +665,36 @@ impl DaemonState {
             generation: queue.generation,
             until: Until::Room(sender.clone()),
         });
+    }
+
+    /// Counts the time bulk for `peer_ip` was held back by its limit until now.
+    /// It is held back from now on if `held_back`.
+    fn count_held_back(&mut self, peer_ip: IpAddr, held_back: bool) {
+        if let Some(queue) = self.outbound.get_mut(&peer_ip)
+            && let Some(ms) = queue.held_back(held_back, hold_now())
+        {
+            crate::metrics::on_send_rate_limited(peer_ip, ms);
+        }
+    }
+
+    /// Logs, as the initial update of `prefixes` starts, the least time a
+    /// `send_rate_limit` makes it take. A router keeps the routes of an earlier
+    /// session only for so long while it waits for End-of-RIB (RFC 4724 §4.2),
+    /// and does not say how long: only its operator can compare the two.
+    pub(super) fn log_limited_update(&self, peer: IpAddr, afi: &'static str, prefixes: usize) {
+        if let Some(limit) = self.rib.send_rate_limits.get(&peer)
+            && prefixes > 0
+        {
+            let seconds = prefixes.div_ceil(limit.get() as usize);
+            tracing::info!(
+                %peer,
+                afi,
+                prefixes,
+                send_rate_limit = limit.get(),
+                least_seconds = seconds,
+                "initial update starts under a send_rate_limit"
+            );
+        }
     }
 
     /// Asks the event loop to pump `peer_ip` again once its limit lets bulk go,

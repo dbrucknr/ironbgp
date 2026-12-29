@@ -146,6 +146,9 @@ pub(crate) struct RibSnapshot {
     /// Peers whose Established session began with an OPEN of ours without the
     /// Capabilities parameter (RFC 5492 §3, ADR-107). Same lifecycle.
     pub(crate) opened_without_capabilities: HashSet<IpAddr>,
+    /// Each peer's configured `send_rate_limit` (ADR-123). A peer with no entry
+    /// has none. A session reads it when it is Established.
+    pub(crate) send_rate_limits: HashMap<IpAddr, std::num::NonZeroU32>,
 }
 
 /// A peer's [`OriginatedNextHop`] setting for each address family.
