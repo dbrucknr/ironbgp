@@ -1090,3 +1090,25 @@ fn control_urgent_changes_starve_the_list() {
         check_the_list_is_not_starved
     ));
 }
+
+/// ADR-126: a change is timed until nothing is owed for it, though the session
+/// has no room and its entry stays pending: withdrawn unsent, by whatever kind
+/// of call, it is late for nobody.
+#[test]
+fn a_change_withdrawn_unsent_is_not_timed() {
+    let mut net = Net::new(1, &[]);
+    // The session's queue is full, of one route.
+    net.originate(Class::Ordinary, &[("203.0.113.1/32", 1)]);
+    let since = |net: &Net| net.state.outbound[&PEER].hurried_since();
+    let prefix = "203.0.113.9/32";
+    for class in [Class::Ordinary, Class::Urgent] {
+        net.originate(Class::Urgent, &[(prefix, 1)]);
+        assert!(since(&net).is_some(), "owed, and urgent");
+        net.withdraw(class, prefix);
+        assert_eq!(since(&net), None, "{class:?}");
+    }
+    net.state.originate_route(Net::route_v4(prefix, 1));
+    assert!(since(&net).is_some(), "owed, and a single change");
+    net.state.withdraw_originated_route(prefix.parse().unwrap());
+    assert_eq!(since(&net), None, "a single withdrawal");
+}

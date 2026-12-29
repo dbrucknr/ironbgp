@@ -82,6 +82,7 @@ says what peers are sent.
 | `peer_down` | degraded | a configured peer has had no session for `peer_down_after` (default 60 s), or has never had one: nothing you announce reaches it. The detail names the peers and for how long. Sessions held by `replay_timeout` don't count until they are released | [Troubleshooting](troubleshooting.md) |
 | `peer_flapping` | degraded | three of a peer's sessions have ended in the last 15 minutes, whether or not it is up now. It clears once fewer than three are that recent | the log's reason for each end; `ironbgpd_bgp_sessions_terminated_total` by `reason` |
 | `peer_not_taking_updates` | degraded | a peer's session is up and its TCP has acknowledged nothing it was sent for 10 s: it has stopped reading, or is gone. Changes don't reach it. If it lasts, the session is closed after about 8 minutes (RFC 9687). Linux only. It can't show a router that has read a route and not acted on it | the router: is its BGP process running, and its CPU free? |
+| `peer_urgent_changes_waiting` | degraded | a single or urgent change has waited 5 s to be handed to the peer's session. These go ahead of any load, so something is wrong, or more of them are made than the peer can take. A slow load alone never raises it | `peer_not_taking_updates` for the same peer; then the router's CPU, and how many changes are made a second |
 
 A management call whose handler panics ends the process too (exit 1,
 `management_handler_panicked`): what it was changing may be half-changed. The
@@ -182,8 +183,8 @@ ironbgpd_health_ready == 0
 ironbgpd_health_unmet_requirement == 1
 ironbgpd_health_degraded == 1
 
-# A peer has been down for `peer_down_after`, its sessions keep ending, or it has
-# stopped reading (the `condition` label says which)
+# A peer has been down for `peer_down_after`, its sessions keep ending, it has
+# stopped reading, or changes do not get out to it (the `condition` label says which)
 ironbgpd_peer_condition == 1
 
 # A session is down now, a reconnect included

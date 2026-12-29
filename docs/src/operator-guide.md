@@ -1146,7 +1146,7 @@ points, not tested recommendations.
 
 ```promql
 # The router has had no session for `peer_down_after` (default 60 s), its
-# sessions keep ending, or it has stopped reading (page)
+# sessions keep ending, it has stopped reading, or changes do not get out to it (page)
 ironbgpd_peer_condition == 1
 
 # Not ready, and why; degraded, and why

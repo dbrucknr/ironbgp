@@ -10352,13 +10352,12 @@ operator has to choose a time for it.
 
 ### Planned
 
-A peer that has stopped reading, urgent changes that wait too long, and long waits for the state lock; alert
-rules to ship; and a stream on the management API, which gets a record of its own (#806).
+Long waits for the state lock; alert rules to ship; and a stream on the management API, which gets a record of its own (#806).
 
 ## ADR-125 — A peer that acknowledges nothing for 10 seconds is reported, and the session looks every 2 seconds
 
 **Date:** 2026-12-29  
-**Status:** Proposed (#806)
+**Status:** Accepted (#806)
 
 ### Context
 
@@ -10389,3 +10388,33 @@ stuck in the connection was in no metric.
 - It also reports a peer that has gone without a word, before the `HoldTimer` does.
 - A load that is slow and moves is not reported.
 - Linux only, since other systems do not tell what was acknowledged.
+
+## ADR-126 — A single or urgent change that its session has not taken for 5 seconds is reported
+
+**Date:** 2026-12-29  
+**Status:** Accepted (#806)
+
+### Context
+
+The age of the oldest pending change says little: the last routes of a full table wait for as long as the load
+takes, which is tens of seconds at some routers and longer with a `send_rate_limit` (ADR-123). Single and urgent changes
+are different. They go ahead of a load and do not wait for the limit (ADR-082, ADR-122).
+
+### Decision
+
+1. **`peer_urgent_changes_waiting`** (ADR-124) holds while a peer's oldest single or urgent change has been pending for
+   5 seconds. Provisional, as the numbers of ADR-124.
+2. **Only those changes are timed,** in a list of their own beside the queue, so that no other pending prefix costs more
+   memory. The time runs from when the change was first asked for as such, through any later change to the prefix, until
+   its UPDATE is handed to the session or nothing is owed.
+3. **Not timed:** a change that MRAI holds back, until it is released, and then from its release; and a prefix that a new session is only sent
+   early because it was once urgent.
+4. **The pump writes the time to the peer's record** after each turn. `/readyz` reads it there, so it can be told while
+   the state lock is held.
+
+### Consequences
+
+- More urgent changes than a peer can take raise it. That is meant: they are late.
+- Handed to the session is not received. What is stuck after that is `peer_not_taking_updates` (ADR-125). With a peer
+  that has stopped reading, both are raised once a single or urgent change is made.
+- With a peer that takes nothing at all, the pump next runs at the heartbeat, so the report can come that much later.
