@@ -693,6 +693,10 @@ impl<A: IpAddress> FamilyQueue<A> {
         // What came and went while the session had no room is owed to nobody. Left
         // pending it would take memory until there is room, whatever the peer does
         // (#834). After the losses, which look at what is pending.
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::OwedIgnoresPeer) {
+            return; // Without what the peer holds, nothing says it is settled.
+        }
         for decision in decisions {
             let nlri = decision.prefix().masked();
             if self.is_pending(&nlri) && adj.owes(&nlri) == Owes::Nothing {
