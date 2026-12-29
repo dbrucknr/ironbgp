@@ -272,7 +272,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use ironbgp_rib::UnsentIndex;
+use ironbgp_rib::{AdjRibOut, Owes, UnsentIndex};
 use ironbgp_types::{IpAddress, Nlri};
 
 use super::overlap::{Fault, Unsent, UnsentView, Waiting, fault};
@@ -1005,6 +1005,13 @@ impl<A: IpAddress> DirtySet<A> {
     pub(crate) fn hurry(&mut self, nlri: &Nlri<A>, at: Instant) {
         if let Some(entry) = self.entries.get(nlri) {
             self.hurried.add(entry.seq, at);
+        }
+    }
+
+    /// `nlri` is not timed any more, if it was.
+    fn unhurry(&mut self, nlri: &Nlri<A>) {
+        if let Some(entry) = self.entries.get(nlri) {
+            self.hurried.remove(entry.seq);
         }
     }
 
@@ -1876,6 +1883,19 @@ impl<A: IpAddress> FamilyQueue<A> {
         self.next_urgent += 1;
         self.put_urgent(nlri, ticket);
         self.hurry(nlri);
+    }
+
+    /// Stops timing `nlri` if the peer is owed nothing for it: a change took it
+    /// back to what the peer holds. It can stay pending until there is room.
+    pub(crate) fn unhurry_if_settled(&mut self, adj: &AdjRibOut<A>, nlri: &Nlri<A>) {
+        if self.hurried_since().is_none() {
+            return;
+        }
+        let nlri = nlri.masked();
+        if adj.owes(&nlri) == Owes::Nothing {
+            self.walked.unhurry(&nlri);
+            self.changes.unhurry(&nlri);
+        }
     }
 
     /// Times `nlri` from now, wherever it is pending, if it is not timed yet.
