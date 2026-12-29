@@ -312,7 +312,12 @@ impl Shared {
         let requests = whole.count.div_ceil(batch);
         let mut sent: JoinSet<Result<(), Stopped>> = JoinSet::new();
         let mut next = 0;
+        let start = now();
         for k in 0..requests {
+            let wait = due(k * batch, self.plan.params.load_rate) - (now() - start);
+            if wait > 0.0 {
+                self.pause(wait).await?;
+            }
             // As the single changes: not waiting for an answer, nor making
             // the load wait for one.
             while next < blocks && block_before(next, blocks, requests) <= k {
@@ -880,6 +885,13 @@ fn by_single_call(c: Change) -> bool {
     c.count == 1 && c.set != Set::Bulk
 }
 
+/// Seconds into a load at which its route `sent`, from 0, may go at `rate`
+/// routes a second; with a rate of 0, at once.
+#[allow(clippy::cast_precision_loss)]
+fn due(sent: usize, rate: f64) -> f64 {
+    if rate > 0.0 { sent as f64 / rate } else { 0.0 }
+}
+
 /// The request of a load, of `requests`, that block `i` of `blocks` is sent
 /// before: each in the middle of its own equal share of the load.
 fn block_before(i: usize, blocks: usize, requests: usize) -> usize {
@@ -1064,6 +1076,15 @@ mod tests {
         assert!(why.contains("had not applied the block"), "{why}");
         assert!(run.toggles.is_empty());
         assert!((160.0..161.0).contains(&run.clock), "{}", run.clock);
+    }
+
+    /// At 50,000 routes a second the 25th request of 2,000 goes a second after
+    /// the first; without a rate none waits.
+    #[test]
+    fn a_load_is_sent_no_faster_than_its_rate() {
+        assert!(due(0, 50_000.0).abs() < 1e-9);
+        assert!((due(25 * 2000, 50_000.0) - 1.0).abs() < 1e-9);
+        assert!(due(4_000_000, 0.0).abs() < 1e-9);
     }
 
     /// Each block has an equal share of the load around it: none is sent
