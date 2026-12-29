@@ -616,6 +616,16 @@ pub(super) struct WaitingTurn<A: IpAddress> {
     needed_by: Option<(Nlri<A>, u64)>,
 }
 
+/// Whether a prefix nothing is owed for is dropped. Not under
+/// `Mutant::OwedIgnoresPeer` (test builds): without what the peer holds,
+/// nothing says that nothing is owed.
+fn settles() -> bool {
+    #[cfg(test)]
+    return !super::mutants::active(super::mutants::Mutant::OwedIgnoresPeer);
+    #[cfg(not(test))]
+    true
+}
+
 impl<A: IpAddress> FamilyQueue<A> {
     /// Begins a step, and returns its time.
     pub(crate) fn tick(&mut self) -> u64 {
@@ -654,6 +664,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         let time = self.tick();
         let passes = self.passes();
         let mut lost = Vec::new();
+        let mut settled = Vec::new();
         self.changes.begin_batch(at);
         for decision in decisions {
             let nlri = decision.prefix().masked();
@@ -671,8 +682,9 @@ impl<A: IpAddress> FamilyQueue<A> {
             let since = come
                 .filter(|_| !fault(Fault::ChangeAheadTimedNow))
                 .map_or(time, |come| come.min(time));
-            self.track(adj, nlri, since, &mut lost, false);
-            self.unhurry_if_settled(adj, &nlri);
+            if self.track(adj, nlri, since, &mut lost, false) == Owes::Nothing && settles() {
+                settled.push(nlri);
+            }
             if let Some(come) = come
                 && !adj.contains(&nlri)
             {
@@ -693,15 +705,8 @@ impl<A: IpAddress> FamilyQueue<A> {
         // What came and went while the session had no room is owed to nobody. Left
         // pending it would take memory until there is room, whatever the peer does
         // (#834). After the losses, which look at what is pending.
-        #[cfg(test)]
-        if super::mutants::active(super::mutants::Mutant::OwedIgnoresPeer) {
-            return; // Without what the peer holds, nothing says it is settled.
-        }
-        for decision in decisions {
-            let nlri = decision.prefix().masked();
-            if self.is_pending(&nlri) && adj.owes(&nlri) == Owes::Nothing {
-                self.settle(&nlri);
-            }
+        for nlri in settled {
+            self.settle(&nlri);
         }
     }
 
@@ -746,6 +751,8 @@ impl<A: IpAddress> FamilyQueue<A> {
     ///
     /// `walk`: a walk's visit, which only notes an announcement pending in
     /// `walked` ([`Unsent`]).
+    ///
+    /// Returns what is owed.
     fn track(
         &mut self,
         adj: &AdjRibOut<A>,
@@ -753,7 +760,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         since: u64,
         lost: &mut Vec<Loss<A>>,
         walk: bool,
-    ) {
+    ) -> Owes {
         let owes = adj.owes(&nlri);
         let walked = &self.walked;
         let noted = walk && !fault(Fault::WalkedIndexedAtOnce);
@@ -774,11 +781,12 @@ impl<A: IpAddress> FamilyQueue<A> {
             self.waiting.remove(&nlri);
             self.urgent_waiting.remove(&nlri);
             if fault(Fault::RestoredStaysAside) {
-                return;
+                return owes;
             }
             self.walked.offer_again(&nlri);
             self.changes.offer_again(&nlri);
         }
+        owes
     }
 
     /// The route of `nlri` is too large for an UPDATE, and `adj` does not hold it

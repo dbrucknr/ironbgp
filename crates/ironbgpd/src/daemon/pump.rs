@@ -406,16 +406,10 @@ impl DaemonState {
             for &nlri in nlris {
                 let held = self.mrai.is_pending(peer_ip, &nlri);
                 queue.v4.make_urgent(nlri, held);
-                if let Some(adj) = self.adj_ribs_out.get(&peer_ip) {
-                    queue.v4.unhurry_if_settled(adj, &nlri);
-                }
             }
             for &nlri in nlris_v6 {
                 let held = self.mrai_v6.is_pending(peer_ip, &nlri);
                 queue.v6.make_urgent(nlri, held);
-                if let Some(adj) = self.adj_ribs_out_v6.get(&peer_ip) {
-                    queue.v6.unhurry_if_settled(adj, &nlri);
-                }
             }
         }
         self.pump_buffered(peers, budget);
@@ -461,9 +455,6 @@ impl DaemonState {
                 } else {
                     queue.v4.put_change_ahead(*nlri, held);
                 }
-                if let Some(adj) = self.adj_ribs_out.get(&peer_ip) {
-                    queue.v4.unhurry_if_settled(adj, nlri);
-                }
             }
             for nlri in nlris_v6 {
                 let held = self.mrai_v6.is_pending(peer_ip, nlri);
@@ -471,9 +462,6 @@ impl DaemonState {
                     queue.v6.make_urgent(*nlri, held);
                 } else {
                     queue.v6.put_change_ahead(*nlri, held);
-                }
-                if let Some(adj) = self.adj_ribs_out_v6.get(&peer_ip) {
-                    queue.v6.unhurry_if_settled(adj, nlri);
                 }
             }
         }
