@@ -128,7 +128,7 @@ to learn first, with the function that sets each:
 | `ironbgpd_health_ready` | `fn publish_health` | 1 while `/readyz` would say 200 |
 | `ironbgpd_health_unmet_requirement{reason}`, `ironbgpd_health_degraded{reason}` | `fn publish_health` | 1 while that red / amber light is on |
 | `ironbgpd_bgp_session_up{peer}` | `fn on_session_established`, `fn on_session_terminated` | 1 while the session is Established |
-| `ironbgpd_peer_condition{peer,condition}` | `fn set_peer_condition` | 1 while that is wrong with the peer: `peer_down`, no session for `peer_down_after`; `peer_flapping`, its sessions keep ending; `peer_not_taking_updates`, it has stopped acknowledging what it is sent |
+| `ironbgpd_peer_condition{peer,condition}` | `fn set_peer_condition` | 1 while that is wrong with the peer: `peer_down`, no session for `peer_down_after`; `peer_flapping`, its sessions keep ending; `peer_not_taking_updates`, it has stopped acknowledging what it is sent; `peer_urgent_changes_waiting`, a single or urgent change is not getting out to it |
 | `ironbgpd_bgp_session_without_capabilities{peer}` | `fn set_session_without_capabilities` | 1 while the session is up without BGP capabilities, which the peer refused: IPv4 unicast only |
 | `ironbgpd_bgp_sessions_terminated_total{peer,reason}` | `fn on_session_terminated` | how sessions ended; `reason` is one of `unclean`, `notification`, `notification_sent`, `operator_stop`, `send_hold_timer_expired` (`fn termination_reason_label`) |
 | `ironbgpd_bgp_originated_routes{afi}` | `fn update_originated_routes` | routes the API has asked this daemon to originate |
