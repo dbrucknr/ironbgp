@@ -8,6 +8,7 @@
 mod common;
 
 use common::*;
+#[cfg(target_os = "linux")]
 use futures::StreamExt as _;
 use ironbgp_client::DaemonClient as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
