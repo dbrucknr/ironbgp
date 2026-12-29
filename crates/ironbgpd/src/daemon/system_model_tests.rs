@@ -2950,8 +2950,8 @@ fn limited(
     strategy: impl Strategy<Value = (Setup, Vec<Event>)>,
 ) -> impl Strategy<Value = (Setup, Vec<Event>)> {
     let limit = prop_oneof![
-        2 => Just(None),
-        1 => Just(Some(2u32)),
+        1 => Just(None),
+        3 => Just(Some(2u32)),
         1 => Just(Some(50)),
         1 => Just(Some(100)),
     ];

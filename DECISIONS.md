@@ -5755,7 +5755,7 @@ the matching domains were unregistered. That check was a search, not legal clear
 ## ADR-082 — A single change goes ahead of the later changes a session still owes
 
 **Date:** 2026-12-10
-**Status:** Accepted (issue #281). *Reconfirmed 2026-12-12 (#523):* the figures below were
+**Status:** Accepted (issue #281). *Reconfirmed 2026-12-12 (#523):* the figures below were Since #834 the change is put ahead before anything is pumped; until then, older changes took the room there was at that moment.
 measured without the originated-route store; with it, the one-hold bound this ADR builds on
 did not hold until ADR-064's amendment of that date. The decision is unchanged.
 *Amendment 2026-12-19, accepted 2026-12-21 (#673, ADR-101):* "decides nothing about what a peer ends up

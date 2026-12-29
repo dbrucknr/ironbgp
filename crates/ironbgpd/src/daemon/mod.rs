@@ -184,6 +184,8 @@ mod originate_next_hop_v6_tests;
 pub(crate) mod originated_fib_tests;
 // Issue #530: the MED of an originated route is sent to external peers.
 #[cfg(test)]
+mod changes_first_tests;
+#[cfg(test)]
 mod originated_med_tests;
 #[cfg(test)]
 mod originated_next_hop_setting_tests;

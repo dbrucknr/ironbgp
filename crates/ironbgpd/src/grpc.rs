@@ -1932,7 +1932,7 @@ pub(crate) const URGENT_ENTRIES: usize = 1024;
 /// Refuses an urgent batch over [`URGENT_ENTRIES`], whole: cut short, or taken
 /// as ordinary, it would not be what the caller was told it is.
 fn refuse_long_urgent(class: Class, entries: usize, done: &str) -> Result<(), Status> {
-    if class == Class::Ordinary || entries <= URGENT_ENTRIES {
+    if class != Class::Urgent || entries <= URGENT_ENTRIES {
         return Ok(());
     }
     Err(Status::out_of_range(format!(
@@ -2079,7 +2079,7 @@ impl OriginationServiceImpl {
         batch::apply_in_holds(
             &self.state,
             match class {
-                Class::Ordinary => "grpc_originate_batch",
+                Class::Ordinary | Class::Single => "grpc_originate_batch",
                 Class::Urgent => "grpc_originate_urgent",
             },
             &self.holds,
@@ -2192,7 +2192,7 @@ impl OriginationServiceImpl {
         batch::apply_in_holds(
             &self.state,
             match class {
-                Class::Ordinary => "grpc_withdraw_batch",
+                Class::Ordinary | Class::Single => "grpc_withdraw_batch",
                 Class::Urgent => "grpc_withdraw_urgent",
             },
             &self.holds,
