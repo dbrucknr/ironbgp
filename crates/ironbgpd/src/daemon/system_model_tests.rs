@@ -276,7 +276,8 @@ use ironbgp_session::message::{
 };
 use ironbgp_session::transport::{TerminationReason, UpdateSender};
 use ironbgp_types::{
-    AfiSafi, AsPath, AsPathSegment, Asn, Community, NextHop, Nlri, Origin, PeerType, Role,
+    AfiSafi, AsPath, AsPathSegment, Asn, Community, NextHop, Nlri, Origin, PartialBits, PeerType,
+    Role,
 };
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -627,6 +628,8 @@ enum Seg {
 struct Attrs {
     path: Vec<Seg>,
     otc: Option<u32>,
+    /// The attributes with the Partial bit set (RFC 4271 §5).
+    partial: PartialBits,
     /// LOCAL_PREF; `None` toward a member (RFC 5065 §5.2 allows either).
     lp: Option<u32>,
     /// COMMUNITIES, in order of value.
@@ -665,6 +668,8 @@ struct Best {
     source: Source,
     path: Vec<Seg>,
     otc: Option<u32>,
+    /// Whether we attached the OTC, on ingress.
+    otc_attached: bool,
     degree: u32,
     communities: Vec<u32>,
 }
@@ -838,6 +843,7 @@ impl Model {
             return None;
         }
         let (path, otc) = self.eligible(k, ann)?;
+        let otc_attached = otc.is_some() && announced_otc(&self.setup, k, ann.otc).is_none();
         // RFC 4271 §9.1.1, §5.1.5.
         let degree = match kind(&self.setup, k) {
             Kind::External => 100,
@@ -847,6 +853,7 @@ impl Model {
             source: Source::Peer(k),
             path,
             otc,
+            otc_attached,
             degree,
             communities: vec![],
         })
@@ -890,6 +897,7 @@ impl Model {
                 source: Source::Local,
                 path: vec![],
                 otc: None,
+                otc_attached: false,
                 degree: 100,
                 communities: if tag {
                     vec![BLACKHOLE, NO_EXPORT]
@@ -964,11 +972,24 @@ impl Model {
         }
         // RFC 9234 §5, egress.
         let mut otc = best.otc;
+        let mut otc_attached = best.otc_attached;
         match our_role(j) {
             Some(Role::Customer | Role::Peer) if otc.is_some() => return None,
-            Some(Role::Provider | Role::Peer) if otc.is_none() => otc = Some(PUBLIC_AS),
+            Some(Role::Provider | Role::Peer) if otc.is_none() => {
+                otc = Some(PUBLIC_AS);
+                otc_attached = true;
+            }
             _ => {}
         }
+        // RFC 4271 §5: "If they are not attached by the originator, the
+        // Partial bit in the Attribute Flags octet is set to 1." Of a route we
+        // originate, we are the originator. A peer sends its own with the bit
+        // clear, and nothing here sets it then.
+        let mut partial = PartialBits::NONE;
+        partial.set(
+            PartialBits::ONLY_TO_CUSTOMER,
+            otc_attached && best.source != Source::Local,
+        );
         if self.setup.confed
             && jk == Kind::External
             && otc.is_some_and(|o| Self::members(&best).contains(&o))
@@ -987,6 +1008,7 @@ impl Model {
         Some(Attrs {
             path,
             otc,
+            partial,
             lp,
             communities: best.communities,
         })
@@ -2425,6 +2447,7 @@ impl<'t> Driver<'t> {
         let mut wire: Vec<PathAttribute> = Vec::new();
         let mut path = None;
         let mut otc = None;
+        let mut partial = PartialBits::NONE;
         let mut lp = None;
         let mut communities = vec![];
         let mut withdrawn: Vec<(Fam, usize)> = msg
@@ -2461,6 +2484,7 @@ impl<'t> Driver<'t> {
                     match other {
                         PathAttribute::AsPath(p) => path = Some(from_as_path(p)),
                         PathAttribute::OnlyToCustomer(a) => otc = Some(a.as_u32()),
+                        PathAttribute::PartialBits(bits) => partial = *bits,
                         PathAttribute::LocalPref(v) => lp = Some(*v),
                         PathAttribute::Communities(c) => {
                             communities = c.iter().map(|c| c.as_u32()).collect();
@@ -2511,6 +2535,7 @@ impl<'t> Driver<'t> {
         let attrs = Attrs {
             path,
             otc,
+            partial,
             lp,
             communities,
         };
@@ -3693,6 +3718,16 @@ fn negative_control_unchanged_resent() {
 }
 
 #[test]
+fn negative_control_partial_bits_not_sent() {
+    // #511: an attribute we attached was sent as if the originator had.
+    expect_found(
+        Mutant::PartialBitsNotSent,
+        200,
+        &["otc: Some(64496), partial: PartialBits(0)"],
+    );
+}
+
+#[test]
 fn negative_control_owed_ignores_peer() {
     // A change back to the route the peer holds, before the change was
     // sent, sends it again (RFC 4271 §9.2). 40 of 4000 cases expose it.
@@ -3812,6 +3847,49 @@ fn expect_pass(setup: Setup, events: &[Event]) {
     if let Err(e) = run_case(setup, events) {
         panic!("{e}");
     }
+}
+
+/// A model error `limited_peers_match_the_system_model` found on CI. P2 announces
+/// a route without an OTC, which we attach (RFC 9234 §5), so its Partial bit is
+/// set; then the same route with that OTC, whose bit is clear. That is a change,
+/// and is sent (ADR-119). It waits for P4's limit while a ROA makes the route
+/// Invalid, goes out as already decided (ADR-022), and is withdrawn. The model
+/// did not know the bit, so saw no change and nothing decided.
+#[test]
+fn a_change_of_the_partial_bit_alone_is_owed() {
+    let ann = |v, otc| Ann { otc, ..plain(v) };
+    let announce = |peer, p, ann| Event::Announce {
+        peer,
+        fam: Fam::V6,
+        p,
+        ann,
+    };
+    expect_pass(
+        Setup {
+            rov: true,
+            hold_prefixes: 3,
+            mix: Mix::OnlyV6,
+            limits: [Some(2), None, Some(2), Some(2), Some(2)],
+            ..PLAIN
+        },
+        &[
+            Event::Up { peer: 0 },
+            announce(2, 3, ann(1, Otc::None)),
+            Event::Elapse {
+                secs: 1,
+                starved: false,
+            },
+            announce(0, 0, ann(0, Otc::None)),
+            announce(2, 3, ann(1, Otc::Sender)),
+            announce(0, 0, ann(1, Otc::None)),
+            Event::RoaAdded {
+                fam: Fam::V6,
+                p: 1,
+                asn: 0,
+            },
+            Event::Up { peer: 0 },
+        ],
+    );
 }
 
 /// The one exception to invariant 11, and its limits. P0's changes wait 5 s and
