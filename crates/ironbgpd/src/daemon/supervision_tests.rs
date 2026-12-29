@@ -19,7 +19,7 @@ use std::{
 
 use ironbgp_client::{DaemonClient, IronbgpClient, types::AddPeerParams};
 use ironbgp_session::{
-    fsm::{SessionInfo, SessionUpdates, UpdateSender, UpdatesWritten},
+    fsm::{SendProgress, SessionInfo, SessionUpdates, UpdateSender, UpdatesWritten},
     message::{
         Capability, CeaseError, NotificationError, NotificationMessage, PathAttribute,
         RouteRefreshMessage, UpdateMessage, decode_shutdown_message,
@@ -93,6 +93,7 @@ impl SessionHandle for MockSession {
             info.updates.get_or_insert_with(|| SessionUpdates {
                 sender: UpdateSender(self.updates.clone()),
                 written: UpdatesWritten::default(),
+                progress: SendProgress::default(),
             });
         }
         Some(event)
@@ -1611,6 +1612,7 @@ async fn learn(daemon: &Daemon, routes: &[(&str, &str)]) -> Arc<Mutex<Vec<Update
     info.updates = Some(SessionUpdates {
         sender: UpdateSender(updates),
         written: UpdatesWritten::default(),
+        progress: SendProgress::default(),
     });
     let sent = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&sent);
