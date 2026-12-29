@@ -1,0 +1,60 @@
+- name: Check what was asked for
+  ansible.builtin.assert:
+    that:
+      - ironbgp_collect_to | length > 0
+      - ironbgp_daemon | length > 0
+    fail_msg: >-
+      Give ironbgp_collect_to, a private directory on this computer, and the
+      host's setup (-e @/private/my-setup.yml).
+    quiet: true
+
+- name: Create a directory on the host for the copy
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: .ironbgp-collect
+  register: ironbgp_collect_dir
+  changed_when: false
+
+- name: Collect and copy
+  block:
+    - name: Copy the collector
+      ansible.builtin.copy:
+        src: collect.py
+        dest: "{{ ironbgp_collect_dir.path }}/collect.py"
+        mode: "0600"
+      changed_when: false
+
+    - name: Collect
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_facts.python.executable }}"
+          - -I
+          - "{{ ironbgp_collect_dir.path }}/collect.py"
+          - "{{ ironbgp_collect_dir.path }}/out"
+          - --since
+          - "{{ ironbgp_collect_since }}"
+          - --health
+          - "{{ ironbgp_health_url if ironbgp_daemon.health_port is defined else '' }}"
+          - --metrics
+          - "{{ ironbgp_metrics_url if ironbgp_daemon.metrics_port is defined else '' }}"
+      environment: "{{ ironbgp_client_environment }}"
+      register: ironbgp_collected
+      changed_when: false
+
+    - name: Copy the result to this computer
+      ansible.builtin.fetch:
+        src: "{{ ironbgp_collect_dir.path }}/out.tar.gz"
+        dest: "{{ ironbgp_collect_to }}/{{ inventory_hostname }}-{{ ansible_facts.date_time.iso8601_basic_short }}.tar.gz"
+        flat: true
+      register: ironbgp_collect_file
+      changed_when: false
+  always:
+    - name: Remove the copy from the host
+      ansible.builtin.file:
+        path: "{{ ironbgp_collect_dir.path }}"
+        state: absent
+      changed_when: false
+
+- name: Say where it is, and what could not be read
+  ansible.builtin.debug:
+    msg: "{{ [ironbgp_collect_file.dest] + ironbgp_collected.stdout_lines }}"
