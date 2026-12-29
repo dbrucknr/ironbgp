@@ -72,7 +72,7 @@ service, `/livez` and `/readyz`, every session, the route limits, `/metrics` twi
 rates), the log, the kernel's log, memory, sockets and the clock. It changes nothing on the host.
 `ironbgp_collect_since` says how far back the logs go (`"2 hours ago"`).
 
-- **What could not be read is listed as missing,** at the end of the play and in `manifest.json`.
+- **What could not be read is listed as missing,** at the end of the play and in `summary.txt`.
   A daemon that does not answer is not a daemon without problems.
 - **No peer's password is in it.** Each `md5_password` is replaced, and then every file is searched
   for all of them: if one is found, nothing is kept. A password shorter than 6 characters can't be

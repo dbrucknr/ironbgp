@@ -7,14 +7,14 @@ nothing but its library, because that is what Red Hat 8 has.
 
 Two rules:
 
-- What could not be read is said (`missing` in manifest.json, and on standard
-  output). Nothing is left out in silence: "no answer" must not read as "no problem".
+- What could not be read is said (in summary.txt, and on standard output). Nothing is left out in silence: "no answer" must not read as "no problem".
 - No password leaves the host. The two files that hold them are copied with each one
   replaced. Then every file is searched for each password, and if one is found
   nothing is kept at all.
 """
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -160,8 +160,20 @@ class Collection:
                 answer = e
             head = "HTTP {}\n".format(answer.getcode()) if "metrics" not in name else ""
             self.write(name, head.encode() + answer.read())
-        except OSError as e:
+        # The second: it closed before the end, or did not speak HTTP.
+        except (OSError, http.client.HTTPException) as e:
             self.missing(name, "{}: {}".format(url, e))
+
+    def summary(self):
+        """What the play says: how much there is, and what is not."""
+        short = len([s for s in self.secrets if len(s) < SEARCHABLE])
+        if short:
+            self.unsearched.append("{} password(s) too short to search for".format(short))
+        missing = [(n, i["missing"]) for n, i in sorted(self.items.items()) if "missing" in i]
+        lines = ["{} items, {} missing".format(len(self.items), len(missing))]
+        lines += ["missing: {}: {}".format(*m) for m in missing]
+        lines += ["not searched for in the files: {}".format(u) for u in self.unsearched]
+        return "\n".join(lines) + "\n"
 
     def search(self):
         """Refuses if a password is in any file."""
@@ -175,9 +187,6 @@ class Collection:
                     raise Refused(
                         "a peer's password is in {}".format(os.path.relpath(path, self.out))
                     )
-        short = len([s for s in self.secrets if len(s) < SEARCHABLE])
-        if short:
-            self.unsearched.append("{} password(s) too short to search for".format(short))
 
 
 def collect(c, args):
@@ -255,22 +264,23 @@ def main():
     started = time.time()
     try:
         facts = collect(c, args)
-        c.search()
+        summary = c.summary()
+        # What a failure said can have a password in it too. The summary has it as
+        # it was said, which the manifest, being JSON, may not.
+        with open(os.path.join(args.out, "summary.txt"), "w", encoding="utf-8") as f:
+            f.write(summary)
         facts.update(started=started, ended=time.time(), since=args.since, items=c.items)
         facts["not_searched_for"] = c.unsearched
         with open(os.path.join(args.out, "manifest.json"), "w") as f:
             json.dump(facts, f, indent=1, sort_keys=True)
+        c.search()
         with tarfile.open(args.out + ".tar.gz", "w:gz") as tar:
             tar.add(args.out, arcname="ironbgpd")
     except Refused as e:
         shutil.rmtree(args.out)
         sys.exit("nothing was kept: {}".format(e))
-    missing = {n: i["missing"] for n, i in sorted(c.items.items()) if "missing" in i}
-    print("{} items, {} missing".format(len(c.items), len(missing)))
-    for name, why in missing.items():
-        print("missing: {}: {}".format(name, why))
-    for what in c.unsearched:
-        print("not searched for in the files: {}".format(what))
+    # Without a UTF-8 locale, Python 3.6 cannot print more than ASCII.
+    sys.stdout.write(summary.encode("ascii", "backslashreplace").decode())
 
 
 if __name__ == "__main__":

@@ -4,10 +4,14 @@ be read is said. Python 3.11, for its TOML reader: it says what a password is.
     python3 -B deploy/ansible/tests/test_collect.py
 """
 
+import contextlib
 import importlib.util
+import io
 import os
+import socket
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from unittest import mock
@@ -96,11 +100,44 @@ class Collecting(unittest.TestCase):
         self.assertNotIn("horse", str(stopped.exception))
         self.assertEqual(os.listdir(self.dir.name), ["out"])
 
+    def test_a_password_in_what_a_failure_said_stops_everything(self):
+        for password in ["Connection refused", 'a "quoted" one']:
+            with self.subTest(password):
+
+                def fail(c, _, password=password):
+                    c.secrets.add(password)
+                    c.missing("health/readyz.txt", "why: " + password)
+                    return {}
+
+                out, said = self.path("failed"), io.StringIO()
+                with mock.patch.object(collect, "collect", fail), mock.patch.object(
+                    sys, "argv", ["", out]
+                ), contextlib.redirect_stdout(said):
+                    with self.assertRaises(SystemExit) as stopped:
+                        collect.main()
+                self.assertNotIn(password, str(stopped.exception) + said.getvalue())
+                self.assertEqual(os.listdir(self.dir.name), ["out"])
+
+    def test_an_answer_that_breaks_off_is_missing(self):
+        for answer in [b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabc", b"not HTTP\r\n\r\n", b""]:
+            with self.subTest(answer), socket.create_server(("127.0.0.1", 0)) as server:
+
+                def serve(server=server, answer=answer):
+                    connection, _ = server.accept()
+                    with connection:
+                        connection.recv(4096)
+                        connection.sendall(answer)
+
+                thread = threading.Thread(target=serve)
+                thread.start()
+                self.c.fetch("a", "http://127.0.0.1:{}/livez".format(server.getsockname()[1]))
+                thread.join()
+                self.assertIn("missing", self.c.items["a"])
+
     def test_what_the_search_cannot_know_is_said(self):
         self.config('[[peers]]\nmd5_password = "abc"\n')
         self.c.settings("saved.toml", self.dir.name)
-        self.c.search()
-        self.assertEqual(len(self.c.unsearched), 2, self.c.unsearched)
+        self.assertEqual(self.c.summary().count("not searched for"), 2)
 
     def test_a_command_without_an_answer_is_missing(self):
         self.c.run("a", "sh", "-c", "echo why; exit 3")
