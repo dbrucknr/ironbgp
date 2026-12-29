@@ -70,6 +70,8 @@ jobs:
       # (product or tooling), or the coverage badge silently counts it: every
       # crate must live under crates/ (shipped) or tools/ (tooling).
       - run: ./scripts/check-codecov-paths.py
+      # What the collect playbook takes from a host must not have a password in it.
+      - run: python3 -B deploy/ansible/tests/test_collect.py
       # ironbgp-e2e requires pre-built Docker images and runs in its own job.
       # nextest doesn't support doctests, so those run as a separate step.
       - run: cargo nextest run --workspace --exclude ironbgp-e2e

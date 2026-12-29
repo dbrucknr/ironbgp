@@ -200,3 +200,17 @@ password=$(sed -nE 's/.*md5_password: *"?([^" ]+)"?.*/\1/p' "$setup" | head -1)
 A -vvv --diff -e ironbgp_restart=true -e '{"ironbgp_session_wait": 181}' || fail "the verbose run"
 if grep -qF -- "$password" "$log"; then fail "the password is in the output"; fi
 ok "the password is not shown, even with -vvv --diff"
+
+before=$(state)
+collected=$(mktemp -d)
+trap 'rm -rf "$log" "$other" "$other.relative" "$other.home" "$collected"' EXIT
+ansible-playbook -i "$inventory" collect.yml -e "@$setup" -e "ironbgp_collect_to=$collected" >"$log" 2>&1 ||
+  fail "collect"
+grep -q ' items, 0 missing' "$log" || fail "something is missing from a daemon that works"
+tar -xzf "$collected"/*.tar.gz -C "$collected"
+grep -q 'Established' "$collected"/ironbgpd/peers/*.txt || fail "the sessions are not in it"
+grep -q '(hidden)' "$collected/ironbgpd/config/ironbgpd.toml" || fail "the password is not marked as hidden"
+if grep -rqF -- "$password" "$collected/ironbgpd" "$log"; then fail "collect copied the password"; fi
+[ "$(state)" = "$before" ] || fail "collect changed something"
+[ -z "$(on_host 'ls -d /tmp/*.ironbgp-collect 2>/dev/null; true')" ] || fail "collect left something on the host"
+ok "collect copies the state without the password, and leaves nothing"
