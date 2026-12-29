@@ -498,6 +498,7 @@ mod tests {
         const NOT_A_PEER: &[&str] = &[
             "action",
             "afi",
+            "condition",
             "family",
             "kind",
             "listener",

@@ -10304,3 +10304,47 @@ the table is complete, and End-of-RIB arrives within the router's stale timer.
 
 The name; a quarter always kept for bulk, so that the limit is not a hard ceiling (decision 4); and that
 ordinary batches, withdrawals included, are held back (decision 2). The side effects were added after that.
+
+## ADR-124 — What is wrong with a peer is a condition with a start time, reported as a degradation
+
+**Date:** 2026-12-29  
+**Status:** Accepted for the first two conditions (#806). The others are planned
+
+### Context
+
+`ironbgpd` knows when a peer has no session, and `/readyz` did not say so: a daemon none of whose routes
+reach a router could answer "ok". An alert on `ironbgpd_bgp_session_up == 0` fires at each reconnect, or each
+operator has to choose a time for it.
+
+### Decision
+
+1. **A condition is something wrong with one peer that has lasted.** The daemon records facts and when they
+   began, and decides at the moment it is asked. No timer has to fire for a condition to be raised, so an event
+   loop that is stuck can't hide one from `/readyz`.
+2. **Two to begin with:**
+   - `peer_down`: a configured peer has had no Established session for `[daemon] peer_down_after`, 60 seconds
+     unless set. One that has never been up counts, since a wrong password looks like that. So does one held
+     down after a maximum-prefix limit: nothing reaches it either. It clears when a session is Established.
+   - `peer_flapping`: three of its sessions have ended within 15 minutes, whoever ended them. It clears when
+     fewer than three are that recent. A connection that fails before Established ends no session. These two
+     numbers are provisional and not settings; the runs of #286 judge them.
+3. **Sessions held for a controller's replay (ADR-062) are not down.** The time runs from their release.
+4. **Degraded, never not ready.** A restart cures neither, and drops the sessions that are up. "Ready" still
+   says nothing about peers.
+5. **The same names everywhere:** the reason in `/readyz`, `ironbgpd_peer_condition{peer, condition}`, and one
+   log line when a condition is raised and one when it clears. The metric exists for every configured peer from
+   the start, so a missing series means "unknown" and not "fine".
+6. **The record has a lock of its own,** held for a few steps for each peer, so that a report never waits for the
+   routing state. The metric and the log come from the event loop's heartbeat, once a second.
+
+### Consequences
+
+- A configured peer that is off on purpose keeps the daemon degraded until it is removed. Something that
+  restarts a *degraded* daemon was wrong before, and is now more likely to do harm.
+- After a flapping peer has settled, the daemon stays degraded for up to 15 minutes.
+- Up to a second passes between `/readyz` and the metric.
+
+### Planned
+
+A peer that has stopped reading, urgent changes that wait too long, and long waits for the state lock; alert
+rules to ship; and a stream on the management API, which gets a record of its own (#806).

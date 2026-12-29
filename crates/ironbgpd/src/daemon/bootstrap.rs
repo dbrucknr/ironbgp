@@ -41,7 +41,9 @@ use super::{
 use crate::metrics_endpoint::MetricsEndpoint;
 use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{
-    config, fib as crate_fib, grpc,
+    config,
+    daemon::peer_conditions::PeerCondition,
+    fib as crate_fib, grpc,
     management::ManagementListener,
     planned_restart,
     shutdown::{
@@ -605,6 +607,16 @@ where
             Need::Optional,
             move || limit.near_limit(),
         );
+        // ADR-124: degraded, never not ready; a restart cures neither.
+        for (condition, peer_condition) in [
+            (Condition::PeerDown, PeerCondition::Down),
+            (Condition::PeerFlapping, PeerCondition::Flapping),
+        ] {
+            let conditions = Arc::clone(&guard.peer_conditions);
+            health.probe(condition, Need::Optional, move || {
+                conditions.detail(peer_condition)
+            });
+        }
         // Once the exporter is installed.
         let [v4, v6] = guard.originated_limit.max();
         crate::metrics::init_originated_limit(v4, v6);
@@ -1386,6 +1398,10 @@ where
     );
     state.startup_gate = startup_gate;
     state.originated_limit = super::originated_limit::OriginatedLimit::of(&cfg.daemon);
+    state.peer_conditions = Arc::new(super::peer_conditions::PeerConditions::new(
+        cfg.daemon.peer_down_after,
+        cfg.peers.iter().map(|p| p.address),
+    ));
     state.close_drains = close_drains;
     state.peer_context = crate::validation::PeerContext::of(&cfg.daemon);
     state.first_open_may_preserve = spawn_config.first_open_forwarding.may_preserve();

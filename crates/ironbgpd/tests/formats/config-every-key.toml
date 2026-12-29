@@ -31,6 +31,7 @@ forwarding_state_after_crash = "replay"
 max_originated_routes_v4 = 1000
 max_originated_routes_v6 = 500
 originated_routes_warn_percent = 80
+peer_down_after = 90
 tcp_md5_enforcement = "best-effort"
 shutdown_deadline = 20
 shutdown_mode = "retain"

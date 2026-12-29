@@ -649,6 +649,12 @@ pub struct DaemonConfig {
     /// limit: 1 to 100, default 90. No effect without a limit.
     #[serde(default = "default_originated_routes_warn_percent")]
     pub originated_routes_warn_percent: u8,
+    /// `/readyz` reports `peer_down` (degraded, still ready) for a configured
+    /// peer that has had no session for this many seconds: at least 1, default
+    /// 60. Sessions held at startup (`replay_timeout`) do not count until they
+    /// are released.
+    #[serde(default = "default_peer_down_after")]
+    pub peer_down_after: NonZeroU16,
     /// RPKI Route Origin Validation via the RTR protocol (RFC 8210 / RFC 6810).
     ///
     /// When present, ironbgpd connects to an external RPKI validator
@@ -995,6 +1001,13 @@ pub(crate) const DEFAULT_ORIGINATED_ROUTES_WARN_PERCENT: u8 = 90;
 
 fn default_originated_routes_warn_percent() -> u8 {
     DEFAULT_ORIGINATED_ROUTES_WARN_PERCENT
+}
+
+/// `[daemon] peer_down_after` when unset.
+pub(crate) const DEFAULT_PEER_DOWN_AFTER: NonZeroU16 = NonZeroU16::new(60).unwrap();
+
+fn default_peer_down_after() -> NonZeroU16 {
+    DEFAULT_PEER_DOWN_AFTER
 }
 
 fn default_max_answer_records() -> NonZeroUsize {

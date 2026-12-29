@@ -85,6 +85,7 @@ impl DaemonState {
         }
         self.prefix_restarts.configure(peer);
         self.session_peers.insert(peer.address, peer.clone());
+        self.peer_conditions.added(peer.address);
         let rib = Arc::make_mut(&mut self.rib);
         rib.peer_remote_as.insert(peer.address, peer.remote_as);
         if peer.next_hop_self {
@@ -153,6 +154,7 @@ impl DaemonState {
         self.clear_dead_session(peer_ip);
         self.session_restarts.remove(peer_ip);
         self.session_peers.remove(&peer_ip);
+        self.peer_conditions.removed(peer_ip);
         self.adj_ribs_in.remove(&peer_ip);
         self.adj_ribs_in_v6.remove(&peer_ip);
         self.adj_ribs_out.remove(&peer_ip);
