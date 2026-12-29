@@ -32,6 +32,12 @@ pub(crate) const MOST_SAVED: Duration = Duration::from_millis(20);
 /// One prefix, in the unit amounts are kept in.
 const PREFIX: i128 = 1_000_000_000;
 
+#[cfg(test)]
+thread_local! {
+    /// For [`Mutant::AllowanceShared`]: what was sent and no session has paid.
+    static SHARED: std::cell::Cell<i128> = const { std::cell::Cell::new(0) };
+}
+
 /// One session's allowance. See the module documentation.
 #[derive(Debug, Clone)]
 pub(crate) struct SendLimit {
@@ -68,6 +74,10 @@ impl SendLimit {
     }
 
     fn grow(&mut self, now: Instant) {
+        #[cfg(test)]
+        if active(Mutant::AllowanceShared) {
+            self.allowance -= SHARED.replace(0);
+        }
         let grown = self.growth(now.saturating_duration_since(self.grown_at));
         // An earlier `now` changes nothing, and is not counted twice later.
         self.grown_at = self.grown_at.max(now);
@@ -98,6 +108,10 @@ impl SendLimit {
 
     /// An UPDATE of bulk with `prefixes` went.
     pub(crate) fn sent(&mut self, prefixes: usize) {
+        #[cfg(test)]
+        if active(Mutant::AllowanceShared) {
+            SHARED.set(SHARED.get() + amount(prefixes));
+        }
         self.allowance = self.allowance.saturating_sub(amount(prefixes));
     }
 

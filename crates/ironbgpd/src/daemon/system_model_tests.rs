@@ -286,7 +286,7 @@ use tokio::sync::mpsc;
 use super::MraiInstant;
 use super::deferral::{Phase, SelectionDeferral};
 use super::mutants::{Mutant, activate};
-use super::outbound_queue::{HoldLimits, PeerQueue};
+use super::outbound_queue::{HoldLimits, PeerQueue, hold_now, hold_trace};
 use super::startup_gate::{ReplayOutcome, StartupGate};
 use super::{Class, DaemonState};
 use crate::blackhole::BlackholeScope;
@@ -434,6 +434,8 @@ struct Setup {
     /// Each peer's `advertisement_interval`, in seconds (ADR-091: none by
     /// default; 0 is none too).
     intervals: [Option<u16>; PEERS],
+    /// Each peer's `send_rate_limit`, in prefixes a second (ADR-123).
+    limits: [Option<u32>; PEERS],
     /// Each peer's BLACKHOLE agreement (RFC 7999 §3.3): none, or the prefix it
     /// is authorized to blackhole, in both families.
     scopes: [Option<usize>; PEERS],
@@ -1372,6 +1374,8 @@ struct Stats {
     eors: usize,
     settle_rounds: usize,
     restarts: usize,
+    /// Times the loop had nothing to do but wait for a `send_rate_limit`.
+    limit_waits: usize,
 }
 
 // ── The driver ───────────────────────────────────────────────────────────────
@@ -1425,7 +1429,7 @@ fn peer_config(setup: &Setup, k: usize) -> config::PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
-        send_rate_limit: None,
+        send_rate_limit: setup.limits[k],
         automatic_retry_limit: None,
         role: our_role(k).map(|r| match r {
             Role::Provider => config::PeerRole::Provider,
@@ -1583,6 +1587,8 @@ impl<'t> Driver<'t> {
     fn advance(&mut self, to: Duration) {
         let by = to.checked_sub(self.now()).expect("time only passes");
         self.clock.block_on(tokio::time::advance(by));
+        // The limits' clock, which is another one, moves with it.
+        hold_trace::advance(by);
         self.tick();
     }
 
@@ -1917,6 +1923,33 @@ impl<'t> Driver<'t> {
         self.observe()
     }
 
+    /// If all that keeps every peer that reads from what it is owed is its
+    /// `send_rate_limit`: when the first of them may be sent more, or a hold
+    /// ends if that is sooner.
+    fn next_allowed(&mut self) -> Option<Duration> {
+        let now = hold_now();
+        let mut first = None;
+        for k in 0..PEERS {
+            let stalled = self.peers[k].stalled;
+            let queue = self.state.outbound.get_mut(&peer_ip(k));
+            let Some(queue) = queue.filter(|q| !stalled && q.has_work()) else {
+                continue;
+            };
+            let wait = queue.limit.as_mut()?.next(now).duration_since(now);
+            if wait.is_zero() {
+                return None;
+            }
+            first = Some(first.map_or(wait, |f: Duration| f.min(wait)));
+        }
+        let now = self.now();
+        let hold = (0..PEERS)
+            .flat_map(|j| self.interval_ends(j))
+            .chain(self.next_release())
+            .filter(|&at| at > now)
+            .min();
+        first.map(|wait| hold.map_or(now + wait, |at| at.min(now + wait)))
+    }
+
     /// Whether a peer that reads is still owed something.
     fn owes_a_reader(&self) -> bool {
         (0..PEERS).any(|k| {
@@ -1945,6 +1978,14 @@ impl<'t> Driver<'t> {
             self.pump()?;
             if !selecting && !due && self.stats.updates == updates && !self.owes_a_reader() {
                 return Ok(());
+            }
+            if !selecting
+                && !due
+                && self.stats.updates == updates
+                && let Some(at) = self.next_allowed()
+            {
+                self.stats.limit_waits += 1;
+                self.advance(at);
             }
         }
         Err(format!(
@@ -2850,6 +2891,7 @@ fn run_case(setup: Setup, events: &[Event]) -> Result<Stats, String> {
 fn transcribe(setup: Setup, events: &[Event]) -> (Transcript, Result<Stats, String>) {
     let clock = paused_clock();
     let _clock = clock.enter();
+    let _frozen = hold_trace::freeze();
     let mut driver = Driver::new(setup, &clock);
     let result = driver.run(events);
     (driver.transcript, result.map(|()| driver.stats))
@@ -2900,6 +2942,21 @@ fn intervals() -> impl Strategy<Value = [Option<u16>; PEERS]> {
         1 => Just(Some(5)),
         2 => Just(Some(LONGEST_INTERVAL)),
     ])
+}
+
+/// `strategy`'s cases, some peers with a `send_rate_limit`. Apart from the other
+/// strategies, so that the cases the negative controls count stay what they are.
+fn limited(
+    strategy: impl Strategy<Value = (Setup, Vec<Event>)>,
+) -> impl Strategy<Value = (Setup, Vec<Event>)> {
+    let limit = prop_oneof![
+        2 => Just(None),
+        1 => Just(Some(2u32)),
+        1 => Just(Some(50)),
+        1 => Just(Some(100)),
+    ];
+    (strategy, prop::array::uniform5(limit))
+        .prop_map(|((setup, events), limits)| (Setup { limits, ..setup }, events))
 }
 
 /// Each peer's BLACKHOLE agreement.
@@ -2996,6 +3053,7 @@ fn setup() -> impl Strategy<Value = Setup> {
                     step,
                     mix,
                     intervals,
+                    limits: [None; PEERS],
                     scopes,
                     hash_seed,
                     fault: Fault::None,
@@ -3065,6 +3123,7 @@ fn replacing() -> impl Strategy<Value = (Setup, Vec<Event>)> {
                 step: 1,
                 mix,
                 intervals,
+                limits: [None; PEERS],
                 scopes: [None; PEERS],
                 hash_seed,
                 fault: Fault::None,
@@ -3143,6 +3202,45 @@ proptest! {
             prop_assert!(false, "{}\nsetup: {:?}", e, setup);
         }
     }
+}
+
+proptest! {
+    #![proptest_config(config(cases()))]
+
+    /// A `send_rate_limit` changes when a peer is sent things (ADR-123), and no
+    /// invariant: not what it holds in the end, nor what is allowed on the way.
+    #[test]
+    fn limited_peers_match_the_system_model((setup, events) in limited(case())) {
+        if let Err(e) = run_case(setup, &events) {
+            prop_assert!(false, "{}\nsetup: {:?}", e, setup);
+        }
+    }
+
+    #[test]
+    fn replacing_routes_at_limited_peers_matches_the_system_model(
+        (setup, events) in limited(replacing())
+    ) {
+        if let Err(e) = run_case(setup, &events) {
+            prop_assert!(false, "{}\nsetup: {:?}", e, setup);
+        }
+    }
+}
+
+/// The two tests above are about something: most of their cases wait for a limit.
+#[test]
+fn limited_cases_wait_for_their_limits() {
+    let mut runner = TestRunner::new_with_rng(
+        Config::default(),
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let strategy = limited(case());
+    let waited = (0..100)
+        .filter(|_| {
+            let (setup, events) = strategy.new_tree(&mut runner).unwrap().current();
+            run_case(setup, &events).unwrap().limit_waits > 0
+        })
+        .count();
+    assert!(waited > 50, "{waited} of 100");
 }
 
 // ── Negative controls ────────────────────────────────────────────────────────
@@ -3694,6 +3792,7 @@ const PLAIN: Setup = Setup {
     step: 1,
     mix: Mix::Both,
     intervals: [None; PEERS],
+    limits: [None; PEERS],
     scopes: [None; PEERS],
     hash_seed: 0,
     fault: Fault::None,

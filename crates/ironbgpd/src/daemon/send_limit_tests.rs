@@ -348,6 +348,182 @@ fn without_a_limit_nothing_waits() {
     assert!(net.state.outbound[&PEER].limit.is_none());
 }
 
+/// Both families share one limit: 1,000 of each at 1,000 a second take 2 s.
+#[test]
+fn both_families_share_the_limit() {
+    let table: Vec<_> = names(1_000, bulk)
+        .into_iter()
+        .chain(names(1_000, |i| format!("2001:db8:0:{i:x}::/64")))
+        .collect();
+    let mut peer = Timed::new(&routes(&table, 1));
+    let read = peer.read_all();
+    let took = read.last().unwrap().0.as_secs_f64();
+    assert!((1.9..=2.0).contains(&took), "{took} s");
+    assert_eq!(peer.net.table.len(), 2_000);
+    assert_eq!(peer.net.end_of_ribs, 2);
+}
+
+/// An urgent withdrawal waits for the routes that took over from it (ADR-101).
+/// They came in an ordinary batch and are at its end, and do not wait for the
+/// limit any more than it does.
+#[test]
+fn what_an_urgent_change_waits_for_does_not_wait_for_the_limit() {
+    let block = "203.0.113.0/24";
+    let halves = ["203.0.113.0/25", "203.0.113.128/25"];
+    let mut peer = Timed::new(&[(block, 9)]);
+    peer.read_all();
+    let batch = table(200);
+    peer.net.originate(Class::Ordinary, &routes(&batch, 1_000));
+    peer.net
+        .originate(Class::Ordinary, &[(halves[0], 10), (halves[1], 11)]);
+    peer.read_now();
+    assert!(!peer.net.table.contains_key(halves[0]), "still held back");
+    peer.net.withdraw(Class::Urgent, block);
+    let sent: Vec<_> = peer.read_now();
+    let sent: Vec<_> = sent.iter().map(Update::prefix).collect();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert_eq!(sent[2], block, "after what covers it");
+}
+
+/// The time each of these peers takes to read a table of 500 routes.
+fn times(limits: &[Option<u32>]) -> Vec<Duration> {
+    use ironbgp_types::PeerType;
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    let _frozen = hold_trace::freeze();
+    let start = hold_now();
+    let id = |k: usize| Ipv4Addr::new(10, 0, 0, 2 + u8::try_from(k).unwrap());
+    let (mut toml, mut senders, mut readers) = (String::new(), HashMap::new(), Vec::new());
+    toml += "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+    for (k, limit) in limits.iter().enumerate() {
+        toml += &format!(
+            "[[peers]]\naddress = \"{}\"\nremote_as = 65001\nexport_default = \"accept\"\n",
+            id(k)
+        );
+        if let Some(limit) = limit {
+            toml += &format!("send_rate_limit = {limit}\n");
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(10_000);
+        senders.insert(IpAddr::V4(id(k)), tx);
+        readers.push(rx);
+    }
+    let cfg: crate::config::Config = toml::from_str(&toml).unwrap();
+    let mut state = super::DaemonState::new(
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        None,
+        &cfg.peers,
+        senders,
+        vec![],
+    );
+    let table = table(500);
+    state.originate_routes(table.iter().map(|p| Net::route_v4(p, 1)).collect());
+    // Each route has an UPDATE of its own.
+    let own = table.iter().zip(1..);
+    state.originate_routes(own.map(|(p, med)| Net::route_v4(p, med)).collect());
+    for k in 0..limits.len() {
+        let peer = IpAddr::V4(id(k));
+        state.on_established(peer, id(k), PeerType::Internal, 65001, 90, &[], None);
+    }
+    let mut last = vec![Duration::ZERO; limits.len()];
+    for _ in 0..100_000 {
+        let at = hold_now() - start;
+        for (last, reader) in last.iter_mut().zip(&mut readers) {
+            while let Ok(message) = reader.try_recv() {
+                if !Update::read(&message).is_end_of_rib() {
+                    *last = at;
+                }
+            }
+        }
+        let requests = state.room.take();
+        if requests.is_empty() {
+            assert!(!state.has_outbound_work());
+            return last;
+        }
+        // The first that is due; the others go on waiting for what is left.
+        let wait = |r: &super::pump::RoomRequest| match r.until {
+            Until::Limit(time) => time,
+            Until::Room(_) => Duration::ZERO,
+        };
+        let first = requests.iter().map(wait).min().unwrap();
+        hold_trace::advance(first);
+        for mut request in requests {
+            match &mut request.until {
+                Until::Limit(time) if *time > first => {
+                    *time -= first;
+                    state.room.push(request);
+                }
+                _ => state.on_room(request.wake()),
+            }
+        }
+    }
+    panic!("never finished");
+}
+
+fn check_two_peers() {
+    // 500 routes, 20 ms' worth of them at once: 480 ms, 980 ms, and no time.
+    let times = times(&[Some(1_000), Some(500), None]);
+    let expected = [480, 980, 0].map(Duration::from_millis);
+    for (k, (took, expected)) in times.iter().zip(expected).enumerate() {
+        assert!(
+            took.abs_diff(expected) <= Duration::from_millis(3),
+            "{k}: {times:?}"
+        );
+    }
+}
+
+#[test]
+fn one_peers_limit_does_not_slow_another() {
+    check_two_peers();
+}
+
+/// The real event loop, which has to sleep for the limit and wake: 300 routes at
+/// 1,000 a second take 280 ms at least.
+fn check_event_loop() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        use std::sync::{Arc, Mutex};
+        let table = table(300);
+        let started = Instant::now();
+        let net = Net::configured(
+            10_000,
+            &routes(&table, 1),
+            usize::MAX,
+            &format!("send_rate_limit = {RATE}"),
+        );
+        let (state, mut reader) = net.into_parts();
+        let (_events, event_rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(super::run_event_loop(
+            event_rx,
+            Arc::new(tokio::sync::RwLock::new(state)),
+            Arc::new(Mutex::new(std::collections::HashMap::new())),
+            None,
+        ));
+        let all = async {
+            let mut read = 0;
+            while read < 300 {
+                let message = reader.recv().await.expect("the loop runs");
+                read += usize::from(!Update::read(&message).is_end_of_rib());
+            }
+        };
+        // The heartbeat alone, once a second, would bring 20 routes each time.
+        tokio::time::timeout(Duration::from_secs(5), all)
+            .await
+            .expect("woken for the limit");
+        assert!(started.elapsed() >= Duration::from_millis(279));
+    });
+}
+
+#[test]
+fn the_event_loop_wakes_for_the_limit() {
+    check_event_loop();
+}
+
 /// The milliseconds the metric says `check` was held back.
 fn held_back_ms(check: impl FnOnce()) -> Option<u64> {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
@@ -432,6 +608,8 @@ fn controls() {
         (Mutant::LimitWakeLost, check_rate),
         (Mutant::WalkWaitsForLimit, check_end_of_rib),
         (Mutant::IdleCountedAsHeld, check_held_back_time),
+        (Mutant::AllowanceShared, check_two_peers),
+        (Mutant::LimitWakeLost, check_event_loop),
     ] {
         assert!(fails_under(mutant, check), "{mutant:?}");
     }

@@ -175,6 +175,11 @@ impl Net {
         net
     }
 
+    /// The daemon, and the peer's end of the session's queue.
+    pub(super) fn into_parts(self) -> (DaemonState, mpsc::Receiver<UpdateMessage>) {
+        (self.state, self.rx)
+    }
+
     /// The session ends, and the next is Established, with room for `queue`
     /// UPDATEs. The peer holds nothing then (RFC 4271 §3.1).
     pub(super) fn reconnect(&mut self, queue: usize) {

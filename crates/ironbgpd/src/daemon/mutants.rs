@@ -165,6 +165,9 @@ pub(crate) enum Mutant {
     /// While a `send_rate_limit` holds bulk back the walks are not stepped, so
     /// an End-of-RIB that is next waits for the limit.
     WalkWaitsForLimit,
+    /// What one session with a `send_rate_limit` is sent is taken from another's
+    /// allowance too.
+    AllowanceShared,
     /// Time with nothing to send counts as held back by a `send_rate_limit`.
     IdleCountedAsHeld,
     /// A peer's `advertisement_interval` is ignored: every peer gets the

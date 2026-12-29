@@ -331,6 +331,27 @@ async fn the_stale_timer_and_the_shutdown_message_are_the_peers() {
         .await;
 }
 
+/// The peer's sessions have the limit it was added with (ADR-123), and its state
+/// says so.
+#[tokio::test]
+async fn the_send_rate_limit_is_the_peers() {
+    for limit in [None, Some(10_000)] {
+        let request = AddPeerRequest {
+            send_rate_limit: limit,
+            ..Default::default()
+        };
+        Files::new("")
+            .before_and_after_a_restart(request, async |daemon, when| {
+                daemon.announce(&[], &[]).await;
+                let s = daemon.state.read().await;
+                assert_eq!(s.outbound[&PEER].limit.is_some(), limit.is_some(), "{when}");
+                let reported = s.rib.send_rate_limits.get(&PEER).map(|n| n.get());
+                assert_eq!(reported, limit, "{when}");
+            })
+            .await;
+    }
+}
+
 /// RFC 5065 §4: with a member of the confederation the speaker uses its
 /// Member-AS Number, with anyone else the Confederation Identifier.
 #[tokio::test]
