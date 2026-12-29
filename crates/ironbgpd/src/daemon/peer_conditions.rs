@@ -12,6 +12,7 @@ use std::num::NonZeroU16;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use ironbgp_session::fsm::SendProgress;
 use tokio::time::Instant;
 
 /// A peer whose sessions have ended this many times within [`FLAP_WINDOW`] is
@@ -21,6 +22,12 @@ pub(crate) const FLAPS: usize = 3;
 /// See [`FLAPS`].
 pub(crate) const FLAP_WINDOW: Duration = Duration::from_secs(15 * 60);
 
+/// A peer that owes an acknowledgement and has given none for this long has
+/// stopped taking what it is sent. Provisional, as [`FLAPS`]. Well above a few
+/// retransmissions, and far below the `SendHoldTime` (RFC 9687), which ends the
+/// session.
+pub(crate) const SILENT_AFTER: Duration = Duration::from_secs(10);
+
 /// Something wrong with one peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerCondition {
@@ -28,16 +35,20 @@ pub(crate) enum PeerCondition {
     Down,
     /// [`FLAPS`] of its sessions have ended within [`FLAP_WINDOW`].
     Flapping,
+    /// It is Established and has acknowledged none of what it was sent for
+    /// [`SILENT_AFTER`].
+    NotTakingUpdates,
 }
 
 impl PeerCondition {
-    pub(crate) const ALL: [Self; 2] = [Self::Down, Self::Flapping];
+    pub(crate) const ALL: [Self; 3] = [Self::Down, Self::Flapping, Self::NotTakingUpdates];
 
     /// The reason code of `/readyz`, and the metric's `condition`.
     pub(crate) const fn code(self) -> &'static str {
         match self {
             Self::Down => "peer_down",
             Self::Flapping => "peer_flapping",
+            Self::NotTakingUpdates => "peer_not_taking_updates",
         }
     }
 }
@@ -47,12 +58,14 @@ struct Record {
     /// Since when it has had no session, although it is meant to have one.
     /// `None` while it has one, and while sessions are held at startup.
     down_since: Option<Instant>,
-    established: bool,
+    /// Whether its session is Established, and then whether the peer still
+    /// acknowledges what it is sent on it.
+    established: Option<SendProgress>,
     /// When its last sessions ended, oldest first: [`FLAPS`] at most.
     ends: VecDeque<Instant>,
     /// Since when each condition of [`PeerCondition::ALL`] has held, as last
     /// logged.
-    said: [Option<Instant>; 2],
+    said: [Option<Instant>; PeerCondition::ALL.len()],
 }
 
 impl Record {
@@ -73,6 +86,11 @@ impl Record {
                 (self.ends.len() == FLAPS && now.saturating_duration_since(oldest) < FLAP_WINDOW)
                     .then_some(oldest)
             }
+            PeerCondition::NotTakingUpdates => self
+                .established
+                .as_ref()?
+                .silent_since()
+                .filter(|&since| now.saturating_duration_since(since) >= SILENT_AFTER),
         }
     }
 }
@@ -121,7 +139,7 @@ impl PeerConditions {
         let mut inner = self.lock();
         inner.started = true;
         let now = Instant::now();
-        for record in inner.peers.values_mut().filter(|r| !r.established) {
+        for record in inner.peers.values_mut().filter(|r| r.established.is_none()) {
             record.down_since.get_or_insert(now);
         }
     }
@@ -141,9 +159,10 @@ impl PeerConditions {
         self.lock().peers.remove(&peer);
     }
 
-    pub(crate) fn established(&self, peer: IpAddr) {
+    /// A session of `peer` is Established, with this `progress`.
+    pub(crate) fn established(&self, peer: IpAddr, progress: SendProgress) {
         if let Some(record) = self.lock().peers.get_mut(&peer) {
-            record.established = true;
+            record.established = Some(progress);
             record.down_since = None;
         }
     }
@@ -152,11 +171,15 @@ impl PeerConditions {
     /// that never got there is none.
     pub(crate) fn ended(&self, peer: IpAddr) {
         let mut inner = self.lock();
-        let Some(record) = inner.peers.get_mut(&peer).filter(|r| r.established) else {
+        let Some(record) = inner
+            .peers
+            .get_mut(&peer)
+            .filter(|r| r.established.is_some())
+        else {
             return;
         };
         let now = Instant::now();
-        record.established = false;
+        record.established = None;
         record.down_since = Some(now);
         if record.ends.len() == FLAPS {
             record.ends.pop_front();
@@ -178,6 +201,9 @@ impl PeerConditions {
                     PeerCondition::Down => format!("{peer} for {secs} s"),
                     PeerCondition::Flapping => {
                         format!("{peer}: {FLAPS} sessions ended in the last {secs} s")
+                    }
+                    PeerCondition::NotTakingUpdates => {
+                        format!("{peer} has acknowledged nothing it was sent for {secs} s")
                     }
                 })
             })
@@ -265,12 +291,12 @@ mod tests {
     async fn a_peer_is_down_only_after_the_configured_time_and_until_it_is_back() {
         let c = conditions(20);
         c.sessions_started();
-        c.established(OTHER);
+        c.established(OTHER, SendProgress::default());
         pass(19).await;
         assert_eq!(down(&c), None, "not yet");
         pass(1).await;
         assert_eq!(down(&c).as_deref(), Some("192.0.2.1 for 20 s"), "never up");
-        c.established(PEER);
+        c.established(PEER, SendProgress::default());
         assert_eq!(down(&c), None);
         c.ended(PEER);
         pass(19).await;
@@ -306,12 +332,12 @@ mod tests {
         for wait in [0, 400, 400] {
             assert_eq!(flapping(&c), None, "two ends are not flapping");
             pass(wait).await;
-            c.established(PEER);
+            c.established(PEER, SendProgress::default());
             c.ended(PEER);
             // A connection that fails on the way ends no session.
             c.ended(PEER);
         }
-        c.established(PEER);
+        c.established(PEER, SendProgress::default());
         pass(99).await;
         assert_eq!(
             flapping(&c).as_deref(),
@@ -328,7 +354,7 @@ mod tests {
         let c = conditions(20);
         c.sessions_started();
         for _ in 0..FLAPS {
-            c.established(PEER);
+            c.established(PEER, SendProgress::default());
             c.ended(PEER);
         }
         c.removed(PEER);
@@ -358,7 +384,7 @@ mod tests {
         assert_eq!(c.changes(), [change(true, 25)]);
         assert_eq!(c.changes(), []);
         pass(5).await;
-        c.established(PEER);
+        c.established(PEER, SendProgress::default());
         assert_eq!(c.changes(), [change(false, 30)]);
         assert_eq!(c.changes(), []);
     }

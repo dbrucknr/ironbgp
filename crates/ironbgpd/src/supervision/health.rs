@@ -131,11 +131,13 @@ pub(crate) enum Condition {
     PeerDown,
     /// A peer's sessions keep ending (ADR-124).
     PeerFlapping,
+    /// A peer acknowledges nothing it is sent (ADR-125).
+    PeerNotTakingUpdates,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 23] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -158,6 +160,7 @@ impl Condition {
         Self::BmpStationTaskDead,
         Self::PeerDown,
         Self::PeerFlapping,
+        Self::PeerNotTakingUpdates,
     ];
 
     /// The stable, machine-readable reason code.
@@ -185,6 +188,7 @@ impl Condition {
             Self::BmpStationTaskDead => "bmp_station_task_dead",
             Self::PeerDown => PeerCondition::Down.code(),
             Self::PeerFlapping => PeerCondition::Flapping.code(),
+            Self::PeerNotTakingUpdates => PeerCondition::NotTakingUpdates.code(),
         }
     }
 }

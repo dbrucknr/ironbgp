@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use ironbgp_session::message::{PathAttribute, UpdateMessage};
 use ironbgp_session::transport::{
-    SessionCommand, SessionConfig, SessionEvent, SessionHandle, SessionUpdates, TerminationReason,
-    UpdateSender, UpdatesWritten,
+    SendProgress, SessionCommand, SessionConfig, SessionEvent, SessionHandle, SessionUpdates,
+    TerminationReason, UpdateSender, UpdatesWritten,
 };
 use ironbgp_types::{AsPath, Asn, Origin, PeerType};
 use tokio::sync::mpsc;
@@ -44,6 +44,7 @@ impl SessionHandle for MockSessionHandle {
             info.updates.get_or_insert_with(|| SessionUpdates {
                 sender: UpdateSender(self.update_tx.clone()),
                 written: UpdatesWritten::default(),
+                progress: SendProgress::default(),
             });
         }
         Some(event)

@@ -1,13 +1,15 @@
-//! `/readyz` and the metric for a peer that is down or whose sessions keep
-//! ending (ADR-124, #806), against the binary.
+//! `/readyz` and the metric for a peer that is down, whose sessions keep ending
+//! or that has stopped reading (ADR-124, ADR-125, #806), against the binary.
 //!
 //! The expectations are the issue's: each is a degradation that names the peer,
 //! and the daemon stays ready with status 200, since a restart would cure
-//! neither and would drop every other session.
+//! none and would drop every other session.
 
 mod common;
 
 use common::*;
+#[cfg(target_os = "linux")]
+use futures::StreamExt as _;
 use ironbgp_client::DaemonClient as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -121,4 +123,95 @@ async fn a_held_or_removed_peer_is_not_down() {
     readyz_until(&daemon, "peer_down", true).await;
     daemon.client.remove_peer(LOOPBACK).await.unwrap();
     readyz_until(&daemon, "peer_down", false).await;
+}
+
+/// A peer that stops reading is reported long before the `SendHoldTimer` ends
+/// its session, and no longer once it reads again. While it only stops for less
+/// than that, or reads slowly, nothing is.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_peer_that_stops_reading_is_said_to_until_it_reads_again() {
+    const REASON: &str = "peer_not_taking_updates";
+    // Each with a community of its own, so an UPDATE of its own: far more than
+    // the 16 KiB the peer's socket holds and the 64 KiB the daemon's may.
+    const ROUTES: u32 = 10_000;
+    let series = format!("ironbgpd_peer_condition{{peer=\"{ROUTE_PEER}\",condition=\"{REASON}\"}}");
+    let peer = RoutePeer::bind().await;
+    let mut site = Site::new(peer.table("export_default = \"accept\"\nconnect_retry_time = 1\n"));
+    RoutePeer::listen_for(&mut site);
+    site.choose_metrics_port = true;
+    site.choose_health_port = true;
+    let mut daemon = site.start().await;
+    let mut session = peer.accept_with_receive_buffer(&daemon, 16 * 1024).await;
+    let routes = (0..ROUTES)
+        .map(|i| {
+            let mut route = route(&format!("198.18.{}.{}/32", i >> 8, i & 255));
+            route.communities = vec![i];
+            route
+        })
+        .collect();
+    metric_until(&daemon, &series, 0.0).await;
+
+    let stopped = std::time::Instant::now();
+    daemon.client.originate_routes(routes).await.unwrap();
+    let answer = readyz_until(&daemon, REASON, true).await;
+    let after = stopped.elapsed().as_secs();
+    assert!((10..20).contains(&after), "after {after} s");
+    assert!(answer.contains("\"status\":\"degraded\""), "{answer}");
+    assert!(
+        answer.contains(&format!("{ROUTE_PEER} has acknowledged nothing")),
+        "{answer}"
+    );
+    assert!(!answer.contains("peer_down"), "still up: {answer}");
+    metric_until(&daemon, &series, 1.0).await;
+
+    // Slowly: a message every 5 ms. The peer's kernel acknowledges again once
+    // enough of its buffer is free, so the report may outlast the first reads.
+    let reader = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            session.reader.next().await.unwrap().unwrap();
+        }
+    });
+    readyz_until(&daemon, REASON, false).await;
+    // It stays unreported for longer than the time to be reported, with far
+    // more still to be sent than the peer has read.
+    let slowly = std::time::Instant::now();
+    while slowly.elapsed().as_secs() < 13 {
+        let answer = readyz(&daemon).await;
+        assert!(!answer.contains(REASON), "it reads: {answer}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let owed = "ironbgpd_bgp_outbound_pending_prefixes{peer=\"127.0.0.2\",afi=\"ipv4\"}";
+    let owed = metric_value(LOOPBACK, daemon.metrics_port, owed).await;
+    assert!(owed > Some(0.0), "the load was still under way: {owed:?}");
+    metric_until(&daemon, &series, 0.0).await;
+    assert!(!reader.is_finished(), "the session stayed up");
+    reader.abort();
+}
+
+/// A healthy peer that is sent one route and then nothing is not reported: its
+/// acknowledgement comes after the write, with no later write to notice it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_quiet_peer_that_took_its_last_route_is_not_said_to_have_stopped() {
+    let peer = RoutePeer::bind().await;
+    let mut site = Site::new(peer.table("export_default = \"accept\"\nconnect_retry_time = 1\n"));
+    RoutePeer::listen_for(&mut site);
+    site.choose_health_port = true;
+    let mut daemon = site.start().await;
+    let mut session = peer.accept(&daemon).await;
+    let prefix = "198.18.0.0/24".to_owned();
+    daemon.client.originate_route(route(&prefix)).await.unwrap();
+    let mut seen = Observed::default();
+    session
+        .observe_until_announced(&[prefix].into(), &mut seen)
+        .await;
+
+    let quiet = std::time::Instant::now();
+    while quiet.elapsed().as_secs() < 14 {
+        let answer = readyz(&daemon).await;
+        assert!(!answer.contains("peer_not_taking_updates"), "{answer}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }

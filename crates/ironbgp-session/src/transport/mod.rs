@@ -57,8 +57,8 @@ use tracing::Instrument as _;
 
 use crate::framing::FramingError;
 pub use crate::fsm::{
-    ConnectionRecord, InvalidSendHoldTime, SendHoldTime, SessionUpdates, UpdateSender,
-    UpdatesWritten,
+    ConnectionRecord, InvalidSendHoldTime, SendHoldTime, SendProgress, SessionUpdates,
+    UpdateSender, UpdatesWritten,
 };
 use crate::fsm::{
     Fsm, FsmConfig, FsmInput, FsmOutput, RequiredCapability, SessionInfo, UpdateRecovery,
@@ -117,11 +117,17 @@ pub const UPDATE_CHANNEL: usize = 16;
 const COLLISION_CANDIDATE_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
 /// While a message is unacknowledged, the session asks the transport what
-/// the peer has acknowledged at least this many times per `SendHoldTime`
-/// (ADR-067). A message's acknowledgement is then seen at most
-/// `SendHoldTime / SEND_HOLD_CHECKS` after it arrives, so a peer whose
-/// window closes is closed at most `SendHoldTime × (1 + 1 / SEND_HOLD_CHECKS)`
-/// after it took its last message: 540 s at the default 480 s.
+/// the peer has acknowledged this often ([`SendProgress`], ADR-125), and at
+/// least [`SEND_HOLD_CHECKS`] times per `SendHoldTime`. One system call for a
+/// session with something outstanding, none for an idle one.
+const PROGRESS_CHECK: Duration = Duration::from_secs(2);
+
+/// How often, at least, per `SendHoldTime` the session asks what the peer has
+/// acknowledged while a message is not (ADR-067). A message's acknowledgement
+/// is then seen at most `SendHoldTime / SEND_HOLD_CHECKS` after it arrives, so
+/// a peer whose window closes is closed at most
+/// `SendHoldTime × (1 + 1 / SEND_HOLD_CHECKS)` after it took its last message:
+/// 540 s at the default 480 s, and 482 s with [`PROGRESS_CHECK`].
 ///
 /// Latency, not correctness: at any value the timer expires only when a
 /// fresh look finds no message acknowledged since the last restart, so a
@@ -1757,8 +1763,9 @@ impl<T: BgpTransport> Session<T> {
     ///
     /// The transport is asked after every write, and with `look` even if
     /// nothing was written (the timer's own paths). While a message is
-    /// outstanding it is also asked every [`SEND_HOLD_CHECKS`]th of the
-    /// `SendHoldTime`, so that an acknowledgement is seen within that long.
+    /// outstanding it is also asked every [`PROGRESS_CHECK`], or
+    /// [`SEND_HOLD_CHECKS`]th of the `SendHoldTime` if that is sooner, so that
+    /// an acknowledgement is seen within that long.
     ///
     /// Returns whether a message was sent since the transport was last asked.
     /// Every path from a write to here is synchronous, so "now" is at most
@@ -1775,17 +1782,20 @@ impl<T: BgpTransport> Session<T> {
             Some(ack) => (ack.newly > 0, ack.outstanding),
             None => (written, false),
         };
-        if let Some(interval) = self.send_hold_interval {
-            let now = Instant::now();
-            if sent {
-                self.deadlines.arm(Timer::SendHold, now + interval);
-            }
-            if !outstanding {
-                self.deadlines.cancel(Timer::SendHoldCheck);
-            } else if self.deadlines.get(Timer::SendHoldCheck).is_none() {
-                self.deadlines
-                    .arm(Timer::SendHoldCheck, now + interval / SEND_HOLD_CHECKS);
-            }
+        let now = Instant::now();
+        link.out.progress().looked(sent, outstanding, now);
+        if sent && let Some(interval) = self.send_hold_interval {
+            self.deadlines.arm(Timer::SendHold, now + interval);
+        }
+        // Without a SendHoldTimer too (a negotiated HoldTime of zero): the
+        // progress is still reported.
+        if !outstanding {
+            self.deadlines.cancel(Timer::SendHoldCheck);
+        } else if self.deadlines.get(Timer::SendHoldCheck).is_none() {
+            let wait = self.send_hold_interval.map_or(PROGRESS_CHECK, |hold| {
+                PROGRESS_CHECK.min(hold / SEND_HOLD_CHECKS)
+            });
+            self.deadlines.arm(Timer::SendHoldCheck, now + wait);
         }
         sent
     }
@@ -3129,6 +3139,11 @@ impl<T: BgpTransport> Session<T> {
                 .as_ref()
                 .map(|link| link.out.updates_written().clone())
                 .unwrap_or_default(),
+            progress: self
+                .link
+                .as_ref()
+                .map(|link| link.out.progress().clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -4022,25 +4037,75 @@ mod tests {
             "written is not sent"
         );
         assert_eq!(session.deadlines.get(Timer::SendHold), Some(start + period));
-        let check = start + period / super::SEND_HOLD_CHECKS;
+        let wait = super::PROGRESS_CHECK;
+        let check = start + wait;
         assert_eq!(session.deadlines.get(Timer::SendHoldCheck), Some(check));
 
         // Unacknowledged at the check: nothing changes, and it looks again.
-        tokio::time::advance(period / super::SEND_HOLD_CHECKS).await;
+        tokio::time::advance(wait).await;
         assert!(session.on_timer(Timer::SendHoldCheck).is_none());
         assert_eq!(session.deadlines.get(Timer::SendHold), Some(start + period));
         assert_eq!(
             session.deadlines.get(Timer::SendHoldCheck),
-            Some(check + period / super::SEND_HOLD_CHECKS)
+            Some(check + wait)
         );
 
         // Acknowledged: the next check restarts the timer, and stops looking.
         peer.acknowledge(1);
-        tokio::time::advance(period / super::SEND_HOLD_CHECKS).await;
+        tokio::time::advance(wait).await;
         let seen = tokio::time::Instant::now();
         assert!(session.on_timer(Timer::SendHoldCheck).is_none());
         assert_eq!(session.deadlines.get(Timer::SendHold), Some(seen + period));
         assert_eq!(session.deadlines.get(Timer::SendHoldCheck), None);
+    }
+
+    /// ADR-067's bound where it is the shorter: a short `SendHoldTime` is still
+    /// looked at eight times.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_send_hold_time_is_looked_at_eight_times() {
+        let period = Duration::from_secs(8);
+        let start = tokio::time::Instant::now();
+        let (mut session, _peer, _handle) = acking_session(period);
+        session.restart_send_hold_timer(false);
+        assert_eq!(
+            session.deadlines.get(Timer::SendHoldCheck),
+            Some(start + Duration::from_secs(1))
+        );
+    }
+
+    /// The peer is silent since the first look that found something
+    /// outstanding, then since the last that found an acknowledgement, and not
+    /// at all once everything is acknowledged. Without a `SendHoldTimer` too.
+    #[tokio::test(start_paused = true)]
+    async fn silence_runs_from_the_last_acknowledgement() {
+        for hold in [Some(Duration::from_secs(480)), None] {
+            let (mut session, peer, _handle) = acking_session(Duration::from_secs(480));
+            session.send_hold_interval = hold;
+            let progress = session.link.as_ref().unwrap().out.progress().clone();
+            assert_eq!(progress.silent_since(), None);
+            let link = session.link.as_mut().unwrap();
+            link.out.queue(BgpMessage::Keepalive).unwrap();
+            assert!(matches!(link.out.try_flush(), Some(Ok(()))));
+
+            let first = tokio::time::Instant::now();
+            session.restart_send_hold_timer(false);
+            let look = async |session: &mut Session<AckingTransport>| {
+                let due = session.deadlines.get(Timer::SendHoldCheck).expect("looks");
+                tokio::time::advance(due - tokio::time::Instant::now()).await;
+                assert!(session.on_timer(Timer::SendHoldCheck).is_none());
+                tokio::time::Instant::now()
+            };
+            look(&mut session).await;
+            assert_eq!(progress.silent_since(), Some(first), "{hold:?}");
+            peer.acknowledge(1);
+            let seen = look(&mut session).await;
+            look(&mut session).await;
+            assert_eq!(progress.silent_since(), Some(seen), "{hold:?}");
+            peer.acknowledge(1);
+            look(&mut session).await;
+            assert_eq!(progress.silent_since(), None, "{hold:?}");
+            assert_eq!(session.deadlines.get(Timer::SendHoldCheck), None);
+        }
     }
 
     /// The deadline's own look: a message acknowledged since the last check
