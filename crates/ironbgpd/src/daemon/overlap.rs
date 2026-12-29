@@ -672,6 +672,7 @@ impl<A: IpAddress> FamilyQueue<A> {
                 .filter(|_| !fault(Fault::ChangeAheadTimedNow))
                 .map_or(time, |come| come.min(time));
             self.track(adj, nlri, since, &mut lost, false);
+            self.unhurry_if_settled(adj, &nlri);
             if let Some(come) = come
                 && !adj.contains(&nlri)
             {
