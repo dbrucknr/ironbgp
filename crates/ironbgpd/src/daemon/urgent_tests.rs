@@ -175,6 +175,13 @@ impl Net {
         net
     }
 
+    /// How many IPv4 prefixes are pending for the peer, and for how many
+    /// batches of changes a time is kept.
+    pub(super) fn pending_v4(&self) -> (usize, usize) {
+        let queue = &self.state.outbound[&PEER].v4;
+        (queue.pending(), queue.changes.checkpoints())
+    }
+
     /// The daemon, and the peer's end of the session's queue.
     pub(super) fn into_parts(self) -> (DaemonState, mpsc::Receiver<UpdateMessage>) {
         (self.state, self.rx)

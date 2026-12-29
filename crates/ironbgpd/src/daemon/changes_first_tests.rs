@@ -81,3 +81,28 @@ async fn a_batch_to_a_peer_that_keeps_up_goes_in_full_updates() {
         assert!(updates.len() <= 2, "{class:?}: {updates:?}");
     }
 }
+
+/// Prefixes announced and withdrawn again while the peer takes nothing are
+/// owed to nobody, and take no room.
+#[test]
+fn what_came_and_went_unsent_is_not_pending() {
+    let mut net = Net::new(1, &[]);
+    // The session's queue is full, of one route.
+    net.originate(Class::Ordinary, &[("203.0.113.1/32", 1)]);
+    net.originate(Class::Ordinary, &[("203.0.113.2/32", 2)]);
+    let (before, _) = net.pending_v4();
+    for class in [Class::Ordinary, Class::Urgent] {
+        for i in 0..1_000 {
+            net.originate(class, &[(&host(i), 1)]);
+            // Each goes only after the next has come, so one is always newer.
+            if let Some(last) = i.checked_sub(1) {
+                net.withdraw(class, &host(last));
+            }
+            let (pending, times) = net.pending_v4();
+            assert!(pending <= before + 2, "{class:?} {i}: {pending} pending");
+            assert!(times <= pending + 1, "{class:?} {i}: {times} times");
+        }
+        net.withdraw(class, &host(999));
+        assert_eq!(net.pending_v4().0, before, "{class:?}");
+    }
+}

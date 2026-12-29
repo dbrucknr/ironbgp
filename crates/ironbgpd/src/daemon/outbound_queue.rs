@@ -866,6 +866,19 @@ impl<A: IpAddress> SeqOrder<A> {
         Some(key * BLOCK + u64::from(block.live.trailing_zeros()))
     }
 
+    /// The lowest `seq` present that is at least `from`.
+    fn first_from(&self, from: u64) -> Option<u64> {
+        let (first, bit) = Self::split(from);
+        self.blocks.range(first..).find_map(|(&key, block)| {
+            let live = if key == first {
+                block.live & (u16::MAX << bit)
+            } else {
+                block.live
+            };
+            (live != 0).then(|| key * BLOCK + u64::from(live.trailing_zeros()))
+        })
+    }
+
     /// The records, in `seq` order, of `seq`s below `before` if it is given.
     fn iter_before(&self, before: Option<u64>) -> impl Iterator<Item = (u64, Nlri<A>)> + '_ {
         self.blocks
@@ -963,6 +976,9 @@ impl<A: IpAddress> DirtySet<A> {
             .back()
             .is_none_or(|&(seq, _)| seq != self.next_seq)
         {
+            if let Some(last) = self.marked_at.len().checked_sub(1) {
+                self.drop_if_empty(last);
+            }
             self.marked_at.push_back((self.next_seq, now));
         }
     }
@@ -1188,6 +1204,35 @@ impl<A: IpAddress> DirtySet<A> {
         Some(entry)
     }
 
+    /// Takes `nlri` out, for which nothing is owed any more though no UPDATE
+    /// went, and its batch's checkpoint if nothing else of the batch is
+    /// pending. [`trim_front`](Self::trim_front) drops only those before the
+    /// oldest prefix, which may stay for as long as the session has no room.
+    fn settle(&mut self, nlri: &Nlri<A>) {
+        let Some(entry) = self.remove(nlri) else {
+            return;
+        };
+        let after = self.marked_at.partition_point(|&(seq, _)| seq <= entry.seq);
+        // Not the last, which the marks that follow may belong to.
+        if after > 0 && after < self.marked_at.len() {
+            self.drop_if_empty(after - 1);
+        }
+    }
+
+    /// Drops the batch checkpoint `at` if nothing it covers is pending.
+    fn drop_if_empty(&mut self, at: usize) {
+        let from = self.marked_at[at].0;
+        let end = self
+            .marked_at
+            .get(at + 1)
+            .map_or(self.next_seq, |&(seq, _)| seq);
+        examined(1);
+        let offered = self.order.first_from(from).is_some_and(|seq| seq < end);
+        if !offered && self.apart.range(from..end).next().is_none() {
+            self.marked_at.remove(at);
+        }
+    }
+
     /// Nothing is pending: the lists are empty, their nodes freed one by one
     /// as their records left. Gives back the entries table a large burst left
     /// behind (a hash table keeps its room when emptied: 61 B per prefix of a
@@ -1216,6 +1261,11 @@ impl<A: IpAddress> DirtySet<A> {
             }
             self.spare.0.push(entries);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoints(&self) -> usize {
+        self.marked_at.len()
     }
 
     /// What emptied sets left, to be dropped outside any lock.
@@ -2338,6 +2388,15 @@ impl<A: IpAddress> FamilyQueue<A> {
                 }
                 _ => true,
             }
+    }
+
+    /// Takes `nlri` out of whichever set has it: nothing is owed for it any more,
+    /// though no UPDATE went.
+    pub(crate) fn settle(&mut self, nlri: &Nlri<A>) {
+        self.waiting.remove(nlri);
+        self.urgent_waiting.remove(nlri);
+        self.walked.settle(nlri);
+        self.changes.settle(nlri);
     }
 
     /// Takes `nlri` out of whichever set has it: its UPDATE was accepted, or
