@@ -24,12 +24,16 @@ struct Timed {
 }
 
 impl Timed {
+    /// A queue with room for everything: only the limit holds anything back.
     fn new(table: &[(&str, u32)]) -> Self {
+        Self::with_queue(10_000, table)
+    }
+
+    fn with_queue(slots: usize, table: &[(&str, u32)]) -> Self {
         let frozen = hold_trace::freeze();
         let start = hold_now();
-        // A queue with room for everything: only the limit holds anything back.
         let net = Net::configured(
-            10_000,
+            slots,
             table,
             usize::MAX,
             &format!("send_rate_limit = {RATE}"),
@@ -529,6 +533,11 @@ fn the_event_loop_wakes_for_the_limit() {
 
 /// The milliseconds the metric says `check` was held back.
 fn held_back_ms(check: impl FnOnce()) -> Option<u64> {
+    counted("ironbgpd_bgp_send_rate_limited_milliseconds_total", check)
+}
+
+/// What `check` added to the counter `name`, if it is there.
+fn counted(name: &str, check: impl FnOnce()) -> Option<u64> {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
@@ -537,7 +546,7 @@ fn held_back_ms(check: impl FnOnce()) -> Option<u64> {
         .snapshot()
         .into_vec()
         .into_iter()
-        .find(|(key, ..)| key.key().name() == "ironbgpd_bgp_send_rate_limited_milliseconds_total")
+        .find(|(key, ..)| key.key().name() == name)
         .map(|(.., value)| match value {
             DebugValue::Counter(ms) => ms,
             other => panic!("{other:?}"),
@@ -565,6 +574,35 @@ fn check_held_back_time() {
 #[test]
 fn the_time_held_back_is_counted() {
     check_held_back_time();
+}
+
+/// What stops the pump is named as what it is, also when the last UPDATE that the
+/// limit allows takes the last slot: a full queue is the peer's or the network's
+/// doing, and more rate would not help.
+#[test]
+fn a_full_queue_is_not_the_limit() {
+    const FULL: &str = "ironbgpd_bgp_outbound_queue_full_total";
+    let table = table(500);
+    let table = routes(&table, 1);
+    // What the limit allows at once, and End-of-RIB for IPv6, which has no routes.
+    let sent = SAVED + 1;
+    let unread = |slots| {
+        let mut peer = Timed::with_queue(slots, &table);
+        let requests = peer.net.state.room.take();
+        let queued = std::iter::from_fn(|| peer.net.take()).collect::<Vec<_>>();
+        assert_eq!(queued.len(), sent);
+        assert_eq!(
+            queued.iter().filter(|u| !u.announced.is_empty()).count(),
+            SAVED
+        );
+        requests
+    };
+    let mut until = Vec::new();
+    assert_eq!(counted(FULL, || until = unread(sent)), Some(1));
+    assert!(until.iter().any(|r| matches!(r.until, Until::Room(_))));
+    // One slot more, and it is the limit.
+    assert_eq!(counted(FULL, || until = unread(sent + 1)), None);
+    assert!(matches!(&until[..], [r] if matches!(r.until, Until::Limit(_))));
 }
 
 /// The series is there from the session's start, and only with a limit.
