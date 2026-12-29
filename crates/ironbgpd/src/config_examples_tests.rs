@@ -2,6 +2,7 @@
 //! configuration in the repository must still load, and a misspelt key in any
 //! table must be refused, naming the key, its table and its line.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -435,6 +436,24 @@ fn the_playbooks_service_is_the_guides() {
         read("deploy/ansible/roles/ironbgp/files/ironbgpd.service"),
         shown
     );
+    // The playbook checks a configuration under the service's restrictions.
+    let vars = read("deploy/ansible/roles/ironbgp/vars/main.yml");
+    let of_the_check: BTreeSet<_> = vars
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- --property="))
+        .map(str::to_owned)
+        .collect();
+    let of_the_service: BTreeSet<_> = shown
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| {
+            ["User", "Group", "NoNewPrivileges", "ReadWritePaths"].contains(key)
+                || key.starts_with("Protect")
+                || key.starts_with("Private")
+        })
+        .flat_map(|(key, values)| values.split(' ').map(move |v| format!("{key}={v}")))
+        .collect();
+    assert_eq!(of_the_check, of_the_service);
 }
 
 /// The settings the Graceful Restart warnings of a whole configuration name.

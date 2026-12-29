@@ -14,7 +14,7 @@ inventory=$(realpath "$1") setup=$(realpath "$2") a=$(realpath "$3") b=$(realpat
 cd "$(dirname "$0")/.."
 log=$(mktemp)
 other=$(mktemp --suffix=.yml)
-trap 'rm -f "$log" "$other" "$other.relative"' EXIT
+trap 'rm -f "$log" "$other" "$other.relative" "$other.home"' EXIT
 for key in health_port fib_install; do
   grep -q "^  $key:" "$setup" || { echo "the setup has no $key"; exit 2; }
 done
@@ -36,14 +36,15 @@ A() { play $(version a "$a") "$@"; }
 B() { play $(version b "$b") "$@"; }
 
 # As on a new host: there is no configuration, and a refused one leaves none.
-on_host 'systemctl disable --now ironbgpd; rm -f /etc/ironbgpd/ironbgpd.toml' >/dev/null || true
+on_host 'systemctl reset-failed; systemctl disable --now ironbgpd; rm -f /etc/ironbgpd/ironbgpd.toml' >/dev/null || true
 if A -e '{"ironbgp_daemon": {"local_as": 0, "bgp_id": "192.0.2.1"}}'; then
   fail "an invalid first configuration was accepted"
 fi
 grep -q 'AS 0 is reserved' "$log" || fail "refused, but not for the configuration"
 # shellcheck disable=SC2016
 [ -z "$(on_host 'cd /etc/ironbgpd; for f in ironbgpd.toml ironbgpd.toml.new; do [ ! -e $f ] || echo $f; done')" ] || fail "left a configuration behind"
-ok "an invalid first configuration leaves none"
+[ -z "$(on_host 'systemctl list-units --failed --no-legend "run-*"')" ] || fail "left a failed unit behind"
+ok "an invalid first configuration leaves none, nor a failed unit"
 
 A -e ironbgp_restart=true || fail "the first deployment"
 ok "deploys, and every session comes up"
@@ -157,6 +158,16 @@ grep -q 'server.key' "$log" || fail "refused, but not for the key"
 [ "$(state)" = "$before" ] || fail "refused the key, but something changed"
 ok "a key that only root can read is refused, and the daemon goes on"
 on_host "chgrp ironbgpd $tls/server.key; chmod 640 $tls/server.key"
+# In /home, where its user could read it and the service cannot.
+on_host "mkdir -m 755 /home/scenario; cp -p $tls/server.key /home/scenario/"
+sed 's|tls/server.key|/home/scenario/server.key|' "$other" >"$other.home"
+if A -e "@$other.home" -e ironbgp_restart=true -e ironbgp_check_sessions=false; then
+  fail "a key that the service cannot see was accepted"
+fi
+grep -q '/home/scenario/server.key' "$log" || fail "refused, but not for the key in /home"
+[ "$(state)" = "$before" ] || fail "refused the key in /home, but something changed"
+on_host 'rm -r /home/scenario'
+ok "a key that the service's restrictions hide is refused"
 with_tls || fail "mutual TLS on another port"
 ok "checks the sessions over mutual TLS, on the setup's own ports"
 

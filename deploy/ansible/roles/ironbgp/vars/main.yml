@@ -20,3 +20,25 @@ ironbgp_client_all: "{{ {'address': ironbgp_management_url} | combine(ironbgp_cl
 ironbgp_client_environment: >-
   {{ dict(ironbgp_client_all.keys() | map('upper') | map('regex_replace', '^', 'IRONBGP_')
   | zip(ironbgp_client_all.values())) }}
+
+# Runs a command as ironbgpd.service would: its user and what it may see. Each
+# property is in files/ironbgpd.service too (a test compares them).
+ironbgp_as_the_service:
+  - systemd-run
+  - --quiet
+  - --wait
+  - --pipe
+  # Not kept by systemd as a failed unit when the check refuses.
+  - --collect
+  - --property=User=ironbgpd
+  - --property=Group=ironbgpd
+  - --property=NoNewPrivileges=yes
+  - --property=ProtectSystem=strict
+  - --property=ProtectHome=yes
+  - --property=PrivateTmp=yes
+  - --property=ReadWritePaths=/etc/ironbgpd
+  - --property=ReadWritePaths=/var/lib/ironbgpd
+ironbgp_check:
+  - "/opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd"
+  - check
+  - /etc/ironbgpd/ironbgpd.toml

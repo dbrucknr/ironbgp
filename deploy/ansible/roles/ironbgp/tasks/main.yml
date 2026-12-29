@@ -103,11 +103,10 @@
   loop: [/etc/ironbgpd, /var/lib/ironbgpd]
 
 # `validate` runs the new version on the new file first. If it finds an error, the
-# play stops and the file in use stays as it was. The check sees the new file in
-# the place of the one in use (a mount that only it sees), because what the daemon
-# saved, its journal and relative paths are found from there; and it runs as the
-# service does: as its user, who has to be able to read what the file names, and
-# in /, where a relative path that is not a TLS file's is looked for. For the mount, the
+# play stops and the file in use stays as it was. The check runs under the
+# service's own restrictions and sees the new file in the place of the one in use
+# (a mount that only it sees), so that it finds what a start would: what the daemon
+# saved, its journal, relative paths, and files it may not read. For the mount, the
 # first time, there is an empty file. The file can have passwords, so the
 # difference is not shown.
 - name: Write the configuration
@@ -122,24 +121,16 @@
       trap "rm -f ironbgpd.toml.new; [ -s ironbgpd.toml ] || rm -f ironbgpd.toml" EXIT;
       install -o root -g ironbgpd -m 0640 %s ironbgpd.toml.new;
       [ -e ironbgpd.toml ] || touch ironbgpd.toml;
-      unshare -m sh -ec "mount --bind ironbgpd.toml.new ironbgpd.toml; cd /;
-      exec runuser -u ironbgpd -- /opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd
-      check /etc/ironbgpd/ironbgpd.toml"'
+      {{ ironbgp_as_the_service | join(' ') }}
+      --property=BindReadOnlyPaths=/etc/ironbgpd/ironbgpd.toml.new:/etc/ironbgpd/ironbgpd.toml
+      {{ ironbgp_check | join(' ') }}'
   diff: false
 
 # `validate` does not run for a file that stays the same, and another version may
 # refuse what this one accepts, or what is saved beside it.
 - name: Check the configuration in place with this version
   ansible.builtin.command:
-    argv:
-      - runuser
-      - -u
-      - ironbgpd
-      - --
-      - "/opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd"
-      - check
-      - /etc/ironbgpd/ironbgpd.toml
-    chdir: /
+    argv: "{{ ironbgp_as_the_service + ironbgp_check }}"
   changed_when: false
 
 - name: Create the directory for what the setup adds to the service
