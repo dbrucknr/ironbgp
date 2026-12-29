@@ -86,10 +86,45 @@ mod tests {
     #[cfg(all(target_os = "linux", not(feature = "dhat-heap")))]
     #[test]
     fn the_counts_follow_what_is_allocated_and_what_is_touched() {
+        in_own_process(
+            "the_counts_follow_what_is_allocated_and_what_is_touched",
+            check_the_counts,
+        );
+    }
+
+    /// Runs `body`, the test `name` of this module, in a process that runs no
+    /// other test. Both counts are of the whole process, so what tests beside
+    /// it allocate and free would be counted as well.
+    #[cfg(all(target_os = "linux", not(feature = "dhat-heap")))]
+    fn in_own_process(name: &str, body: fn()) {
+        const CHILD: &str = "IRONBGPD_ISOLATED_TEST";
+        let module = module_path!();
+        let module = module.split_once("::").map_or(module, |(_, m)| m);
+        let test = format!("{module}::{name}");
+        if std::env::var(CHILD).is_ok_and(|v| v == test) {
+            body();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.as_str(), "--exact", "--test-threads=1"])
+            .env(CHILD, &test)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // A name that matches no test also ends well.
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{test} in its own process:\n{stdout}\n{stderr}"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "dhat-heap")))]
+    fn check_the_counts() {
         use super::{allocated, resident};
 
         const HELD: usize = 256 << 20;
-        // Far more than other tests in this process allocate or free meanwhile.
+        // Far more than the test harness allocates or frees meanwhile.
         const NOISE: usize = 64 << 20;
         let counts = || (allocated().unwrap(), resident().unwrap());
 

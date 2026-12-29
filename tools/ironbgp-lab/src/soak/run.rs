@@ -84,6 +84,10 @@ pub struct Args {
     /// Routes per request in a load or a burst.
     #[arg(long, default_value_t = 2000)]
     pub batch: usize,
+    /// Send a load at no more than this many routes a second, not as fast as
+    /// ironbgpd takes them. Bursts are not slowed.
+    #[arg(long)]
+    pub load_rate: Option<f64>,
     #[arg(long, default_value_t = 1)]
     pub seed: u64,
     /// Seconds between samples of the daemon and its process.
@@ -136,6 +140,7 @@ impl Args {
             probe_rate: self.probe_rate,
             toggle: self.toggle,
             in_load: IN_LOAD_MAX,
+            load_rate: self.load_rate.unwrap_or(0.0),
         }
     }
 
@@ -170,6 +175,10 @@ impl Args {
             (
                 numbers.iter().any(|n| !n.is_finite() || *n <= 0.0),
                 "durations and rates must be above 0".to_owned(),
+            ),
+            (
+                self.load_rate.is_some_and(|r| !r.is_finite() || r < 1.0),
+                "--load-rate: at least 1 route a second".into(),
             ),
             (
                 !(10..=BULK_MAX).contains(&self.routes),

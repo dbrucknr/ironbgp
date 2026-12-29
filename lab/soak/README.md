@@ -142,6 +142,10 @@ before it is ended, which is once the router has caught up, and hold until then.
 The time is that of the first probe lost, so it is known to one interval between
 probes (50 ms by default).
 
+A load is sent as fast as ironbgpd takes it, or with `--load-rate` at no more
+than that many routes a second, which shows whether a router that is given a
+table more slowly acts on a block sooner.
+
 The single changes go on through load, steady and burst, by the API's
 single-change calls, which go ahead of a batch's backlog (ADR-082), or with `--urgent` by
 the urgent calls (ADR-122). They are sent on
