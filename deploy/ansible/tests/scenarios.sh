@@ -96,6 +96,20 @@ A -e ironbgp_restart=true || fail "going back"
 state | grep -q '/opt/ironbgp/scenario-a/bin/ironbgpd' || fail "the old version does not run"
 ok "goes back to the old version"
 
+# shellcheck disable=SC2016
+on_host 'for try in $(seq 20); do
+    systemctl restart ironbgpd; sleep 0.2; touch /etc/ironbgpd/ironbgpd.toml
+    at=$(date -d "$(systemctl show --value -p ExecMainStartTimestamp ironbgpd)" +%s)
+    [ "$at" != "$(stat -c %Z /etc/ironbgpd/ironbgpd.toml)" ] || { echo same second; exit; }
+    systemctl reset-failed ironbgpd
+  done' | grep -q 'same second' || fail "could not write the configuration in the second of a start"
+A || fail "a configuration from the second of the start"
+grep -q 'still runs with' "$log" || fail "a configuration from just after the start is not noticed"
+A -e ironbgp_restart=true || fail "the restart for it"
+A || fail "the run after it"
+if grep -q 'still runs with' "$log"; then fail "a restart is still due after the restart"; fi
+ok "a configuration written in the second of a start, but after it, needs a restart"
+
 before=$(state)
 # shellcheck disable=SC2046
 if play $(version a "$b"); then fail "other programs were accepted under the same version"; fi

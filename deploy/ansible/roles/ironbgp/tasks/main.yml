@@ -197,10 +197,17 @@
     systemctl is-active --quiet ironbgpd || { echo stopped; exit 0; }
     pid=$(systemctl show --value -p MainPID ironbgpd)
     started=$(date -d "$(systemctl show --value -p ExecMainStartTimestamp ironbgpd)" +%s)
-    if [ "$(readlink "/proc/$pid/exe")" != "$(readlink -f /usr/local/bin/ironbgpd)" ]; then
-      echo stale
-    elif [ "$(stat -c %Y /etc/ironbgpd/ironbgpd.toml)" -gt "$started" ] ||
-         [ "$(stat -c %Y /etc/systemd/system/ironbgpd.service)" -gt "$started" ]; then
+    # systemd gives whole seconds. Within one, use the kernel: ticks after boot.
+    exact=$(awk -v now="$(date +%s.%N)" -v up="$(cut -d' ' -f1 /proc/uptime)" \
+      -v hz="$(getconf CLK_TCK)" '{ printf "%.3f", now - up + $22 / hz }' "/proc/$pid/stat")
+    # When the file was put there (%Z), not when it was written. If the two are too
+    # close to tell, a restart is due.
+    later() {
+      awk -v at="$(stat -c %.6Z "$1")" -v started="$started" -v exact="$exact" \
+        'BEGIN { s = int(at); exit !(s > started || (s == started && at > exact - 0.05)) }'
+    }
+    if [ "$(readlink "/proc/$pid/exe")" != "$(readlink -f /usr/local/bin/ironbgpd)" ] ||
+       later /etc/ironbgpd/ironbgpd.toml || later /etc/systemd/system/ironbgpd.service; then
       echo stale
     else
       echo current
