@@ -35,6 +35,16 @@ A() { play $(version a "$a") "$@"; }
 # shellcheck disable=SC2046
 B() { play $(version b "$b") "$@"; }
 
+# As on a new host: there is no configuration, and a refused one leaves none.
+on_host 'systemctl disable --now ironbgpd; rm -f /etc/ironbgpd/ironbgpd.toml' >/dev/null || true
+if A -e '{"ironbgp_daemon": {"local_as": 0, "bgp_id": "192.0.2.1"}}'; then
+  fail "an invalid first configuration was accepted"
+fi
+grep -q 'AS 0 is reserved' "$log" || fail "refused, but not for the configuration"
+# shellcheck disable=SC2016
+[ -z "$(on_host 'cd /etc/ironbgpd; for f in ironbgpd.toml ironbgpd.toml.new; do [ ! -e $f ] || echo $f; done')" ] || fail "left a configuration behind"
+ok "an invalid first configuration leaves none"
+
 A -e ironbgp_restart=true || fail "the first deployment"
 ok "deploys, and every session comes up"
 
@@ -53,7 +63,7 @@ ok "an invalid configuration is refused, with the reason, and the old one kept"
 
 sed 's|^  health_port:.*|&\n  planned_restart_record: /etc/ironbgpd/ironbgpd.toml|' "$setup" >"$other"
 if A -e "@$other"; then fail "a record in the configuration file was accepted"; fi
-grep -q 'is the configuration file itself' "$log" || fail "refused, but not for the path"
+grep -q 'the planned-restart record' "$log" || fail "refused, but not for the path"
 [ "$(state)" = "$before" ] || fail "refused the path, but something changed"
 ok "a path that is the configuration file is refused"
 
@@ -140,6 +150,13 @@ ok "checks the sessions over mutual TLS, on the setup's own ports"
 # that cannot be combined with installing them.
 sed -E 's/^  fib_install:.*/  fib_install: true\n  fib_required: true\n  fib_table: 1000\n  next_hop_table: 254/
   /^  (forwarding_state_after_|graceful_restart_time|restart_marker|replay_timeout|shutdown_mode)/d' "$setup" >"$other"
+before=$(state)
+on_host 'echo "version = 99" > /etc/ironbgpd/ironbgpd.toml.fib-journal'
+if A -e "@$other" -e ironbgp_restart=true; then fail "a journal it cannot read was accepted"; fi
+grep -q 'fib-journal' "$log" || fail "refused, but not for the journal"
+[ "$(state)" = "$before" ] || fail "refused the journal, but something changed"
+on_host 'rm /etc/ironbgpd/ironbgpd.toml.fib-journal'
+ok "a journal of kernel routes that the new version cannot read is found first"
 capabilities() { on_host 'systemctl show -p AmbientCapabilities ironbgpd'; }
 A -e "@$other" -e ironbgp_restart=true || fail "a setup that installs kernel routes"
 capabilities | grep -q cap_net_admin || fail "the service may not change kernel routes"
