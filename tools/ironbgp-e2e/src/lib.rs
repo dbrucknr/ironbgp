@@ -47,7 +47,7 @@ use ironbgp_client::{
     DaemonClient, IronbgpClient,
     types::{Route, SessionState},
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use testcontainers::{
     ContainerAsync, GenericImage, ImageExt,
     core::{ContainerPort, Mount, WaitFor, wait::HealthWaitStrategy},
@@ -71,24 +71,49 @@ pub fn ironbgpd_image() -> GenericImage {
     e2e_image(IRONBGPD_IMAGE)
 }
 
-/// The user the harnesses run ironbgpd as: root, not the image's own
-/// unprivileged user (#239). They write each configuration to a temporary
-/// file that only its owner can read, mount it as `/etc/ironbgpd.toml`, so
-/// that the daemon's state files beside it are in `/etc`, and some change
-/// the container's routes with `docker exec ... ip route`. None of that is
-/// how the image is meant to be run; `tests/image_user.rs` runs it as it
-/// ships, and [`FibHarness::new_as_image_user`] installs routes that way.
-pub const HARNESS_DAEMON_USER: &str = "0:0";
-
-/// Where a container of the image as it ships reads its configuration: in
-/// `/etc/ironbgpd`, a directory its user owns, so that the state the daemon
-/// keeps beside the file by default can be written.
+/// Where a container of the image reads its configuration: in
+/// `/etc/ironbgpd`, a directory the image's user owns, so that the state the
+/// daemon keeps beside the file by default can be written.
+///
+/// The harnesses run ironbgpd as the image ships it, as its own unprivileged
+/// user (#239). A configuration mounted here must be readable by that user
+/// ([`daemon_config_file`]), and a command that changes a container's
+/// interfaces or routes needs [`docker_output_as_root`].
 pub const IMAGE_CONFIG_PATH: &str = "/etc/ironbgpd/ironbgpd.toml";
 
-/// The `docker run` argument for [`HARNESS_DAEMON_USER`], for `image`'s
-/// containers: none for an image other than ironbgpd's.
-fn harness_user_argument(image: &str) -> Option<String> {
-    (image == IRONBGPD_IMAGE).then(|| format!("--user={HARNESS_DAEMON_USER}"))
+/// An empty temporary file for a daemon's configuration, readable by every
+/// user: a [`NamedTempFile`] is its owner's alone, and the daemon runs as the
+/// image's user.
+///
+/// # Panics
+///
+/// Panics if the file cannot be created.
+#[must_use]
+pub fn daemon_config_file() -> NamedTempFile {
+    let file = NamedTempFile::new().expect("create a temporary ironbgpd config");
+    std::fs::set_permissions(
+        file.path(),
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
+    )
+    .expect("make the ironbgpd config readable");
+    file
+}
+
+/// An empty temporary directory to mount in a daemon's container, which the
+/// image's user may write to: a [`TempDir`] is its owner's alone.
+///
+/// # Panics
+///
+/// Panics if the directory cannot be created.
+#[must_use]
+pub fn daemon_directory() -> TempDir {
+    let dir = tempfile::tempdir().expect("create a temporary directory");
+    std::fs::set_permissions(
+        dir.path(),
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o777),
+    )
+    .expect("make the directory writable");
+    dir
 }
 
 /// Mock RTR server image built by `just e2e` from `e2e/Dockerfile.mock-rtr`,
@@ -792,7 +817,7 @@ fn write_gobgp_source_config() -> NamedTempFile {
 /// Use [`write_daemon_config_no_policy`] or [`write_daemon_config_import_only`]
 /// when testing RFC 8212 default-reject semantics.
 fn write_daemon_config(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -836,7 +861,7 @@ export_default = "accept"
 /// rather than merely making a timer race unlikely. Otherwise identical to
 /// [`write_daemon_config`].
 fn write_daemon_config_no_hold_time(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -874,7 +899,7 @@ export_default = "accept"
 /// published port, which Docker forwards to the container's own address, not
 /// to its loopback, where the default would leave it.
 fn write_daemon_config_with_metrics(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -916,7 +941,7 @@ fn write_daemon_config_rpki(
     rpki_host: Ipv4Addr,
     rov: &str,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -957,7 +982,7 @@ export_default = "accept"
 /// container) is thus treated as our Customer — RFC 9234 §5 ingress leak
 /// detection applies. Otherwise identical to [`write_daemon_config`].
 fn write_daemon_config_role(peer_ip: Ipv4Addr, peer_as: u32) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -989,7 +1014,7 @@ fn write_daemon_config_fault_injection(
     control_ip: Ipv4Addr,
     fault_peer_addr: Ipv4Addr,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1030,7 +1055,7 @@ fn write_daemon_config_fault_injection_confederation_id(
     control_ip: Ipv4Addr,
     fault_peer_addr: Ipv4Addr,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd confederation-id-only config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1070,7 +1095,7 @@ fn write_daemon_config_fault_injection_confed_member(
     control_ip: Ipv4Addr,
     fault_peer_addr: Ipv4Addr,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd confed-member config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1153,7 +1178,7 @@ fn write_gobgp_config_confed_control() -> NamedTempFile {
 /// Writes an ironbgpd config with `local_ipv6` set for eBGP IPv6 next-hop
 /// rewrite.  All other settings are identical to [`write_daemon_config`].
 fn write_daemon_config_v6(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1191,7 +1216,7 @@ export_default = "accept"
 /// Used by [`Ipv6TransportHarness`] to prove ironbgpd actually dials a BGP
 /// session over IPv6.
 fn write_daemon_config_v6_transport(peer: Ipv6Addr, remote_as: u32) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd v6-transport config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1220,7 +1245,7 @@ export_default = "accept"
 /// default to `Reject`.  No routes are accepted into the Loc-RIB and no routes
 /// are advertised to peers unless an explicit policy term matches.
 fn write_daemon_config_no_policy(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1255,7 +1280,7 @@ remote_as = {remote_as}
 /// Routes are accepted into the Loc-RIB but not re-advertised to any peer:
 /// for eBGP peers the RFC 8212 export default is `Reject`.
 fn write_daemon_config_import_only(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1296,7 +1321,7 @@ import_default = "accept"
 /// Panics if the temporary file cannot be created or written.
 #[must_use]
 pub fn write_daemon_config_ipv4_accept_ipv6_reject(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1343,7 +1368,7 @@ export_default    = "accept"
 /// Panics if the temporary file cannot be created or written.
 #[must_use]
 pub fn write_daemon_config_v6_export_reject(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd v6-export-reject config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1455,7 +1480,7 @@ fn write_daemon_config_gr_with(
     restart_time: u16,
     daemon_lines: &str,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd GR config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1508,7 +1533,7 @@ pub fn write_daemon_config_gr_v6_observer(
     observer_ip: Ipv4Addr,
     observer_as: u32,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd GR v6 observer config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1556,7 +1581,7 @@ pub fn write_daemon_config_fast_retry(
     peers: &[(Ipv4Addr, u32)],
     connect_retry_secs: u16,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd fast-retry config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1602,7 +1627,7 @@ pub fn write_daemon_config_gr_restarting(
     peers: &[(Ipv4Addr, u32)],
     restart_time: u16,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd GR restarting config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1647,7 +1672,7 @@ export_default = "accept"
 /// Panics if the temporary file cannot be created or written.
 #[must_use]
 pub fn write_daemon_config_md5(peers: &[(Ipv4Addr, u32)], key: &str) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd md5 config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -1810,70 +1835,7 @@ pub fn docker_start_with_caps(
     publish: Option<u16>,
     cmd: Option<&str>,
 ) -> ContainerGuard {
-    docker_start_as(
-        harness_user_argument(image),
-        name,
-        image,
-        network,
-        ip,
-        cap_net_admin,
-        privileged,
-        volume_src,
-        volume_dst,
-        publish,
-        cmd,
-    )
-}
-
-/// [`docker_start_with_caps`] for ironbgpd, as the image's own user rather
-/// than [`HARNESS_DAEMON_USER`]. `volume_src` must be readable by that user.
-///
-/// # Panics
-///
-/// Panics if `docker run` exits non-zero.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn docker_start_daemon_as_image_user(
-    name: &str,
-    network: &str,
-    ip: Option<&str>,
-    cap_net_admin: bool,
-    volume_src: &str,
-    volume_dst: &str,
-    publish: Option<u16>,
-    cmd: Option<&str>,
-) -> ContainerGuard {
-    docker_start_as(
-        None,
-        name,
-        IRONBGPD_IMAGE,
-        network,
-        ip,
-        cap_net_admin,
-        false,
-        volume_src,
-        volume_dst,
-        publish,
-        cmd,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn docker_start_as(
-    user: Option<String>,
-    name: &str,
-    image: &str,
-    network: &str,
-    ip: Option<&str>,
-    cap_net_admin: bool,
-    privileged: bool,
-    volume_src: &str,
-    volume_dst: &str,
-    publish: Option<u16>,
-    cmd: Option<&str>,
-) -> ContainerGuard {
     let mut args: Vec<String> = vec![format!("--name={name}"), format!("--network={network}")];
-    args.extend(user);
     if let Some(fixed_ip) = ip {
         args.push(format!("--ip={fixed_ip}"));
     }
@@ -1911,7 +1873,6 @@ pub fn docker_start_with_metrics(
     cmd: &str,
 ) -> ContainerGuard {
     let mut args: Vec<String> = vec![format!("--name={name}"), format!("--network={network}")];
-    args.extend(harness_user_argument(image));
     args.extend([
         format!("--volume={volume_src}:{volume_dst}"),
         publish_argument(IRONBGPD_GRPC_PORT),
@@ -1946,7 +1907,6 @@ pub fn docker_start_with_net_admin_and_metrics(
     cmd: &str,
 ) -> ContainerGuard {
     let mut args: Vec<String> = vec![format!("--name={name}"), format!("--network={network}")];
-    args.extend(harness_user_argument(image));
     args.extend([
         format!("--ip={ip}"),
         "--cap-add=NET_ADMIN".into(),
@@ -2081,9 +2041,9 @@ impl Md5Harness {
             Some(&ironbgpd_ip_str),
             true,
             &ironbgpd_config_path,
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
             Some(IRONBGPD_GRPC_PORT),
-            Some("/etc/ironbgpd.toml"),
+            Some(IMAGE_CONFIG_PATH),
         );
 
         let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
@@ -2162,7 +2122,7 @@ pub fn write_gobgp_config_md5_dialer(ironbgpd_ip: &str, key: Option<&str>) -> Na
 /// Panics if the temporary file cannot be created or written.
 #[must_use]
 pub fn write_daemon_config_md5_inbound_only(peer: Ipv4Addr, key: &str) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd md5 inbound config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -2234,9 +2194,9 @@ impl Md5InboundHarness {
             Some(&ironbgpd_ip_str),
             true,
             &ironbgpd_config_path,
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
             Some(IRONBGPD_GRPC_PORT),
-            Some("/etc/ironbgpd.toml"),
+            Some(IMAGE_CONFIG_PATH),
         );
         let client = IronbgpClient::connect(management_url(&ironbgpd.0))
             .expect("connect IronbgpClient for Md5InboundHarness");
@@ -2296,32 +2256,6 @@ fn add_daemon_settings(config: &NamedTempFile, settings: &str) {
     std::fs::write(path, with).expect("write daemon settings");
 }
 
-/// ironbgpd with `CAP_NET_ADMIN` as the image's own user, for
-/// [`FibHarness::new_as_image_user`].
-fn start_fib_daemon_as_image_user(
-    name: &str,
-    network: &str,
-    ip: &str,
-    config: &NamedTempFile,
-) -> ContainerGuard {
-    // The temporary file is its owner's alone; the daemon's user must read it.
-    std::fs::set_permissions(
-        config.path(),
-        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
-    )
-    .expect("make the ironbgpd config readable");
-    docker_start_daemon_as_image_user(
-        name,
-        network,
-        Some(ip),
-        true,
-        config.path().to_str().expect("UTF-8 config path"),
-        IMAGE_CONFIG_PATH,
-        Some(IRONBGPD_GRPC_PORT),
-        Some(IMAGE_CONFIG_PATH),
-    )
-}
-
 /// Test harness for FIB integration tests.
 ///
 /// Starts ironbgpd with `CAP_NET_ADMIN` so `FibWriter` can issue
@@ -2359,7 +2293,7 @@ impl FibHarness {
     /// Panics if Docker is not running, either image is missing, or the BGP
     /// session does not reach `Established` within 30 seconds.
     pub async fn new() -> Self {
-        Self::start(None, false, "", false).await
+        Self::start(None, false, "").await
     }
 
     /// Like [`FibHarness::new`], with `settings` as extra lines of the
@@ -2370,7 +2304,7 @@ impl FibHarness {
     /// Panics if Docker is not running, either image is missing, or the BGP
     /// session does not reach `Established` within 30 seconds.
     pub async fn new_with_daemon_settings(settings: &str) -> Self {
-        Self::start(None, false, settings, false).await
+        Self::start(None, false, settings).await
     }
 
     /// Like [`FibHarness::new`] but the GoBGP session has agreed to honor the
@@ -2384,7 +2318,7 @@ impl FibHarness {
     /// Panics if Docker is not running, either image is missing, or the BGP
     /// session does not reach `Established` within 30 seconds.
     pub async fn new_with_blackhole(authorized_prefixes: &[&str]) -> Self {
-        Self::start(Some(authorized_prefixes), false, "", false).await
+        Self::start(Some(authorized_prefixes), false, "").await
     }
 
     /// [`FibHarness::new_with_blackhole`] plus the metrics port of
@@ -2395,29 +2329,10 @@ impl FibHarness {
     /// Panics if Docker is not running, either image is missing, or the BGP
     /// session does not reach `Established` within 30 seconds.
     pub async fn new_with_metrics_and_blackhole(authorized_prefixes: &[&str]) -> Self {
-        Self::start(Some(authorized_prefixes), true, "", false).await
+        Self::start(Some(authorized_prefixes), true, "").await
     }
 
-    /// Like [`FibHarness::new`], but ironbgpd runs as the image's own
-    /// unprivileged user, not [`HARNESS_DAEMON_USER`], with its configuration
-    /// mounted where the image expects it (`/etc/ironbgpd/`, which that user
-    /// owns) and `CAP_NET_ADMIN` granted only as `--cap-add`: the image as
-    /// it is meant to be run (#239).
-    ///
-    /// # Panics
-    ///
-    /// Panics if Docker is not running, either image is missing, or the BGP
-    /// session does not reach `Established` within 30 seconds.
-    pub async fn new_as_image_user() -> Self {
-        Self::start(None, false, "", true).await
-    }
-
-    async fn start(
-        blackhole: Option<&[&str]>,
-        metrics: bool,
-        settings: &str,
-        as_image_user: bool,
-    ) -> Self {
+    async fn start(blackhole: Option<&[&str]>, metrics: bool, settings: &str) -> Self {
         let test_id = alloc_test_id();
         let tag = if metrics { "fib-metrics" } else { "fib" };
         let network_name = format!("ironbgp-{tag}-test-{test_id}");
@@ -2465,23 +2380,15 @@ impl FibHarness {
         wait_container_healthy(&gobgpd.0, Duration::from_secs(30));
 
         // CAP_NET_ADMIN is required for FibWriter to issue RTM_NEWROUTE via netlink.
-        let ironbgpd = if as_image_user {
-            assert!(!metrics && blackhole.is_none(), "not combined yet");
-            start_fib_daemon_as_image_user(
-                &format!("ironbgpd-{tag}-image-user-{test_id}"),
-                &network_name,
-                &ironbgpd_ip_str,
-                &ironbgpd_config,
-            )
-        } else if metrics {
+        let ironbgpd = if metrics {
             docker_start_with_net_admin_and_metrics(
                 &format!("ironbgpd-{tag}-{test_id}"),
                 IRONBGPD_IMAGE,
                 &network_name,
                 &ironbgpd_ip_str,
                 &ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
-                "/etc/ironbgpd.toml",
+                IMAGE_CONFIG_PATH,
+                IMAGE_CONFIG_PATH,
             )
         } else {
             docker_start(
@@ -2491,9 +2398,9 @@ impl FibHarness {
                 Some(&ironbgpd_ip_str),
                 true,
                 &ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
+                IMAGE_CONFIG_PATH,
                 Some(IRONBGPD_GRPC_PORT),
-                Some("/etc/ironbgpd.toml"),
+                Some(IMAGE_CONFIG_PATH),
             )
         };
 
@@ -2534,7 +2441,7 @@ impl FibHarness {
     /// Panics if Docker is not running, either image is missing, or the BGP
     /// session does not reach `Established` within 30 seconds.
     pub async fn new_with_metrics() -> Self {
-        Self::start(None, true, "", false).await
+        Self::start(None, true, "").await
     }
 
     /// Announce a prefix from GoBGP into ironbgpd's RIB.
@@ -2721,8 +2628,8 @@ impl MetricsHarness {
             IRONBGPD_IMAGE,
             &network_name,
             &ironbgpd_config_path,
-            "/etc/ironbgpd.toml",
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
+            IMAGE_CONFIG_PATH,
         );
 
         let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
@@ -2848,15 +2755,11 @@ impl RpkiHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rpki-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(ironbgpd_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -2942,15 +2845,11 @@ impl RoleHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-role-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(ironbgpd_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -3109,15 +3008,11 @@ impl FaultInjectionHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-fault-injection-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(ironbgpd_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -3217,15 +3112,11 @@ impl CollisionHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(ironbgpd_name)
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(ironbgpd_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -3667,7 +3558,7 @@ pub async fn wait_for_kernel_route_withdrawn(
 
 // ── Commands in containers ────────────────────────────────────────────────────
 
-/// Runs `args` in `container_id` and returns what it printed.
+/// Runs `args` in `container_id` as its own user and returns what it printed.
 ///
 /// # Panics
 ///
@@ -3675,14 +3566,32 @@ pub async fn wait_for_kernel_route_withdrawn(
 /// query is never mistaken for an empty answer.
 #[must_use]
 pub fn docker_output(container_id: &str, args: &[&str]) -> String {
+    docker_exec_output(&[container_id], args)
+}
+
+/// [`docker_output`] as root, with the capabilities the container was given:
+/// for a test that changes the interfaces or routes of a container whose own
+/// user cannot, such as ironbgpd's.
+///
+/// # Panics
+///
+/// As [`docker_output`].
+#[must_use]
+pub fn docker_output_as_root(container_id: &str, args: &[&str]) -> String {
+    docker_exec_output(&["--user=0:0", container_id], args)
+}
+
+/// `docker exec` with `target`, its options and the container.
+fn docker_exec_output(target: &[&str], args: &[&str]) -> String {
     let out = Command::new("docker")
-        .args(["exec", container_id])
+        .arg("exec")
+        .args(target)
         .args(args)
         .output()
         .expect("docker exec");
     assert!(
         out.status.success(),
-        "{args:?} failed in {container_id}: {}",
+        "{args:?} failed in {target:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -4185,15 +4094,11 @@ impl Harness {
         // parse that.
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(ironbgpd_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -4271,15 +4176,11 @@ impl Harness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-v6-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(ironbgpd_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -5095,12 +4996,11 @@ impl TwoPeerHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
+            .with_mount(Mount::bind_mount(daemon_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -5217,7 +5117,7 @@ fn write_daemon_config_rr(
     non_client_ip: Ipv4Addr,
     grpc_port: u16,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd rr config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -5347,12 +5247,11 @@ impl RrHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rr-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
+            .with_mount(Mount::bind_mount(daemon_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd rr container");
@@ -5583,12 +5482,11 @@ impl GrIpv6ObserverHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-gr-v6-obs-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
+            .with_mount(Mount::bind_mount(daemon_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd gr-v6-observer container");
@@ -5693,15 +5591,11 @@ impl Ipv6TransportHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-v6-transport-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(ironbgpd_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -5735,7 +5629,7 @@ impl Ipv6TransportHarness {
 /// [`Ipv6AcceptHarness`] to force the accept path to be the only way the
 /// session reaches Established.
 fn write_daemon_config_v6_accept(peer: Ipv6Addr, remote_as: u32) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd v6-accept config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -5823,10 +5717,9 @@ impl Ipv6AcceptHarness {
             format!("--ip6={ironbgpd_addr}"),
             format!("--name=ironbgpd-v6-accept-{test_id}"),
             publish_argument(IRONBGPD_GRPC_PORT),
-            format!("--user={HARNESS_DAEMON_USER}"),
-            format!("--volume={ironbgpd_config_path}:/etc/ironbgpd.toml"),
+            format!("--volume={ironbgpd_config_path}:{IMAGE_CONFIG_PATH}"),
             image_reference(IRONBGPD_IMAGE),
-            "/etc/ironbgpd.toml".to_owned(),
+            IMAGE_CONFIG_PATH.to_owned(),
         ]);
 
         let dialer = docker_run(&[
@@ -5860,7 +5753,7 @@ fn write_daemon_config_rr_nhs(
     non_client_ip: Ipv4Addr,
     grpc_port: u16,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd rr nhs config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -5949,12 +5842,11 @@ impl RrHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-rr-nhs-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
+            .with_mount(Mount::bind_mount(daemon_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd rr-nhs container");
@@ -6023,7 +5915,7 @@ fn write_daemon_config_bird_with(
     peers: &[(Ipv4Addr, u32)],
     daemon_settings: &str,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd bird config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -6360,9 +6252,9 @@ impl BirdHarness {
             Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
             Some(IRONBGPD_GRPC_PORT),
-            Some("/etc/ironbgpd.toml"),
+            Some(IMAGE_CONFIG_PATH),
         );
 
         let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
@@ -6637,7 +6529,7 @@ pub fn get_frr_next_hop(container_id: &str, prefix: &str) -> Option<std::net::Ip
 }
 
 fn write_daemon_config_frr(peers: &[(Ipv4Addr, u32)]) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd frr config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -6721,7 +6613,7 @@ pub fn write_daemon_config_frr_gr_notification(
     peers: &[(Ipv4Addr, u32)],
     restart_time: u16,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd FRR RFC8538 config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -6758,7 +6650,7 @@ fn write_daemon_config_frr_gr_restarting(
     peers: &[(Ipv4Addr, u32)],
     restart_time: u16,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd frr GR restarting config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -6871,9 +6763,9 @@ impl FrrHarness {
             Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
             Some(IRONBGPD_GRPC_PORT),
-            Some("/etc/ironbgpd.toml"),
+            Some(IMAGE_CONFIG_PATH),
         );
 
         let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
@@ -6957,9 +6849,9 @@ impl FrrHarness {
             Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
             Some(IRONBGPD_GRPC_PORT),
-            Some("/etc/ironbgpd.toml"),
+            Some(IMAGE_CONFIG_PATH),
         );
 
         let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
@@ -7075,9 +6967,9 @@ impl FrrHarness {
             Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
             Some(IRONBGPD_GRPC_PORT),
-            Some("/etc/ironbgpd.toml"),
+            Some(IMAGE_CONFIG_PATH),
         );
 
         let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
@@ -7259,7 +7151,7 @@ pub fn write_gobgp_config_confederation_external() -> NamedTempFile {
 /// Panics if the temporary file cannot be created or written.
 #[must_use]
 pub fn write_daemon_config_confederation(frr_ip: Ipv4Addr, external_ip: Ipv4Addr) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd confederation config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -7437,9 +7329,9 @@ impl ConfederationHarness {
             Some(&ironbgp_ip_str),
             false,
             &ironbgpd_config_path,
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
             Some(IRONBGPD_GRPC_PORT),
-            Some("/etc/ironbgpd.toml"),
+            Some(IMAGE_CONFIG_PATH),
         );
 
         let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
@@ -7668,7 +7560,7 @@ pub fn write_daemon_config_confederation_roles(
     external_ip: Ipv4Addr,
     frr_external_ip: Ipv4Addr,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd confederation-roles config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -7892,9 +7784,9 @@ impl ConfederationRoleHarness {
             Some(&ironbgp_ip_str),
             false,
             ironbgpd_config.path().to_str().unwrap(),
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
             Some(IRONBGPD_GRPC_PORT),
-            Some("/etc/ironbgpd.toml"),
+            Some(IMAGE_CONFIG_PATH),
         );
 
         let mut client = IronbgpClient::connect(management_url(&ironbgpd.0))
@@ -8068,7 +7960,7 @@ fn write_daemon_config_selection_deferral(
     observer_ip: Ipv4Addr,
     observer_as: u32,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd selection-deferral config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -8201,12 +8093,11 @@ impl SelectionDeferralHarness {
         let daemon_not_started_at = Instant::now();
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-selection-deferral-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
+            .with_mount(Mount::bind_mount(daemon_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -8300,8 +8191,7 @@ fn write_daemon_config_selection_deferral_two_sources(
     observer_ip: Ipv4Addr,
     observer_as: u32,
 ) -> NamedTempFile {
-    let mut f =
-        NamedTempFile::new().expect("create temp ironbgpd two-source selection-deferral config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -8459,12 +8349,11 @@ impl TwoSourceSelectionDeferralHarness {
         let daemon_not_started_at = Instant::now();
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-selection-deferral-2src-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
+            .with_mount(Mount::bind_mount(daemon_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -8519,7 +8408,7 @@ fn write_daemon_config_unknown_transitive_attr(
     observer_ip: Ipv4Addr,
     observer_as: u32,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd unknown-transitive-attr config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -8638,12 +8527,11 @@ impl UnknownTransitiveAttrHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-unknown-transitive-attr-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
+            .with_mount(Mount::bind_mount(daemon_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -8690,7 +8578,7 @@ fn write_daemon_config_as4path_confed(
     observer_ip: Ipv4Addr,
     observer_as: u32,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create temp ironbgpd AS4_PATH-confed config");
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -8796,12 +8684,11 @@ impl As4PathConfedHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-as4path-confed-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(daemon_config_path, "/etc/ironbgpd.toml"))
+            .with_mount(Mount::bind_mount(daemon_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container");
@@ -8912,15 +8799,11 @@ impl DynamicPeerHarness {
 
         let ironbgpd = ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_network(&network_name)
             .with_container_name(format!("ironbgpd-dynamic-{test_id}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(
-                ironbgpd_config_path,
-                "/etc/ironbgpd.toml",
-            ))
+            .with_mount(Mount::bind_mount(ironbgpd_config_path, IMAGE_CONFIG_PATH))
             .start()
             .await
             .expect("start ironbgpd container for DynamicPeerHarness");
@@ -9107,15 +8990,14 @@ fn start_logged_ironbgpd(
         format!("--name={name}"),
         format!("--network={network}"),
         "--env=RUST_LOG=info".to_owned(),
-        format!("--user={HARNESS_DAEMON_USER}"),
-        format!("--volume={config_path}:/etc/ironbgpd.toml"),
+        format!("--volume={config_path}:{IMAGE_CONFIG_PATH}"),
         publish_argument(IRONBGPD_GRPC_PORT),
     ];
     if let Some(ip) = ip {
         args.push(format!("--ip={ip}"));
     }
     args.push(image_reference(IRONBGPD_IMAGE));
-    args.push("/etc/ironbgpd.toml".to_owned());
+    args.push(IMAGE_CONFIG_PATH.to_owned());
     docker_run(&args)
 }
 

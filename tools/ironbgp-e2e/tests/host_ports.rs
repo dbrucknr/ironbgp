@@ -5,9 +5,9 @@ use std::{panic::catch_unwind, process::Command, time::Duration};
 
 use ironbgp_client::{IronbgpClient, types::DaemonInstanceId};
 use ironbgp_e2e::{
-    ContainerGuard, DOCKER_CHOOSES, HARNESS_DAEMON_USER, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE,
-    alloc_test_id, docker_run, docker_start, image_reference, ironbgpd_image, management_url,
-    published_port, wait_container_healthy, wait_for_established_or_logs,
+    ContainerGuard, DOCKER_CHOOSES, IMAGE_CONFIG_PATH, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE,
+    alloc_test_id, daemon_config_file, docker_run, docker_start, image_reference, ironbgpd_image,
+    management_url, published_port, wait_container_healthy, wait_for_established_or_logs,
 };
 use tempfile::NamedTempFile;
 use testcontainers::{
@@ -23,7 +23,7 @@ const HEALTHY: Duration = Duration::from_secs(60);
 
 /// A daemon with no peers, whose management API is reachable from the host.
 fn config() -> NamedTempFile {
-    let config = NamedTempFile::new().expect("config file");
+    let config = daemon_config_file();
     std::fs::write(
         config.path(),
         format!(
@@ -47,9 +47,9 @@ fn start(name: &str, config: &NamedTempFile) -> ContainerGuard {
         None,
         false,
         path(config),
-        "/etc/ironbgpd.toml",
+        IMAGE_CONFIG_PATH,
         Some(IRONBGPD_GRPC_PORT),
-        Some("/etc/ironbgpd.toml"),
+        Some(IMAGE_CONFIG_PATH),
     )
 }
 
@@ -90,11 +90,10 @@ async fn containers_started_at_once_each_get_a_port_of_their_own() {
     let by_library = futures::future::join_all((0..BATCH).map(|n| {
         ironbgpd_image()
             .with_wait_for(WaitFor::Healthcheck(HealthWaitStrategy::default()))
-            .with_cmd(["/etc/ironbgpd.toml"])
-            .with_user(HARNESS_DAEMON_USER)
+            .with_cmd([IMAGE_CONFIG_PATH])
             .with_container_name(format!("ironbgpd-ports-library-{id}-{n}"))
             .with_mapped_port(DOCKER_CHOOSES, ContainerPort::Tcp(IRONBGPD_GRPC_PORT))
-            .with_mount(Mount::bind_mount(path(&config), "/etc/ironbgpd.toml"))
+            .with_mount(Mount::bind_mount(path(&config), IMAGE_CONFIG_PATH))
             .start()
     }));
     let (by_library, by_cli) = tokio::join!(by_library, by_cli);

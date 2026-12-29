@@ -11,7 +11,7 @@ use std::{
 };
 
 use ironbgp_e2e::{
-    DockerNetwork, GOBGPD_IMAGE, HARNESS_DAEMON_USER, IRONBGPD_IMAGE, alloc_test_id,
+    DockerNetwork, GOBGPD_IMAGE, IMAGE_CONFIG_PATH, IRONBGPD_IMAGE, alloc_test_id,
     container_logs_plain, container_network_ip, docker_run, image_reference, write_gobgp_config,
 };
 use serde_json::Value;
@@ -136,12 +136,10 @@ async fn pmbmpd_reads_every_message_ironbgpd_sends() {
     ));
     let mut args = on("ironbgpd").to_vec();
     args.extend([
-        "--user".to_owned(),
-        HARNESS_DAEMON_USER.to_owned(),
         "--volume".to_owned(),
-        mount(&daemon_config, "/etc/ironbgpd.toml"),
+        mount(&daemon_config, IMAGE_CONFIG_PATH),
         image_reference(IRONBGPD_IMAGE),
-        "/etc/ironbgpd.toml".to_owned(),
+        IMAGE_CONFIG_PATH.to_owned(),
     ]);
     let ironbgpd = docker_run(&args);
     let local = container_network_ip(&ironbgpd.0, network.name());
