@@ -42,6 +42,10 @@ SECRET = re.compile(
 )
 
 
+# A key written with an escape, wherever a key can be. It could be that one.
+ESCAPED_KEY = re.compile(r"""\"(?:[^"\\\n]|\\.)*\\.(?:[^"\\\n]|\\.)*"\s*=""")
+
+
 class Refused(Exception):
     """What was collected must not leave the host."""
 
@@ -64,9 +68,7 @@ def hide(text):
     """`text` without its passwords, and the passwords."""
     # A string over several lines, or a key written with escapes, is more than the
     # expression above knows.
-    if re.search(r"md5_password[\"']?\s*=\s*(\"\"\"|''')", text) or re.search(
-        r"^\s*\"[^\"\n]*\\[^\"\n]*\"\s*=", text, re.M
-    ):
+    if re.search(r"md5_password[\"']?\s*=\s*(\"\"\"|''')", text) or ESCAPED_KEY.search(text):
         raise ValueError("written in a way this script cannot hide passwords in")
     found = set()
 

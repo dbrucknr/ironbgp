@@ -49,6 +49,8 @@ class Hiding(unittest.TestCase):
             '[[peers]]\nmd5_password = """correct\nhorse"""\n',
             "[[peers]]\nmd5_password = '''correct horse'''\n",
             '[[peers]]\n"md5\\u005fpassword" = "correct horse"\n',
+            'peers = [{ "md5\\u005fpassword" = "correct horse" }]\n',
+            'peers = [{ address = "192.0.2.1", "\\u006dd5_password"="correct horse" }]\n',
         ]:
             with self.subTest(text):
                 self.assertTrue(passwords(text))
