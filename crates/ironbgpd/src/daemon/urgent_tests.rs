@@ -168,11 +168,16 @@ impl Net {
     }
 
     /// [`new`](Self::new), with the initial update read.
-    fn idle(queue: usize, table: &[(&str, u32)]) -> Self {
+    pub(super) fn idle(queue: usize, table: &[(&str, u32)]) -> Self {
         let mut net = Self::new(queue, table);
         net.read_all();
         assert_eq!(net.end_of_ribs, 2, "one for each family");
         net
+    }
+
+    /// How many IPv4 prefixes are pending for the peer.
+    pub(super) fn pending_v4(&self) -> usize {
+        self.state.outbound[&PEER].v4.pending()
     }
 
     /// The daemon, and the peer's end of the session's queue.
