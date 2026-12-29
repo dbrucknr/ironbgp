@@ -1471,6 +1471,31 @@ pub struct PeerConfig {
     /// ```
     #[serde(default)]
     pub advertisement_interval: Option<u16>,
+    /// The most prefixes a second this peer is sent in bulk, both address
+    /// families together, announced and withdrawn alike (ADR-123).
+    ///
+    /// Bulk is the full table (at the start of a session, after a ROUTE-REFRESH
+    /// or a new export policy) and ordinary changes. Changes made with the
+    /// single-route and urgent calls, and End-of-RIB, never wait for it. They
+    /// count, but bulk always keeps a quarter of the limit, so the total can be
+    /// above it. This is not a limit on how many prefixes the peer may be sent.
+    ///
+    /// For a router that takes routes faster than it installs them: sent a
+    /// little slower, a change made meanwhile takes effect sooner. The number
+    /// depends on the router and has to be measured there. A full table takes at
+    /// least its size divided by this, which must fit in the time the router
+    /// keeps our routes after a restart.
+    ///
+    /// Omitted (the default): no limit. `0` is refused.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address         = "192.0.2.1"
+    /// remote_as       = 64496
+    /// send_rate_limit = 10000   # an example, not a recommendation
+    /// ```
+    #[serde(default)]
+    pub send_rate_limit: Option<u32>,
     /// Seconds the session waits in Idle before it starts again by itself
     /// after it ends or fails to establish (RFC 4271 §8.1.1 `IdleHoldTime`).
     ///

@@ -544,11 +544,12 @@ base_ipv6 = "accept"
   and the directory is flushed. After a crash or power loss the file holds the old state or the
   new. A write reported as failed is undone. A leftover `dynamic_peers.tmp` from an interrupted
   write is ignored and replaced.
-- **Format versions.** Version 3 is current. Version 2 added the peer key
+- **Format versions.** Version 4 is current. Version 2 added the peer key
   `advertisement_interval` (ADR-091); version 3 adds `ebgp_multihop`, `ttl_security_hops`,
-  `idle_hold_time`, `max_idle_hold_time` and `automatic_retry_limit` (ADR-117). A file is written
+  `idle_hold_time`, `max_idle_hold_time` and `automatic_retry_limit` (ADR-117); version 4 adds
+  `send_rate_limit` (ADR-123). A file is written
   in the oldest version that has every key its peers set, so a rollback to a build that does not
-  read version 3 is refused (as newer) only when it would lose one of those settings. The other
+  read version 3 or 4 is refused (as newer) only when it would lose one of those settings. The other
   settings `AddPeer` gained with ADR-117 have always been version 1 keys, and an older build that
   reads the version applies them. The unversioned format of v0.1.0 is still read and gets a
   version at the next write. What versions promise each other:

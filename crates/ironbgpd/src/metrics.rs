@@ -97,6 +97,10 @@
 //     ironbgpd_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
 //                                                                      visited); both 0 while no pass is under way
 //
+//     ironbgpd_bgp_send_rate_limited_milliseconds_total{peer}     — counter, time routes for the peer waited only for its
+//                                                                      `send_rate_limit` (ADR-123). Its rate / 1000 is the
+//                                                                      part of the time spent waiting. No series without one
+//
 //   Histograms (control-plane stall instrumentation — PRODUCTION_READINESS.md PR-1)
 //     ironbgpd_state_lock_wait_seconds{kind}                     — time queued for the DaemonState lock
 //     ironbgpd_state_lock_hold_seconds{kind}                     — time the guard was held; kind names the call site
@@ -772,6 +776,16 @@ pub fn on_stale_withdrawal_deferred(peer: IpAddr, v6: bool) {
         "afi" => if v6 { "ipv6" } else { "ipv4" }
     )
     .increment(1);
+}
+
+/// Bulk for `peer` was held back `ms` milliseconds more by its
+/// `send_rate_limit` (ADR-123).
+pub fn on_send_rate_limited(peer: IpAddr, ms: u64) {
+    metrics::counter!(
+        "ironbgpd_bgp_send_rate_limited_milliseconds_total",
+        "peer" => peer.to_string()
+    )
+    .increment(ms);
 }
 
 /// MRAI held back the announcement of `held` more destinations to `peer`.

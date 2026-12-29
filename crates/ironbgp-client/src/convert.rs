@@ -369,6 +369,7 @@ impl TryFrom<proto::PeerState> for PeerState {
             originated_next_hop_v4: OriginatedNextHop::try_from(p.originated_next_hop_v4)?,
             originated_next_hop_v6: OriginatedNextHop::try_from(p.originated_next_hop_v6)?,
             opened_without_capabilities: p.opened_without_capabilities,
+            send_rate_limit: p.send_rate_limit,
         })
     }
 }
@@ -431,6 +432,7 @@ impl From<AddPeerParams> for proto::AddPeerRequest {
             idle_hold_time: p.idle_hold_time.map(u32::from),
             max_idle_hold_time: p.max_idle_hold_time.map(u32::from),
             automatic_retry_limit: p.automatic_retry_limit.map(u32::from),
+            send_rate_limit: p.send_rate_limit,
         }
     }
 }
@@ -993,6 +995,7 @@ mod tests {
             configured_role: String::new(),
             negotiated_role: String::new(),
             opened_without_capabilities: false,
+            send_rate_limit: None,
             originated_next_hop_v4: Default::default(),
             originated_next_hop_v6: Default::default(),
         }
@@ -2165,6 +2168,15 @@ mod tests {
         let peer = PeerState::try_from(wire).unwrap();
         assert_eq!(peer.originated_next_hop_v4, OriginatedNextHop::Preserve);
         assert_eq!(peer.originated_next_hop_v6, OriginatedNextHop::Rewrite);
+    }
+
+    #[test]
+    fn peer_state_carries_the_send_rate_limit() {
+        for limit in [None, Some(10_000)] {
+            let mut wire = minimal_proto_peer_state();
+            wire.send_rate_limit = limit;
+            assert_eq!(PeerState::try_from(wire).unwrap().send_rate_limit, limit);
+        }
     }
 
     #[test]

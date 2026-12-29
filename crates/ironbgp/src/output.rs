@@ -150,6 +150,9 @@ pub fn print_peer_detail(peer: &PeerState) {
     if let Some(role) = &peer.negotiated_role {
         outln!("            {role} (negotiated)");
     }
+    if let Some(limit) = peer.send_rate_limit {
+        outln!("Send rate limit: {limit} prefixes/s");
+    }
     outln!(
         "Originated next hop: IPv4 {}, IPv6 {}",
         peer.originated_next_hop_v4,
@@ -655,6 +658,7 @@ mod tests {
             configured_role: None,
             negotiated_role: None,
             opened_without_capabilities: false,
+            send_rate_limit: None,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
         }

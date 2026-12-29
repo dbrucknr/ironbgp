@@ -31,6 +31,7 @@ fn peer(octet: u8, remote_as: u32) -> PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -171,7 +172,7 @@ fn an_entry_with_as_zero_refuses_the_sidecar() {
 async fn an_unusable_sidecar_is_never_overwritten() {
     for original in [
         "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001 garbage\n",
-        "version = 4\npeers = []\n",
+        "version = 5\npeers = []\n",
         "",
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -349,6 +350,7 @@ async fn sidecar_round_trips_all_fields() {
         max_prefixes_restart: Some(300),
         idle_hold_time: Some(8),
         max_idle_hold_time: Some(90),
+        send_rate_limit: None,
         automatic_retry_limit: Some(0),
         role: Some(PeerRole::Provider),
         confederation_member: true,

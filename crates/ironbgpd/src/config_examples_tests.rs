@@ -398,6 +398,7 @@ fn every_example_configuration_in_the_repository_loads() {
         "docs/src/operator-guide.md",
         "docs/src/deploy/configuration.md",
         "docs/src/deploy/graceful-restart.md",
+        "docs/src/deploy/send-rate-limit.md",
         "docs/src/deploy/pilot.md",
     ] {
         let blocks = toml_blocks(

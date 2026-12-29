@@ -940,6 +940,7 @@ impl DaemonState {
         {
             queue.v4.recent = recent;
             queue.v4.recent_withdrawn = withdrawn;
+            self.log_limited_update(peer_ip, "ipv4", self.rib.loc_rib.best_len());
         }
         self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);
@@ -969,6 +970,7 @@ impl DaemonState {
         {
             queue.v6.recent = recent;
             queue.v6.recent_withdrawn = withdrawn;
+            self.log_limited_update(peer_ip, "ipv6", self.rib.loc_rib_v6.best_len());
         }
         self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);

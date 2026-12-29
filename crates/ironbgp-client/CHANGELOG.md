@@ -21,6 +21,9 @@ records every change to the daemon and its tools.
   `import_default_v6`, `next_hop_self`, `shutdown_message`, `idle_hold_time`,
   `max_idle_hold_time` and `automatic_retry_limit`. End a struct literal with
   `..AddPeerParams::new(address, remote_as)`, which gives each its default.
+- **`AddPeerParams` and `PeerState` have a new public field, `send_rate_limit: Option<u32>`**
+  (issue #789, ADR-123). A struct literal must add it; `None` is no limit. With `serde`, it
+  defaults to `None` when absent.
 - **`add_peer` returns `AddPeerOutcome`**, not `()`: its `warnings` are what `ironbgpd check`
   would warn about in the peer. Implementations of `DaemonClient` must return one.
 
@@ -56,6 +59,10 @@ records every change to the daemon and its tools.
   daemon's config keys of the same names. `add_peer` sends them only to a daemon that reports
   `FEATURE_PEER_MAX_PREFIXES`, and otherwise returns `ClientError::Unsupported` with nothing
   sent: an older daemon would add the peer with no limit.
+- `AddPeerParams::send_rate_limit`: the most prefixes a second the peer is sent in bulk.
+  `add_peer` sends it only to a daemon that reports `FEATURE_PEER_SEND_RATE_LIMIT`, and otherwise
+  returns `ClientError::Unsupported` with nothing sent. `PeerState::send_rate_limit` is the
+  peer's limit, if it has one.
 - `AddPeerParams::new(address, remote_as)`, `BgpRole` and `AddPeerOutcome`. The settings added with
   them are sent only to a daemon that reports `FEATURE_PEER_SETTINGS`.
 

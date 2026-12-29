@@ -53,6 +53,7 @@ pub(super) fn peer_from_request(request: AddPeerRequest) -> Result<PeerConfig, S
         idle_hold_time,
         max_idle_hold_time,
         automatic_retry_limit,
+        send_rate_limit,
     } = request;
 
     let address: IpAddr = address
@@ -118,6 +119,7 @@ pub(super) fn peer_from_request(request: AddPeerRequest) -> Result<PeerConfig, S
         idle_hold_time: sixteen_bits("idle_hold_time", idle_hold_time)?,
         max_idle_hold_time: sixteen_bits("max_idle_hold_time", max_idle_hold_time)?,
         automatic_retry_limit: sixteen_bits("automatic_retry_limit", automatic_retry_limit)?,
+        send_rate_limit,
         max_prefixes_v4,
         max_prefixes_v6,
         max_prefixes_restart: sixteen_bits("max_prefixes_restart", max_prefixes_restart)?,

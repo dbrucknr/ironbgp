@@ -152,6 +152,24 @@ pub(crate) enum Mutant {
     /// first version of #576 (its review): a destination cancelled and held
     /// again over and over leaves one entry per cycle.
     MraiIndexLeaks,
+    /// With a `send_rate_limit`, a single change waits for it with the rest.
+    SingleWaitsForLimit,
+    /// What passes a `send_rate_limit` is not counted against it.
+    PassedNotCounted,
+    /// What passes a `send_rate_limit` may take all of it.
+    PassedTakesAll,
+    /// Time in which nothing was sent is saved up without bound.
+    UnusedRateSaved,
+    /// A session held back by its `send_rate_limit` asks for no wake-up.
+    LimitWakeLost,
+    /// While a `send_rate_limit` holds bulk back the walks are not stepped, so
+    /// an End-of-RIB that is next waits for the limit.
+    WalkWaitsForLimit,
+    /// What one session with a `send_rate_limit` is sent is taken from another's
+    /// allowance too.
+    AllowanceShared,
+    /// Time with nothing to send counts as held back by a `send_rate_limit`.
+    IdleCountedAsHeld,
     /// A peer's `advertisement_interval` is ignored: every peer gets the
     /// default, none, so a peer set to rate-limit is not.
     MraiIntervalIgnored,

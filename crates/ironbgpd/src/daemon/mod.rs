@@ -115,6 +115,7 @@ mod route;
 mod route_refresh;
 pub(crate) mod route_watch;
 mod rpki_feed;
+mod send_limit;
 mod session_log;
 mod session_queue;
 mod session_restarts;
@@ -187,6 +188,8 @@ mod originated_med_tests;
 mod originated_next_hop_setting_tests;
 #[cfg(test)]
 mod originated_peer_next_hop_tests;
+#[cfg(test)]
+mod send_limit_tests;
 #[cfg(test)]
 mod session_next_hop_tests;
 #[cfg(test)]

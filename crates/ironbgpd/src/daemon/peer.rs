@@ -57,6 +57,10 @@ impl DaemonState {
             Some(secs) => self.advertisement_intervals.insert(peer.address, secs),
             None => self.advertisement_intervals.remove(&peer.address),
         };
+        match peer.send_rate_limit.and_then(std::num::NonZeroU32::new) {
+            Some(limit) => self.rib_mut().send_rate_limits.insert(peer.address, limit),
+            None => self.rib_mut().send_rate_limits.remove(&peer.address),
+        };
         let (import_policy, import_policy_v6) =
             import_policy_pair(peer, local_as, resolved_role, self.rov_reject.as_ref());
         self.import_policies.insert(peer.address, import_policy);
@@ -213,6 +217,7 @@ impl DaemonState {
         rib.peer_roles.remove(&peer_ip);
         rib.negotiated_roles.remove(&peer_ip);
         rib.opened_without_capabilities.remove(&peer_ip);
+        rib.send_rate_limits.remove(&peer_ip);
         self.refresh_confederation_members();
         // RFC 4724 §4.1: a permanently-removed peer can no longer block
         // release — unlike ordinary disconnect-with-reconnect-expected

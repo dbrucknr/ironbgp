@@ -334,6 +334,12 @@ pub struct PeerSettings {
     /// for no bound. Omit for 10.
     #[arg(long, value_name = "COUNT")]
     pub automatic_retry_limit: Option<u16>,
+
+    /// The most prefixes a second to send this peer in bulk (full tables and
+    /// ordinary changes); single and urgent changes never wait for it. At least
+    /// 1. Omit for no limit.
+    #[arg(long, value_name = "PREFIXES")]
+    pub send_rate_limit: Option<u32>,
 }
 
 /// Parses the global `--address`: the daemon's endpoint, a URL with a scheme.
@@ -748,6 +754,7 @@ mod tests {
                     idle_hold_time: Some(2),
                     max_idle_hold_time: Some(90),
                     automatic_retry_limit: Some(0),
+                    send_rate_limit: None,
                 }
             );
             assert_eq!(peer, "10.0.0.3");

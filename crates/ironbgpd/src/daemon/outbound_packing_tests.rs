@@ -249,7 +249,7 @@ fn run(
         }
         for request in requests {
             turns += 1;
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
     }
     unreachable!("the loop returns or panics")
@@ -660,7 +660,7 @@ fn per_pump(
         }
         assert_eq!(requests.len(), 1, "one session, one turn at a time");
         for request in requests {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
     }
     pumps
