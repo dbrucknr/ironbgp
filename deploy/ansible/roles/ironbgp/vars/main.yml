@@ -24,6 +24,8 @@ ironbgp_as_the_service:
   - --quiet
   - --wait
   - --pipe
+  # Not kept by systemd as a failed unit when the check refuses.
+  - --collect
   - --property=User=ironbgpd
   - --property=Group=ironbgpd
   - --property=NoNewPrivileges=yes

@@ -36,14 +36,15 @@ A() { play $(version a "$a") "$@"; }
 B() { play $(version b "$b") "$@"; }
 
 # As on a new host: there is no configuration, and a refused one leaves none.
-on_host 'systemctl disable --now ironbgpd; rm -f /etc/ironbgpd/ironbgpd.toml' >/dev/null || true
+on_host 'systemctl reset-failed; systemctl disable --now ironbgpd; rm -f /etc/ironbgpd/ironbgpd.toml' >/dev/null || true
 if A -e '{"ironbgp_daemon": {"local_as": 0, "bgp_id": "192.0.2.1"}}'; then
   fail "an invalid first configuration was accepted"
 fi
 grep -q 'AS 0 is reserved' "$log" || fail "refused, but not for the configuration"
 # shellcheck disable=SC2016
 [ -z "$(on_host 'cd /etc/ironbgpd; for f in ironbgpd.toml ironbgpd.toml.new; do [ ! -e $f ] || echo $f; done')" ] || fail "left a configuration behind"
-ok "an invalid first configuration leaves none"
+[ -z "$(on_host 'systemctl list-units --failed --no-legend "run-*"')" ] || fail "left a failed unit behind"
+ok "an invalid first configuration leaves none, nor a failed unit"
 
 A -e ironbgp_restart=true || fail "the first deployment"
 ok "deploys, and every session comes up"
