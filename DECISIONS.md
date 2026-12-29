@@ -3503,6 +3503,8 @@ all its entries first and no longer holds the journal while it applies; a single
 waits for at most one hold, at the state lock. *Amended 2026-12-24 (#569):* the store is
 removed (ADR-073), and with it the journal, those two amendments and their metrics. Decision 1
 holds as first written.
+*Amended 2026-12-29 (#834):* a hold applies its runs first and sends once, at its end; see
+"Amendment: one send per hold" at the end.
 
 ### Context
 
@@ -3799,6 +3801,20 @@ logged at WARN with `batch_holds` and `waited_ms`.
   change is in the store as answered, and the next start reads it intact and sets F).
 
 ---
+
+### Amendment: one send per hold (2026-12-29, #834)
+
+Each run of a hold was sent as it was applied. Once ADR-068 made the runs 16 entries long, so that the clock is read often
+enough, a peer that keeps up got 16 prefixes an UPDATE: 64 UPDATEs for 1,024 /32s that fit in two (RFC 4271 §4.1, §4.3).
+
+A hold now applies its runs, which only buffers what each peer is owed, and then sends once, in the batch's class. Both
+share the hold's 2 ms: applying stops at half of it, and sending has what is left. The most entries a hold applies is
+unchanged. What is not sent in the hold has a turn of its own, as with any flush (ADR-071).
+
+- Nothing else sees the changes between applying and sending, as both are in one hold of the lock.
+- A hold cut to half its time for applying takes fewer entries when time is what ends it, so a large batch can take more
+  holds. A single change still waits for one of them at most.
+- In a hold that withdraws prefixes of both families, IPv6 can go first. BGP gives the families no order.
 
 ## ADR-065 — A session's TTL is per peer; eBGP defaults to one hop; GTSM is opt-in
 
