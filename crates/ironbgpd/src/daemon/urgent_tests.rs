@@ -168,7 +168,7 @@ impl Net {
     }
 
     /// [`new`](Self::new), with the initial update read.
-    fn idle(queue: usize, table: &[(&str, u32)]) -> Self {
+    pub(super) fn idle(queue: usize, table: &[(&str, u32)]) -> Self {
         let mut net = Self::new(queue, table);
         net.read_all();
         assert_eq!(net.end_of_ribs, 2, "one for each family");
