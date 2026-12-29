@@ -268,7 +268,7 @@
 //! The pump that sends this work is in `pump.rs`; walk steps are in `walk.rs`.
 
 use std::collections::btree_map::OccupiedEntry;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
@@ -938,8 +938,9 @@ pub(crate) struct DirtySet<A: IpAddress> {
     waiting: usize,
     next_seq: u64,
     /// When marks were made: the first `seq` of each batch, and its time. For
-    /// the age of the oldest pending prefix without a time per prefix.
-    marked_at: VecDeque<(u64, Instant)>,
+    /// the age of the oldest pending prefix without a time per prefix. Of each
+    /// batch that has something pending, and of the last.
+    marked_at: BTreeMap<u64, Instant>,
     /// What emptied sets left, for the pump to drop off the state lock.
     spare: PendingStorage<A>,
     /// The longest the order list has been: what one window search may have
@@ -960,7 +961,7 @@ impl<A: IpAddress> Default for DirtySet<A> {
             apart: BTreeSet::new(),
             waiting: 0,
             next_seq: 0,
-            marked_at: VecDeque::new(),
+            marked_at: BTreeMap::new(),
             spare: PendingStorage::default(),
             #[cfg(test)]
             peak_order: 0,
@@ -971,16 +972,13 @@ impl<A: IpAddress> Default for DirtySet<A> {
 impl<A: IpAddress> DirtySet<A> {
     /// Notes that the marks that follow were made at `now`.
     pub(crate) fn begin_batch(&mut self, now: Instant) {
-        if self
-            .marked_at
-            .back()
-            .is_none_or(|&(seq, _)| seq != self.next_seq)
-        {
-            if let Some(last) = self.marked_at.len().checked_sub(1) {
-                self.drop_if_empty(last);
+        if let Some((&last, _)) = self.marked_at.last_key_value() {
+            if last == self.next_seq {
+                return;
             }
-            self.marked_at.push_back((self.next_seq, now));
+            self.drop_if_empty(last, self.next_seq);
         }
+        self.marked_at.insert(self.next_seq, now);
     }
 
     /// Marks `nlri` as pending. A prefix already pending keeps its place and
@@ -993,7 +991,7 @@ impl<A: IpAddress> DirtySet<A> {
         self.next_seq += 1;
         if self.marked_at.is_empty() {
             // A caller that did not begin a batch; rare, so `now` is cheap.
-            self.marked_at.push_back((seq, Instant::now()));
+            self.marked_at.insert(seq, Instant::now());
         }
         self.entries.insert(
             nlri,
@@ -1193,36 +1191,33 @@ impl<A: IpAddress> DirtySet<A> {
         }
         if self.entries.is_empty() {
             self.release();
+        } else {
+            self.left_batch(entry.seq);
         }
         Some(entry)
     }
 
-    /// Takes `nlri` out, for which nothing is owed any more though no UPDATE
-    /// went, and its batch's checkpoint if nothing else of the batch is
-    /// pending. [`trim_front`](Self::trim_front) drops only those before the
-    /// oldest prefix, which may stay for as long as the session has no room.
-    fn settle(&mut self, nlri: &Nlri<A>) {
-        let Some(entry) = self.remove(nlri) else {
+    /// `seq` has gone: so does its batch's checkpoint, if nothing else of the
+    /// batch is pending. Not the last, which the marks that follow may belong
+    /// to: [`begin_batch`](Self::begin_batch) looks at it.
+    fn left_batch(&mut self, seq: u64) {
+        if self.marked_at.len() < 2 {
             return;
-        };
-        let after = self.marked_at.partition_point(|&(seq, _)| seq <= entry.seq);
-        // Not the last, which the marks that follow may belong to.
-        if after > 0 && after < self.marked_at.len() {
-            self.drop_if_empty(after - 1);
+        }
+        let batch = self.marked_at.range(..=seq).next_back();
+        let next = self.marked_at.range(seq + 1..).next();
+        if let (Some((&batch, _)), Some((&next, _))) = (batch, next) {
+            self.drop_if_empty(batch, next);
         }
     }
 
-    /// Drops the batch checkpoint `at` if nothing it covers is pending.
-    fn drop_if_empty(&mut self, at: usize) {
-        let from = self.marked_at[at].0;
-        let end = self
-            .marked_at
-            .get(at + 1)
-            .map_or(self.next_seq, |&(seq, _)| seq);
+    /// Drops the checkpoint `batch` if none of its `seq`s, those below `end`, is
+    /// pending.
+    fn drop_if_empty(&mut self, batch: u64, end: u64) {
         examined(1);
-        let offered = self.order.first_from(from).is_some_and(|seq| seq < end);
-        if !offered && self.apart.range(from..end).next().is_none() {
-            self.marked_at.remove(at);
+        let offered = self.order.first_from(batch).is_some_and(|seq| seq < end);
+        if !offered && self.apart.range(batch..end).next().is_none() {
+            self.marked_at.remove(&batch);
         }
     }
 
@@ -1235,14 +1230,11 @@ impl<A: IpAddress> DirtySet<A> {
     /// goes to the pump, which drops it off the lock
     /// ([`PeerQueue::take_pending_spare`]).
     fn release(&mut self) {
-        const KEEP: usize = 1024;
         debug_assert!(self.order.is_empty() && self.ahead.is_empty());
         debug_assert!(self.urgent.is_empty() && self.apart.is_empty());
         debug_assert!(self.hurried.since.is_empty() && self.hurried.oldest_first.is_empty());
+        // At most two: the last batch's, and the one that had the last prefix.
         self.marked_at.clear();
-        if self.marked_at.capacity() > KEEP {
-            self.marked_at = VecDeque::new();
-        }
         // Not `capacity`, which counts only the room deleted slots left.
         if self.entries.segments() > 1 {
             let entries = std::mem::take(&mut self.entries);
@@ -1311,29 +1303,7 @@ impl<A: IpAddress> DirtySet<A> {
         self.next_seq
     }
 
-    /// Drops the batch checkpoints before the one that covers the oldest
-    /// pending prefix: found by a binary search, and dropped at once, however
-    /// many batches went since the last call.
-    pub(crate) fn trim_front(&mut self) {
-        let Some(front) = self.peek_oldest_seq() else {
-            self.marked_at.clear();
-            return;
-        };
-        // Keep the checkpoint that covers `front`: the last at or before it.
-        let after = self.marked_at.partition_point(|&(seq, _)| seq <= front);
-        examined(1);
-        self.marked_at.drain(..after.saturating_sub(1));
-    }
-
-    /// The lowest `seq` still pending.
-    pub(crate) fn oldest_seq(&mut self) -> Option<u64> {
-        self.trim_front();
-        self.peek_oldest_seq()
-    }
-
-    /// [`oldest_seq`](Self::oldest_seq) without changing anything, for a
-    /// reader that holds the state lock shared. The first record of two
-    /// lists.
+    /// The lowest `seq` still pending: the first record of two lists.
     pub(crate) fn peek_oldest_seq(&self) -> Option<u64> {
         let offered = self.order.first();
         offered.into_iter().chain(self.apart.first().copied()).min()
@@ -1353,11 +1323,10 @@ impl<A: IpAddress> DirtySet<A> {
 
     /// When the oldest pending prefix was marked.
     pub(crate) fn oldest_marked_at(&mut self) -> Option<Instant> {
-        self.trim_front();
         if self.entries.is_empty() {
             return None;
         }
-        self.marked_at.front().map(|&(_, at)| at)
+        self.marked_at.first_key_value().map(|(_, &at)| at)
     }
 
     /// Up to `n` pending prefixes, oldest first, with their entries. They stay
@@ -1375,12 +1344,10 @@ impl<A: IpAddress> DirtySet<A> {
         &mut self,
         before: Option<u64>,
     ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
-        self.trim_front();
         self.offered_before(before)
     }
 
-    /// [`pending_before`](Self::pending_before) without dropping the batch
-    /// times first ([`trim_front`](Self::trim_front)).
+    /// [`pending_before`](Self::pending_before), for a reader that shares the set.
     pub(crate) fn offered_before(
         &self,
         before: Option<u64>,
@@ -2105,9 +2072,6 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// Whether End-of-RIB may go now: it is owed, nothing the initial walk
     /// marked is still pending, and the replay is not awaited.
     pub(crate) fn end_of_rib_ready(&mut self) -> bool {
-        // Drop the batch times before the oldest pending prefix of each set.
-        self.walked.oldest_seq();
-        self.changes.oldest_seq();
         self.end_of_rib_status() == EndOfRibStatus::Ready
     }
 
@@ -2250,10 +2214,8 @@ impl<A: IpAddress> FamilyQueue<A> {
             None
         };
         let set = if work == Work::Walk {
-            self.walked.trim_front();
             &self.walked
         } else {
-            self.changes.trim_front();
             &self.changes
         };
         let view = UnsentView {
@@ -2368,15 +2330,6 @@ impl<A: IpAddress> FamilyQueue<A> {
                 }
                 _ => true,
             }
-    }
-
-    /// Takes `nlri` out of whichever set has it: nothing is owed for it any more,
-    /// though no UPDATE went.
-    pub(crate) fn settle(&mut self, nlri: &Nlri<A>) {
-        self.waiting.remove(nlri);
-        self.urgent_waiting.remove(nlri);
-        self.walked.settle(nlri);
-        self.changes.settle(nlri);
     }
 
     /// Takes `nlri` out of whichever set has it: its UPDATE was accepted, or
@@ -2739,6 +2692,46 @@ mod tests {
         );
     }
 
+    /// A batch keeps its time only while something of it is pending, whichever
+    /// goes first: from the middle, from the front, and put ahead (#834).
+    #[test]
+    fn a_batch_keeps_its_time_while_it_has_something_pending() {
+        let host = |i: u32| Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap();
+        let mut set = DirtySet::default();
+        let t0 = Instant::now();
+        let at = |batch: u32| t0 + Duration::from_secs(batch.into());
+        for i in 0..3_000 {
+            if i % 3 == 0 {
+                set.begin_batch(at(i / 3));
+            }
+            set.mark(host(i), true);
+        }
+        assert_eq!(set.checkpoints(), 1_000);
+        // Batches 400 to 599 go, of which one was put ahead.
+        set.put_ahead(&host(1_500));
+        for batch in 400..600 {
+            for i in 0..3 {
+                assert_eq!(set.checkpoints(), 1_400 - batch as usize, "{batch}");
+                set.remove(&host(batch * 3 + i));
+            }
+        }
+        assert_eq!(set.checkpoints(), 800);
+        assert_eq!(set.oldest_marked_at(), Some(at(0)));
+        // All but the last prefix of the first batch, then that.
+        set.remove(&host(0));
+        set.remove(&host(1));
+        assert_eq!(set.oldest_marked_at(), Some(at(0)));
+        set.remove(&host(2));
+        assert_eq!(set.oldest_marked_at(), Some(at(1)));
+        // The last batch empties, and the next begins.
+        for i in 2_997..3_000 {
+            set.remove(&host(i));
+        }
+        set.begin_batch(at(1_000));
+        set.mark(host(5_000), true);
+        assert_eq!(set.checkpoints(), 799);
+    }
+
     fn p(i: u8) -> Nlri<Ipv4Addr> {
         Nlri::new(Ipv4Addr::new(10, i, 0, 0), 16).unwrap()
     }
@@ -2849,7 +2842,7 @@ mod tests {
         assert_eq!(set.len(), 5);
         assert_eq!(set.seq_of(&p(4)), seq4);
         assert_eq!(set.entry(&p(4)).map(|e| e.was_advertised), Some(true));
-        assert_eq!(set.oldest_seq(), set.seq_of(&p(1)));
+        assert_eq!(set.peek_oldest_seq(), set.seq_of(&p(1)));
         // Marked again while ahead: it stays where it is.
         set.mark(p(2), false);
         assert_eq!(names(set.window(2)), vec![p(4), p(2)]);
@@ -2873,7 +2866,7 @@ mod tests {
         }
         assert!(set.is_empty());
         assert_eq!(set.window(10), vec![]);
-        assert_eq!(set.oldest_seq(), None);
+        assert_eq!(set.peek_oldest_seq(), None);
     }
 
     /// A horizon (`pending_before`) bounds what is put ahead too: nothing
@@ -3733,7 +3726,7 @@ mod tests {
         set.mark(burst[1], false);
         set.mark(burst[0], false);
         assert_eq!(set.window(10).len(), 2);
-        assert_eq!(set.oldest_seq(), Some(100_000));
+        assert_eq!(set.peek_oldest_seq(), Some(100_000));
     }
 
     #[test]

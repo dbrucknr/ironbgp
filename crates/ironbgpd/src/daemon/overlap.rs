@@ -706,7 +706,7 @@ impl<A: IpAddress> FamilyQueue<A> {
         // pending it would take memory until there is room, whatever the peer does
         // (#834). After the losses, which look at what is pending.
         for nlri in settled {
-            self.settle(&nlri);
+            self.remove(&nlri);
         }
     }
 
