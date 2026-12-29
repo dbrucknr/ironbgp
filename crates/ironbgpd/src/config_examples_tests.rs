@@ -2,6 +2,7 @@
 //! configuration in the repository must still load, and a misspelt key in any
 //! table must be refused, naming the key, its table and its line.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -416,6 +417,43 @@ fn every_example_configuration_in_the_repository_loads() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     // config.rs alone has dozens; a parser that found none would pass empty.
     assert!(checked > 50, "only {checked} examples found");
+}
+
+/// The Ansible playbook installs the service the operator's guide shows.
+#[test]
+fn the_playbooks_service_is_the_guides() {
+    let read = |path: &str| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let guide = read("docs/src/operator-guide.md");
+    let shown = guide
+        .split("```ini\n")
+        .filter_map(|block| block.split("```").next())
+        .find(|block| block.starts_with("# /etc/systemd/system/ironbgpd.service\n"))
+        .expect("the guide shows the service");
+    assert_eq!(
+        read("deploy/ansible/roles/ironbgp/files/ironbgpd.service"),
+        shown
+    );
+    // The playbook checks a configuration under the service's restrictions.
+    let vars = read("deploy/ansible/roles/ironbgp/vars/main.yml");
+    let of_the_check: BTreeSet<_> = vars
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- --property="))
+        .map(str::to_owned)
+        .collect();
+    let of_the_service: BTreeSet<_> = shown
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| {
+            ["User", "Group", "NoNewPrivileges", "ReadWritePaths"].contains(key)
+                || key.starts_with("Protect")
+                || key.starts_with("Private")
+        })
+        .flat_map(|(key, values)| values.split(' ').map(move |v| format!("{key}={v}")))
+        .collect();
+    assert_eq!(of_the_check, of_the_service);
 }
 
 /// The settings the Graceful Restart warnings of a whole configuration name.

@@ -1,0 +1,243 @@
+- name: Check what was asked for
+  ansible.builtin.assert:
+    that:
+      - ironbgp_version is match('^[A-Za-z0-9][A-Za-z0-9._-]*$')
+      - ironbgp_programs | length > 0
+      - ironbgp_daemon | length > 0
+    fail_msg: >-
+      Give ironbgp_version (a name such as 0.2.0), ironbgp_programs (the directory
+      with ironbgpd and ironbgp) and a setup (-e @setups/one-router.yml).
+    quiet: true
+
+- name: Check that the host is one the programs run on
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.system == 'Linux'
+      - ansible_facts.service_mgr == 'systemd'
+    fail_msg: This role needs Linux with systemd.
+    quiet: true
+
+# Now, and not after the daemon has been restarted.
+- name: Check that the sessions can be asked for
+  ansible.builtin.assert:
+    that: ironbgp_client[item] is defined
+    fail_msg: >-
+      The setup has [daemon.management.tls], so waiting for the sessions needs
+      ironbgp_client.{{ item }}, a file on the host. Or set
+      ironbgp_check_sessions=false.
+    quiet: true
+  loop: [tls_ca, tls_cert, tls_key]
+  when:
+    - ironbgp_check_sessions | bool
+    - ironbgp_management.tls is defined
+
+- name: Create the group
+  ansible.builtin.group:
+    name: ironbgpd
+    system: true
+
+- name: Create the user
+  ansible.builtin.user:
+    name: ironbgpd
+    group: ironbgpd
+    system: true
+    create_home: false
+    shell: /usr/sbin/nologin
+
+# Each version keeps its own directory, so that going back is a link.
+- name: Create the version's directory
+  ansible.builtin.file:
+    path: "/opt/ironbgp/{{ ironbgp_version }}/bin"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Read the programs on this computer
+  ansible.builtin.stat:
+    path: "{{ ironbgp_programs }}/{{ item }}"
+    checksum_algorithm: sha256
+  loop: [ironbgpd, ironbgp]
+  register: ironbgp_given
+  delegate_to: localhost
+  become: false
+
+- name: Read this version on the host
+  ansible.builtin.stat:
+    path: "/opt/ironbgp/{{ ironbgp_version }}/bin/{{ item }}"
+    checksum_algorithm: sha256
+  loop: [ironbgpd, ironbgp]
+  register: ironbgp_installed
+
+# A version's name must always mean the same programs, or a report from the host
+# cannot be matched to a build.
+- name: Refuse other programs under a version that is installed
+  ansible.builtin.assert:
+    that:
+      - item.0.stat.exists
+      - not item.1.stat.exists or item.0.stat.checksum == item.1.stat.checksum
+    fail_msg: >-
+      {{ item.0.item }}: not found in {{ ironbgp_programs }}, or not the one that
+      {{ ironbgp_version }} already is on this host. Give it another ironbgp_version.
+    quiet: true
+  loop: "{{ ironbgp_given.results | zip(ironbgp_installed.results) | list }}"
+  loop_control:
+    label: "{{ item.0.item }}"
+
+- name: Copy the programs
+  ansible.builtin.copy:
+    src: "{{ ironbgp_programs }}/{{ item }}"
+    dest: "/opt/ironbgp/{{ ironbgp_version }}/bin/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: [ironbgpd, ironbgp]
+
+- name: Create the configuration and state directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: ironbgpd
+    group: ironbgpd
+    mode: "0750"
+  loop: [/etc/ironbgpd, /var/lib/ironbgpd]
+
+# `validate` runs the new version on the new file first. If it finds an error, the
+# play stops and the file in use stays as it was. The check runs under the
+# service's own restrictions and sees the new file in the place of the one in use
+# (a mount that only it sees), so that it finds what a start would: what the daemon
+# saved, its journal, relative paths, and files it may not read. For the mount, the
+# first time, there is an empty file. The file can have passwords, so the
+# difference is not shown.
+- name: Write the configuration
+  ansible.builtin.template:
+    src: ironbgpd.toml.j2
+    dest: /etc/ironbgpd/ironbgpd.toml
+    owner: root
+    group: ironbgpd
+    mode: "0640"
+    validate: >-
+      sh -ec 'cd /etc/ironbgpd;
+      trap "rm -f ironbgpd.toml.new; [ -s ironbgpd.toml ] || rm -f ironbgpd.toml" EXIT;
+      install -o root -g ironbgpd -m 0640 %s ironbgpd.toml.new;
+      [ -e ironbgpd.toml ] || touch ironbgpd.toml;
+      {{ ironbgp_as_the_service | join(' ') }}
+      --property=BindReadOnlyPaths=/etc/ironbgpd/ironbgpd.toml.new:/etc/ironbgpd/ironbgpd.toml
+      {{ ironbgp_check | join(' ') }}'
+  diff: false
+
+# `validate` does not run for a file that stays the same, and another version may
+# refuse what this one accepts, or what is saved beside it.
+- name: Check the configuration in place with this version
+  ansible.builtin.command:
+    argv: "{{ ironbgp_as_the_service + ironbgp_check }}"
+  changed_when: false
+
+- name: Create the directory for what the setup adds to the service
+  ansible.builtin.file:
+    path: /etc/systemd/system/ironbgpd.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the service
+  ansible.builtin.copy:
+    src: ironbgpd.service
+    dest: /etc/systemd/system/ironbgpd.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
+# Installing kernel routes is the daemon's default, and needs one capability more.
+- name: Allow the service to change kernel routes, if the setup installs them
+  ansible.builtin.copy:
+    content: |
+      [Service]
+      AmbientCapabilities=CAP_NET_ADMIN
+      CapabilityBoundingSet=CAP_NET_ADMIN
+    dest: /etc/systemd/system/ironbgpd.service.d/fib-install.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: ironbgp_daemon.fib_install | default(true)
+  notify: Reload systemd
+
+- name: Do not allow it otherwise
+  ansible.builtin.file:
+    path: /etc/systemd/system/ironbgpd.service.d/fib-install.conf
+    state: absent
+  when: not ironbgp_daemon.fib_install | default(true)
+  notify: Reload systemd
+
+- name: Use this version
+  ansible.builtin.file:
+    src: "/opt/ironbgp/{{ ironbgp_version }}/bin/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+    force: true
+  loop: [ironbgpd, ironbgp]
+
+- name: Reload systemd now if the service changed
+  ansible.builtin.meta: flush_handlers
+
+# Whether what runs is what is installed, from the host itself and not from what
+# this run changed: an earlier run may have left a restart due.
+- name: Read what is running
+  ansible.builtin.shell: |
+    set -eu
+    systemctl is-active --quiet ironbgpd || { echo stopped; exit 0; }
+    pid=$(systemctl show --value -p MainPID ironbgpd)
+    started=$(date -d "$(systemctl show --value -p ExecMainStartTimestamp ironbgpd)" +%s)
+    # systemd gives whole seconds. Within one, use the kernel: ticks after boot.
+    exact=$(awk -v now="$(date +%s.%N)" -v up="$(cut -d' ' -f1 /proc/uptime)" \
+      -v hz="$(getconf CLK_TCK)" '{ printf "%.3f", now - up + $22 / hz }' "/proc/$pid/stat")
+    # When the file was put there (%Z), not when it was written. If the two are too
+    # close to tell, a restart is due.
+    later() {
+      awk -v at="$(stat -c %.6Z "$1")" -v started="$started" -v exact="$exact" \
+        'BEGIN { s = int(at); exit !(s > started || (s == started && at > exact - 0.05)) }'
+    }
+    if [ "$(readlink "/proc/$pid/exe")" != "$(readlink -f /usr/local/bin/ironbgpd)" ] ||
+       later /etc/ironbgpd/ironbgpd.toml || later /etc/systemd/system/ironbgpd.service; then
+      echo stale
+    else
+      echo current
+    fi
+  register: ironbgp_running
+  changed_when: false
+  check_mode: false
+
+- name: Start ironbgpd, now and at every boot
+  ansible.builtin.systemd:
+    name: ironbgpd
+    enabled: true
+    state: started
+
+- name: Restart ironbgpd
+  ansible.builtin.systemd:
+    name: ironbgpd
+    state: restarted
+  when:
+    - ironbgp_running.stdout == 'stale'
+    - ironbgp_restart | bool
+
+- name: Say that a restart is due
+  ansible.builtin.debug:
+    msg: >-
+      ironbgpd still runs with what it was started with. Run again with
+      -e ironbgp_restart=true to use the new files. A restart loses every originated
+      route until the controller sends it again; a router keeps its copy meanwhile
+      only with Graceful Restart. If ironbgpd stops for another reason first, it
+      starts with the new files then. Its sessions were not checked.
+  when:
+    - ironbgp_running.stdout == 'stale'
+    - not ironbgp_restart | bool
+
+# Not while a restart is due: what runs does not have this setup's peers and ports.
+- name: Check that it works
+  ansible.builtin.include_tasks: check.yml
+  when:
+    - not ansible_check_mode
+    - ironbgp_running.stdout != 'stale' or ironbgp_restart | bool

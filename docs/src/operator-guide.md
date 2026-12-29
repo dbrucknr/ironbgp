@@ -647,6 +647,9 @@ filter that denies everything), since it learns nothing.
 
 ### The systemd unit
 
+To have all of this section and the user and directories above done for you, use the
+[Ansible playbook](https://github.com/dbrucknr/ironbgp/blob/main/deploy/ansible/README.md).
+
 ```ini
 # /etc/systemd/system/ironbgpd.service
 [Unit]
@@ -685,6 +688,8 @@ WantedBy=multi-user.target
 
 Notes:
 
+- On Red Hat and its rebuilds, `sudo` does not look in `/usr/local/bin`: write
+  `sudo /usr/local/bin/ironbgp …`.
 - `ExecStartPre=ironbgpd check …` is unnecessary: the start runs the same check
   and exits `1`, having bound and written nothing, if it fails.
 - Exit status `3` after `systemctl stop` means a `withdraw` stop could not
