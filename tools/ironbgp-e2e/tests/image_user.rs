@@ -24,8 +24,9 @@ use std::{
 };
 
 use ironbgp_e2e::{
-    ContainerGuard, FibHarness, IMAGE_CONFIG_PATH, IRONBGPD_IMAGE, alloc_test_id, docker_output,
-    docker_run, image_reference, wait_for_kernel_route, wait_for_route,
+    ContainerGuard, FibHarness, IMAGE_CONFIG_PATH, IRONBGPD_IMAGE, alloc_test_id,
+    container_logs_plain, docker_output, docker_run, image_reference, wait_for_kernel_route,
+    wait_for_route,
 };
 use tempfile::TempDir;
 
@@ -289,6 +290,18 @@ fn no_new_privileges_withholds_the_capabilities_only_behind_another_process() {
     ] {
         let (daemon, _config) = shipped_daemon(&options);
         assert_eq!(daemon_sets(&daemon.0), (held, held), "{options:?}");
+        // Logged with RUST_LOG unset. Docker leaves no port privileged in a
+        // container's own network, so only CAP_NET_ADMIN is missed.
+        let log = container_logs_plain(&daemon.0);
+        assert_eq!(
+            log.contains("the daemon does not hold CAP_NET_ADMIN"),
+            held == 0,
+            "{options:?}:\n{log}"
+        );
+        assert!(
+            !log.contains("does not hold CAP_NET_BIND_SERVICE"),
+            "{options:?}:\n{log}"
+        );
     }
 }
 
@@ -314,7 +327,9 @@ fn where_ports_below_1024_are_privileged_the_daemon_binds_179_with_net_bind_serv
     match settle(&control.0) {
         Settled::Healthy => panic!("bound 179 without CAP_NET_BIND_SERVICE: the control is void"),
         Settled::Stopped(_, logs) => assert!(
-            logs.contains("no_bgp_listener") && logs.contains("Permission denied"),
+            logs.contains("no_bgp_listener")
+                && logs.contains("Permission denied")
+                && logs.contains("does not hold CAP_NET_BIND_SERVICE"),
             "{logs}"
         ),
     }
