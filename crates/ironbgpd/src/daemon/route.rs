@@ -1028,6 +1028,12 @@ impl DaemonState {
     /// The sessions with decisions buffered are pumped within one hold's
     /// budget between them, not one each (ADR-071).
     pub(crate) fn flush_pending(&mut self) {
+        let mut budget = HoldBudget::new(self.hold_limits);
+        self.flush_pending_within(&mut budget);
+    }
+
+    /// [`flush_pending`](Self::flush_pending), on what is left of a hold's `budget`.
+    pub(crate) fn flush_pending_within(&mut self, budget: &mut HoldBudget) {
         let mut peers: Vec<IpAddr> = self
             .pending_decisions
             .keys()
@@ -1057,7 +1063,7 @@ impl DaemonState {
         // does not reach is not left behind: it gets a turn of its own, as
         // soon as its queue has room.
         peers.sort_unstable();
-        self.pump_buffered(peers);
+        self.pump_buffered(peers, budget);
         crate::metrics::set_loc_rib_sizes(self.rib.loc_rib.len(), self.rib.loc_rib_v6.len());
     }
 

@@ -2084,7 +2084,8 @@ impl OriginationServiceImpl {
             },
             &self.holds,
             total,
-            |state, n| {
+            class,
+            |state, n, changed| {
                 let run = &order[next..next + n];
                 next += n;
                 let in_v4 = run.iter().filter(|f| **f == Family::V4).count();
@@ -2094,10 +2095,14 @@ impl OriginationServiceImpl {
                 // order within a run does not matter.
                 apply_claimed(claim.as_ref(), state, n, |state| {
                     if !run_v4.is_empty() {
-                        state.originate_routes_as(class, run_v4);
+                        changed
+                            .v4
+                            .extend(state.originate_routes_unsent(class, run_v4));
                     }
                     if !run_v6.is_empty() {
-                        state.originate_routes_v6_as(class, run_v6);
+                        changed
+                            .v6
+                            .extend(state.originate_routes_v6_unsent(class, run_v6));
                     }
                 });
             },
@@ -2197,16 +2202,22 @@ impl OriginationServiceImpl {
             },
             &self.holds,
             total,
-            |state, n| {
+            class,
+            |state, n, changed| {
                 let run = &order[next..next + n];
                 next += n;
                 let in_v4 = run.iter().filter(|f| **f == Family::V4).count();
                 let in_v6 = n - in_v4;
                 if in_v4 > 0 {
-                    state.withdraw_originated_routes_as(class, &v4[at_v4..at_v4 + in_v4]);
+                    changed.v4.extend(
+                        state.withdraw_originated_routes_unsent(class, &v4[at_v4..at_v4 + in_v4]),
+                    );
                 }
                 if in_v6 > 0 {
-                    state.withdraw_originated_routes_v6_as(class, &v6[at_v6..at_v6 + in_v6]);
+                    changed.v6.extend(
+                        state
+                            .withdraw_originated_routes_v6_unsent(class, &v6[at_v6..at_v6 + in_v6]),
+                    );
                 }
                 at_v4 += in_v4;
                 at_v6 += in_v6;

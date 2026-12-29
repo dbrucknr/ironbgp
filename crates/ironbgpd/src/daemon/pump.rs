@@ -381,7 +381,12 @@ impl DaemonState {
     /// turns ([`FamilyQueue::make_urgent`]). Then pumps every session that has
     /// any: before that no session may be, or older changes would take the
     /// room these are to have.
-    pub(crate) fn send_urgent(&mut self, nlris: &[Nlri<Ipv4Addr>], nlris_v6: &[Nlri<Ipv6Addr>]) {
+    pub(crate) fn send_urgent(
+        &mut self,
+        nlris: &[Nlri<Ipv4Addr>],
+        nlris_v6: &[Nlri<Ipv6Addr>],
+        budget: &mut HoldBudget,
+    ) {
         let mut peers: Vec<IpAddr> = self
             .outbound
             .keys()
@@ -407,7 +412,7 @@ impl DaemonState {
                 queue.v6.make_urgent(nlri, held);
             }
         }
-        self.pump_buffered(peers);
+        self.pump_buffered(peers, budget);
     }
 
     /// A single change through the management API (`OriginateRoute`,
@@ -417,7 +422,12 @@ impl DaemonState {
     /// change was buffered for: before that none may be, or those would take the
     /// room there is (#834). Not the others, whose older work would only use up the
     /// hold's budget.
-    pub(crate) fn send_single(&mut self, nlris: &[Nlri<Ipv4Addr>], nlris_v6: &[Nlri<Ipv6Addr>]) {
+    pub(crate) fn send_single(
+        &mut self,
+        nlris: &[Nlri<Ipv4Addr>],
+        nlris_v6: &[Nlri<Ipv6Addr>],
+        budget: &mut HoldBudget,
+    ) {
         let mut peers: Vec<IpAddr> = self.outbound.keys().copied().collect();
         // In a fixed order, as `flush_pending`.
         peers.sort_unstable();
@@ -455,7 +465,7 @@ impl DaemonState {
                 }
             }
         }
-        self.pump_buffered(concerned);
+        self.pump_buffered(concerned, budget);
     }
 
     /// Whether any session has work owed.
@@ -484,12 +494,15 @@ impl DaemonState {
     }
 
     /// Marks the decisions buffered for each of `peers` and pumps them within
-    /// one hold's budget between them: an event batch's flush. A session the
+    /// what is left of one hold's `budget` between them: an event batch's flush. A session the
     /// budget does not reach is given a turn of its own; so a flush pumps for
     /// one budget, not one per session (ADR-071). Marking is not paced: it is
     /// one entry per decision the batch made, which its events bound.
-    pub(crate) fn pump_buffered(&mut self, peers: impl IntoIterator<Item = IpAddr>) {
-        let mut budget = HoldBudget::new(self.hold_limits);
+    pub(crate) fn pump_buffered(
+        &mut self,
+        peers: impl IntoIterator<Item = IpAddr>,
+        budget: &mut HoldBudget,
+    ) {
         for peer in peers {
             self.mark_buffered(peer);
             #[cfg(test)]
@@ -497,12 +510,12 @@ impl DaemonState {
             #[cfg(not(test))]
             let shared = true;
             if !shared {
-                budget = HoldBudget::new(self.hold_limits);
+                *budget = HoldBudget::new(self.hold_limits);
             }
             if budget.spent() {
                 self.ask_for_turn(peer, false);
             } else {
-                self.pump_peer_within(peer, &mut budget);
+                self.pump_peer_within(peer, budget);
             }
         }
     }

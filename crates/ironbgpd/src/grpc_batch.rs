@@ -37,11 +37,13 @@
 //!   `ListOriginatedRoutes` or sending its desired state again.
 
 use std::fmt::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
+use ironbgp_types::Nlri;
 use tokio::sync::RwLock;
 
 use crate::DaemonState;
-use crate::daemon::{HoldBudget, HoldLimits, TIME_CHECK};
+use crate::daemon::{Class, HoldBudget, HoldLimits, TIME_CHECK};
 use crate::management::Lifecycle;
 
 /// How a batch is applied: the limits of each hold, and whether the daemon is
@@ -234,11 +236,20 @@ fn panic_after_a_run() {
 /// the clock. A hold can run over its time by at most one such run.
 const STEP: usize = TIME_CHECK;
 
+/// The prefixes the entries applied in one hold were for.
+#[derive(Default)]
+pub(crate) struct Changed {
+    pub(crate) v4: Vec<Nlri<Ipv4Addr>>,
+    pub(crate) v6: Vec<Nlri<Ipv6Addr>>,
+}
+
 /// Applies `total` entries in holds of `state`'s write lock, recorded as
 /// `kind` (`ironbgpd_state_lock_hold_seconds{kind}`, one sample per hold).
 /// `apply(state, n)` applies the next `n` entries, in request order; it is
 /// called with runs of at most [`STEP`], at least one per hold, so a batch
-/// always progresses.
+/// always progresses. It adds the prefixes to the hold's [`Changed`] and sends
+/// nothing: the hold does, once, as `class`. So applying gets half of the hold
+/// and sending the rest; what does not go in it has a turn of its own.
 ///
 /// Before each hold does anything it checks whether the daemon is stopping;
 /// if so it returns how many entries were applied. Dropping the returned
@@ -248,7 +259,8 @@ pub(crate) async fn apply_in_holds(
     kind: &'static str,
     holds: &Holds,
     total: usize,
-    mut apply: impl FnMut(&mut DaemonState, usize),
+    class: Class,
+    mut apply: impl FnMut(&mut DaemonState, usize, &mut Changed),
 ) -> Result<(), Stopped> {
     let mut applied = 0;
     while applied < total {
@@ -261,18 +273,23 @@ pub(crate) async fn apply_in_holds(
             return Err(Stopped { applied });
         }
         let mut budget = HoldBudget::new(holds.limits);
+        let mut applying = budget.half(true);
+        let room = applying.left();
+        let mut changed = Changed::default();
         loop {
-            let n = budget.left().min(STEP).min(total - applied).max(1);
-            apply(&mut guard, n);
+            let n = applying.left().min(STEP).min(total - applied).max(1);
+            apply(&mut guard, n, &mut changed);
             applied += n;
             #[cfg(test)]
             panic_after_a_run();
-            budget.spend(n);
-            budget.check();
-            if applied == total || budget.spent() {
+            applying.spend(n);
+            applying.check();
+            if applied == total || applying.spent() {
                 break;
             }
         }
+        budget.absorb(&applying, room);
+        guard.flush_within(class, &changed.v4, &changed.v6, &mut budget);
         drop(guard);
         if applied == total {
             break;

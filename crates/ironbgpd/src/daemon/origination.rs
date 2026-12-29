@@ -61,6 +61,18 @@ impl DaemonState {
 
     /// [`originate_routes`](Self::originate_routes), of `class`.
     pub(crate) fn originate_routes_as(&mut self, class: Class, routes: Vec<Route<Ipv4Addr>>) {
+        let changed = self.originate_routes_unsent(class, routes);
+        self.flush_as(class, &changed, &[]);
+    }
+
+    /// [`originate_routes_as`](Self::originate_routes_as), but for sending it: what the peers are owed
+    /// stays buffered, until [`flush_within`](Self::flush_within) in the same
+    /// hold. Returns the prefixes.
+    pub(crate) fn originate_routes_unsent(
+        &mut self,
+        class: Class,
+        routes: Vec<Route<Ipv4Addr>>,
+    ) -> Vec<Nlri<Ipv4Addr>> {
         self.route_activity.originated(false, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
         let mut fib_changes = Vec::new();
@@ -91,9 +103,9 @@ impl DaemonState {
                 self.recent_urgent.add(nlri);
             }
         }
-        self.flush_as(class, &nlris, &[]);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
+        nlris
     }
 
     /// Sends what the changes just made to `nlris` and `nlris_v6` buffered.
@@ -111,12 +123,27 @@ impl DaemonState {
         if super::mutants::active(super::mutants::Mutant::SingleAheadAfterThePump) {
             self.flush_pending();
         }
+        let mut budget = HoldBudget::new(self.hold_limits);
+        self.flush_within(class, nlris, nlris_v6, &mut budget);
+    }
+
+    /// Sends what the changes to `nlris` and `nlris_v6`, just made as `class`,
+    /// left buffered, on what is left of the hold's `budget`. Once for all the
+    /// changes of a hold: an UPDATE then carries as many of them as fit, not
+    /// only those of one run (#834).
+    pub(crate) fn flush_within(
+        &mut self,
+        class: Class,
+        nlris: &[Nlri<Ipv4Addr>],
+        nlris_v6: &[Nlri<Ipv6Addr>],
+        budget: &mut HoldBudget,
+    ) {
         match class {
             Class::Ordinary => {}
-            Class::Single => self.send_single(nlris, nlris_v6),
-            Class::Urgent => self.send_urgent(nlris, nlris_v6),
+            Class::Single => self.send_single(nlris, nlris_v6, budget),
+            Class::Urgent => self.send_urgent(nlris, nlris_v6, budget),
         }
-        self.flush_pending();
+        self.flush_pending_within(budget);
     }
 
     /// The record for one more originated route with `attrs`.
@@ -221,6 +248,18 @@ impl DaemonState {
 
     /// [`originate_routes_v6`](Self::originate_routes_v6), of `class`.
     pub(crate) fn originate_routes_v6_as(&mut self, class: Class, routes: Vec<Route<Ipv6Addr>>) {
+        let changed = self.originate_routes_v6_unsent(class, routes);
+        self.flush_as(class, &[], &changed);
+    }
+
+    /// [`originate_routes_v6_as`](Self::originate_routes_v6_as), but for sending it: what the peers are owed
+    /// stays buffered, until [`flush_within`](Self::flush_within) in the same
+    /// hold. Returns the prefixes.
+    pub(crate) fn originate_routes_v6_unsent(
+        &mut self,
+        class: Class,
+        routes: Vec<Route<Ipv6Addr>>,
+    ) -> Vec<Nlri<Ipv6Addr>> {
         self.route_activity.originated(true, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
         for mut route in routes {
@@ -242,9 +281,9 @@ impl DaemonState {
                 self.recent_urgent_v6.add(nlri);
             }
         }
-        self.flush_as(class, &[], &nlris);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
+        nlris
     }
 
     /// Withdraws a single locally originated route.
@@ -265,9 +304,21 @@ impl DaemonState {
     /// [`withdraw_originated_routes`](Self::withdraw_originated_routes), of
     /// `class`.
     pub(crate) fn withdraw_originated_routes_as(&mut self, class: Class, nlris: &[Nlri<Ipv4Addr>]) {
+        let changed = self.withdraw_originated_routes_unsent(class, nlris);
+        self.flush_as(class, &changed, &[]);
+    }
+
+    /// [`withdraw_originated_routes_as`](Self::withdraw_originated_routes_as), but for sending it: what the peers are owed
+    /// stays buffered, until [`flush_within`](Self::flush_within) in the same
+    /// hold. Returns the prefixes.
+    pub(crate) fn withdraw_originated_routes_unsent(
+        &mut self,
+        class: Class,
+        nlris: &[Nlri<Ipv4Addr>],
+    ) -> Vec<Nlri<Ipv4Addr>> {
         #[cfg(test)]
         if super::mutants::active(super::mutants::Mutant::Ipv4OriginatedWithdrawalIgnored) {
-            return;
+            return Vec::new();
         }
         let nlris: Vec<_> = nlris.iter().map(|n| n.masked()).collect();
         self.originated_attrs.released(nlris.len());
@@ -295,9 +346,9 @@ impl DaemonState {
                 self.recent_withdrawn.add(nlri);
             }
         }
-        self.flush_as(class, &nlris, &[]);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
+        nlris
     }
 
     /// Withdraws a single locally originated IPv6 route.
@@ -322,6 +373,18 @@ impl DaemonState {
         class: Class,
         nlris: &[Nlri<Ipv6Addr>],
     ) {
+        let changed = self.withdraw_originated_routes_v6_unsent(class, nlris);
+        self.flush_as(class, &[], &changed);
+    }
+
+    /// [`withdraw_originated_routes_v6_as`](Self::withdraw_originated_routes_v6_as), but for sending it: what the peers are owed
+    /// stays buffered, until [`flush_within`](Self::flush_within) in the same
+    /// hold. Returns the prefixes.
+    pub(crate) fn withdraw_originated_routes_v6_unsent(
+        &mut self,
+        class: Class,
+        nlris: &[Nlri<Ipv6Addr>],
+    ) -> Vec<Nlri<Ipv6Addr>> {
         let nlris: Vec<_> = nlris.iter().map(|n| n.masked()).collect();
         self.originated_attrs.released(nlris.len());
         let mut withdrawn = Vec::with_capacity(nlris.len());
@@ -348,9 +411,9 @@ impl DaemonState {
                 self.recent_withdrawn_v6.add(nlri);
             }
         }
-        self.flush_as(class, &[], &nlris);
         self.originated_attrs.maybe_sweep();
         self.publish_originated_routes();
+        nlris
     }
 }
 

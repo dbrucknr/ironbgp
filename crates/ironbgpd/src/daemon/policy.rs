@@ -310,7 +310,8 @@ impl DaemonState {
                 established.push(peer_ip);
             }
         }
-        self.pump_buffered(established.iter().copied());
+        let mut budget = HoldBudget::new(self.hold_limits);
+        self.pump_buffered(established.iter().copied(), &mut budget);
         for peer_ip in established {
             self.sync_advertised(peer_ip);
         }
