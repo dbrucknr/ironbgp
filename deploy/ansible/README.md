@@ -58,6 +58,14 @@ To go back, give the earlier `ironbgp_version` and its programs, with
 does not know a key in the setup, or cannot read the peers saved on the host, refuses them, and
 what runs stays as it was: see [format versions](../../crates/ironbgpd/PERSISTENCE.md).
 
+## The service
+
+It has only the capability to listen on port 179. With `fib_install` on (the daemon's default) the
+play adds `CAP_NET_ADMIN`, for kernel routes. Files that the setup names, such as TLS keys, are
+yours to put on the host: the user `ironbgpd` must be able to read them, and the play refuses the
+setup if it can't. Your own additions go in another file in
+`/etc/systemd/system/ironbgpd.service.d/`.
+
 ## Settings
 
 | Variable | Default | What |

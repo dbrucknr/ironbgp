@@ -9,6 +9,13 @@
       with ironbgpd and ironbgp) and a setup (-e @setups/one-router.yml).
     quiet: true
 
+# ironbgpd refuses this itself, but the new file is checked under another name.
+- name: Check that no setting names the configuration file
+  ansible.builtin.assert:
+    that: not (ironbgp_daemon | to_json) is search('/ironbgpd\.toml(\.new)?"')
+    fail_msg: A path in ironbgp_daemon is the configuration file itself.
+    quiet: true
+
 - name: Check that the host is one the programs run on
   ansible.builtin.assert:
     that:
@@ -105,8 +112,9 @@
 # `validate` runs the new version on the new file first. If it finds an error, the
 # play stops and the file in use stays as it was. It is checked beside the file in
 # use, because that is where the daemon looks for what it saved
-# (dynamic_peers.toml) and for relative paths. The file can have passwords, so the
-# difference is not shown.
+# (dynamic_peers.toml) and for relative paths, and as the daemon's user, who has to
+# be able to read what it names. The file can have passwords, so the difference is
+# not shown.
 - name: Write the configuration
   ansible.builtin.template:
     src: ironbgpd.toml.j2
@@ -117,7 +125,8 @@
     validate: >-
       sh -c 'trap "rm -f /etc/ironbgpd/ironbgpd.toml.new" EXIT;
       install -o root -g ironbgpd -m 0640 %s /etc/ironbgpd/ironbgpd.toml.new &&
-      /opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd check /etc/ironbgpd/ironbgpd.toml.new'
+      runuser -u ironbgpd -- /opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd
+      check /etc/ironbgpd/ironbgpd.toml.new'
   diff: false
 
 # `validate` does not run for a file that stays the same, and another version may
@@ -125,10 +134,22 @@
 - name: Check the configuration in place with this version
   ansible.builtin.command:
     argv:
+      - runuser
+      - -u
+      - ironbgpd
+      - --
       - "/opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd"
       - check
       - /etc/ironbgpd/ironbgpd.toml
   changed_when: false
+
+- name: Create the directory for what the setup adds to the service
+  ansible.builtin.file:
+    path: /etc/systemd/system/ironbgpd.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
 
 - name: Install the service
   ansible.builtin.copy:
@@ -137,6 +158,27 @@
     owner: root
     group: root
     mode: "0644"
+  notify: Reload systemd
+
+# Installing kernel routes is the daemon's default, and needs one capability more.
+- name: Allow the service to change kernel routes, if the setup installs them
+  ansible.builtin.copy:
+    content: |
+      [Service]
+      AmbientCapabilities=CAP_NET_ADMIN
+      CapabilityBoundingSet=CAP_NET_ADMIN
+    dest: /etc/systemd/system/ironbgpd.service.d/fib-install.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: ironbgp_daemon.fib_install | default(true)
+  notify: Reload systemd
+
+- name: Do not allow it otherwise
+  ansible.builtin.file:
+    path: /etc/systemd/system/ironbgpd.service.d/fib-install.conf
+    state: absent
+  when: not ironbgp_daemon.fib_install | default(true)
   notify: Reload systemd
 
 - name: Use this version

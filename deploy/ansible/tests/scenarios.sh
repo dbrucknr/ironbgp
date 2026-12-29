@@ -5,16 +5,19 @@
 #   tests/scenarios.sh INVENTORY SETUP PROGRAMS_A PROGRAMS_B
 #
 # SETUP is a file for -e @: a setup whose sessions can come up from that host,
-# with md5_password on a peer and with health_port. PROGRAMS_A and _B are directories with two
-# different builds. The host must be new, or one this script was run on before.
+# with health_port, fib_install: false and md5_password on a peer. PROGRAMS_A and
+# _B are directories with two different builds. The host must be new, or one this
+# script was run on before.
 set -euo pipefail
-[ $# -eq 4 ] || { sed -n '2,10p' "$0"; exit 2; }
+[ $# -eq 4 ] || { sed -n '2,11p' "$0"; exit 2; }
 inventory=$(realpath "$1") setup=$(realpath "$2") a=$(realpath "$3") b=$(realpath "$4")
 cd "$(dirname "$0")/.."
 log=$(mktemp)
 other=$(mktemp --suffix=.yml)
 trap 'rm -f "$log" "$other"' EXIT
-grep -q '^  health_port:' "$setup" || { echo "the setup has no health_port"; exit 2; }
+for key in health_port fib_install; do
+  grep -q "^  $key:" "$setup" || { echo "the setup has no $key"; exit 2; }
+done
 
 play() { ansible-playbook -i "$inventory" deploy.yml -e "@$setup" "$@" >"$log" 2>&1; }
 version() { printf -- '-e ironbgp_version=scenario-%s -e ironbgp_programs=%s' "$1" "$2"; }
@@ -47,6 +50,12 @@ fi
 grep -q 'AS 0 is reserved' "$log" || fail "refused, but not for the configuration"
 [ "$(state)" = "$before" ] || fail "an invalid configuration changed something"
 ok "an invalid configuration is refused, with the reason, and the old one kept"
+
+sed 's|^  health_port:.*|&\n  planned_restart_record: /etc/ironbgpd/ironbgpd.toml|' "$setup" >"$other"
+if A -e "@$other"; then fail "a record in the configuration file was accepted"; fi
+grep -q 'is the configuration file itself' "$log" || fail "refused, but not for the path"
+[ "$(state)" = "$before" ] || fail "refused the path, but something changed"
+ok "a path that is the configuration file is refused"
 
 # Saved state this version cannot read, with the configuration as it is and with
 # another one: the two are checked in different steps.
@@ -98,7 +107,7 @@ on_host 'set -e; mkdir -p /etc/ironbgpd/tls; cd /etc/ironbgpd/tls
     printf "subjectAltName=DNS:$n.example" > $n.ext
     openssl x509 -req -in $n.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile $n.ext -out $n.pem
   done
-  chgrp ironbgpd server.key; chmod 640 server.key' >"$log"
+  chown root:root server.key; chmod 600 server.key' >"$log"
 sed 's/^  health_port:.*/  health_port: 9280\
   health_address: "0.0.0.0"\
   grpc_port: 50151\
@@ -114,11 +123,29 @@ if A -e "@$other" -e ironbgp_restart=true; then fail "no client certificate was 
 grep -q 'ironbgp_client.tls_ca' "$log" || fail "refused, but not for the client's certificate"
 [ "$(state)" = "$before" ] || fail "refused, but something changed"
 tls=/etc/ironbgpd/tls
-A -e "@$other" -e ironbgp_restart=true -e "{\"ironbgp_client\": {\"tls_ca\": \"$tls/ca.pem\",
-  \"tls_cert\": \"$tls/client.pem\", \"tls_key\": \"$tls/client.key\",
-  \"tls_server_name\": \"server.example\"}}" || fail "mutual TLS on another port"
+with_tls() {
+  A -e "@$other" -e ironbgp_restart=true -e "{\"ironbgp_client\": {\"tls_ca\": \"$tls/ca.pem\",
+    \"tls_cert\": \"$tls/client.pem\", \"tls_key\": \"$tls/client.key\",
+    \"tls_server_name\": \"server.example\"}}"
+}
+if with_tls; then fail "a key that the daemon cannot read was accepted"; fi
+grep -q 'server.key' "$log" || fail "refused, but not for the key"
+[ "$(state)" = "$before" ] || fail "refused the key, but something changed"
+ok "a key that only root can read is refused, and the daemon goes on"
+on_host "chgrp ironbgpd $tls/server.key; chmod 640 $tls/server.key"
+with_tls || fail "mutual TLS on another port"
 ok "checks the sessions over mutual TLS, on the setup's own ports"
+
+# fib_required: not ready unless it may change kernel routes. Without the settings
+# that cannot be combined with installing them.
+sed -E 's/^  fib_install:.*/  fib_install: true\n  fib_required: true\n  fib_table: 1000\n  next_hop_table: 254/
+  /^  (forwarding_state_after_|graceful_restart_time|restart_marker|replay_timeout|shutdown_mode)/d' "$setup" >"$other"
+capabilities() { on_host 'systemctl show -p AmbientCapabilities ironbgpd'; }
+A -e "@$other" -e ironbgp_restart=true || fail "a setup that installs kernel routes"
+capabilities | grep -q cap_net_admin || fail "the service may not change kernel routes"
 A -e ironbgp_restart=true || fail "going back to the setup"
+if capabilities | grep -q cap_net_admin; then fail "it may still change kernel routes"; fi
+ok "the service may change kernel routes only with fib_install"
 on_host 'rm -r /etc/ironbgpd/tls'
 
 password=$(sed -nE 's/.*md5_password: *"?([^" ]+)"?.*/\1/p' "$setup" | head -1)
