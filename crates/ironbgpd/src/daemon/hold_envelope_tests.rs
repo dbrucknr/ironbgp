@@ -49,7 +49,7 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{FramedRead, FramedWrite};
 
 use super::outbound_queue::HoldLimits;
-use super::{DaemonState, build_daemon};
+use super::{Class, DaemonState, build_daemon};
 use crate::config;
 use crate::grpc::batch::{Holds, apply_in_holds};
 use crate::lock_timing::trace::{self, Hold};
@@ -260,9 +260,19 @@ async fn originate_batches(state: &RwLock<DaemonState>, from: u32, to: u32) {
         let end = (i + BATCH).min(to);
         let mut routes = (i..end).map(route);
         let total = (end - i) as usize;
-        apply_in_holds(state, "grpc_originate_batch", &holds, total, |s, n| {
-            s.originate_routes(routes.by_ref().take(n).collect());
-        })
+        apply_in_holds(
+            state,
+            "grpc_originate_batch",
+            &holds,
+            total,
+            Class::Ordinary,
+            |s, n, changed| {
+                let run = routes.by_ref().take(n).collect();
+                changed
+                    .v4
+                    .extend(s.originate_routes_unsent(Class::Ordinary, run));
+            },
+        )
         .await
         .unwrap();
         i = end;

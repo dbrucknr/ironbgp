@@ -248,8 +248,8 @@ pub(crate) struct Changed {
 /// `apply(state, n)` applies the next `n` entries, in request order; it is
 /// called with runs of at most [`STEP`], at least one per hold, so a batch
 /// always progresses. It adds the prefixes to the hold's [`Changed`] and sends
-/// nothing: the hold does, once, as `class`. So applying gets half of the hold
-/// and sending the rest; what does not go in it has a turn of its own.
+/// nothing: the hold does, once, as `class`. So applying gets half of the hold's
+/// time and sending the rest; what does not go in it has a turn of its own.
 ///
 /// Before each hold does anything it checks whether the daemon is stopping;
 /// if so it returns how many entries were applied. Dropping the returned
@@ -273,8 +273,7 @@ pub(crate) async fn apply_in_holds(
             return Err(Stopped { applied });
         }
         let mut budget = HoldBudget::new(holds.limits);
-        let mut applying = budget.half(true);
-        let room = applying.left();
+        let mut applying = budget.first_half();
         let mut changed = Changed::default();
         loop {
             let n = applying.left().min(STEP).min(total - applied).max(1);
@@ -288,7 +287,7 @@ pub(crate) async fn apply_in_holds(
                 break;
             }
         }
-        budget.absorb(&applying, room);
+        budget.follow(&applying);
         guard.flush_within(class, &changed.v4, &changed.v6, &mut budget);
         drop(guard);
         if applied == total {

@@ -314,7 +314,8 @@ async fn run_script() -> (Arc<RwLock<DaemonState>>, String) {
 /// before originated attributes were interned, apart from the order of the path
 /// attributes. Issue #687 changed that to RFC 4271 §5's: the recorded bytes were
 /// put in that order by a script of their own, not recorded again, so this also
-/// shows that the same routes still share the same UPDATEs.
+/// shows that the same routes still share the same UPDATEs. Since #834 a batch
+/// of both families is sent in one go, and the IPv6 withdrawal comes first.
 #[tokio::test]
 async fn originated_updates_are_byte_identical_to_before_interning() {
     let (_, sent) = run_script().await;

@@ -562,6 +562,23 @@ impl HoldBudget {
         }
     }
 
+    /// A budget of its own for the first part of this hold: as many prefixes,
+    /// in half of the time, which leaves the rest for [`follow`](Self::follow).
+    pub(crate) fn first_half(&self) -> Self {
+        let time = self.deadline.saturating_duration_since(self.read_at) / 2;
+        Self {
+            deadline: self.read_at + time,
+            ..*self
+        }
+    }
+
+    /// The hold goes on after `first`, made by [`first_half`](Self::first_half),
+    /// is done: with its own prefixes, and the time that is left.
+    pub(crate) fn follow(&mut self, first: &Self) {
+        self.read_at = first.read_at;
+        self.check();
+    }
+
     /// Counts what `part`, taken by [`half`](Self::half), handled.
     pub(crate) fn absorb(&mut self, part: &Self, taken: usize) {
         self.read_at = part.read_at;
