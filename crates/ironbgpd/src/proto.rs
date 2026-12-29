@@ -36,6 +36,7 @@ impl std::fmt::Debug for AddPeerRequest {
             idle_hold_time,
             max_idle_hold_time,
             automatic_retry_limit,
+            send_rate_limit,
         } = self;
         let md5_password = if md5_password.is_empty() {
             "<unset>"
@@ -72,6 +73,7 @@ impl std::fmt::Debug for AddPeerRequest {
             .field("idle_hold_time", idle_hold_time)
             .field("max_idle_hold_time", max_idle_hold_time)
             .field("automatic_retry_limit", automatic_retry_limit)
+            .field("send_rate_limit", send_rate_limit)
             .finish()
     }
 }

@@ -26,6 +26,11 @@
 //!   initial update is accepted, before anything else, urgent changes
 //!   included (a window of them that carried that prefix is cut short there). Within each kind of turn the families take turns
 //!   ([`PeerQueue::next_first`]);
+//! - a peer with a `send_rate_limit` (ADR-123, [`SendLimit`]) is sent the rest, but
+//!   for End-of-RIB, one UPDATE at a time and only while its limit allows. Its
+//!   single changes go with the urgent ones, which never wait for the limit. When
+//!   only the limit holds it back it asks to be woken once that is over, apart
+//!   from any wait for room;
 //! - it stops once its hold has done what [`HoldLimits`](super::outbound_queue::HoldLimits) allows (a time and
 //!   a prefix count), or the session's queue is full. If work is left, it asks
 //!   the event loop, through [`RoomRequests`], to wait for room
@@ -100,9 +105,11 @@ use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
 use super::DaemonState;
 use super::mrai::{MraiInstant, MraiTracker};
 use super::outbound_queue::{
-    EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, URGENT_RUN, WALK_RUN, Work, hold_work,
+    EndOfRib, FamilyQueue, HoldBudget, HoldUnit, PeerQueue, URGENT_RUN, WALK_RUN, Work, hold_now,
+    hold_work,
 };
 use super::overlap::{Table, may_go};
+use super::send_limit::SendLimit;
 use super::walk::{evaluator_v4, evaluator_v6};
 use crate::outbound::{
     DecisionKind, Grouping, GroupingV4, GroupingV6, OutboundDecision, PackedUpdate, PrefixDecision,
@@ -117,18 +124,56 @@ pub(crate) const LOW_WATER: usize = 64;
 pub(crate) struct RoomRequest {
     pub(crate) peer: IpAddr,
     pub(crate) generation: u64,
-    pub(crate) sender: mpsc::Sender<UpdateMessage>,
+    pub(crate) until: Until,
 }
 
+/// What a session's next pump waits for.
+pub(crate) enum Until {
+    /// Room in its queue.
+    Room(mpsc::Sender<UpdateMessage>),
+    /// Its `send_rate_limit` lets bulk go again (ADR-123). Holds nothing of the
+    /// session, so that one that ends meanwhile is not kept from closing.
+    Limit(Duration),
+}
+
+/// A wait of a session's that is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Wake {
+    pub(crate) peer: IpAddr,
+    pub(crate) generation: u64,
+    /// It was [`Until::Limit`].
+    pub(crate) paced: bool,
+}
+
+/// The longest one wait for a limit lasts. A longer one is made of several, so
+/// that what a session that has ended leaves behind is gone soon.
+const LONGEST_PACED_WAIT: Duration = Duration::from_secs(1);
+
 impl RoomRequest {
+    /// What [`wait`](Self::wait) resolves to.
+    pub(crate) fn wake(&self) -> Wake {
+        Wake {
+            peer: self.peer,
+            generation: self.generation,
+            paced: matches!(self.until, Until::Limit(_)),
+        }
+    }
+
     /// Resolves once [`LOW_WATER`] slots, or half the queue if that is fewer,
     /// are free (at once, if they are already), or the session's queue has
     /// closed. Half, so that a pump refills the queue before it runs dry.
     /// The slots are released before it returns: they are for the pump.
-    pub(crate) async fn wait(self) -> (IpAddr, u64) {
-        let slots = LOW_WATER.min(self.sender.max_capacity() / 2).max(1);
-        drop(self.sender.reserve_many(slots).await);
-        (self.peer, self.generation)
+    /// For a limit, once its time is over.
+    pub(crate) async fn wait(self) -> Wake {
+        let wake = self.wake();
+        match self.until {
+            Until::Room(sender) => {
+                let slots = LOW_WATER.min(sender.max_capacity() / 2).max(1);
+                drop(sender.reserve_many(slots).await);
+            }
+            Until::Limit(time) => tokio::time::sleep(time.min(LONGEST_PACED_WAIT)).await,
+        }
+        wake
     }
 }
 
@@ -141,7 +186,7 @@ pub(crate) struct RoomRequests {
 }
 
 impl RoomRequests {
-    fn push(&self, request: RoomRequest) {
+    pub(super) fn push(&self, request: RoomRequest) {
         self.wanted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -183,6 +228,8 @@ struct Pumped {
     withheld: bool,
     /// UPDATEs of prefixes sent (End-of-RIB not counted).
     sent: usize,
+    /// The prefixes in them.
+    prefixes: usize,
     /// A withdrawal was set aside to wait (`overlap`): there may be more to
     /// send now than there was, though nothing was sent.
     set_aside: bool,
@@ -237,6 +284,11 @@ impl DaemonState {
         let awaiting_replay = self.startup_gate.withholds_end_of_rib();
         queue.v4.awaiting_replay = awaiting_replay;
         queue.v6.awaiting_replay = awaiting_replay;
+        if let Some(&limit) = self.rib.send_rate_limits.get(&peer_ip) {
+            queue.limit = Some(SendLimit::new(limit, hold_now()));
+            // There from the start, so that a rate can be taken of it.
+            crate::metrics::on_send_rate_limited(peer_ip, 0);
+        }
         queue.gauges.clear();
         self.outbound.insert(peer_ip, queue);
     }
@@ -370,18 +422,42 @@ impl DaemonState {
         nlris_v6: &[Nlri<Ipv6Addr>],
     ) {
         let peers: Vec<IpAddr> = self.outbound.keys().copied().collect();
+        let mut limited_peers = Vec::new();
         for peer_ip in peers {
             self.mark_buffered(peer_ip);
             let Some(queue) = self.outbound.get_mut(&peer_ip) else {
                 continue;
             };
+            // With a limit, what is ahead of the other later changes still waits
+            // for it with them; urgent changes do not (ADR-123).
+            let limited = queue.limit.is_some();
+            #[cfg(test)]
+            let limited =
+                limited && !super::mutants::active(super::mutants::Mutant::SingleWaitsForLimit);
+            if limited {
+                limited_peers.push(peer_ip);
+            }
             for nlri in nlris {
-                queue.v4.put_change_ahead(*nlri);
+                if limited {
+                    let held = self.mrai.is_pending(peer_ip, nlri);
+                    queue.v4.make_urgent(*nlri, held);
+                } else {
+                    queue.v4.put_change_ahead(*nlri);
+                }
             }
             for nlri in nlris_v6 {
-                queue.v6.put_change_ahead(*nlri);
+                if limited {
+                    let held = self.mrai_v6.is_pending(peer_ip, nlri);
+                    queue.v6.make_urgent(*nlri, held);
+                } else {
+                    queue.v6.put_change_ahead(*nlri);
+                }
             }
         }
+        // The change was pumped as bulk when it was made, and may have been held
+        // back: then the only wake-up there is waits for the limit.
+        limited_peers.sort_unstable();
+        self.pump_buffered(limited_peers);
     }
 
     /// Whether any session has work owed.
@@ -436,10 +512,15 @@ impl DaemonState {
     /// The wait for room in `peer_ip`'s queue, made for session `generation`,
     /// is over. Ignored if that session has since ended: the session now
     /// Established has its own state and its own waits.
-    pub(crate) fn on_room(&mut self, peer_ip: IpAddr, generation: u64) {
+    pub(crate) fn on_room(&mut self, wake: Wake) {
+        let peer_ip = wake.peer;
         match self.outbound.get_mut(&peer_ip) {
-            Some(queue) if queue.generation == generation => {
-                queue.waiting = false;
+            Some(queue) if queue.generation == wake.generation => {
+                if wake.paced {
+                    queue.paced = false;
+                } else {
+                    queue.waiting = false;
+                }
                 #[cfg(test)]
                 if super::mutants::active(super::mutants::Mutant::UrgentRunForgotten) {
                     queue.urgent_run = 0;
@@ -474,6 +555,7 @@ impl DaemonState {
             return;
         };
         if !self.outbound.get(&peer_ip).is_some_and(PeerQueue::has_work) {
+            self.count_held_back(peer_ip, false);
             return;
         }
         // Until a full UPDATE has gone, the session's windows are sized for
@@ -529,15 +611,22 @@ impl DaemonState {
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return;
         };
+        let mut held_back = false;
         if gone {
             // Its `Terminated` is on the way; the next session starts over.
             super::peering::retire_off_lock(queue.close());
-        } else if queue.has_work() && !queue.waiting {
-            if room == 0 {
-                crate::metrics::on_outbound_queue_full(peer_ip);
+        } else if queue.has_work() {
+            if room > 0 && !budget.spent() && !queue.bulk_may_go() && !queue.urgent_can_go() {
+                held_back = true;
+                self.ask_for_limit(peer_ip);
+            } else if !queue.waiting {
+                if room == 0 {
+                    crate::metrics::on_outbound_queue_full(peer_ip);
+                }
+                self.ask_for_turn(peer_ip, true);
             }
-            self.ask_for_turn(peer_ip, true);
         }
+        self.count_held_back(peer_ip, held_back);
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
             if let Some(spare) = queue.take_spare() {
                 super::peering::retire_off_lock(spare);
@@ -579,7 +668,60 @@ impl DaemonState {
         self.room.push(RoomRequest {
             peer: peer_ip,
             generation: queue.generation,
-            sender: sender.clone(),
+            until: Until::Room(sender.clone()),
+        });
+    }
+
+    /// Counts the time bulk for `peer_ip` was held back by its limit until now.
+    /// It is held back from now on if `held_back`.
+    fn count_held_back(&mut self, peer_ip: IpAddr, held_back: bool) {
+        if let Some(queue) = self.outbound.get_mut(&peer_ip)
+            && let Some(ms) = queue.held_back(held_back, hold_now())
+        {
+            crate::metrics::on_send_rate_limited(peer_ip, ms);
+        }
+    }
+
+    /// Logs, as the initial update of `prefixes` starts, the least time a
+    /// `send_rate_limit` makes it take. A router keeps the routes of an earlier
+    /// session only for so long while it waits for End-of-RIB (RFC 4724 §4.2),
+    /// and does not say how long: only its operator can compare the two.
+    pub(super) fn log_limited_update(&self, peer: IpAddr, afi: &'static str, prefixes: usize) {
+        if let Some(limit) = self.rib.send_rate_limits.get(&peer)
+            && prefixes > 0
+        {
+            let seconds = prefixes.div_ceil(limit.get() as usize);
+            tracing::info!(
+                %peer,
+                afi,
+                prefixes,
+                send_rate_limit = limit.get(),
+                least_seconds = seconds,
+                "initial update starts under a send_rate_limit"
+            );
+        }
+    }
+
+    /// Asks the event loop to pump `peer_ip` again once its limit lets bulk go,
+    /// unless such a wait is registered.
+    fn ask_for_limit(&mut self, peer_ip: IpAddr) {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::LimitWakeLost) {
+            return;
+        }
+        let Some(queue) = self.outbound.get_mut(&peer_ip) else {
+            return;
+        };
+        let Some(limit) = queue.limit.as_mut().filter(|_| !queue.paced) else {
+            return;
+        };
+        let now = hold_now();
+        let time = limit.next(now).saturating_duration_since(now);
+        queue.paced = true;
+        self.room.push(RoomRequest {
+            peer: peer_ip,
+            generation: queue.generation,
+            until: Until::Limit(time),
         });
     }
 
@@ -620,10 +762,10 @@ impl DaemonState {
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return Turn::Stop;
         };
-        let urgent = [Work::Urgent, Work::UrgentWaiting]
-            .iter()
-            .any(|&work| queue.v4.can_send(work) || queue.v6.can_send(work));
-        if !urgent {
+        // Under a limit bulk goes one UPDATE at a time, each asked for anew.
+        let limited = queue.limit.is_some();
+        let bulk = queue.bulk_may_go();
+        if !queue.urgent_can_go() {
             return match self.pump_rest(
                 peer_ip,
                 sender,
@@ -632,7 +774,8 @@ impl DaemonState {
                 withheld,
                 walked,
                 packing,
-                usize::MAX,
+                if limited { 1 } else { usize::MAX },
+                bulk,
             ) {
                 Ok((turn, sent)) => {
                     self.rest_served(peer_ip, sent);
@@ -641,11 +784,12 @@ impl DaemonState {
                 Err(SessionGone) => Turn::Gone,
             };
         }
-        let rest = queue.v4.walk.is_some()
-            || queue.v6.walk.is_some()
-            || [Work::Walk, Work::Later, Work::Waiting]
-                .iter()
-                .any(|&work| queue.v4.can_send(work) || queue.v6.can_send(work));
+        let rest = bulk
+            && (queue.v4.walk.is_some()
+                || queue.v6.walk.is_some()
+                || [Work::Walk, Work::Later, Work::Waiting]
+                    .iter()
+                    .any(|&work| queue.v4.can_send(work) || queue.v6.can_send(work)));
         #[cfg(test)]
         let rest = rest && !super::mutants::active(super::mutants::Mutant::UrgentStarvesTheRest);
         let owed = rest && queue.urgent_run >= URGENT_RUN;
@@ -653,7 +797,9 @@ impl DaemonState {
         let served = if owed && !after_rest {
             // Its turn, one UPDATE: urgent changes go on after it, whatever
             // it says about the rest having more.
-            match self.pump_rest(peer_ip, sender, room, budget, withheld, walked, packing, 1) {
+            match self.pump_rest(
+                peer_ip, sender, room, budget, withheld, walked, packing, 1, true,
+            ) {
                 Ok((_, sent)) => {
                     self.rest_served(peer_ip, sent);
                     if sent == 0
@@ -857,6 +1003,7 @@ impl DaemonState {
             .get(&peer_ip)
             .is_some_and(|queue| queue.v6_first(work));
         let mut served = Served::default();
+        let mut prefixes = 0;
         let mut last_v6 = None;
         for v6 in [first_v6, !first_v6] {
             if served.sent >= limit || *room == 0 || budget.spent() {
@@ -869,10 +1016,12 @@ impl DaemonState {
             served.set_aside |= pumped.set_aside;
             if pumped.sent > 0 {
                 served.sent += pumped.sent;
+                prefixes += pumped.prefixes;
                 last_v6 = Some(v6);
             }
         }
         if let Some(queue) = self.outbound.get_mut(&peer_ip) {
+            queue.count_sent(work, prefixes);
             queue.next_first(work, last_v6);
         }
         Ok(served)
@@ -882,6 +1031,10 @@ impl DaemonState {
     /// steps, to keep enough pending for the room there is, unless a
     /// later-change turn is owed; then one share for walked prefixes or for
     /// later changes. Returns how it ended, and how many UPDATEs went.
+    ///
+    /// Without `may_send` (a limit holds it back, ADR-123) only the walks are
+    /// stepped, up to an UPDATE's worth: one that ends then has its End-of-RIB
+    /// go at once.
     #[allow(clippy::too_many_arguments)]
     fn pump_rest(
         &mut self,
@@ -893,6 +1046,7 @@ impl DaemonState {
         walked: &mut bool,
         packing: &mut [WalkPacking; 2],
         most: usize,
+        may_send: bool,
     ) -> Result<(Turn, usize), SessionGone> {
         // A later-change turn that is owed during a walk (the walks have had
         // their run) goes before the walks are stepped.
@@ -908,7 +1062,11 @@ impl DaemonState {
         let starved = super::mutants::active(super::mutants::Mutant::WalkStepsStarveSending);
         #[cfg(not(test))]
         let starved = false;
-        let later_owed = later_owed && !starved;
+        let later_owed = later_owed && !starved && may_send;
+        #[cfg(test)]
+        if !may_send && super::mutants::active(super::mutants::Mutant::WalkWaitsForLimit) {
+            return Ok((Turn::Stop, 0));
+        }
 
         // Keep each walk's pending prefixes up to what its next share of the
         // room can carry.
@@ -1025,6 +1183,10 @@ impl DaemonState {
             }
         }
 
+        if !may_send {
+            let turn = if stepped_any { Turn::More } else { Turn::Stop };
+            return Ok((turn, 0));
+        }
         let Some(queue) = self.outbound.get_mut(&peer_ip) else {
             return Ok((Turn::Stop, 0));
         };
@@ -1514,6 +1676,7 @@ where
                             queue.waiting_served(urgent, turn);
                         }
                         prefixes += carried.len();
+                        pumped.prefixes += carried.len();
                         if !open {
                             most_full = most_full.max(carried.len());
                         }

@@ -451,6 +451,7 @@ async fn a_daemon_that_lists_the_features_is_sent_the_requests() {
             proto::Feature::PeerAdvertisementInterval,
             proto::Feature::PeerMaxPrefixes,
             proto::Feature::PeerSettings,
+            proto::Feature::PeerSendRateLimit,
         ])))
     };
     for (outcome, sent) in each_dependent_request(all).await {
@@ -485,6 +486,25 @@ async fn a_daemon_without_the_peer_settings_is_sent_only_peers_without_them() {
     params.advertisement_interval = Some(5);
     params.max_prefixes_v4 = Some(10);
     client.add_peer(params).await.expect("an older setting");
+    assert_eq!(received.count(), 1);
+}
+
+/// ADR-123: a daemon from before `send_rate_limit` would add the peer without the
+/// limit and report success. It is not asked; one that lists it is.
+#[tokio::test]
+async fn a_send_rate_limit_is_sent_only_to_a_daemon_that_honours_it() {
+    let mut params = peer(REWRITE, REWRITE);
+    params.send_rate_limit = Some(10_000);
+
+    let before = || Some(Features(Ok(vec![proto::Feature::PeerSettings])));
+    let (mut client, received) = daemon(before()).await;
+    let error = client.add_peer(params.clone()).await.expect_err("before");
+    assert!(matches!(error, ClientError::Unsupported(_)), "{error:?}");
+    assert_eq!(received.count(), 0);
+
+    let with = || Some(Features(Ok(vec![proto::Feature::PeerSendRateLimit])));
+    let (mut client, received) = daemon(with()).await;
+    client.add_peer(params).await.expect("listed");
     assert_eq!(received.count(), 1);
 }
 

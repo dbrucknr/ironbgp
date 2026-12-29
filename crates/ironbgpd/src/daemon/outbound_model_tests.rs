@@ -64,7 +64,8 @@ use tokio::sync::mpsc;
 use std::time::Duration;
 
 use super::mutants::{self, Mutant};
-use super::outbound_queue::{HoldLimits, WalkMode};
+use super::outbound_queue::{HoldLimits, WalkMode, hold_trace};
+use super::pump::Until;
 use super::{Class, DaemonState};
 use crate::config;
 
@@ -277,6 +278,8 @@ struct World {
     /// A follow-up refresh pass was queued when last looked at.
     follow_up_seen: bool,
     exporting: bool,
+    /// The limit's clock moves only by the waits the pump asks for.
+    _frozen: hold_trace::Frozen,
 }
 
 impl World {
@@ -289,10 +292,17 @@ impl World {
     /// [`World::new`], each hold of the lock handling at most `hold`
     /// prefixes.
     fn with_hold(queue: usize, initial: &Table, hold: usize) -> Self {
+        Self::limited(queue, initial, hold, None)
+    }
+
+    /// [`World::with_hold`], the peer with this `send_rate_limit` (ADR-123).
+    fn limited(queue: usize, initial: &Table, hold: usize, limit: Option<u32>) -> Self {
+        let frozen = hold_trace::freeze();
+        let limit = limit.map_or_else(String::new, |n| format!("send_rate_limit = {n}\n"));
         let cfg: config::Config = toml::from_str(&format!(
             "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"{LOCAL_ID}\"\n\
              [[peers]]\naddress = \"{PEER}\"\nremote_as = {LOCAL_AS}\n\
-             import_default = \"accept\"\nexport_default = \"accept\"\n"
+             import_default = \"accept\"\nexport_default = \"accept\"\n{limit}"
         ))
         .unwrap();
         let (tx, rx) = mpsc::channel(queue);
@@ -325,6 +335,7 @@ impl World {
             follow_up_counted: BTreeSet::new(),
             follow_up_seen: false,
             exporting: true,
+            _frozen: frozen,
         }
     }
 
@@ -440,10 +451,14 @@ impl World {
         self.peer.refreshed = Some(BTreeSet::new());
     }
 
-    /// What the event loop does when it is told there is room.
+    /// What the event loop does when it is told there is room, or that a
+    /// limit's time is over: it is, then.
     fn room(&mut self) {
         for request in self.state.room.take() {
-            self.state.on_room(request.peer, request.generation);
+            if let Until::Limit(time) = request.until {
+                hold_trace::advance(time);
+            }
+            self.state.on_room(request.wake());
         }
     }
 
@@ -628,7 +643,18 @@ fn case() -> impl Strategy<Value = (Table, usize, Vec<Step>)> {
 /// (RFC 4724 §2, §4), or sent a prefix more often than it changed; and after
 /// a ROUTE-REFRESH, everything the peer holds was sent again (RFC 2918 §4).
 fn converges(initial: &Table, hold: usize, steps: &[Step]) -> Result<(), TestCaseError> {
-    let mut world = World::with_hold(QUEUE, initial, hold);
+    converges_limited(initial, hold, steps, None)
+}
+
+/// [`converges`], the peer with this `send_rate_limit`: it changes when things
+/// are sent, and nothing of what the peer must end up with (ADR-123, 6).
+fn converges_limited(
+    initial: &Table,
+    hold: usize,
+    steps: &[Step],
+    limit: Option<u32>,
+) -> Result<(), TestCaseError> {
+    let mut world = World::limited(QUEUE, initial, hold, limit);
     for step in steps {
         world.apply(step);
         world.check_step()?;
@@ -669,6 +695,34 @@ proptest! {
     ) {
         converges(&initial, hold, &steps)?;
     }
+}
+
+/// From one prefix at a time to a few.
+fn limit() -> impl Strategy<Value = Option<u32>> {
+    prop_oneof![Just(Some(1)), Just(Some(100)), Just(Some(200))]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(model_cases()))]
+
+    #[test]
+    fn a_limited_peer_ends_up_with_the_same(
+        (initial, hold, steps) in case(), limit in limit()
+    ) {
+        converges_limited(&initial, hold, &steps, limit)?;
+    }
+}
+
+/// Negative control: held back, and never woken.
+#[test]
+fn the_model_catches_a_limit_whose_wake_up_is_lost() {
+    let _on = mutants::activate(Mutant::LimitWakeLost);
+    let initial: Table = (0..PREFIXES)
+        .map(|i| (prefix(i), 1 + u32::from(i)))
+        .collect();
+    let run = || converges_limited(&initial, 4, &[], Some(1));
+    let panic = std::panic::catch_unwind(run).expect_err("the model passed");
+    assert_eq!(panic.downcast_ref(), Some(&"never quiescent"));
 }
 
 /// After any history, a session comes back, and from then on more is made urgent
@@ -955,7 +1009,7 @@ fn one_familys_later_changes_do_not_hold_back_the_other_familys_end_of_rib() {
             received.push(update);
         }
         for request in state.room.take() {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
     }
     let v6_eor = received
@@ -1085,7 +1139,7 @@ fn both_families_later_changes_are_served_during_a_walk() {
                 }
             }
             for request in state.room.take() {
-                state.on_room(request.peer, request.generation);
+                state.on_room(request.wake());
             }
         }
         let queue = &state.outbound[&PEER];
@@ -1231,7 +1285,7 @@ fn drain(
             }
         }
         for request in state.room.take() {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
         if !state.has_outbound_work() && rx.is_empty() {
             return kinds;
@@ -1438,7 +1492,7 @@ fn check_later_changes_pass_rejected_routes(hold: usize) {
         );
         // Each wake-up of the event loop is one hold.
         for request in state.room.take() {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
         holds += 1;
     }

@@ -157,6 +157,7 @@ fn make_state() -> DaemonState {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,

@@ -41,6 +41,7 @@ The pages in this part:
 |---|---|
 | [Configuration](configuration.md) | The settings to decide, a checked example, management-API security, saved state |
 | [Set up Graceful Restart](graceful-restart.md) | Keeping our routes at the router through a restart or a crash: both sides, the timers, how to verify |
+| [Limit how fast a peer is sent routes](send-rate-limit.md) | `send_rate_limit`: what it does, who should leave it off, how to measure the number for your router |
 | [Health and monitoring](health.md) | `/livez`, `/readyz` and their reason codes, metrics, alerts, logs, stopping |
 | [Pilot](pilot.md) | Running beside an existing daemon: describing the deployment, go/no-go, rollout, rollback |
 | [Troubleshooting](troubleshooting.md) | Symptom → how to confirm → cause → fix, for the failures seen so far |

@@ -9,6 +9,7 @@ use super::{OriginatedNextHops, originated_next_hops};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::NonZeroU32,
     sync::Arc,
     time::Instant,
 };
@@ -540,6 +541,11 @@ impl DaemonState {
             .filter_map(|p| p.advertisement_interval.map(|i| (p.address, i)))
             .collect();
 
+        let send_rate_limits = peers
+            .iter()
+            .filter_map(|p| Some((p.address, NonZeroU32::new(p.send_rate_limit?)?)))
+            .collect();
+
         let peer_max_prefixes_v4: HashMap<IpAddr, u32> = peers
             .iter()
             .filter_map(|p| p.max_prefixes_v4.map(|n| (p.address, n)))
@@ -594,6 +600,7 @@ impl DaemonState {
             peer_roles,
             negotiated_roles: HashMap::new(),
             opened_without_capabilities: HashSet::new(),
+            send_rate_limits,
         });
 
         let mut policy_ledger = PolicyLedger::default();

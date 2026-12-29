@@ -10141,7 +10141,7 @@ changes; a block's withdrawal doesn't wait for its halves.
 ## ADR-123 — A peer can have a limit on how many prefixes a second it is sent, and changes that cannot wait pass it
 
 **Date:** 2026-12-28  
-**Status:** Proposed (#789). Nothing of it is implemented.
+**Status:** Accepted (#789). Implemented; the runs at the lab's routers with the limit in place are still to be made.
 
 ### Context
 
@@ -10196,6 +10196,18 @@ each destination, so it does nothing for a table in which each prefix is sent on
    version for a file that has it.
 9. **It can be seen:** the setting in the peer's status, a counter of the time bulk was held back by it, and at
    the start of an initial update one log line with the number of prefixes and the least time they take.
+
+### As built
+
+- **A single change to a limited peer is put with the urgent ones** (ADR-122), not at the head of the later
+  changes. There it would have to pass everything that waits for the limit. So it has the urgent share, 3
+  UPDATEs of 4 while bulk may go, and keeps its class until it is sent. A peer without a limit is unchanged.
+- **The wait for the limit and the wait for room in the session's queue are two.** With one, an urgent change
+  that found the queue full would have waited for the limit's timer.
+- **While bulk is held back the walks are still stepped,** as far as their next UPDATE. So if the rest of a
+  table needs no sending, End-of-RIB goes at once.
+- The counter is `ironbgpd_bgp_send_rate_limited_milliseconds_total`, and counts only while nothing else holds
+  the session back: not while the router leaves the queue full.
 
 ### What an operator has to know
 

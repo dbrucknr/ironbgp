@@ -321,6 +321,11 @@ impl IronbgpClient {
             )
             .await?;
         }
+        // An older daemon would ignore the limit and send at full speed.
+        if params.send_rate_limit.is_some() {
+            self.require(proto::Feature::PeerSendRateLimit, "send_rate_limit")
+                .await?;
+        }
         if params.advertisement_interval.is_some() {
             self.require(
                 proto::Feature::PeerAdvertisementInterval,

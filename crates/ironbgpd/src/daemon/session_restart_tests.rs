@@ -312,6 +312,7 @@ impl Daemon {
             // Reconnections here are timed against other timers; damping
             // (`ironbgp_session::fsm::IdleHoldPolicy`) is tested on its own.
             max_idle_hold_time: Some(1),
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,

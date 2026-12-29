@@ -165,6 +165,7 @@ remote_as = 65001
 | `max_idle_hold_time` | `u16` | `60` | The longest the damped wait grows to, in seconds. At least `idle_hold_time` |
 | `automatic_retry_limit` | `u16` | `10` | RFC 4486 §4's bound on consecutive automatic restarts: after the peer refuses the session that many times in a row with a Cease (Administrative Shutdown, Peer De-configured, Connection Rejected or Out of Resources), or exceeds its prefix limit after that many `max_prefixes_restart` restarts, the session stays down until `StartPeer`. `0`: no bound. See [Automatic restarts](#automatic-restarts) |
 | `advertisement_interval` | `0`–`600` | `0` (none) | RFC 4271 §9.2.1.1 MinRouteAdvertisementInterval, in seconds: a changed route to a prefix announced to this peer less than this long ago is held and sent, as the last route selected, when the interval ends. A first announcement, a withdrawal and an announcement after a withdrawal are never held. None by default toward every peer, as in FRR; RFC 4271 §10 suggests 30 toward eBGP, the fixed value before ADR-091 ([ADR-091](../../DECISIONS.md#adr-091--minrouteadvertisementinterval-is-a-per-peer-setting-released-when-the-interval-ends)). `ironbgpd_bgp_mrai_held_total{peer}` counts what it holds |
+| `send_rate_limit` | `u32` | none | The most prefixes a second this peer is sent of whole tables, ordinary batches and changes from other peers, both families together ([ADR-123](../../DECISIONS.md#adr-123--a-peer-can-have-a-limit-on-how-many-prefixes-a-second-it-is-sent-and-changes-that-cannot-wait-pass-it)). Single changes, urgent ones and End-of-RIB never wait for it, but count: a quarter of the limit is always left for the rest. `0` is refused. For a router that takes routes faster than it installs them. Measure the number first: [Limit how fast a peer is sent routes](../../docs/src/deploy/send-rate-limit.md) |
 | `originated_next_hop_v4` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The NEXT_HOP of an IPv4 route this daemon originates (`OriginateRoute`) toward this peer. `rewrite`: an eBGP peer is sent the session's local address (RFC 4271 §5.1.3), an iBGP peer the next hop given. `preserve`: the next hop given, to this peer whatever its type. See [What a peer is sent](#services) |
 | `originated_next_hop_v6` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The same for an IPv6 route; `rewrite` toward an eBGP peer sends the session's own IPv6 address, or `[daemon] local_ipv6` on a session over IPv4 (ADR-076) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
@@ -1412,7 +1413,7 @@ see [Per-peer export readback](#per-peer-export-readback)).
   setting.
 - Set it in the config file (below), with `AddPeer`
   (`originated_next_hop_v4` / `_v6`) or `ironbgp peer add
-  --originated-next-hop-v4 preserve`. `GetPeer` and `peer show` report it. A
+  --originated-next-hop-v4 preserve`. `GetPeer` and `peer get` report it. A
   dynamic peer's setting is saved with it. There is no runtime change: edit the
   config and restart, or remove the dynamic peer and add it again.
 - **Asking for exactly this next hop.** `OriginateRoute` takes a
@@ -1609,6 +1610,7 @@ daemon. Other sessions are never interrupted.
 | `export_default` | — | Same semantics as `import_default` |
 | `originated_next_hop_v4`, `originated_next_hop_v6` | — | `ORIGINATED_NEXT_HOP_MODE_REWRITE` (also when unspecified) or `ORIGINATED_NEXT_HOP_MODE_PRESERVE`; see [what a peer is sent](#services). `GetPeer` returns them |
 | `advertisement_interval` | — | MinRouteAdvertisementInterval in seconds, 0–600 (more → `INVALID_ARGUMENT`); unset is the default (none), as for the config key. Listed in `GetFeatures` as `FEATURE_PEER_ADVERTISEMENT_INTERVAL` |
+| `send_rate_limit` | — | Prefixes a second, as for the config key; unset is no limit, `0` → `INVALID_ARGUMENT`. `GetPeer` returns it. Listed in `GetFeatures` as `FEATURE_PEER_SEND_RATE_LIMIT` |
 | `max_prefixes_v4`, `max_prefixes_v6` | — | The most prefixes of that family the peer may send; one more closes the session with Cease / Maximum Number of Prefixes Reached (RFC 4486 §4), as for the config keys. Unset: no limit; `0` is accepted with a logged warning. Listed in `GetFeatures` as `FEATURE_PEER_MAX_PREFIXES` |
 | `max_prefixes_restart` | — | Seconds after such a Cease at which the session starts again; unset or `0` keeps it down until `StartPeer`. Over 65535 → `INVALID_ARGUMENT` |
 | `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `ironbgp-client` takes an `Md5Password`, which cannot be empty, and the CLI rejects `--md5-password ""` |
@@ -2397,6 +2399,7 @@ that were not sent again.
 | `ironbgpd_bgp_outbound_oldest_pending_seconds{peer,afi}` | Age of the oldest of them: a leading indicator of delivery delay. |
 | `ironbgpd_bgp_outbound_queue_full_total{peer}` | Times a pump found the session's queue full and waited for room. |
 | `ironbgpd_bgp_outbound_walk_prefixes_walked{peer,afi}`, `..._remaining{peer,afi}` | Progress of a whole-table walk under way. |
+| `ironbgpd_bgp_send_rate_limited_milliseconds_total{peer}` | Time routes for the peer waited only for its `send_rate_limit`. `rate(...[1m]) / 1000` is the part of the time: near 1 during a load, 0 otherwise. No series without the setting. |
 | `ironbgpd_bgp_initial_export_seconds{peer,afi}` | Established to End-of-RIB, per session. |
 | `ironbgpd_state_lock_hold_seconds{kind}`, `ironbgpd_state_lock_wait_seconds{kind}` | How long each kind of work held, or waited for, the daemon's state lock (`outbound_pump`, `event_batch`, `grpc_*`, ...). An `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is one sample per hold (`grpc_originate_batch`, `grpc_withdraw_batch`, and `grpc_originate_batch_check` for its read holds; an urgent one, `grpc_originate_urgent` and `grpc_withdraw_urgent`), each at most 4,096 entries or 2 ms of work (ADR-064). |
 | `ironbgpd_bgp_sessions_terminated_total{peer,reason}` | Sessions ended, by reason; a SendHoldTimer close is `reason="send_hold_timer_expired"`. |

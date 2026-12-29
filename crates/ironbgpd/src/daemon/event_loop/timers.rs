@@ -7,6 +7,7 @@ use std::{net::IpAddr, sync::Arc, time::Instant};
 use ironbgp_session::transport::SessionCommand;
 use tokio::sync::{RwLock, mpsc::error::TrySendError};
 
+use super::super::pump::Wake;
 use super::StopSenders;
 use crate::daemon::DaemonState;
 
@@ -138,9 +139,9 @@ pub(super) async fn on_mrai_release(state: &Arc<RwLock<DaemonState>>) {
 
 /// A wait for room in `peer`'s UPDATE queue, made for session `generation`,
 /// is over: pump it again (see `daemon::pump`).
-pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, peer: IpAddr, generation: u64) {
+pub(super) async fn on_room(state: &Arc<RwLock<DaemonState>>, wake: Wake) {
     let mut s = crate::lock_timing::write_timed(state, "outbound_pump").await;
-    s.on_room(peer, generation);
+    s.on_room(wake);
 }
 
 /// The heartbeat: shows that the state lock can still be had, pumps any

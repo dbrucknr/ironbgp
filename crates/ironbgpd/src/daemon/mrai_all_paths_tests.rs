@@ -519,7 +519,7 @@ fn stalled(decided: Decided, stall: Duration) -> Result<(), String> {
     for _ in 0..4 {
         // What the event loop does once B's queue has room again.
         for request in state.room.take() {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
         late.extend(announced(&read_b(&mut rx)));
     }

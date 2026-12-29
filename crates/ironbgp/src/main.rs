@@ -236,6 +236,7 @@ where
                             idle_hold_time: settings.idle_hold_time,
                             max_idle_hold_time: settings.max_idle_hold_time,
                             automatic_retry_limit: settings.automatic_retry_limit,
+                            send_rate_limit: settings.send_rate_limit,
                         })
                         .await?;
                     outln!("Peer {ip} added.");
@@ -493,6 +494,7 @@ mod tests {
             configured_role: None,
             negotiated_role: None,
             opened_without_capabilities: false,
+            send_rate_limit: None,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
         }

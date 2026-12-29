@@ -23,7 +23,8 @@
 //!
 //! Version 2 adds the peer key `advertisement_interval` (ADR-091). Version 3
 //! adds `ebgp_multihop`, `ttl_security_hops`, `idle_hold_time`,
-//! `max_idle_hold_time` and `automatic_retry_limit` (ADR-117). A file is
+//! `max_idle_hold_time` and `automatic_retry_limit` (ADR-117). Version 4 adds
+//! `send_rate_limit` (ADR-123). A file is
 //! written in the oldest version that has every key its entries set, so a
 //! rollback to a build that reads only that version is refused (as newer) only
 //! when it would lose a setting.
@@ -43,7 +44,7 @@ use super::policy::StoredPolicy;
 use crate::config::{PeerConfig, describe_toml_error};
 
 /// The newest version [`encode`] writes, and [`decode`] reads.
-const CURRENT_VERSION: i64 = 3;
+const CURRENT_VERSION: i64 = 4;
 
 /// Every key a version 1 (or unversioned) entry may hold.
 const PEER_KEYS_V1: &[&str] = &[
@@ -83,6 +84,9 @@ const PEER_KEYS_ADDED_V3: &[&str] = &[
     "automatic_retry_limit",
 ];
 
+/// The key version 4 adds.
+const PEER_KEYS_ADDED_V4: &[&str] = &["send_rate_limit"];
+
 /// The format a sidecar was read in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum FormatVersion {
@@ -91,6 +95,7 @@ pub(crate) enum FormatVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
 impl FormatVersion {
@@ -99,11 +104,14 @@ impl FormatVersion {
         PEER_KEYS_V1.contains(&key)
             || (self >= Self::V2 && PEER_KEYS_ADDED_V2.contains(&key))
             || (self >= Self::V3 && PEER_KEYS_ADDED_V3.contains(&key))
+            || (self >= Self::V4 && PEER_KEYS_ADDED_V4.contains(&key))
     }
 
     /// The oldest version that can hold everything `peer` sets.
     fn needed_for(peer: &PeerConfig) -> Self {
-        if peer.ebgp_multihop.is_some()
+        if peer.send_rate_limit.is_some() {
+            Self::V4
+        } else if peer.ebgp_multihop.is_some()
             || peer.ttl_security_hops.is_some()
             || peer.idle_hold_time.is_some()
             || peer.max_idle_hold_time.is_some()
@@ -123,7 +131,8 @@ impl FormatVersion {
             // Never written: the next write of such a file is version 1 or later.
             Self::Unversioned | Self::V1 => 1,
             Self::V2 => 2,
-            Self::V3 => CURRENT_VERSION,
+            Self::V3 => 3,
+            Self::V4 => CURRENT_VERSION,
         }
     }
 }
@@ -135,6 +144,7 @@ impl fmt::Display for FormatVersion {
             Self::V1 => f.write_str("version 1"),
             Self::V2 => f.write_str("version 2"),
             Self::V3 => f.write_str("version 3"),
+            Self::V4 => f.write_str("version 4"),
         }
     }
 }
@@ -193,6 +203,7 @@ pub(crate) fn decode(text: &str) -> Result<Sidecar, FormatError> {
         Some(toml::Value::Integer(1)) => FormatVersion::V1,
         Some(toml::Value::Integer(2)) => FormatVersion::V2,
         Some(toml::Value::Integer(3)) => FormatVersion::V3,
+        Some(toml::Value::Integer(4)) => FormatVersion::V4,
         Some(toml::Value::Integer(found)) if found > CURRENT_VERSION => {
             return Err(FormatError::Newer { found });
         }

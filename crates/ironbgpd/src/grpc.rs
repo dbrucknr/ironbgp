@@ -552,6 +552,7 @@ fn build_peer_state(snap: &RibSnapshot, addr: IpAddr) -> Option<PeerState> {
             snap.next_hop_treatment_v6(&addr).originated(),
         ),
         opened_without_capabilities: snap.opened_without_capabilities.contains(&addr),
+        send_rate_limit: snap.send_rate_limits.get(&addr).map(|limit| limit.get()),
     })
 }
 
@@ -1510,6 +1511,7 @@ pub(crate) const FEATURES: &[proto::Feature] = &[
     proto::Feature::PeerMaxPrefixes,
     proto::Feature::PeerAddConfirmed,
     proto::Feature::PeerSettings,
+    proto::Feature::PeerSendRateLimit,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -2938,6 +2940,7 @@ pub(crate) mod tests {
             max_prefixes_restart: None,
             idle_hold_time: None,
             max_idle_hold_time: None,
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,
@@ -3095,6 +3098,19 @@ pub(crate) mod tests {
         let ps = build_peer_state(&s.rib, IpAddr::V4(addr)).unwrap();
         assert_eq!(ps.prefixes_received, 1);
         assert_eq!(ps.prefixes_accepted, 1);
+    }
+
+    #[test]
+    fn a_peers_state_has_its_send_rate_limit() {
+        let addr: Ipv4Addr = "10.0.0.2".parse().unwrap();
+        let mut s = make_state(65001, &[(addr, 65002)]);
+        let ps = build_peer_state(&s.rib, IpAddr::V4(addr)).unwrap();
+        assert_eq!(ps.send_rate_limit, None);
+        s.rib_mut()
+            .send_rate_limits
+            .insert(IpAddr::V4(addr), std::num::NonZeroU32::new(10_000).unwrap());
+        let ps = build_peer_state(&s.rib, IpAddr::V4(addr)).unwrap();
+        assert_eq!(ps.send_rate_limit, Some(10_000));
     }
 
     #[test]

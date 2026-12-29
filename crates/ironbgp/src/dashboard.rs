@@ -544,6 +544,7 @@ mod tests {
             configured_role: None,
             negotiated_role: None,
             opened_without_capabilities: false,
+            send_rate_limit: None,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
         }
