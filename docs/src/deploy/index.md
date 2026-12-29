@@ -162,17 +162,27 @@ what lets the grant work:
 | `--cap-drop=ALL` | none. Fine with `fib_install = false` and a container network, where Docker makes every port unprivileged (`net.ipv4.ip_unprivileged_port_start = 0`). With `--network host` it cannot bind 179, so add back `NET_BIND_SERVICE` |
 
 A grant the runtime does not make cannot be raised, and the daemon logs at
-INFO (`RUST_LOG=info`) which of the two it holds (`effective capabilities`). Missing one fails
-as in the table above. Limits:
+INFO (`RUST_LOG=info`) which of the two it holds (`effective capabilities`). It
+warns at startup, at the default log level, of one that its configuration needs
+and it does not hold (`the daemon does not hold CAP_NET_ADMIN`). Missing one
+fails as in the table above. Limits:
 
 - `--security-opt no-new-privileges` (in Kubernetes,
   `allowPrivilegeEscalation: false`): the daemon keeps the capabilities only if
   what starts it holds them. Docker's runtime (runc) does, so this works while
   `ironbgpd` is the container's own command, as in the image. Started by
-  another process in the container, such as `--init` or a shell script, it holds
-  neither. Other runtimes were not tested: check the `effective capabilities`
-  line. If it holds none, use `fib_install = false` and a container network, or
-  run it as root (`--user 0`) with every capability dropped but the ones it needs.
+  another process in the container, such as `--init` or a shell script (with or
+  without `exec`), it holds neither. So set the option, and leave the image's
+  entrypoint as it is. Other runtimes, Kubernetes' among them, were not tested:
+  look for the warning. If a capability is missing, use `fib_install = false` and
+  a container network, or run the daemon as root with only what it needs:
+  `--user 0 --cap-drop=ALL --cap-add=NET_BIND_SERVICE --cap-add=NET_ADMIN`. Root
+  without other capabilities cannot open the image user's `/etc/ironbgpd`, so
+  mount the configuration somewhere else, in a directory root can write to.
+- systemd's `NoNewPrivileges=yes` withholds file capabilities too. Grant them
+  with `AmbientCapabilities=`, as the unit in the
+  [operator's guide](../operator-guide.md#the-systemd-unit) does; the
+  installed binary needs no file capabilities.
 - Another user (`--user <uid>:<gid>`, `runAsUser`) keeps the capabilities.
   The user must own the directories below.
 
