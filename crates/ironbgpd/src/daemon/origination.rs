@@ -54,6 +54,7 @@ impl DaemonState {
     /// one allocation of those through `originated_attrs` (ADR-025); every
     /// origination, of either family and from any caller, passes through here
     /// or `originate_routes_v6`.
+    #[cfg(test)]
     pub(crate) fn originate_routes(&mut self, routes: Vec<Route<Ipv4Addr>>) {
         self.originate_routes_as(Class::Ordinary, routes);
     }
@@ -213,6 +214,7 @@ impl DaemonState {
 
     /// Injects a batch of IPv6 routes into `loc_rib_v6` and propagates all of
     /// them in a single pass (one `propagate_to_all_peers_v6` call).
+    #[cfg(test)]
     pub(crate) fn originate_routes_v6(&mut self, routes: Vec<Route<Ipv6Addr>>) {
         self.originate_routes_v6_as(Class::Ordinary, routes);
     }
@@ -255,6 +257,7 @@ impl DaemonState {
 
     /// Withdraws a batch of locally originated routes in a single propagation
     /// pass.
+    #[cfg(test)]
     pub(crate) fn withdraw_originated_routes(&mut self, nlris: &[Nlri<Ipv4Addr>]) {
         self.withdraw_originated_routes_as(Class::Ordinary, nlris);
     }
@@ -307,6 +310,7 @@ impl DaemonState {
 
     /// Withdraws a batch of locally originated IPv6 routes in a single
     /// propagation pass.
+    #[cfg(test)]
     pub(crate) fn withdraw_originated_routes_v6(&mut self, nlris: &[Nlri<Ipv6Addr>]) {
         self.withdraw_originated_routes_v6_as(Class::Ordinary, nlris);
     }
