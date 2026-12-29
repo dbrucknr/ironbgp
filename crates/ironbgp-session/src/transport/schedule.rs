@@ -104,19 +104,29 @@ impl Deadlines {
 /// After handing out a timer, the next call returns `None` whatever is due, so
 /// the loop looks at its inputs once. Hence at most one input is processed
 /// ahead of each overdue timer, and at most one timer between inputs.
+///
+/// Except that [`Timer::SendHoldCheck`] may be followed by one more timer. It
+/// is no event of the FSM, only a look at the connection, and after a stall it
+/// is often overdue together with the `HoldTimer`, which it would put behind
+/// one more input. So there are never more than two timers between inputs,
+/// however soon either is re-armed.
 #[derive(Debug, Default)]
 pub(super) struct Turns {
     input_owed: bool,
+    /// The last call handed out a look that took no turn.
+    looked: bool,
 }
 
 impl Turns {
     /// The timer to service now, or `None` to go and wait for input.
     pub(super) fn next(&mut self, deadlines: &Deadlines, now: Instant) -> Option<Timer> {
+        let looked = std::mem::take(&mut self.looked);
         if std::mem::take(&mut self.input_owed) {
             return None;
         }
         let due = deadlines.due(now);
-        self.input_owed = due.is_some();
+        self.looked = due == Some(Timer::SendHoldCheck) && !looked;
+        self.input_owed = due.is_some() && !self.looked;
         due
     }
 }
@@ -258,6 +268,24 @@ mod tests {
         }
     }
 
+    /// After a stall, the look at the connection and the `HoldTimer` are both
+    /// overdue: no input goes between them, and one still follows the
+    /// `HoldTimer`.
+    #[test]
+    fn a_look_at_the_connection_takes_no_input_turn() {
+        let base = Instant::now();
+        let mut deadlines = Deadlines::default();
+        let mut turns = Turns::default();
+        deadlines.arm(Timer::SendHoldCheck, at(base, 2));
+        deadlines.arm(Timer::Hold, at(base, 3));
+        let now = at(base, 4);
+
+        assert_eq!(turns.next(&deadlines, now), Some(Timer::SendHoldCheck));
+        deadlines.cancel(Timer::SendHoldCheck);
+        assert_eq!(turns.next(&deadlines, now), Some(Timer::Hold));
+        assert_eq!(turns.next(&deadlines, now), None);
+    }
+
     #[test]
     fn a_due_timer_is_followed_by_an_input_turn() {
         let base = Instant::now();
@@ -332,7 +360,7 @@ mod tests {
             .filter(|t| d.get(*t).is_some_and(|a| a <= now))
             .collect();
         let mut turns = Turns::default();
-        let mut last_was_timer = false;
+        let mut since_input: Vec<Timer> = Vec::new();
         // Run past the bound, so that exceeding it is seen as such.
         for call in 1..=2 * SERVICE_BOUND {
             if waiting.is_empty() {
@@ -340,25 +368,41 @@ mod tests {
             }
             match turns.next(&d, now) {
                 Some(timer) => {
-                    assert!(!last_was_timer, "two timers with no input turn between");
-                    last_was_timer = true;
+                    assert!(
+                        matches!(since_input[..], [] | [Timer::SendHoldCheck]),
+                        "{timer:?} after {since_input:?} with no input turn between"
+                    );
+                    since_input.push(timer);
                     waiting.retain(|t| *t != timer);
                     d.arm(timer, at(now, rearm_ms[timer as usize]));
                 }
-                None => last_was_timer = false,
+                None => since_input.clear(),
             }
             now = at(now, 1);
         }
         None
     }
 
-    /// The timer declared last falls due at the first call. `Hold`, serviced there and
-    /// re-armed for the same instant, goes ahead of it a second time.
+    /// A look that is overdue again at once still lets the inputs have a turn.
+    #[test]
+    fn looks_that_never_stop_do_not_starve_the_inputs() {
+        let now = Instant::now();
+        let mut d = Deadlines::default();
+        d.arm(Timer::SendHoldCheck, now);
+        let mut turns = Turns::default();
+        let look = Some(Timer::SendHoldCheck);
+        let handed_out: Vec<_> = (0..6).map(|_| turns.next(&d, now)).collect();
+        assert_eq!(handed_out, [look, look, None, look, look, None]);
+    }
+
+    /// The look falls due at the first call. `SendHold`, serviced there and
+    /// re-armed for the same instant, goes ahead of it a second time. The look
+    /// comes last, so that it saves no input turn.
     #[test]
     fn a_zero_interval_rearm_can_delay_an_overdue_timer_by_one_turn() {
         let base = Instant::now();
         let mut d = Deadlines::default();
-        for (t, off) in Timer::ALL.into_iter().zip([6, 6, 6, 0, 0, 0, 0, 0, 0, 96]) {
+        for (t, off) in Timer::ALL.into_iter().zip([0, 96, 6, 6, 6, 6, 6, 6, 6, 6]) {
             d.arm(t, at(base, off));
         }
         assert_eq!(
@@ -370,7 +414,8 @@ mod tests {
     proptest! {
         /// Whatever is armed, and however fast serviced timers are re-armed,
         /// every timer that is overdue at the start is serviced within
-        /// [`SERVICE_BOUND`] calls, while inputs never lose two turns in a row.
+        /// [`SERVICE_BOUND`] calls, while inputs never lose two turns in a row,
+        /// but for a look and the timer after it.
         #[test]
         fn every_overdue_timer_is_serviced_within_a_bounded_number_of_turns(
             offsets in proptest::collection::vec(

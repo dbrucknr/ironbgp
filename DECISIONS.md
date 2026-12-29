@@ -4066,7 +4066,8 @@ received a route, let alone installed it.
 ## ADR-067 — A message is sent, for the `SendHoldTimer`, when the peer's TCP has acknowledged it
 
 **Date:** 2026-12-07
-**Status:** Accepted (issue #204; amends the "sent" of #102 / PR #161)
+**Status:** Accepted (issue #204; amends the "sent" of #102 / PR #161) The look every eighth of the `SendHoldTime` is every 2 seconds since ADR-125, so a peer is closed after
+480 to 482 seconds.
 
 ### Context
 
@@ -10353,3 +10354,38 @@ operator has to choose a time for it.
 
 A peer that has stopped reading, urgent changes that wait too long, and long waits for the state lock; alert
 rules to ship; and a stream on the management API, which gets a record of its own (#806).
+
+## ADR-125 — A peer that acknowledges nothing for 10 seconds is reported, and the session looks every 2 seconds
+
+**Date:** 2026-12-29  
+**Status:** Proposed (#806)
+
+### Context
+
+A peer that stops reading was acted on only when the `SendHoldTimer` ended its session, 480 to 540 seconds after
+its last message (RFC 9687, ADR-067). Until then the session counted as up. What had left the daemon's queues and was
+stuck in the connection was in no metric.
+
+### Decision
+
+1. **`peer_not_taking_updates`** (ADR-124) holds while a peer's session is Established, something written to it is
+   unacknowledged, and no message has been acknowledged for 10 seconds. Provisional, as the numbers of ADR-124.
+2. **The session keeps the time,** in `SendProgress`, handed over with `Established`. The daemon reads it without
+   asking the session. Each connection has its own.
+3. **The session asks the kernel every 2 seconds while anything is unacknowledged,** instead of every eighth of the
+   `SendHoldTime`, which was 60 seconds. It also asks after each write, as before. The timed look is what notices the
+   acknowledgement of the last message before a quiet spell; at 60 seconds each such message would raise the
+   condition. An idle session costs nothing.
+4. **One more timer may follow the look before the next input** (`Turns`), never two. It is not an event of the FSM. After a stall it is often
+   overdue together with the `HoldTimer`, and a turn of its own would let one more input go first.
+
+### Consequences
+
+- **A peer that stops reading is now closed 480 to 482 seconds after its last message,** no longer up to 540. A peer
+  that takes one message in every `SendHoldTime` is still never closed.
+- The time runs from when the peer's *kernel* stops acknowledging. That is once its receive buffer is full, which can
+  be long after its BGP process has stopped, and never if little is sent to it. A router that has read a route and
+  not acted on it is not seen at all (#704).
+- It also reports a peer that has gone without a word, before the `HoldTimer` does.
+- A load that is slow and moves is not reported.
+- Linux only, since other systems do not tell what was acknowledged.

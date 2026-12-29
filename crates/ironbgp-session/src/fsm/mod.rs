@@ -69,6 +69,7 @@ mod required_capability_tests;
 mod role_correctness_tests;
 mod route_refresh;
 mod send_hold;
+mod send_progress;
 mod updates_written;
 #[cfg(test)]
 mod updates_written_tests;
@@ -81,6 +82,7 @@ pub use recovery::UpdateRecovery;
 pub(crate) use recovery::make_treat_as_withdraw;
 pub use required_capability::RequiredCapability;
 pub use send_hold::{InvalidSendHoldTime, SendHoldTime};
+pub use send_progress::SendProgress;
 pub use updates_written::UpdatesWritten;
 
 use crate::message::{
@@ -489,6 +491,8 @@ pub struct SessionUpdates {
     pub sender: UpdateSender,
     /// How many have been written to the connection in full.
     pub written: UpdatesWritten,
+    /// Whether the peer still acknowledges what is written.
+    pub progress: SendProgress,
 }
 
 /// The sending end of one session's outbound UPDATE queue.

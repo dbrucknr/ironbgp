@@ -1145,8 +1145,8 @@ these are the ones to alert on in this profile. Thresholds are starting
 points, not tested recommendations.
 
 ```promql
-# The router has had no session for `peer_down_after` (default 60 s), or its
-# sessions keep ending (page)
+# The router has had no session for `peer_down_after` (default 60 s), its
+# sessions keep ending, or it has stopped reading (page)
 ironbgpd_peer_condition == 1
 
 # Not ready, and why; degraded, and why

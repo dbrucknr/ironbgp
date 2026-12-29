@@ -18,7 +18,7 @@ use tokio_util::codec::{Decoder, FramedRead};
 
 use super::sink::MessageSink;
 use crate::framing::{BgpCodec, FramingError};
-use crate::fsm::{ConnectionRecord, UpdatesWritten};
+use crate::fsm::{ConnectionRecord, SendProgress, UpdatesWritten};
 use crate::message::{AsnWidth, BgpMessage, MessageSizeLimit, RouteRefreshMessage};
 use ironbgp_types::PeerType;
 
@@ -421,6 +421,7 @@ pub(super) struct Outbound<W> {
     // How many UPDATEs have been. A connection carries one session, so this
     // is that session's count.
     updates_written: UpdatesWritten,
+    progress: SendProgress,
 }
 
 impl<W: BgpWriter> Outbound<W> {
@@ -430,6 +431,7 @@ impl<W: BgpWriter> Outbound<W> {
             waiting: VecDeque::new(),
             sent: false,
             updates_written: UpdatesWritten::default(),
+            progress: SendProgress::default(),
         }
     }
 
@@ -441,6 +443,11 @@ impl<W: BgpWriter> Outbound<W> {
     /// How many UPDATEs this connection has taken in full.
     pub(super) fn updates_written(&self) -> &UpdatesWritten {
         &self.updates_written
+    }
+
+    /// Whether the peer still acknowledges what this connection carries.
+    pub(super) fn progress(&self) -> &SendProgress {
+        &self.progress
     }
 
     /// Whether queued messages are still waiting to be written.

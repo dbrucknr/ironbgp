@@ -129,7 +129,8 @@
 //
 //   Health (see `supervision`)
 //     ironbgpd_peer_condition{peer, condition}    — gauge, 1 while that is wrong with the peer (ADR-124):
-//                                                   condition=peer_down|peer_flapping
+//                                                   condition=peer_down|peer_flapping|
+//                                                   peer_not_taking_updates
 //     ironbgpd_health_ready                       — gauge, 1 while `/readyz` would pass
 //     ironbgpd_health_degraded{reason}            — gauge, 1 while that optional impairment holds
 //     ironbgpd_health_unmet_requirement{reason}   — gauge, 1 while that requirement is unmet (not ready)

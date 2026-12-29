@@ -121,6 +121,7 @@ fn handle_session_task_death(s: &mut DaemonState, peer_ip: IpAddr, stop_senders:
 /// recorded (GH #105).
 pub(super) fn handle_session_established(s: &mut DaemonState, peer_ip: IpAddr, info: SessionInfo) {
     s.bmp.established(peer_ip, &info);
+    let progress = info.updates.as_ref().map(|u| u.progress.clone());
     s.adopt_update_queue(peer_ip, info.updates.map(|updates| updates.sender));
     s.record_open_form(peer_ip, info.without_capabilities);
     s.on_session_established(
@@ -133,7 +134,8 @@ pub(super) fn handle_session_established(s: &mut DaemonState, peer_ip: IpAddr, i
         info.local_addr,
     );
     crate::metrics::on_session_established(peer_ip);
-    s.peer_conditions.established(peer_ip);
+    s.peer_conditions
+        .established(peer_ip, progress.unwrap_or_default());
 }
 
 /// Handles one [`SessionEvent::Terminated`](ironbgp_session::transport::SessionEvent::Terminated).

@@ -607,10 +607,14 @@ where
             Need::Optional,
             move || limit.near_limit(),
         );
-        // ADR-124: degraded, never not ready; a restart cures neither.
+        // ADR-124: degraded, never not ready; a restart cures none.
         for (condition, peer_condition) in [
             (Condition::PeerDown, PeerCondition::Down),
             (Condition::PeerFlapping, PeerCondition::Flapping),
+            (
+                Condition::PeerNotTakingUpdates,
+                PeerCondition::NotTakingUpdates,
+            ),
         ] {
             let conditions = Arc::clone(&guard.peer_conditions);
             health.probe(condition, Need::Optional, move || {

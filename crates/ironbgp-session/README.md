@@ -284,7 +284,7 @@ One task runs each session, and it waits in exactly one place. Writing, emitting
 
 ### What has been written
 
-`SessionInfo::updates` holds the session's UPDATE queue (`sender`) and an `UpdatesWritten` (`written`): how many of the UPDATEs the queue accepted have been written to the connection in full, End-of-RIB included. The session writes them in the order they were accepted, so a count of `n` means the first `n`. Each Established session has its own count, from 0. `changed` waits for it to grow and `read` returns it; there is at most one wake-up between two reads, and the session never waits for a reader. Written is not received: the kernel may still hold the data when the connection is reset.
+`SessionInfo::updates` holds the session's UPDATE queue (`sender`) and an `UpdatesWritten` (`written`): how many of the UPDATEs the queue accepted have been written to the connection in full, End-of-RIB included. The session writes them in the order they were accepted, so a count of `n` means the first `n`. Each Established session has its own count, from 0. `changed` waits for it to grow and `read` returns it; there is at most one wake-up between two reads, and the session never waits for a reader. Written is not received: the kernel may still hold the data when the connection is reset. `SessionInfo::updates` also has a `SendProgress` (`progress`): since when the peer's TCP has acknowledged none of what is outstanding, looked up every 2 seconds (Linux only).
 
 ### Custom transports
 
