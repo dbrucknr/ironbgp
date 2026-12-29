@@ -66,6 +66,7 @@ const V6: Task = Task::BgpListener(ListenerFamily::Ipv6);
 // ── Sessions ─────────────────────────────────────────────────────────────
 
 /// What a mock session task is told to do.
+#[expect(clippy::large_enum_variant, reason = "a few of them, in a test")]
 enum Script {
     Emit(SessionEvent),
     Panic,

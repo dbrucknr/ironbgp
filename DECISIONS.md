@@ -10371,6 +10371,8 @@ stuck in the connection was in no metric.
    `SendHoldTime`, which was 60 seconds. It also asks after each write, as before. The timed look is what notices the
    acknowledgement of the last message before a quiet spell; at 60 seconds each such message would raise the
    condition. An idle session costs nothing.
+4. **One more timer may follow the look before the next input** (`Turns`), never two. It is not an event of the FSM. After a stall it is often
+   overdue together with the `HoldTimer`, and a turn of its own would let one more input go first.
 
 ### Consequences
 
