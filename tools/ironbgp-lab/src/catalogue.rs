@@ -272,6 +272,7 @@ mod tests {
             probe_rate: 1.0,
             toggle: 1.0,
             in_load: 8,
+            load_rate: 0.0,
         };
         let l = Limits::agreed(&p);
         crate::soak::judge::ALL
