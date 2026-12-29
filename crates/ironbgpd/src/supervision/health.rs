@@ -10,8 +10,8 @@
 //! | degraded | ready, with something optional impaired |
 //!
 //! Every reason has a stable code. What is required follows from the
-//! configuration ([`Requirements`]). Readiness says nothing about peers being
-//! Established, or about any management client having replayed the routes it
+//! configuration ([`Requirements`]). Being ready says nothing about peers being
+//! Established (one that stays down is a degradation), or about any management client having replayed the routes it
 //! originates.
 
 use std::{
@@ -26,6 +26,7 @@ use serde::Serialize;
 use tokio::time::Instant;
 
 use super::{FailurePolicy, Task};
+use crate::daemon::peer_conditions::PeerCondition;
 
 /// How often an idle event loop records that it is still running.
 pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
@@ -125,11 +126,16 @@ pub(crate) enum Condition {
     /// nothing until the daemon restarts (ADR-121). A station that can't be
     /// reached is not this.
     BmpStationTaskDead,
+    /// A configured peer has had no session for `[daemon] peer_down_after`
+    /// (ADR-124).
+    PeerDown,
+    /// A peer's sessions keep ending (ADR-124).
+    PeerFlapping,
 }
 
 impl Condition {
     /// Every condition, so that each has a metric series from the start.
-    pub(crate) const ALL: [Self; 20] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::BgpListenerDown(ListenerFamily::Ipv4),
         Self::BgpListenerDown(ListenerFamily::Ipv6),
         Self::RpkiCacheDisconnected,
@@ -150,6 +156,8 @@ impl Condition {
         Self::RestartDetectionUnavailable,
         Self::OriginatedRoutesNearLimit,
         Self::BmpStationTaskDead,
+        Self::PeerDown,
+        Self::PeerFlapping,
     ];
 
     /// The stable, machine-readable reason code.
@@ -175,6 +183,8 @@ impl Condition {
             Self::RestartDetectionUnavailable => "restart_detection_unavailable",
             Self::OriginatedRoutesNearLimit => "originated_routes_near_limit",
             Self::BmpStationTaskDead => "bmp_station_task_dead",
+            Self::PeerDown => PeerCondition::Down.code(),
+            Self::PeerFlapping => PeerCondition::Flapping.code(),
         }
     }
 }

@@ -47,6 +47,7 @@ impl DaemonState {
         self.selection_deferral
             .start_timer(std::time::Instant::now());
         crate::metrics::set_sessions_held(false);
+        self.peer_conditions.sessions_started();
         let senders = stop_senders.lock().unwrap();
         self.peers_to_start()
             .into_iter()
@@ -131,6 +132,7 @@ pub(super) async fn start_initial(state: &RwLock<DaemonState>, stop_senders: &St
             // The command processor starts them: `CompleteReplay` or the timeout.
             return;
         }
+        s.peer_conditions.sessions_started();
         let senders = stop_senders.lock().unwrap();
         s.peers_to_start()
             .into_iter()

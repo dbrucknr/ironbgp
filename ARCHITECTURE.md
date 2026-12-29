@@ -350,6 +350,7 @@ Startup failures are coded `management_server_bind_failed`,
 | The planned-restart record path is a symlink, a directory or another non-file: not a record, left untouched, and this start cleared the F bit (ADR-027) | `planned_restart_record_not_a_file` | never |
 | A planned-restart record was removed, but its directory could not be flushed, so it could reappear after a power loss: this start cleared the F bit (ADR-027) | `planned_restart_record_not_durable` | never |
 | A family has originated at least `originated_routes_warn_percent` (default 90) of `max_originated_routes_v4`/`_v6`: an origination past the limit is refused, routes already originated stay (ADR-093) | `originated_routes_near_limit` | never |
+| A configured peer has had no session for `peer_down_after` (default 60 s), or three of its sessions have ended within 15 minutes (ADR-124). The detail names the peers | `peer_down`, `peer_flapping` | never |
 | The replay timeout started the BGP sessions and `CompleteReplay` has not come since: End-of-RIB is withheld until it does (ADR-062). The detail says for how long | `replay_incomplete` | never: readiness does not wait for the controller |
 
 The route journal is recovered by the FIB writer itself: it rewrites it on a backoff and

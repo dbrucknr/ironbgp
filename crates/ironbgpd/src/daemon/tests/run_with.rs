@@ -128,6 +128,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             max_originated_routes_v4: None,
             max_originated_routes_v6: None,
             originated_routes_warn_percent: 90,
+            peer_down_after: crate::config::DEFAULT_PEER_DOWN_AFTER,
             planned_restart_record: None,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,

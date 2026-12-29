@@ -128,6 +128,8 @@
 //                                                                      for a peer nothing was held for
 //
 //   Health (see `supervision`)
+//     ironbgpd_peer_condition{peer, condition}    — gauge, 1 while that is wrong with the peer (ADR-124):
+//                                                   condition=peer_down|peer_flapping
 //     ironbgpd_health_ready                       — gauge, 1 while `/readyz` would pass
 //     ironbgpd_health_degraded{reason}            — gauge, 1 while that optional impairment holds
 //     ironbgpd_health_unmet_requirement{reason}   — gauge, 1 while that requirement is unmet (not ready)
@@ -555,6 +557,19 @@ pub fn register_peer(peer: IpAddr) {
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
     set_session_without_capabilities(peer, false);
+    for condition in crate::daemon::peer_conditions::PeerCondition::ALL {
+        set_peer_condition(peer, condition.code(), false);
+    }
+}
+
+/// Whether `condition` holds for `peer` (ADR-124).
+pub fn set_peer_condition(peer: IpAddr, condition: &'static str, holds: bool) {
+    metrics::gauge!(
+        "ironbgpd_peer_condition",
+        "peer" => peer.to_string(),
+        "condition" => condition
+    )
+    .set(if holds { 1.0_f64 } else { 0.0 });
 }
 
 /// Removes every series of `peer`, in whichever crate it is recorded. What is

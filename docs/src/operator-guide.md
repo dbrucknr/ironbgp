@@ -1145,12 +1145,9 @@ these are the ones to alert on in this profile. Thresholds are starting
 points, not tested recommendations.
 
 ```promql
-# The router session is down (page). With automatic_retry_limit = 0 nothing
-# else tells you a router that refuses for ever.
-ironbgpd_bgp_session_up == 0
-
-# Sessions flapping
-increase(ironbgpd_bgp_sessions_terminated_total[15m]) > 3
+# The router has had no session for `peer_down_after` (default 60 s), or its
+# sessions keep ending (page)
+ironbgpd_peer_condition == 1
 
 # Not ready, and why; degraded, and why
 ironbgpd_health_ready == 0

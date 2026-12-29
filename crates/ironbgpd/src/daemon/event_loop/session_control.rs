@@ -133,6 +133,7 @@ pub(super) fn handle_session_established(s: &mut DaemonState, peer_ip: IpAddr, i
         info.local_addr,
     );
     crate::metrics::on_session_established(peer_ip);
+    s.peer_conditions.established(peer_ip);
 }
 
 /// Handles one [`SessionEvent::Terminated`](ironbgp_session::transport::SessionEvent::Terminated).
@@ -182,6 +183,7 @@ pub(in crate::daemon) fn handle_session_terminated(
     }
     // Recorded before `on_terminated` consumes the reason.
     crate::metrics::on_session_terminated(peer_ip, &termination_reason);
+    s.peer_conditions.ended(peer_ip);
     // A peer being removed stays marked until its session's `Retired`: no
     // restart window opens, and the Removed event that follows is the only
     // notification.

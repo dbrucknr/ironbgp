@@ -38,7 +38,8 @@ Both endpoints return the same JSON, keeping unmet requirements
 are stable; `detail` is for people.
 
 **Ready does not mean any peer is Established**, nor that the controller has
-replayed its originated routes. Watch sessions with metrics (below), and
+replayed its originated routes. A peer that stays down is a degraded reason
+(`peer_down`), with status 200. Watch sessions with metrics too (below), and
 replay with the `replay_timeout` hold
 ([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)).
 
@@ -78,6 +79,8 @@ says what peers are sent.
 | `replay_incomplete` | degraded | the replay timeout started the sessions and the controller has not called `CompleteReplay` since: [End-of-RIB](../glossary.md#end-of-rib) is withheld (ADR-062) | [Restart and persistence](../how/restart.md) |
 | `restart_detection_unavailable` | degraded | the restart marker (`restart_marker`) could not be read, created or flushed, so this start cannot tell a restart from a first start: the first OPENs have the Restart State bit clear as a fallback, which breaks RFC 4724 §4.1 if this is a restart (#531). `ironbgpd_gr_restart_detection{state="unavailable"}` is 1 | [Troubleshooting](troubleshooting.md#degraded-start-after-a-planned-restart) |
 | `originated_routes_near_limit` | degraded | a family has originated at least `originated_routes_warn_percent` (default 90) of `max_originated_routes_v4`/`_v6`. Nothing is wrong with the routes already originated, and the daemon stays ready; past the limit, new routes are refused (ADR-093) | [Troubleshooting](troubleshooting.md#near-the-limit-on-originated-routes) |
+| `peer_down` | degraded | a configured peer has had no session for `peer_down_after` (default 60 s), or has never had one: nothing you announce reaches it. The detail names the peers and for how long. Sessions held by `replay_timeout` don't count until they are released | [Troubleshooting](troubleshooting.md) |
+| `peer_flapping` | degraded | three of a peer's sessions have ended in the last 15 minutes, whether or not it is up now. It clears once fewer than three are that recent | the log's reason for each end; `ironbgpd_bgp_sessions_terminated_total` by `reason` |
 
 A management call whose handler panics ends the process too (exit 1,
 `management_handler_panicked`): what it was changing may be half-changed. The
@@ -178,14 +181,14 @@ ironbgpd_health_ready == 0
 ironbgpd_health_unmet_requirement == 1
 ironbgpd_health_degraded == 1
 
-# A session is down
+# A peer has been down for `peer_down_after`, or its sessions keep ending
+ironbgpd_peer_condition == 1
+
+# A session is down now, a reconnect included
 ironbgpd_bgp_session_up == 0
 
 # A session is up but carries IPv4 unicast only: the peer refused capabilities
 ironbgpd_bgp_session_without_capabilities == 1
-
-# Sessions flapping
-increase(ironbgpd_bgp_sessions_terminated_total[15m]) > 3
 
 # A peer sends malformed attributes: its routes may be withdrawn. The second
 # half catches the first ones, which create the series (increase() sees no rise)

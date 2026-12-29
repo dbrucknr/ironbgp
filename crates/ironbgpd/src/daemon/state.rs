@@ -93,6 +93,9 @@ pub(crate) struct DaemonState {
     /// How many routes the API may originate, and what requests in flight
     /// have claimed of it (ADR-093).
     pub(crate) originated_limit: Arc<super::originated_limit::OriginatedLimit>,
+    /// What is wrong with each configured peer, for health reporting
+    /// (ADR-124). Read without the lock on this struct.
+    pub(crate) peer_conditions: Arc<super::peer_conditions::PeerConditions>,
     /// The prefixes last originated as urgent: what a new session is sent
     /// first (#789).
     pub(crate) recent_urgent: super::recent_urgent::RecentUrgent<Ipv4Addr>,
@@ -615,6 +618,10 @@ impl DaemonState {
             received_attrs: RareAttrsInterner::new(),
             route_activity: crate::route_log::RouteActivity::default(),
             originated_limit: super::originated_limit::OriginatedLimit::unlimited(),
+            peer_conditions: Arc::new(super::peer_conditions::PeerConditions::new(
+                config::DEFAULT_PEER_DOWN_AFTER,
+                peers.iter().map(|p| p.address),
+            )),
             recent_urgent: super::recent_urgent::RecentUrgent::default(),
             recent_urgent_v6: super::recent_urgent::RecentUrgent::default(),
             recent_withdrawn: super::recent_urgent::RecentUrgent::default(),
