@@ -119,12 +119,13 @@ fn check_rate() {
     // Over any interval: the limit's worth, 20 ms' worth, and one UPDATE.
     for from in (0..read.len()).step_by(7) {
         for to in (from..read.len()).step_by(13) {
-            let most = (read[to].0 - read[from].0).as_secs_f64() * f64::from(RATE);
+            let time = read[to].0.saturating_sub(read[from].0);
+            // In millionths of a prefix, without rounding.
+            let most = time.as_nanos() * u128::from(RATE) / 1_000;
+            let sent = to - from + 1;
             assert!(
-                (to - from + 1) as f64 <= most + SAVED as f64 + 1.0 + 1e-6,
-                "{} UPDATEs in {:?}",
-                to - from + 1,
-                read[to].0 - read[from].0
+                (sent - SAVED.min(sent)) as u128 * 1_000_000 <= most + 1_000_001,
+                "{sent} UPDATEs in {time:?}"
             );
         }
     }
@@ -223,7 +224,7 @@ fn check_share(urgent_each_ms: u32, expected: std::ops::RangeInclusive<usize>) {
             peer.net.state.on_room(request.wake());
         }
     }
-    assert_eq!(peer.since() - from, Duration::from_secs(1));
+    assert_eq!(peer.since(), from + Duration::from_secs(1));
     assert!(expected.contains(&bulk_sent), "{bulk_sent} of bulk");
 }
 
@@ -389,6 +390,7 @@ fn what_an_urgent_change_waits_for_does_not_wait_for_the_limit() {
 fn times(limits: &[Option<u32>]) -> Vec<Duration> {
     use ironbgp_types::PeerType;
     use std::collections::HashMap;
+    use std::fmt::Write as _;
     use std::net::{IpAddr, Ipv4Addr};
     let _frozen = hold_trace::freeze();
     let start = hold_now();
@@ -396,12 +398,13 @@ fn times(limits: &[Option<u32>]) -> Vec<Duration> {
     let (mut toml, mut senders, mut readers) = (String::new(), HashMap::new(), Vec::new());
     toml += "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
     for (k, limit) in limits.iter().enumerate() {
-        toml += &format!(
+        let _ = write!(
+            toml,
             "[[peers]]\naddress = \"{}\"\nremote_as = 65001\nexport_default = \"accept\"\n",
             id(k)
         );
         if let Some(limit) = limit {
-            toml += &format!("send_rate_limit = {limit}\n");
+            let _ = writeln!(toml, "send_rate_limit = {limit}");
         }
         let (tx, rx) = tokio::sync::mpsc::channel(10_000);
         senders.insert(IpAddr::V4(id(k)), tx);

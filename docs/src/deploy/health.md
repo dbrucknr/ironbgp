@@ -203,9 +203,14 @@ rate(ironbgpd_bgp_fib_write_failures_total[5m]) > 0
 # had said so. It is repaired; the log names a prefix
 increase(ironbgpd_fib_snapshot_checks_total{result="diverged"}[1h]) > 0
 
-# A peer is owed routes that have waited too long. Also fires during a load to a
-# peer with send_rate_limit: see "Limit how fast a peer is sent routes"
+# A peer is owed routes that have waited too long, and not because of its own
+# send_rate_limit (more than half of the last minute was spent waiting for that)
 ironbgpd_bgp_outbound_oldest_pending_seconds > 5
+  unless on (instance, peer) rate(ironbgpd_bgp_send_rate_limited_milliseconds_total[1m]) > 500
+
+# A peer has been held back by its send_rate_limit nearly all of the last 10
+# minutes: longer than a full load should take (use your own time)
+rate(ironbgpd_bgp_send_rate_limited_milliseconds_total[10m]) > 900
 
 # Sessions started without the controller's replay
 increase(ironbgpd_replay_timeouts_total[1h]) > 0
@@ -233,8 +238,8 @@ leaves them to the router's Graceful Restart timers, and cures none of the
 degraded reasons. A degraded daemon answers `200`.
 
 The thresholds are starting points, not tested recommendations. For a peer with a
-[`send_rate_limit`](send-rate-limit.md#after-you-set-it), raise the one on pending routes above the
-time a full load takes. Also alert on
+[`send_rate_limit`](send-rate-limit.md#after-you-set-it), set the 10 minutes to more than
+a full load takes at the limit. Also alert on
 the process exiting (from your supervisor), since a required task's loss ends
 it. More queries:
 [Useful PromQL queries](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#useful-promql-queries).

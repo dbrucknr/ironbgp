@@ -182,8 +182,13 @@ blocks, they lift.
 - Use the **largest** table you may ever have, not today's.
 - `ironbgpd` can't check this for you, because a router doesn't tell its peers
   how long its stale timer is. When a table starts to be sent, `ironbgpd` logs
-  how many prefixes it has and the least time they take.
-  <!-- TODO(send_rate_limit): quote the log line once it exists -->
+  how many prefixes it has and the least time they take, for each address family:
+
+  ```text
+  initial update starts under a send_rate_limit peer=192.0.2.1 afi="ipv4" prefixes=600000 send_rate_limit=9000 least_seconds=67
+  ```
+
+  It is an INFO line, so it needs `RUST_LOG=info` ([Logging](logging.md)).
 - **Without Graceful Restart** the router has none of your routes until they are
   sent again, so a limit that is too low directly lengthens the time without them.
 
@@ -224,13 +229,15 @@ A table has 600,000 prefixes. At rest, a change takes effect in 0.1 s.
   goes up during a load and falls at about your limit. That is the setting at
   work: before, the same routes waited in the router, where you couldn't see
   them.
-- **Change the alert on old pending routes.** The one in
-  [Alerts to start from](health.md#alerts-to-start-from) fires when a route has
-  waited 5 s, and a limited load can make ordinary changes wait longer.
-  <!-- TODO(send_rate_limit): name the counter of time held back by the limit,
-       and give the alert rule that uses it -->
-- **Check that it is in effect** in the peer's status.
-  <!-- TODO(send_rate_limit): name the field and the command that shows it -->
+- **Update your alerts.** A limited load can make ordinary changes wait longer than
+  the 5 s an alert on old pending routes allows. The counter
+  `ironbgpd_bgp_send_rate_limited_milliseconds_total` tells the two apart: it
+  counts the time routes waited **only** for the limit. The two rules that use it are in
+  [Alerts to start from](health.md#alerts-to-start-from). A router that stops reading
+  still raises the first one.
+- **Check that it is in effect.** `ironbgp peer get 192.0.2.1` has a line
+  `Send rate limit: 9000 prefixes/s`, and `GetPeer` a field `send_rate_limit`. A peer
+  without a limit has neither.
 - **Two routers with different limits** hold different routes for longer during a
   load. Allow for that if traffic can go through either.
 - **Measure again** after a software upgrade, a hardware change, or when the table

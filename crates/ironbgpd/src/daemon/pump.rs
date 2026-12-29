@@ -26,6 +26,11 @@
 //!   initial update is accepted, before anything else, urgent changes
 //!   included (a window of them that carried that prefix is cut short there). Within each kind of turn the families take turns
 //!   ([`PeerQueue::next_first`]);
+//! - a peer with a `send_rate_limit` (ADR-123, [`SendLimit`]) is sent the rest, but
+//!   for End-of-RIB, one UPDATE at a time and only while its limit allows. Its
+//!   single changes go with the urgent ones, which never wait for the limit. When
+//!   only the limit holds it back it asks to be woken once that is over, apart
+//!   from any wait for room;
 //! - it stops once its hold has done what [`HoldLimits`](super::outbound_queue::HoldLimits) allows (a time and
 //!   a prefix count), or the session's queue is full. If work is left, it asks
 //!   the event loop, through [`RoomRequests`], to wait for room
