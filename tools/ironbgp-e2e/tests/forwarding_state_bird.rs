@@ -59,10 +59,10 @@ use ironbgp_client::{
     types::{Origin, OriginateRouteParams, ReplayOutcome},
 };
 use ironbgp_e2e::{
-    BIRD_IMAGE, ContainerGuard, DockerNetwork, HARNESS_DAEMON_USER, IRONBGPD_GRPC_PORT,
-    IRONBGPD_IMAGE, SubnetPool, alloc_test_id, bird_ip, bird_ironbgpd_ip, docker_run, docker_start,
-    image_reference, management_url, publish_argument, wait_container_healthy,
-    wait_for_established,
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, IMAGE_CONFIG_PATH, IRONBGPD_GRPC_PORT,
+    IRONBGPD_IMAGE, SubnetPool, alloc_test_id, bird_ip, bird_ironbgpd_ip, daemon_config_file,
+    docker_run, docker_start, image_reference, management_url, publish_argument,
+    wait_container_healthy, wait_for_established,
 };
 use tempfile::NamedTempFile;
 
@@ -122,7 +122,7 @@ impl Setting {
 
 fn daemon_config(bird_ip: &str, setting: Setting) -> NamedTempFile {
     let line = setting.line();
-    let mut f = NamedTempFile::new().unwrap();
+    let mut f = daemon_config_file();
     write!(
         f,
         r#"
@@ -563,14 +563,13 @@ fn start_daemon(
         format!("--name=ironbgpd-fstate-{test_id}"),
         format!("--network={}", network.name()),
         format!("--ip={address}"),
-        format!("--user={HARNESS_DAEMON_USER}"),
         format!(
-            "--volume={}:/etc/ironbgpd.toml",
+            "--volume={}:{IMAGE_CONFIG_PATH}",
             cfg.path().to_str().unwrap()
         ),
         publish_argument(IRONBGPD_GRPC_PORT),
         daemon_image(),
-        "/etc/ironbgpd.toml".to_owned(),
+        IMAGE_CONFIG_PATH.to_owned(),
     ])
 }
 

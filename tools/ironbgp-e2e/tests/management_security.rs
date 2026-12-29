@@ -21,9 +21,9 @@ use ironbgp_client::{
 };
 use ironbgp_e2e::{
     ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
-    alloc_test_id, container_network_ip, docker_start, published_port, wait_container_healthy,
-    wait_for_established, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
-    write_gobgp_config,
+    alloc_test_id, container_network_ip, daemon_directory, docker_start, published_port,
+    wait_container_healthy, wait_for_established, wait_for_gobgp_rib_entry,
+    wait_for_gobgp_rib_withdrawn, write_gobgp_config,
 };
 use tempfile::{NamedTempFile, TempDir};
 
@@ -94,7 +94,7 @@ impl Setup {
 
         // The configuration and the certificates it names, in one mounted
         // directory: relative paths are taken from the file's directory.
-        let config_dir = tempfile::tempdir().expect("config dir");
+        let config_dir = daemon_directory();
         let write = |name: &str, contents: &str| {
             std::fs::write(config_dir.path().join(name), contents).expect("write config file");
         };

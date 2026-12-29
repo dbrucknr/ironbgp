@@ -2,9 +2,9 @@
 //! container runtime did not grant (#239, gate PR-9 in
 //! `PRODUCTION_READINESS.md`).
 //!
-//! Every other harness runs the daemon as root ([`HARNESS_DAEMON_USER`]); these
-//! run it as the image's own user, with its configuration where the image
-//! expects it ([`IMAGE_CONFIG_PATH`]).
+//! Every harness runs the daemon so, with its configuration where the image
+//! expects it ([`IMAGE_CONFIG_PATH`]); these tests check what that user is and
+//! what it holds.
 //!
 //! The expected capabilities come from capabilities(7), not from the daemon:
 //! the binary's file capabilities are `cap_net_admin,cap_net_bind_service=p`,
@@ -24,9 +24,8 @@ use std::{
 };
 
 use ironbgp_e2e::{
-    ContainerGuard, FibHarness, HARNESS_DAEMON_USER, IMAGE_CONFIG_PATH, IRONBGPD_IMAGE,
-    alloc_test_id, docker_output, docker_run, image_reference, wait_for_kernel_route,
-    wait_for_route,
+    ContainerGuard, FibHarness, IMAGE_CONFIG_PATH, IRONBGPD_IMAGE, alloc_test_id, docker_output,
+    docker_run, image_reference, wait_for_kernel_route, wait_for_route,
 };
 use tempfile::TempDir;
 
@@ -53,7 +52,6 @@ fn the_image_runs_as_a_fixed_numeric_user_other_than_root() {
     );
     let user = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     assert_eq!(user, IMAGE_USER, "{image}'s configured user");
-    assert_ne!(user, HARNESS_DAEMON_USER);
 }
 
 /// A daemon with no peers and no network, started as the image ships with
@@ -324,10 +322,10 @@ fn where_ports_below_1024_are_privileged_the_daemon_binds_179_with_net_bind_serv
 
 /// Not root, with `NET_ADMIN` granted only as `--cap-add`, the daemon still
 /// writes kernel routes: a route GoBGP announces is installed (`RTPROT_BGP`,
-/// table 254), as `fib.rs` checks for the root harness.
+/// table 254).
 #[tokio::test]
 async fn as_the_image_user_an_announced_route_is_installed_in_the_kernel() {
-    let mut h = FibHarness::new_as_image_user().await;
+    let mut h = FibHarness::new().await;
     h.gobgp_announce("10.100.0.0/24", &h.gobgp_ip.to_string());
     wait_for_route(&mut h.client, "10.100.0.0/24", Duration::from_secs(15))
         .await

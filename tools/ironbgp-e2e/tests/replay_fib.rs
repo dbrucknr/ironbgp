@@ -36,8 +36,9 @@ use ironbgp_client::{
     types::{Origin, OriginateRouteParams, ReplayOutcome},
 };
 use ironbgp_e2e::{
-    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
-    alloc_test_id, docker_output, docker_start, management_url, wait_container_healthy,
+    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IMAGE_CONFIG_PATH, IRONBGPD_GRPC_PORT,
+    IRONBGPD_IMAGE, SubnetPool, alloc_test_id, daemon_config_file, docker_output,
+    docker_output_as_root, docker_start, management_url, wait_container_healthy,
 };
 use serde_json::Value;
 use tempfile::NamedTempFile;
@@ -79,7 +80,7 @@ struct Site {
 }
 
 fn config_file(text: &str) -> NamedTempFile {
-    let mut file = NamedTempFile::new().expect("create a config file");
+    let mut file = daemon_config_file();
     file.write_all(text.as_bytes())
         .expect("write a config file");
     file
@@ -190,9 +191,9 @@ impl Site {
             Some(&daemon_ip),
             true,
             &path(2),
-            "/etc/ironbgpd.toml",
+            IMAGE_CONFIG_PATH,
             Some(IRONBGPD_GRPC_PORT),
-            Some("/etc/ironbgpd.toml"),
+            Some(IMAGE_CONFIG_PATH),
         );
         let client = IronbgpClient::connect(management_url(&daemon.0)).expect("connect the client");
 
@@ -213,7 +214,7 @@ impl Site {
         let args: Vec<&str> = std::iter::once("ip")
             .chain(args.split_whitespace())
             .collect();
-        docker_output(&self.daemon.0, &args)
+        docker_output_as_root(&self.daemon.0, &args)
     }
 
     /// The peer's view of its session with the daemon.
