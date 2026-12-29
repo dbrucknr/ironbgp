@@ -55,6 +55,14 @@
         state: absent
       changed_when: false
 
+- name: Keep the copy to its owner
+  ansible.builtin.file:
+    path: "{{ ironbgp_collect_file.dest }}"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
 - name: Say where it is, and what could not be read
   ansible.builtin.debug:
     msg: "{{ [ironbgp_collect_file.dest] + ironbgp_collected.stdout_lines }}"

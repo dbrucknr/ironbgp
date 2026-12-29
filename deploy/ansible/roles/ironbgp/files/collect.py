@@ -212,7 +212,8 @@ def collect(c, args):
     else:
         c.missing("process", "ironbgpd is not running")
 
-    c.run("host/sockets.txt", "ss", "-tanoimp", "sport = :179 or dport = :179")
+    # Not as root: to root the kernel gives each session's TCP MD5 key, and ss prints it.
+    c.run("host/sockets.txt", "runuser", "-u", "ironbgpd", "--", "ss", "-tanoimp", "sport = :179 or dport = :179")
     c.run("host/listeners.txt", "ss", "-tlnp")
     c.run("host/addresses.txt", "ip", "address")
     c.run("host/system.txt", "uname", "-a")
