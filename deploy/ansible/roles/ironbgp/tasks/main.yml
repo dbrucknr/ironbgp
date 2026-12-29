@@ -17,6 +17,20 @@
     fail_msg: This role needs Linux with systemd.
     quiet: true
 
+# Now, and not after the daemon has been restarted.
+- name: Check that the sessions can be asked for
+  ansible.builtin.assert:
+    that: ironbgp_client[item] is defined
+    fail_msg: >-
+      The setup has [daemon.management.tls], so waiting for the sessions needs
+      ironbgp_client.{{ item }}, a file on the host. Or set
+      ironbgp_check_sessions=false.
+    quiet: true
+  loop: [tls_ca, tls_cert, tls_key]
+  when:
+    - ironbgp_check_sessions | bool
+    - ironbgp_management.tls is defined
+
 - name: Create the group
   ansible.builtin.group:
     name: ironbgpd
@@ -89,8 +103,10 @@
   loop: [/etc/ironbgpd, /var/lib/ironbgpd]
 
 # `validate` runs the new version on the new file first. If it finds an error, the
-# play stops and the file in use stays as it was. The file can have passwords, so
-# the difference is not shown.
+# play stops and the file in use stays as it was. It is checked beside the file in
+# use, because that is where the daemon looks for what it saved
+# (dynamic_peers.toml) and for relative paths. The file can have passwords, so the
+# difference is not shown.
 - name: Write the configuration
   ansible.builtin.template:
     src: ironbgpd.toml.j2
@@ -98,8 +114,21 @@
     owner: root
     group: ironbgpd
     mode: "0640"
-    validate: "/opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd check %s"
+    validate: >-
+      sh -c 'trap "rm -f /etc/ironbgpd/ironbgpd.toml.new" EXIT;
+      install -o root -g ironbgpd -m 0640 %s /etc/ironbgpd/ironbgpd.toml.new &&
+      /opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd check /etc/ironbgpd/ironbgpd.toml.new'
   diff: false
+
+# `validate` does not run for a file that stays the same, and another version may
+# refuse what this one accepts, or what is saved beside it.
+- name: Check the configuration in place with this version
+  ansible.builtin.command:
+    argv:
+      - "/opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd"
+      - check
+      - /etc/ironbgpd/ironbgpd.toml
+  changed_when: false
 
 - name: Install the service
   ansible.builtin.copy:
@@ -162,11 +191,14 @@
       -e ironbgp_restart=true to use the new files. A restart loses every originated
       route until the controller sends it again; a router keeps its copy meanwhile
       only with Graceful Restart. If ironbgpd stops for another reason first, it
-      starts with the new files then.
+      starts with the new files then. Its sessions were not checked.
   when:
     - ironbgp_running.stdout == 'stale'
     - not ironbgp_restart | bool
 
+# Not while a restart is due: what runs does not have this setup's peers and ports.
 - name: Check that it works
   ansible.builtin.include_tasks: check.yml
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - ironbgp_running.stdout != 'stale' or ironbgp_restart | bool

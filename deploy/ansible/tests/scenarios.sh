@@ -5,14 +5,16 @@
 #   tests/scenarios.sh INVENTORY SETUP PROGRAMS_A PROGRAMS_B
 #
 # SETUP is a file for -e @: a setup whose sessions can come up from that host,
-# with md5_password on a peer. PROGRAMS_A and _B are directories with two
+# with md5_password on a peer and with health_port. PROGRAMS_A and _B are directories with two
 # different builds. The host must be new, or one this script was run on before.
 set -euo pipefail
 [ $# -eq 4 ] || { sed -n '2,10p' "$0"; exit 2; }
 inventory=$(realpath "$1") setup=$(realpath "$2") a=$(realpath "$3") b=$(realpath "$4")
 cd "$(dirname "$0")/.."
 log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+other=$(mktemp --suffix=.yml)
+trap 'rm -f "$log" "$other"' EXIT
+grep -q '^  health_port:' "$setup" || { echo "the setup has no health_port"; exit 2; }
 
 play() { ansible-playbook -i "$inventory" deploy.yml -e "@$setup" "$@" >"$log" 2>&1; }
 version() { printf -- '-e ironbgp_version=scenario-%s -e ironbgp_programs=%s' "$1" "$2"; }
@@ -22,6 +24,7 @@ state() {
   # shellcheck disable=SC2016
   on_host 'p=$(systemctl show --value -p MainPID ironbgpd); echo $p; readlink /proc/$p/exe; sha256sum /etc/ironbgpd/ironbgpd.toml'
 }
+installed() { on_host 'readlink /usr/local/bin/ironbgpd /usr/local/bin/ironbgp; ls -A /etc/ironbgpd'; }
 fail() { echo "FAILED: $1"; tail -40 "$log"; exit 1; }
 ok() { echo "ok: $1"; }
 # shellcheck disable=SC2046
@@ -45,8 +48,22 @@ grep -q 'AS 0 is reserved' "$log" || fail "refused, but not for the configuratio
 [ "$(state)" = "$before" ] || fail "an invalid configuration changed something"
 ok "an invalid configuration is refused, with the reason, and the old one kept"
 
+# Saved state this version cannot read, with the configuration as it is and with
+# another one: the two are checked in different steps.
+files=$(installed)
+sed 's/^  health_port:.*/  health_port: 9280/' "$setup" >"$other"
+on_host 'echo "version = 99" > /etc/ironbgpd/dynamic_peers.toml'
+for config in "$setup" "$other"; do
+  if B -e "@$config"; then fail "saved peers it cannot read were accepted"; fi
+  grep -q 'dynamic_peers.toml' "$log" || fail "refused, but not for the saved peers"
+  [ "$(state)" = "$before" ] || fail "refused saved peers, but something changed"
+done
+on_host 'rm /etc/ironbgpd/dynamic_peers.toml'
+[ "$(installed)" = "$files" ] || fail "refused saved peers, but left something behind"
+ok "saved peers that the new version cannot read are found before anything changes"
+
 for run in first second; do
-  B -e ironbgp_check_sessions=false || fail "a new version without a restart"
+  B || fail "a new version without a restart"
   grep -q 'still runs with' "$log" || fail "the $run run does not say that a restart is due"
   [ "$(state)" = "$before" ] || fail "restarted without being told to"
 done
@@ -65,6 +82,44 @@ before=$(state)
 if play $(version a "$b"); then fail "other programs were accepted under the same version"; fi
 [ "$(state)" = "$before" ] || fail "refused, but something changed"
 ok "a version's name keeps its programs"
+
+before=$(state | head -1)
+A -e "@$other" || fail "a setup that the running daemon does not have yet"
+grep -q 'still runs with' "$log" || fail "does not say that a restart is due"
+[ "$(state | head -1)" = "$before" ] || fail "restarted without being told to"
+ok "a setup that waits for a restart is not checked against the running daemon"
+
+# Another address and port, mutual TLS, and paths relative to the configuration.
+# shellcheck disable=SC2016
+on_host 'set -e; mkdir -p /etc/ironbgpd/tls; cd /etc/ironbgpd/tls
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=ca -keyout ca.key -out ca.pem
+  for n in server client; do
+    openssl req -newkey rsa:2048 -nodes -subj /CN=$n -keyout $n.key -out $n.csr
+    printf "subjectAltName=DNS:$n.example" > $n.ext
+    openssl x509 -req -in $n.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 -extfile $n.ext -out $n.pem
+  done
+  chgrp ironbgpd server.key; chmod 640 server.key' >"$log"
+sed 's/^  health_port:.*/  health_port: 9280\
+  health_address: "0.0.0.0"\
+  grpc_port: 50151\
+  management:\
+    address: "0.0.0.0"\
+    tls:\
+      certificate: tls\/server.pem\
+      private_key: tls\/server.key\
+      client_ca: tls\/ca.pem\
+      read_clients: ["dns:client.example"]/' "$setup" >"$other"
+before=$(state)
+if A -e "@$other" -e ironbgp_restart=true; then fail "no client certificate was asked for"; fi
+grep -q 'ironbgp_client.tls_ca' "$log" || fail "refused, but not for the client's certificate"
+[ "$(state)" = "$before" ] || fail "refused, but something changed"
+tls=/etc/ironbgpd/tls
+A -e "@$other" -e ironbgp_restart=true -e "{\"ironbgp_client\": {\"tls_ca\": \"$tls/ca.pem\",
+  \"tls_cert\": \"$tls/client.pem\", \"tls_key\": \"$tls/client.key\",
+  \"tls_server_name\": \"server.example\"}}" || fail "mutual TLS on another port"
+ok "checks the sessions over mutual TLS, on the setup's own ports"
+A -e ironbgp_restart=true || fail "going back to the setup"
+on_host 'rm -r /etc/ironbgpd/tls'
 
 password=$(sed -nE 's/.*md5_password: *"?([^" ]+)"?.*/\1/p' "$setup" | head -1)
 [ -n "$password" ] || fail "the setup has no md5_password to look for"

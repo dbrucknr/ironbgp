@@ -44,7 +44,8 @@ Run the same command with the changed setup or another `ironbgp_version`. The ne
 are checked by the new version before they replace the old ones, and an error leaves
 everything as it was.
 
-If `ironbgpd` is running, it goes on as before and the play says that a restart is due.
+If `ironbgpd` is running, it goes on as before and the play says that a restart is due. It does
+not check the sessions then: the running daemon doesn't have the new setup yet.
 When you are ready, add `-e ironbgp_restart=true`.
 
 > **A restart loses every originated route** until the controller sends it again. A router
@@ -54,9 +55,8 @@ When you are ready, add `-e ironbgp_restart=true`.
 
 To go back, give the earlier `ironbgp_version` and its programs, with
 `-e ironbgp_restart=true`. Each version stays in `/opt/ironbgp/<version>`. A version that
-does not know a key in the setup refuses it, and changes nothing. Going back can also be refused
-at the start for saved peers: see
-[format versions](../../crates/ironbgpd/PERSISTENCE.md).
+does not know a key in the setup, or cannot read the peers saved on the host, refuses them, and
+what runs stays as it was: see [format versions](../../crates/ironbgpd/PERSISTENCE.md).
 
 ## Settings
 
@@ -68,9 +68,11 @@ at the start for saved peers: see
 | `ironbgp_restart` | `false` | Whether a running `ironbgpd` may be restarted |
 | `ironbgp_check_sessions` | `true` | Whether to wait for every peer's session |
 | `ironbgp_session_wait` | `180` | For how many seconds |
+| `ironbgp_client` | from the setup | How the check reaches the management API. With `[daemon.management.tls]`, set `tls_ca`, `tls_cert` and `tls_key`: files on the host, for one of its `read_clients`. `tls_server_name` and `address` if the defaults don't fit |
 
 ## Test it
 
 `tests/scenarios.sh` runs the play against a host that can be thrown away, and checks the
 promises above: nothing changes on a second run, a bad configuration is refused, nothing
-restarts by itself, going back works, and a password is never shown.
+restarts by itself, going back works, saved peers and mutual TLS are respected, and a password
+is never shown.

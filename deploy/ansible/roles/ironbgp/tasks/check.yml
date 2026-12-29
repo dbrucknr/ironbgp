@@ -1,6 +1,7 @@
 - name: Wait until ironbgpd is ready
   ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ ironbgp_daemon.health_port }}/readyz"
+    url: "{{ ironbgp_health_url }}/readyz"
+    use_proxy: false
   register: ironbgp_ready
   until: ironbgp_ready.status == 200
   retries: 30
@@ -11,6 +12,7 @@
 - name: Wait for the peers' sessions
   ansible.builtin.command:
     argv: [/usr/local/bin/ironbgp, peer, get, "{{ item }}"]
+  environment: "{{ ironbgp_client_environment }}"
   register: ironbgp_peer
   until: "ironbgp_peer.stdout is search('State: +Established')"
   retries: "{{ (ironbgp_session_wait | int / 5) | round(0, 'ceil') | int }}"

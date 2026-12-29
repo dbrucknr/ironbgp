@@ -15,3 +15,9 @@ ironbgp_restart: false
 # ironbgpd first waits for the controller's replay, up to `replay_timeout`.
 ironbgp_check_sessions: true
 ironbgp_session_wait: 180
+
+# How the `ironbgp` client on the host reaches the daemon to ask for the sessions.
+# The address comes from the setup. With [daemon.management.tls] give tls_ca,
+# tls_cert and tls_key, files on the host whose identity is one of the setup's
+# read_clients, and tls_server_name if the certificate is for another name.
+ironbgp_client: {}
