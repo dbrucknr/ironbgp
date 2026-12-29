@@ -1575,8 +1575,9 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     next_urgent: u64,
     /// Prefixes whose urgent change MRAI holds back (RFC 4271 §9.2.1.1): not
     /// pending, as nothing may be sent yet, and urgent again once the change
-    /// is released ([`make_urgent`](Self::make_urgent)).
-    urgent_held: ironbgp_rib::growing::GrowingMap<Nlri<A>, ()>,
+    /// is released ([`make_urgent`](Self::make_urgent)). And those whose single
+    /// change it holds back (`false`), which is timed from its release.
+    urgent_held: ironbgp_rib::growing::GrowingMap<Nlri<A>, bool>,
     /// What the initial walk has yet to visit of the prefixes last originated
     /// as urgent ([`recent_urgent`](super::recent_urgent)), which it visits
     /// before their place in the table. Empty once the walk has ended.
@@ -1822,15 +1823,18 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// later changes ([`DirtySet::put_ahead`]): a single change made through
     /// the management API, which should not wait behind a batch's backlog
     /// (ADR-082). One a walk has pending stays there: walked prefixes are
-    /// served in their own turns.
-    pub(crate) fn put_change_ahead(&mut self, nlri: Nlri<A>) {
+    /// served in their own turns. `held` says whether MRAI holds the change back.
+    pub(crate) fn put_change_ahead(&mut self, nlri: Nlri<A>, held: bool) {
         #[cfg(test)]
         if super::mutants::active(super::mutants::Mutant::SingleChangesNotAhead) {
             return;
         }
         let nlri = nlri.masked();
+        if held && self.urgent_held.get(&nlri).is_none() {
+            self.urgent_held.insert(nlri, false);
+        }
         self.changes.put_ahead(&nlri);
-        self.changes.hurry(&nlri, Instant::now());
+        self.hurry(nlri);
     }
 
     /// The last change to `nlri` was asked for as urgent: it goes in the
@@ -1849,11 +1853,16 @@ impl<A: IpAddress> FamilyQueue<A> {
             return;
         }
         if held {
-            self.urgent_held.insert(nlri, ());
+            self.urgent_held.insert(nlri, true);
         }
         let ticket = self.next_urgent;
         self.next_urgent += 1;
         self.put_urgent(nlri, ticket);
+        self.hurry(nlri);
+    }
+
+    /// Times `nlri` from now, wherever it is pending, if it is not timed yet.
+    fn hurry(&mut self, nlri: Nlri<A>) {
         let now = Instant::now();
         self.walked.hurry(&nlri, now);
         self.changes.hurry(&nlri, now);
@@ -1896,13 +1905,16 @@ impl<A: IpAddress> FamilyQueue<A> {
     }
 
     /// The change to `nlri` that MRAI held back, if one was, has been released
-    /// or replaced, and is pending now: urgent if it was held as urgent.
+    /// or replaced, and is pending now: urgent if it was held as urgent, and
+    /// timed in any case.
     pub(crate) fn released(&mut self, nlri: Nlri<A>) {
         if self.urgent_held.is_empty() || urgent_forgotten() {
             return;
         }
-        if self.urgent_held.remove(&nlri.masked()).is_some() {
-            self.make_urgent(nlri, false);
+        match self.urgent_held.remove(&nlri.masked()) {
+            Some(true) => self.make_urgent(nlri, false),
+            Some(false) => self.hurry(nlri.masked()),
+            None => {}
         }
     }
 
@@ -1920,8 +1932,8 @@ impl<A: IpAddress> FamilyQueue<A> {
         walked.chain(changes).take(n).count() >= n
     }
 
-    /// Whether MRAI may hold an urgent change back.
-    pub(crate) fn holds_urgent(&self) -> bool {
+    /// Whether MRAI may hold a single or urgent change back.
+    pub(crate) fn holds_hurried(&self) -> bool {
         !self.urgent_held.is_empty()
     }
 
@@ -2676,7 +2688,7 @@ mod tests {
         );
 
         let start = Instant::now();
-        q.put_change_ahead(p(1));
+        q.put_change_ahead(p(1), false);
         let first = q.hurried_since().expect("a single change is");
         assert!(first >= start);
         std::thread::sleep(Duration::from_millis(2));
@@ -2700,6 +2712,42 @@ mod tests {
 
         q.make_urgent(p(9), true);
         assert_eq!(q.hurried_since(), None, "held back by MRAI: not pending");
+    }
+
+    /// ADR-126: a single change is timed too where a walk has the prefix pending
+    /// already, and from its release if MRAI held it back.
+    #[test]
+    fn a_single_change_is_timed_in_a_walk_and_after_mrai() {
+        let mut q = FamilyQueue::default();
+        q.walked.mark(p(1), true);
+        q.put_change_ahead(p(1), false);
+        assert!(q.hurried_since().is_some(), "pending in the walk");
+        q.walked.remove(&p(1));
+
+        q.put_change_ahead(p(2), true);
+        assert_eq!(q.hurried_since(), None, "held back: not pending");
+        q.changes.mark(p(2), true);
+        q.released(p(2));
+        assert!(q.hurried_since().is_some(), "released");
+        assert!(q.changes.urgent.is_empty(), "and still not urgent");
+        q.changes.remove(&p(2));
+
+        q.put_change_ahead(p(3), true);
+        q.hold_came_to_nothing(p(3));
+        q.changes.mark(p(3), true);
+        q.released(p(3));
+        assert_eq!(
+            q.hurried_since(),
+            None,
+            "a later change is not the single one"
+        );
+
+        // Held as urgent, a single change to it does not make it less.
+        q.make_urgent(p(4), true);
+        q.put_change_ahead(p(4), true);
+        q.changes.mark(p(4), true);
+        q.released(p(4));
+        assert!(!q.changes.urgent.is_empty());
     }
 
     /// ADR-082: a prefix put ahead is offered before every prefix not put

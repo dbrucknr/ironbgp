@@ -10402,7 +10402,7 @@ are different. They go ahead of a load and do not wait for the limit (ADR-082, A
 2. **Only those changes are timed,** in a list of their own beside the queue, so that no other pending prefix costs more
    memory. The time runs from when the change was first asked for as such, through any later change to the prefix, until
    its UPDATE is handed to the session or nothing is owed.
-3. **Not timed:** a change that MRAI holds back, until it is released; and a prefix that a new session is only sent
+3. **Not timed:** a change that MRAI holds back, until it is released, and then from its release; and a prefix that a new session is only sent
    early because it was once urgent.
 4. **The pump writes the time to the peer's record** after each turn. `/readyz` reads it there, so it can be told while
    the state lock is held.
