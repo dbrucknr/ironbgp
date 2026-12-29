@@ -438,19 +438,19 @@ impl DaemonState {
                 limited_peers.push(peer_ip);
             }
             for nlri in nlris {
+                let held = self.mrai.is_pending(peer_ip, nlri);
                 if limited {
-                    let held = self.mrai.is_pending(peer_ip, nlri);
                     queue.v4.make_urgent(*nlri, held);
                 } else {
-                    queue.v4.put_change_ahead(*nlri);
+                    queue.v4.put_change_ahead(*nlri, held);
                 }
             }
             for nlri in nlris_v6 {
+                let held = self.mrai_v6.is_pending(peer_ip, nlri);
                 if limited {
-                    let held = self.mrai_v6.is_pending(peer_ip, nlri);
                     queue.v6.make_urgent(*nlri, held);
                 } else {
-                    queue.v6.put_change_ahead(*nlri);
+                    queue.v6.put_change_ahead(*nlri, held);
                 }
             }
         }
@@ -1378,7 +1378,7 @@ impl DaemonState {
     }
 }
 
-/// Forgets the urgent changes that MRAI held back and that came to nothing:
+/// Forgets the single and urgent changes that MRAI held back and that came to nothing:
 /// of the `decisions` just applied, those that change nothing for a prefix no
 /// longer held, as the peer has the route already.
 fn settle_held<D: OutboundDecision>(
@@ -1387,7 +1387,7 @@ fn settle_held<D: OutboundDecision>(
     mrai: &MraiTracker<D::Addr>,
     peer_ip: IpAddr,
 ) {
-    if !queue.holds_urgent() {
+    if !queue.holds_hurried() {
         return;
     }
     for decision in decisions {
