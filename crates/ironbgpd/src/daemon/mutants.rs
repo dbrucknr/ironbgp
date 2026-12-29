@@ -658,6 +658,8 @@ pub(crate) enum Mutant {
     /// RFC 1997 well-known communities names, judged after export policy, as
     /// before #695.
     OriginatedWellKnownSuppressed,
+    /// No Partial bit of a stored route's attributes is sent, as before #511.
+    PartialBitsNotSent,
     /// The packer withdraws a route too large for an UPDATE itself, ahead of
     /// the announcements, as before ADR-101.
     TooLargeWithdrawnAtOnce,

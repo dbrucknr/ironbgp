@@ -26,6 +26,7 @@ mod panic_hook;
 mod persistence;
 mod planned_restart;
 mod preflight;
+mod privileges;
 mod proto;
 mod restart_marker;
 mod route_log;
@@ -89,7 +90,7 @@ async fn run(capabilities: std::io::Result<ironbgp_sys::CapabilitySets>) {
     // From here the process ends through `log_output::exit` or `refuse`, or
     // by unwinding, each of which writes out what has been logged (ADR-094).
     let _flush = start_log();
-    log_capabilities(&capabilities);
+    privileges::log_held(&capabilities);
 
     #[cfg(feature = "dhat-heap")]
     let heap_profiler = heap_profiler();
@@ -114,6 +115,7 @@ async fn run(capabilities: std::io::Result<ironbgp_sys::CapabilitySets>) {
         saved: (dynamic_peers, stored_policies),
         ..
     } = prepared;
+    privileges::warn_missing(&capabilities, &cfg.daemon);
     if dynamic_peers > 0 || stored_policies > 0 {
         tracing::info!(
             dynamic_peers,
@@ -137,24 +139,6 @@ async fn run(capabilities: std::io::Result<ironbgp_sys::CapabilitySets>) {
     #[cfg(feature = "dhat-heap")]
     drop(heap_profiler);
     log_output::exit(status);
-}
-
-/// Says which of the capabilities the daemon uses it holds. INFO: without
-/// one, the bind or kernel write that needs it fails and says so itself.
-fn log_capabilities(capabilities: &std::io::Result<ironbgp_sys::CapabilitySets>) {
-    use ironbgp_sys::Capability::{NetAdmin, NetBindService};
-    match capabilities {
-        Ok(sets) => tracing::info!(
-            net_bind_service = sets.is_effective(NetBindService),
-            net_admin = sets.is_effective(NetAdmin),
-            "effective capabilities"
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
-        Err(e) => tracing::warn!(
-            "could not make the permitted capabilities effective ({e}); binding \
-             port 179 or writing kernel routes may fail"
-        ),
-    }
 }
 
 /// Starts the daemon's log. The panic hook comes first, so that a log that

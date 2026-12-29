@@ -44,10 +44,10 @@ use ironbgp_client::{
 use tempfile::NamedTempFile;
 
 use crate::{
-    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, HARNESS_DAEMON_USER, IRONBGPD_GRPC_PORT,
-    IRONBGPD_IMAGE, MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_test_id, docker_run,
-    image_reference, management_url, publish_argument, wait_container_healthy,
-    wait_for_established,
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, IMAGE_CONFIG_PATH, IRONBGPD_GRPC_PORT,
+    IRONBGPD_IMAGE, MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_test_id,
+    daemon_config_file, docker_run, image_reference, management_url, publish_argument,
+    wait_container_healthy, wait_for_established,
 };
 
 /// Names the ironbgpd image (`name` or `name:tag`) to run instead of
@@ -166,7 +166,6 @@ impl Receiver {
             network,
             address,
             privileged,
-            user: None,
             config: &config,
             mount_at,
             publish: None,
@@ -407,11 +406,10 @@ impl NextHopHarness {
             network: &network,
             address: daemon,
             privileged: false,
-            user: Some(HARNESS_DAEMON_USER),
             config: &config,
-            mount_at: "/etc/ironbgpd.toml",
+            mount_at: IMAGE_CONFIG_PATH,
             publish: Some(IRONBGPD_GRPC_PORT),
-            argument: Some("/etc/ironbgpd.toml"),
+            argument: Some(IMAGE_CONFIG_PATH),
             log: true,
         });
         let mut client =
@@ -615,7 +613,7 @@ fn daemon_config(
     rewriting: &Receiver,
     admission: Admission,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create ironbgpd config");
+    let mut f = daemon_config_file();
     let local_ipv6 = match daemon {
         IpAddr::V6(v6) => format!("local_ipv6 = \"{v6}\""),
         IpAddr::V4(_) => String::new(),
@@ -667,8 +665,6 @@ struct RunSpec<'a> {
     network: &'a DockerNetwork,
     address: IpAddr,
     privileged: bool,
-    /// `docker run --user`, or the image's own user.
-    user: Option<&'a str>,
     config: &'a NamedTempFile,
     mount_at: &'a str,
     /// A port of the container to publish ([`publish_argument`]).
@@ -691,9 +687,6 @@ fn run(spec: &RunSpec<'_>) -> ContainerGuard {
     ];
     if spec.privileged {
         args.push("--privileged".to_owned());
-    }
-    if let Some(user) = spec.user {
-        args.push(format!("--user={user}"));
     }
     if spec.log {
         args.push("--env=RUST_LOG=info".to_owned());

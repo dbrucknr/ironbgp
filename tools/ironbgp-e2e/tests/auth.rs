@@ -34,8 +34,8 @@ use std::{net::IpAddr, time::Duration};
 
 use ironbgp_client::{DaemonClient, types::SessionState};
 use ironbgp_e2e::{
-    DockerNetwork, GOBGPD_IMAGE, IRONBGPD_IMAGE, Md5Harness, Md5InboundHarness, alloc_test_id,
-    docker_start, management_url, wait_container_healthy, wait_for_established,
+    DockerNetwork, GOBGPD_IMAGE, IMAGE_CONFIG_PATH, IRONBGPD_IMAGE, Md5Harness, Md5InboundHarness,
+    alloc_test_id, docker_start, management_url, wait_container_healthy, wait_for_established,
     write_daemon_config_md5, write_gobgp_config,
 };
 
@@ -134,9 +134,9 @@ async fn md5_key_mismatch_session_never_establishes() {
         None, // Auto-assigned IP; GoBGP uses dynamic neighbors.
         true, // CAP_NET_ADMIN, as the other harnesses; TCP_MD5SIG needs none.
         &ironbgpd_config_path,
-        "/etc/ironbgpd.toml",
+        IMAGE_CONFIG_PATH,
         Some(ironbgp_e2e::IRONBGPD_GRPC_PORT),
-        Some("/etc/ironbgpd.toml"),
+        Some(IMAGE_CONFIG_PATH),
     );
 
     let mut client = ironbgp_client::IronbgpClient::connect(management_url(&ironbgpd.0))

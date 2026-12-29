@@ -18,9 +18,9 @@ topology:
     speaker:
       kind: linux
       image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
-      # Root, not the image's own user (#239): the lab keeps the daemon's
-      # state beside /lab/ironbgpd.toml, and its scripts change the
-      # container's interfaces.
+      # For the entrypoint and the commands the lab runs in the container,
+      # which change its interfaces. The entrypoint starts ironbgpd as the
+      # image's own user (#239).
       user: "0"
       entrypoint: sh /lab/entrypoint.sh
       binds:

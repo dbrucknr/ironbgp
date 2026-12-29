@@ -14,10 +14,10 @@ use std::time::Duration;
 use ironbgp_client::DaemonClient;
 use ironbgp_e2e::{
     FibHarness, IRONBGPD_HEALTH_PORT, assert_no_kernel_route_family, docker_output,
-    scrape_metrics_text, wait_for_kernel_blackhole_route, wait_for_kernel_blackhole_route_family,
-    wait_for_kernel_blackhole_route_withdrawn, wait_for_kernel_route,
-    wait_for_kernel_route_absent_family, wait_for_kernel_route_withdrawn, wait_for_metric,
-    wait_for_route, wait_for_route_withdrawn,
+    docker_output_as_root, scrape_metrics_text, wait_for_kernel_blackhole_route,
+    wait_for_kernel_blackhole_route_family, wait_for_kernel_blackhole_route_withdrawn,
+    wait_for_kernel_route, wait_for_kernel_route_absent_family, wait_for_kernel_route_withdrawn,
+    wait_for_metric, wait_for_route, wait_for_route_withdrawn,
 };
 
 /// The BLACKHOLE agreement every blackhole test below configures: the GoBGP
@@ -515,7 +515,7 @@ async fn a_blocked_route_fails_readyz_until_the_other_route_is_gone() {
     let other = [
         PREFIX, "via", &gateway, "table", "main", "proto", "static", "metric", "20",
     ];
-    let _ = docker_output(&daemon, &[&["ip", "route", "add"][..], &other].concat());
+    let _ = docker_output_as_root(&daemon, &[&["ip", "route", "add"][..], &other].concat());
     let blocker = docker_output(&daemon, &show);
     assert!(blocker.contains("proto static"), "{blocker}");
 
@@ -553,7 +553,7 @@ async fn a_blocked_route_fails_readyz_until_the_other_route_is_gone() {
     }
 
     // Deleted by every attribute it was added with, so nothing else matches.
-    let _ = docker_output(&daemon, &[&["ip", "route", "del"][..], &other].concat());
+    let _ = docker_output_as_root(&daemon, &[&["ip", "route", "del"][..], &other].concat());
 
     // Retries back off to 30 s apart.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);

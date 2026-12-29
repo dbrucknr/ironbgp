@@ -36,10 +36,11 @@ use ironbgp_client::{
     types::{NextHopRequirement, Origin, OriginateRouteParams},
 };
 use ironbgp_e2e::{
-    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE,
-    IRONBGPD_METRICS_PORT, SubnetPool, alloc_test_id, docker_output, docker_run, docker_start,
-    image_reference, management_url, publish_argument, published_port, scrape_metrics_text,
-    wait_container_healthy, wait_for_route, write_gobgp_config,
+    ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IMAGE_CONFIG_PATH, IRONBGPD_GRPC_PORT,
+    IRONBGPD_IMAGE, IRONBGPD_METRICS_PORT, SubnetPool, alloc_test_id, daemon_config_file,
+    daemon_directory, docker_output, docker_run, docker_start, image_reference, management_url,
+    publish_argument, published_port, scrape_metrics_text, wait_container_healthy, wait_for_route,
+    write_gobgp_config,
 };
 use serde_json::Value;
 use tempfile::{NamedTempFile, TempDir};
@@ -190,7 +191,7 @@ impl Site {
             let _ = docker_output(&host.0, &command);
         }
 
-        let mut config = NamedTempFile::new().expect("create a config file");
+        let mut config = daemon_config_file();
         write!(
             config,
             r#"
@@ -220,16 +221,18 @@ blackhole_authorized_prefixes = ["{}", "{}"]
             NULL[0], NULL[1]
         )
         .expect("write the config");
-        let state = tempfile::tempdir().expect("create the journal's directory");
+        let state = daemon_directory();
         let daemon = docker_run(&[
             format!("--name=ironbgpd-shutdown-fib-{id}"),
             format!("--network=container:{}", host.0),
-            "--user=0:0".into(),
             "--cap-add=NET_ADMIN".into(),
-            format!("--volume={}:/etc/ironbgpd.toml:ro", config.path().display()),
+            format!(
+                "--volume={}:{IMAGE_CONFIG_PATH}:ro",
+                config.path().display()
+            ),
             format!("--volume={}:/state", state.path().display()),
             image_reference(IRONBGPD_IMAGE),
-            "/etc/ironbgpd.toml".into(),
+            IMAGE_CONFIG_PATH.into(),
         ]);
 
         let mut site = Self {
