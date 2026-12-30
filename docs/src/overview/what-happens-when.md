@@ -174,8 +174,9 @@ Use a machine you can spare: containerlab runs its containers with full privileg
   asked for. They end in `PASS` or `FAIL`.
   [What it checks](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-judge/README.md).
 - **Do it by hand.** The [guided labs](../learn/labs/index.md) go step by step:
-  [restarts](../learn/labs/03-restarts.md), a [slow link](../learn/labs/04-back-pressure.md) and
-  [failures](../learn/labs/06-failure-drills.md). Each says at the top how much of it has been
+  [restarts](../learn/labs/03-restarts.md), a [slow link](../learn/labs/04-back-pressure.md),
+  [failures](../learn/labs/06-failure-drills.md) and [an attack during a full
+  send](../learn/labs/07-under-attack.md). Each says at the top how much of it has been
   checked against a real run.
 - **On your own router.** [Verify it before you rely on
   it](../deploy/graceful-restart.md#verify-it-before-you-rely-on-it) is a rehearsal for restarts, and
