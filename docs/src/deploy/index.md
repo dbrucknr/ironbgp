@@ -78,10 +78,9 @@ candidate; v0.1.0 predates the rename and carries the old program names
 
 ### Verifying what you downloaded
 
-> The image's commands were run on 2026-12-24, against the first image published
-> this way. Those for a release's archives have not been run: v0.2.0-rc1 is the
-> first with anything to check. Earlier images, and v0.1.0, have no provenance,
-> SBOM or checksums, and the `gh` commands below fail on them.
+> These commands were run against v0.2.0-rc1 on 2026-12-30. Images pushed before
+> 2026-12-24, and v0.1.0, have no provenance, SBOM or checksums, and the `gh`
+> commands below fail on them.
 
 Each published image and release file has a signed record of the workflow run
 and commit that built it (GitHub's
