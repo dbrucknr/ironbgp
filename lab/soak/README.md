@@ -58,7 +58,7 @@ is torn down and reported as incomplete, never as a pass.
 
 `just lab-soak-dashboard RUN_DIR` shows a running soak in Grafana. Start with
 **overview** (is it healthy, is anything waiting, does memory grow, are the
-BMP stations connected) and **a block's journey** (which stage a change waits
+BMP stations connected) and **a change's journey** (which stage a change waits
 in): each panel says what it shows and what is normal. The soak has no BMP
 station, so its panels say "none configured". The daemon and host dashboard
 and the [flow diagram](FLOW-DIAGRAM.md) have the detail. It is optional. No

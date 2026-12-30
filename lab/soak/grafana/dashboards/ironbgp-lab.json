@@ -52,7 +52,7 @@
       "id": 5,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -64,7 +64,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgpd_bgp_outbound_pending_prefixes",
           "legendFormat": "pending {{peer}} {{afi}}",
@@ -75,7 +75,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgpd_bgp_outbound_oldest_pending_seconds",
           "legendFormat": "oldest {{peer}} {{afi}}",
@@ -133,7 +133,7 @@
       "id": 6,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -145,7 +145,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "sum by (peer) (rate(ironbgpd_bgp_updates_sent_total[5s]))",
           "legendFormat": "sent {{peer}}",
@@ -156,7 +156,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "sum by (peer) (rate(ironbgpd_bgp_updates_received_total[5s]))",
           "legendFormat": "received {{peer}}",
@@ -197,7 +197,7 @@
       "id": 7,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -209,7 +209,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_wait_seconds_bucket[10s]))) > 0",
           "legendFormat": "{{kind}}",
@@ -250,7 +250,7 @@
       "id": 8,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -262,7 +262,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_hold_seconds_bucket[10s]))) > 0",
           "legendFormat": "{{kind}}",
@@ -303,7 +303,7 @@
       "id": 9,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -315,7 +315,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "sum by (mode) (rate(ironbgp_lab_process_cpu_seconds_total{comm=\"ironbgpd\"}[5s]))",
           "legendFormat": "cpu {{mode}}",
@@ -326,7 +326,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgp_lab_process_resident_bytes{comm=\"ironbgpd\"}",
           "legendFormat": "RSS",
@@ -384,7 +384,7 @@
       "id": 10,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -396,7 +396,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "sum by (thread) (rate(ironbgp_lab_thread_cpu_seconds_total{comm=\"ironbgpd\"}[5s])) > 0",
           "legendFormat": "{{thread}}",
@@ -440,7 +440,7 @@
       "id": 11,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -452,7 +452,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgpd_bgp_originated_routes",
           "legendFormat": "originated {{afi}}",
@@ -463,7 +463,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgpd_bgp_adj_rib_out_prefixes",
           "legendFormat": "Adj-RIB-Out {{peer}}",
@@ -504,7 +504,7 @@
       "id": 12,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -516,7 +516,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgp_lab_tcp_send_queue_bytes",
           "legendFormat": "send-q {{node}}",
@@ -527,7 +527,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgp_lab_tcp_notsent_bytes",
           "legendFormat": "notsent {{node}}",
@@ -538,7 +538,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgp_lab_tcp_recv_queue_bytes",
           "legendFormat": "recv-q {{node}}",
@@ -579,7 +579,7 @@
       "id": 13,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -591,7 +591,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgpd_bgp_session_up",
           "legendFormat": "ironbgpd {{peer}}",
@@ -638,7 +638,7 @@
       "id": 20,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -650,7 +650,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "sum(rate(ironbgp_lab_host_cpu_seconds_total{node=\"speaker\",mode!~\"idle|iowait\"}[5s]))",
           "legendFormat": "busy cores",
@@ -661,7 +661,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "ironbgp_lab_host_load{node=\"speaker\",window=\"1m\"}",
           "legendFormat": "load 1m",
@@ -732,7 +732,7 @@
       "id": 22,
       "datasource": {
         "type": "prometheus",
-        "uid": "ironbgp-soak-prometheus"
+        "uid": "ironbgp-prometheus"
       },
       "gridPos": {
         "h": 8,
@@ -744,7 +744,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "up",
           "legendFormat": "up {{job}} {{node}}",
@@ -755,7 +755,7 @@
         {
           "datasource": {
             "type": "prometheus",
-            "uid": "ironbgp-soak-prometheus"
+            "uid": "ironbgp-prometheus"
           },
           "expr": "scrape_duration_seconds",
           "legendFormat": "duration {{job}} {{node}}",

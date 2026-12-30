@@ -5,7 +5,7 @@ global:
   smtp_smarthost: smtp.example.org:587
   smtp_from: ironbgp@example.org
   smtp_auth_username: ironbgp@example.org
-  smtp_auth_password_file: /etc/alertmanager/smtp-password
+  smtp_auth_password_file: /etc/ironbgp-monitoring/smtp-password
 
 route:
   receiver: operators

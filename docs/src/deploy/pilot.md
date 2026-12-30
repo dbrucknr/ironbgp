@@ -244,7 +244,7 @@ Alerts: those of the [operator's guide](../operator-guide.md#metrics-and-alerts)
 - `ironbgpd_sessions_held == 1` for longer than a replay takes;
 - the event loop: `ironbgpd_state_lock_hold_seconds`, `ironbgpd_event_loop_batch_events`,
   `ironbgp_session_keepalive_lateness_seconds`;
-- with `fib_install = true`, the kernel alerts of [Health and monitoring](health.md#alerts).
+- with `fib_install = true`, the kernel alerts of [Set up monitoring](monitoring.md#alerts).
 
 ## Roll back
 

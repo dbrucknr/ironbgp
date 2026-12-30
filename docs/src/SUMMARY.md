@@ -73,6 +73,7 @@
   - [Set up Graceful Restart](deploy/graceful-restart.md)
   - [Limit how fast a peer is sent routes](deploy/send-rate-limit.md)
   - [Health and monitoring](deploy/health.md)
+  - [Set up monitoring](deploy/monitoring.md)
   - [Logging](deploy/logging.md)
   - [Pilot](deploy/pilot.md)
   - [Troubleshooting](deploy/troubleshooting.md)

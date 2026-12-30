@@ -2,7 +2,7 @@ apiVersion: 1
 
 datasources:
   - name: Prometheus
-    uid: ironbgp-soak-prometheus
+    uid: ironbgp-prometheus
     type: prometheus
     access: proxy
     url: http://clab-ironbgp-soak-dashboard-prometheus:9090
