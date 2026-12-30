@@ -4,17 +4,9 @@
 > [chapter 7](../07-restart.md) of the course on Graceful Restart and
 > `shutdown_mode`.
 
-> **Not yet verified.** These steps have not yet been run end to end against
-> the lab. The deploy, originate and `vtysh` commands come from the
-> [containerlab tutorial](../../tutorials/containerlab/index.md), whose
-> output was recorded from real runs; the stop, kill and restart commands
-> (`docker stop`, `docker kill`, `docker inspect`, and the
-> `containerlab stop`/`start --node speaker` pair the tutorial uses, here used
-> for a `retain` stop) and the `N bit` line of FRR's output are new here. Every "What
-> you should see" below is a prediction derived from the code and the RFCs,
-> not a recorded output. One known risk is described under
-> [A caveat about this topology](#a-caveat-about-this-topology): read it
-> before you start. Please report any difference you see.
+> **Run end to end** on 2026-12-29 against the FRR image the topology pins.
+> What you should see below is what those runs showed; times will differ on
+> your machine. Please report any other difference.
 
 ## Goal
 
@@ -58,26 +50,24 @@ configuration:
                                                 fibmon logs every change
 ```
 
-### A caveat about this topology
+### Two ways to stop the container
 
 In this lab, ironbgpd is the speaker container's main process: the
 entrypoint,
 [`lab/common/speaker/entrypoint.sh`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/speaker/entrypoint.sh),
-ends with `exec ironbgpd`. When ironbgpd exits, the container stops, and
-its end of the virtual cable to the router goes with it. The tutorial found
-that FRR then resets the session for "Interface down" and deletes the route
-at once, Graceful Restart or not
-([Keep routes across a reset](../../tutorials/containerlab/index.md#keep-routes-across-a-reset-graceful-restart)).
+ends with `exec ironbgpd`. When ironbgpd exits, the container stops, and its
+end of the virtual cable goes with it. What the router sees depends on which
+comes first:
 
-So two things happen at every stop here: first ironbgpd's own goodbye (or
-none), then the link vanishing. In `withdraw` and `retain`, ironbgpd
-finishes its goodbye before it exits, so FRR should have acted on it before
-the link goes; after a SIGKILL the two are close together. Each step below
-says how to tell them apart: FRR's `Last reset` line names the cause. If you
-see `Interface down`, you are seeing the lab's cable, not ironbgpd's
-decision. The judge's XRd lab ([`lab/xrd-judge`](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-judge/README.md))
-avoids this by running the session over the management network, which
-stays up while the speaker restarts.
+- **`docker stop` and `docker kill`** end the process first. ironbgpd's
+  goodbye, or the closed connection after a SIGKILL, reaches FRR before the
+  cable goes, and FRR acts on that. This lab uses these two.
+- **`containerlab stop`** takes the cable away first. FRR resets the session
+  for `Interface down` and deletes the route at once, Graceful Restart or
+  not, and the container ends with exit code 137 and no `ironbgpd stopped`
+  line. That shows an unplugged cable, not a `retain` stop.
+
+FRR's `Last reset` line names the cause, so check it at every step.
 
 ## What each stop sends, and its exit status
 
@@ -148,8 +138,9 @@ expected `withdraw` or `retain``, and exits 1.)
 
 ### Step 1: stop with `withdraw`
 
-Deploy with the `withdraw` file, wait for the session, and announce the
-target:
+Deploy with the `withdraw` file, repeat the second command until it says
+`Established`, and announce the target. Wait for the session like this after
+every deploy below:
 
 ```sh
 IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-labs/withdraw.toml containerlab deploy -t topology.clab.yml
@@ -160,8 +151,8 @@ docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 
 **What you should see:** `BGP state = Established`, `Remote GR Mode:
 Restart` and `Received Restart Time(sec): 120` (as in the tutorial), and
-`blackhole 203.0.113.10 proto bgp metric 20` in the kernel. Note whether an
-`N bit` line appears and what it says: the rest of the lab depends on it.
+`blackhole 203.0.113.10 proto bgp metric 20` in the kernel. `N bit: True` is there
+too: both sides speak RFC 8538, so the first column of the table applies.
 
 **Predict:** you are about to send SIGTERM. Using the table above, what will
 ironbgpd send to FRR? Will FRR keep the route as stale or remove it? What
@@ -176,14 +167,16 @@ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.
 docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
 ```
 
-**What you should see (predicted):**
+**What you should see:**
 
-- Exit code `0`, and a last log line `ironbgpd stopped` with
-  `signal`, `sessions` and `kernel` fields. FRR closes its side of the
-  connection after reading a NOTIFICATION, which is what confirms delivery.
-  Exit code `3` would mean FRR had not closed its side within the deadline.
-- `Last reset` naming a NOTIFICATION received from the speaker, not
-  `Interface down`.
+- Exit code `0`, a log line `NOTIFICATION sent` with
+  `notification=Cease/Hard Reset (Cease/Administrative Shutdown)`, and a last
+  log line `ironbgpd stopped` with `signal`, `sessions` and `kernel` fields.
+  FRR closes its side of the connection after reading a NOTIFICATION, which
+  is what confirms delivery. Exit code `3` would mean FRR had not closed its
+  side within the deadline.
+- `Last reset … Notification received (Cease/Administrative Shutdown/Hard
+  Reset)`.
 - `% Network not in table`, and a `Deleted blackhole 203.0.113.10` line in
   `fibmon`: the signs were taken down.
 
@@ -201,65 +194,46 @@ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 6449
 docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 ```
 
-**Predict:** same questions. If FRR showed `N bit: True` in step 1, what does
-ironbgpd send this time? If it did not, what then? Does the route stay?
-
-This time stop the node with containerlab, not with `docker stop`.
-`containerlab stop --node speaker` parks the node's links so that
-`containerlab start --node speaker` in step 3 can restore them; a plain
-`docker stop` destroys the speaker's end of the link, and the speaker's
-entrypoint (`lab/common/speaker/entrypoint.sh`) waits for `eth1` before it
-runs ironbgpd, so a node stopped that way cannot come back with a session.
-The tutorial uses this same stop/start pair. Like `docker stop`, it stops the
-container, which delivers SIGTERM to ironbgpd (an assumption about
-containerlab's runtime this lab has not yet confirmed; the `ironbgpd
-stopped` log line below shows whether a SIGTERM arrived).
+**Predict:** same questions. Both sides have "N", so what does ironbgpd send
+this time? Does the route stay?
 
 ```sh
-IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-labs/retain.toml containerlab stop -t topology.clab.yml --node speaker
+docker stop clab-ironbgp-frr-block-speaker
 docker inspect --format '{{.State.ExitCode}}' clab-ironbgp-frr-block-speaker
-docker logs clab-ironbgp-frr-block-speaker 2>&1 | grep -E "closing without a NOTIFICATION|ironbgpd stopped"
+docker logs clab-ironbgp-frr-block-speaker 2>&1 | grep -E "NOTIFICATION sent|ironbgpd stopped"
 docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep "Last reset"
 docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 docker exec clab-ironbgp-frr-block-router ip route show exact 203.0.113.10/32
 ```
 
-**What you should see (predicted):**
+**What you should see:**
 
 - Exit code `0`. A `retain` stop never exits 3 (ADR-075, decision 4: a peer
   that keeps our routes keeps them with or without the Cease).
-- With "N" exchanged: a plain Cease, and no `closing without a NOTIFICATION`
-  line. Without "N": that line, `closing without a NOTIFICATION: Graceful
-  Restart without the "N" bit, so the peer keeps our routes as stale (RFC 4724
-  §4.2)`, logged from the session task in
-  [`crates/ironbgp-session/src/transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/transport/mod.rs).
-- At the router, this course makes **no prediction**, and you should record
-  what you see. Over a link that survived, RFC 4724 §4.2 (or RFC 8538 §4 with
-  "N") would have FRR keep the route marked `(stale)`, with `Time until
-  Graceful Restart stale route deleted:` counting down from 120. But here the
-  cable disappears right after the goodbye, and the tutorial recorded FRR
-  deleting the route on `Interface down` when the speaker container stops
-  (see the caveat). What this step reliably shows is ironbgpd's side: which
-  goodbye it chose, and its exit status.
+- `NOTIFICATION sent` with a plain `Cease/Administrative Shutdown`, and no
+  Hard Reset around it. (To a peer without "N" ironbgpd would log `closing
+  without a NOTIFICATION` instead, from
+  [`crates/ironbgp-session/src/transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/transport/mod.rs).)
+- `Last reset … Notification received (Cease/Administrative Shutdown)`.
+- The route is still there, marked `(stale)`, with `Time until Graceful
+  Restart stale route deleted:` counting down from 120, and the kernel still
+  has its `blackhole` route. ironbgpd is gone and the target is still blocked.
 
-If you do see the route kept as `(stale)`: **predict, then wait.** What
+**Predict:** what
 happens to it after 120 seconds if ironbgpd does not come back? (RFC 4724
 §4.2: when the Restart Time the peer announced runs out, the receiver deletes
-the stale routes. Run the last two commands again after two minutes.)
+the stale routes. To see it, wait two minutes and run the last two commands
+again, then do this step once more before step 3.)
 
 ### Step 3: bring it back, and see why that is not enough
 
-Start the speaker again. `containerlab start` restores the links that
-`containerlab stop` parked in step 2; it would not restore links after a
-plain `docker stop`:
+Within the 120 seconds, start the speaker again and give it a new cable. The
+entrypoint waits up to 30 seconds for `eth1` before it runs ironbgpd:
 
 ```sh
-IRONBGP_LAB_SPEAKER_CONF=/tmp/ironbgp-labs/retain.toml containerlab start -t topology.clab.yml --node speaker
+docker start clab-ironbgp-frr-block-speaker
+containerlab tools veth create -a clab-ironbgp-frr-block-speaker:eth1 -b clab-ironbgp-frr-block-router:eth1
 ```
-
-If FRR kept the route as stale in step 2, do this within the 120 seconds to
-see the stale route meet the new session. If FRR had already deleted it, the
-F bit below is still worth reading.
 
 **Predict:** the new ironbgpd process starts with nothing originated
 (the route was ephemeral). In its first OPEN, will the Forwarding State ("F")
@@ -269,10 +243,13 @@ bit be set? What must FRR then do with the stale route?
 docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|F bit"
 docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ironbgp route list-originated
+docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
 ```
 
-**What you should see (predicted):** the session Established again, `F bit:
-False`, and `% Network not in table`. The F bit is clear on a new process's
+**What you should see:** the session Established again, `F bit:
+False`, `% Network not in table`, and a
+`Deleted blackhole 203.0.113.10` line in `fibmon` from the moment the session
+came back, long before the 120 seconds were up. The F bit is clear on a new process's
 first OPEN unless `forwarding_state_after_restart` or
 `forwarding_state_after_crash` allows it (`fn first_open_forwarding` in
 [`crates/ironbgpd/src/daemon/gr_local.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/daemon/gr_local.rs)),
@@ -320,19 +297,15 @@ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.
 
 `docker kill` sends SIGKILL by default.
 
-**What you should see (predicted):**
+**What you should see:**
 
 - Exit code `137`, and no `ironbgpd stopped` line: the process had no
   chance to log one. `shutdown_mode` does not matter, because nothing of the
   stop sequence ran.
-- No NOTIFICATION. When the process dies, the kernel closes its socket. Over
-  a surviving link RFC 4724 §4.2 would have FRR keep the route as `(stale)`,
-  as in the tutorial's `ss -K` step (`NSF peer closed the session`), where
-  the container stayed up.
-- Here the container stops at the same moment, so as in step 2 this course
-  makes no prediction for FRR's table: record `Last reset` and the route. To
-  see the connection die *without* the container stopping, use the
-  tutorial's `ss -K` step instead.
+- No NOTIFICATION. When the process dies, the kernel closes its socket, and
+  FRR says `Last reset … NSF peer closed the session`.
+- The route is still there and marked `(stale)`, as RFC 4724 §4.2 asks: a
+  crash keeps the target blocked for up to 120 seconds.
 
 ## What it teaches
 
@@ -344,9 +317,10 @@ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.
   ([ADR-026](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-026--a-retain-shutdown-closes-a-graceful-restart-peer-without-n-with-no-notification)).
   To a peer with "N", `retain` sends a plain Cease, which RFC 8538 §4 treats
   the same way.
-- This topology shows ironbgpd's side of a stop (its goodbye, its log, its
-  exit status) but not a router holding routes over a link that survives;
-  the judge's [Graceful Restart scenarios](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-judge/README.md#graceful-restart---graceful-restart) cover that.
+- What the router sees first decides what it does. A cable that goes before
+  the goodbye is a dead interface, and FRR deletes the routes. The judge's
+  [Graceful Restart scenarios](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-judge/README.md#graceful-restart---graceful-restart)
+  check whole tables, replays and crashes the same way.
 - Exit status 3 is specific to `withdraw`: it means "I said goodbye, but
   cannot confirm the router read it" (ADR-075). Monitoring should treat it as
   a failure to look into.

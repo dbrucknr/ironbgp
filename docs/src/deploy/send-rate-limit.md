@@ -229,12 +229,13 @@ A table has 600,000 prefixes. At rest, a change takes effect in 0.1 s.
   goes up during a load and falls at about your limit. That is the setting at
   work: before, the same routes waited in the router, where you couldn't see
   them.
-- **Update your alerts.** A limited load can make ordinary changes wait longer than
-  the 5 s an alert on old pending routes allows. The counter
-  `ironbgpd_bgp_send_rate_limited_milliseconds_total` tells the two apart: it
-  counts the time routes waited **only** for the limit. The two rules that use it are in
-  [Alerts to start from](health.md#alerts-to-start-from). A router that stops reading
-  still raises the first one.
+- **Update your alerts.** The [alert rules](health.md#alerts) warn when a route has
+  waited 10 minutes (`IronbgpBacklogOld`). If a full load takes longer than that at
+  the limit, raise it. The counter
+  `ironbgpd_bgp_send_rate_limited_milliseconds_total` tells you whether the limit is
+  the reason: it counts the time routes waited **only** for it, so
+  `rate(…[10m]) > 900` means nearly all of the last 10 minutes. A router that stops
+  reading raises an alert of its own, whatever the limit.
 - **Check that it is in effect.** `ironbgp peer get 192.0.2.1` has a line
   `Send rate limit: 9000 prefixes/s`, and `GetPeer` a field `send_rate_limit`. A peer
   without a limit has neither.

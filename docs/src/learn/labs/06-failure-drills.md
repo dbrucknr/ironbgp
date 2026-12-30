@@ -1,13 +1,8 @@
 # Lab 6: Failure drills
 
-> **Not yet verified.** Drill 3 (a malformed configuration, checked with
-> `ironbgpd check`) was run on a checkout and its output is shown as
-> printed. Drill 1's `clear bgp` repeats a step of the
-> [containerlab tutorial](../../tutorials/containerlab/index.md#reset-the-session),
-> recorded there from a real run. Everything else (the shutdown message,
-> the dead link, the metrics and log lines, and a bad configuration inside
-> the lab) is a prediction from the code and has not yet been run end to
-> end. Please report any difference.
+> **Run end to end** on 2026-12-29 against the FRR image the topology pins.
+> What you should see below is what that run showed; times will differ on your
+> machine. Please report any other difference.
 
 > **You'll need to know:** [Lab 1](01-hello-bgp.md), chapters
 > [2](../02-session.md) and [9](../09-observe.md) of the course, and the
@@ -131,8 +126,8 @@ communication` with `communication="lab maintenance drill"`, written by
 The text is logged escaped, because RFC 9003 §6 warns that a peer's text
 could be shaped to look like extra log lines. The session does **not**
 come back: FRR keeps the neighbor administratively down and refuses its
-connections, so ironbgpd keeps retrying and the state cycles through
-`Connect`, `Active` and `Idle`. Bring it back:
+connections, so ironbgpd keeps retrying. `ironbgp peer list` shows `Idle`
+nearly every time you look, since each attempt is over at once. Bring it back:
 
 ```sh
 docker exec clab-ironbgp-frr-block-router vtysh -c 'conf t' -c 'router bgp 64497' \
@@ -182,15 +177,18 @@ and what `reason` does it record?
   against FRR's 180; the lower wins, RFC 4271 §4.2). The timer restarts on
   every message received, and FRR was sending a KEEPALIVE every 30
   seconds, so the session ends **between 60 and 90 seconds** after the
-  link went down.
+  link went down. In our run it took 87 seconds.
+- **A warning comes sooner.** ironbgpd's log has `peer condition raised` with
+  `condition="peer_not_taking_updates"` while the session still counts as
+  Established.
 - When it fires, ironbgpd's FSM sends a NOTIFICATION with error code 4,
   Hold Timer Expired (RFC 4271 §6.5), closes the connection and goes to
   `Idle` (the `FsmInput::HoldTimerExpired` arm of `fn on_established` in
   [`crates/ironbgp-session/src/fsm/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/fsm/mod.rs)).
   The NOTIFICATION goes nowhere, but it is sent, so the metric records
   `reason="notification_sent"`, not `unclean`.
-- After that, ironbgpd retries every 5 seconds and the state cycles
-  through `Connect`, `Active` and `Idle` until the link returns.
+- After that, ironbgpd retries every 5 seconds until the link returns.
+  `ironbgp peer list` mostly shows `Idle`.
 
 Bring the link back:
 
@@ -282,20 +280,23 @@ Start the lab's speaker with the bad file (destroy the running lab first):
 ```sh
 containerlab destroy -t topology.clab.yml --cleanup
 IRONBGP_LAB_SPEAKER_CONF=/tmp/two.toml containerlab deploy -t topology.clab.yml
-docker ps -a --filter name=clab-ironbgp-frr-block-speaker --format '{{.Status}}'
+docker inspect --format '{{.State.Status}}, restarts={{.RestartCount}}' clab-ironbgp-frr-block-speaker
 docker logs clab-ironbgp-frr-block-speaker
 ```
 
 **Predict:** does ironbgpd open a BGP session with a configuration it
 considers invalid?
 
-**What you should see:** the speaker container has exited with status 1,
-and its log holds the same two errors. `fn main` in
+**What you should see:** the log holds the same two errors. containerlab
+starts its nodes with Docker's restart policy `always`, so the container is
+started again each time ironbgpd refuses: `restarts` goes up, about twice a
+minute, because the entrypoint first waits 30 seconds for a cable that is no
+longer there. `fn main` in
 [`crates/ironbgpd/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/main.rs)
 runs the check before anything with a side effect ("nothing is bound,
 spawned or written until the whole configuration … has been found
 acceptable"), so the router never sees a connection: FRR shows the
-neighbor `Active` or `Idle`.
+neighbor `Active` or `Idle`, and `Connections established 0`.
 
 ## What it teaches
 

@@ -1,0 +1,195 @@
+# Prometheus alert rules for ironbgpd. How to use them, and email:
+# docs/src/deploy/health.md, "Alerts".
+#
+# Scrape the daemon with `job_name: ironbgpd`; only the first two rules use the
+# job's name. The times are starting points, not measured recommendations.
+#
+#   severity: critical   routes may not be getting out, or nobody can tell
+#   severity: warning    look at it today
+#   severity: none       always firing, to prove that alerting works
+#
+# scripts/check-alert-rules.py checks every metric, label and label value here
+# against the daemon's source. ironbgp-alerts.test.yml tests each rule.
+groups:
+  - name: ironbgpd
+    rules:
+      # --- Can anybody tell? ---
+      - alert: IronbgpdUnreachable
+        expr: up{job="ironbgpd"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }}: ironbgpd's metrics can't be read"
+          description: "The process has ended, or the host or the path to it is down. Check the service first. Nothing else about this daemon can be alerted on meanwhile."
+
+      - alert: IronbgpdNotScraped
+        expr: absent(up{job="ironbgpd"})
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Prometheus has no ironbgpd to scrape"
+          description: "No target has the job name ironbgpd. The scrape configuration was changed or lost, so no other rule here can fire."
+
+      - alert: AlertingWorks
+        expr: vector(1)
+        labels: {severity: none}
+        annotations:
+          summary: "Always firing. Send it to something that raises an alarm when it stops."
+
+      # --- Are routes getting out? ---
+      - alert: IronbgpdNotReady
+        expr: ironbgpd_health_unmet_requirement == 1 or on (job, instance) ironbgpd_health_ready == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }}: ironbgpd is not ready{{ with $labels.reason }} ({{ . }}){{ end }}"
+          description: "Look the reason up in the health documentation. Don't restart the daemon for it: a restart drops every session."
+
+      - alert: IronbgpPeerDown
+        expr: ironbgpd_peer_condition{condition="peer_down"} == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }}: no session with {{ $labels.peer }}"
+          description: "It has lasted for peer_down_after. Nothing announced or withdrawn now reaches this router."
+
+      - alert: IronbgpPeerNotTakingUpdates
+        expr: ironbgpd_peer_condition{condition="peer_not_taking_updates"} == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }}: {{ $labels.peer }} has stopped reading"
+          description: "The session is up, but its TCP has acknowledged nothing for 10 s. Look at the router: is its BGP process running, and its CPU free?"
+
+      - alert: IronbgpUrgentChangesWaiting
+        expr: ironbgpd_peer_condition{condition="peer_urgent_changes_waiting"} == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }}: urgent changes for {{ $labels.peer }} are late"
+          description: "A single or urgent change has waited over 5 s. These go ahead of any load, so the router is too slow for them, or too many are made."
+
+      - alert: IronbgpRoutesRefused
+        expr: increase(ironbgpd_originated_routes_refused_total[5m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }}: new {{ $labels.afi }} routes were refused"
+          description: "A call would have passed max_originated_routes, so none of its new routes are in place. Withdraw what isn't needed, or raise the limit."
+
+      # --- What needs a look today? ---
+      - alert: IronbgpPeerFlapping
+        expr: ironbgpd_peer_condition{condition="peer_flapping"} == 1
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: the session with {{ $labels.peer }} keeps ending"
+          description: "Three sessions have ended within 15 minutes. The log gives the reason for each."
+
+      # The peer_* reasons have alerts of their own above.
+      - alert: IronbgpdDegraded
+        expr: ironbgpd_health_degraded{reason!~"peer_down|peer_flapping|peer_not_taking_updates|peer_urgent_changes_waiting"} == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: ironbgpd is degraded ({{ $labels.reason }})"
+          description: "It still works, with something optional impaired. Look the reason up in the health documentation."
+
+      - alert: IronbgpdRestarted
+        expr: changes(ironbgpd_start_time_seconds[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: ironbgpd has restarted"
+          description: "Expected after an upgrade. Otherwise read the log from before the restart. Routes originated without persistence have to be sent again."
+
+      - alert: IronbgpdPanicked
+        expr: increase(ironbgpd_panics_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: part of ironbgpd panicked"
+          description: "Always a defect. Keep the log and report it."
+
+      - alert: IronbgpdSlow
+        expr: histogram_quantile(0.99, sum by (job, instance, le) (rate(ironbgpd_state_lock_wait_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: ironbgpd itself is slow"
+          description: "One wait in a hundred for the routing state takes over half a second, so changes are late for every peer. ironbgpd_state_lock_hold_seconds says by kind what holds it."
+
+      - alert: IronbgpBacklogOld
+        expr: ironbgpd_bgp_outbound_oldest_pending_seconds > 600
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: {{ $labels.peer }} has been owed {{ $labels.afi }} routes for over 10 minutes"
+          description: "Raise the 600 if a full load takes longer at your send_rate_limit."
+
+      # The second half sees a first failure, which creates the series:
+      # increase() sees no rise in that.
+      # A Prometheus just started also reports failures from before it was there.
+      - alert: IronbgpChangesNotSaved
+        expr: >-
+          increase(ironbgpd_sidecar_write_failures_total[15m]) > 0
+          or (ironbgpd_sidecar_write_failures_total unless ironbgpd_sidecar_write_failures_total offset 15m) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: a change made through the API was not saved"
+          description: "It is in effect, and a restart would undo it. Check the disk and the directory's permissions."
+
+      - alert: IronbgpKernelWritesFailing
+        expr: >-
+          increase(ironbgpd_bgp_fib_write_failures_total[15m]) > 0
+          or (ironbgpd_bgp_fib_write_failures_total unless ironbgpd_bgp_fib_write_failures_total offset 15m) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: kernel route changes are failing ({{ $labels.afi }}, {{ $labels.op }})"
+          description: "The kernel and the routing table may differ. The log names the prefixes."
+
+      - alert: IronbgpKernelTableDiverged
+        expr: increase(ironbgpd_fib_snapshot_checks_total{result="diverged"}[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: the copy of the kernel's routes was wrong"
+          description: "It has been repaired. Nothing had reported the loss; the log names a prefix."
+
+      - alert: IronbgpMalformedAttributes
+        expr: >-
+          increase(ironbgp_session_malformed_attributes_total[15m]) > 0
+          or (ironbgp_session_malformed_attributes_total unless ironbgp_session_malformed_attributes_total offset 15m) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: {{ $labels.peer }} sends malformed attributes"
+          description: "Attribute type {{ $labels.type_code }}, handled by {{ $labels.action }} (RFC 7606). Routes may be missing."
+
+      - alert: IronbgpSessionWithoutCapabilities
+        expr: ironbgpd_bgp_session_without_capabilities == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: the session with {{ $labels.peer }} carries IPv4 only"
+          description: "The peer refused BGP capabilities."
+
+      - alert: IronbgpNextHopMissing
+        expr: ironbgpd_bgp_ipv6_next_hop_missing == 1 or ironbgpd_bgp_ipv4_next_hop_missing == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: some routes can't be sent to {{ $labels.peer }}"
+          description: "The session has no address of ours to use as next hop for one address family. For IPv6, set local_ipv6."
+
+      - alert: IronbgpBmpStationDisconnected
+        expr: ironbgpd_bmp_station_connected == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: no connection to the BMP station {{ $labels.station }}"
+          description: "Routing is not affected. The station's record has a gap."
+
+      - alert: IronbgpRpkiAnswerNearLimit
+        expr: ironbgpd_rpki_answer_records / ironbgpd_rpki_answer_records_limit >= 0.75
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: RPKI answers are near max_answer_records"
+          description: "Raise it before one is refused."
+
+      - alert: IronbgpLogLinesDropped
+        expr: increase(ironbgpd_log_lines_dropped_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: log lines were lost ({{ $labels.reason }})"
+          description: "Routing is not affected. The log has a gap."

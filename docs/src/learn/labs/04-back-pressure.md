@@ -1,10 +1,8 @@
 # Lab 4: Back-pressure
 
-> **Not yet verified.** These steps have not yet been run end to end. They
-> were written from the code, the lab files and the
-> [containerlab tutorial](../../tutorials/containerlab/index.md), but the
-> link-slowing commands, the bulk load against this lab and every "What you
-> should see" below are predictions. Please report any difference.
+> **Run end to end** on 2026-12-29 against the FRR image the topology pins.
+> What you should see below is what those runs showed; times will differ on
+> your machine. Please report any other difference.
 
 > **You'll need to know:** [Lab 1](01-hello-bgp.md) and [Lab 2](02-originate-withdraw.md),
 > and [chapter 8](../08-limits.md) of the course. The
@@ -66,6 +64,9 @@ ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
 ironbgp peer list
 ```
 
+Run `ironbgp peer list` again until it says `Established`; it takes a few
+seconds.
+
 **Predict:** is the metrics endpoint up, and which per-peer outbound series
 does it show before you send anything?
 
@@ -108,19 +109,19 @@ the note at the end.
 [`lab/common/hosts/burst.py`](https://github.com/dbrucknr/ironbgp/blob/main/lab/common/hosts/burst.py)
 loads many routes through `OriginateRoutes`, the batch API call, using a
 pinned `grpcurl` container on containerlab's management network. Each route
-is a `/32` from `198.18.0.0/15` (a range reserved for benchmarking, RFC 2544)
-with the community `64496:666`, so the lab router accepts it. Point it at
-this lab's speaker and load 50,000 routes:
+is a `/32` with the community `64496:666`, so the lab router accepts it.
+Load 400,000 of them from `10.0.0.0/8` (private addresses, RFC 1918), enough
+to keep this slow link busy for about a minute:
 
 ```sh
 IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200 \
-  python3 ../common/hosts/burst.py load --count 50000
+  python3 ../common/hosts/burst.py load --count 400000 --range 10.0.0.0/8
 ```
 
-**Predict:** the call returns in seconds. Has the router received the routes
+**Predict:** the load returns in about 20 seconds. Has the router received the routes
 by the time it returns?
 
-**What you should see:** `originated 50000 routes in 5 requests …`
+**What you should see:** `originated 400000 routes in 40 requests …`
 (`burst.py` sends 10,000 per request by default). The call returns once the
 routes are in ironbgpd's tables; it does not wait for the router. A
 successful `OriginateRoutes` acknowledges that the daemon accepted and
@@ -143,8 +144,8 @@ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp summary"
 
 **What you should see:**
 
-- `ironbgpd_bgp_outbound_pending_prefixes{…afi="ipv4"…}` jumps to tens of
-  thousands, then falls as UPDATEs leave.
+- `ironbgpd_bgp_outbound_pending_prefixes{…afi="ipv4"…}` is over
+  100,000 when the load returns, then falls as UPDATEs leave.
 - `ironbgpd_bgp_outbound_oldest_pending_seconds` grows: the oldest owed
   prefix has been waiting that long.
 - `ironbgpd_bgp_outbound_queue_full_total` rises. Each increment is a
@@ -161,14 +162,13 @@ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp summary"
 ### 4. Ask where one prefix is waiting
 
 While the queue is still draining, ask the daemon about the last prefix of
-the load (the 50,000th address after `198.18.0.0`, which is
-`198.18.195.80`). `GetExportStatus` reads the same structures the pump sends
+the load (the 400,000th address after `10.0.0.0`, which is `10.6.26.128`). `GetExportStatus` reads the same structures the pump sends
 from:
 
 ```sh
 docker run --rm -i --network clab \
   fullstorydev/grpcurl@sha256:085e183ca334eb4e81ca81ee12cbb2b2737505d1d77f5e33dabc5d066593d998 \
-  -plaintext -d '{"peer_address":"198.51.100.1","prefixes":["198.18.195.80/32"]}' \
+  -plaintext -d '{"peer_address":"198.51.100.1","prefixes":["10.6.26.128/32"]}' \
   clab-ironbgp-frr-block-speaker:51200 ironbgp.v1.OriginationService/GetExportStatus
 ```
 
@@ -201,7 +201,7 @@ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 6449
 docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.113.10/32"
 ```
 
-**Predict:** does the single new route wait behind all 50,000 walked
+**Predict:** does the single new route wait behind all 400,000 walked
 prefixes?
 
 **What you should see:** `ironbgpd_bgp_outbound_walk_prefixes_remaining`
@@ -209,9 +209,20 @@ appears and falls as the walk proceeds. The single route reaches the router
 well before the walk ends: while a walk and later changes are both pending,
 one UPDATE in four carries the later changes (the "Lanes" section of the
 [flow model](../../how/flow-model.md#lanes-what-is-separated-today-and-what-is-not)).
-It still waits behind the UPDATEs already in the session's channel (16) and
-up to 64 KiB of unsent bytes in the kernel, which at 256 kbit/s is about two
-seconds.
+In our runs it took about 8 seconds, and the whole table more than a minute.
+
+Those 8 seconds are the bytes that had already left ironbgpd's pump when the
+route was made, and which nothing can overtake: the UPDATEs in the session's
+channel (16), what the kernel holds unsent, and what is on its way across the
+slow link. To see the last two:
+
+```sh
+docker exec clab-ironbgp-frr-block-speaker ss -tnmi dst 198.51.100.1
+```
+
+`notsent` is what the kernel has not sent yet, and `unacked` counts the
+segments on their way. ironbgpd bounds the first. The second is up to TCP and
+the receive window the router offers.
 
 ### 6. Remove the slowdown
 
@@ -219,9 +230,11 @@ seconds.
 docker exec clab-ironbgp-frr-block-speaker tc qdisc del dev eth1 root
 ```
 
-**What you should see:** `pending_prefixes` falls to 0 within seconds,
-`oldest_pending_seconds` returns to 0, and FRR's `State/PfxRcd` reaches
-50,001.
+Do this while the walk is still going. **What you should see:** nothing for
+about 10 to 20 seconds, then the walk's `remaining` drops to 0 almost at once
+and FRR's `State/PfxRcd` reaches 400,001. The pause isn't ironbgpd's: removing
+`netem` throws away the packets it was holding, and TCP waits before it sends
+them again.
 
 ## What it teaches
 
@@ -229,7 +242,8 @@ docker exec clab-ironbgp-frr-block-speaker tc qdisc del dev eth1 root
   wait.** The session's UPDATE channel holds 16 UPDATEs
   (`UPDATE_CHANNEL` in
   [`crates/ironbgp-session/src/transport/mod.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/transport/mod.rs)).
-  The kernel holds at most 64 KiB not yet sent (`NOTSENT_LOWAT`, set with
+  The kernel takes no more once it holds 64 KiB not yet sent; the last write
+  can take it past that (`NOTSENT_LOWAT`, set with
   `TCP_NOTSENT_LOWAT` in
   [`crates/ironbgp-session/src/transport/link.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/transport/link.rs)).
   When both are full the pump stops and the prefix stays owed; it resumes
@@ -243,7 +257,8 @@ docker exec clab-ironbgp-frr-block-speaker tc qdisc del dev eth1 root
   [ENGINEERING_PRINCIPLES.md](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md#let-work-flow-through-bounded-stages):
   a smaller channel would make the send slower, never wrong.
 - **The session stays up while it waits.** The short kernel buffer means a
-  KEEPALIVE written behind queued UPDATEs waits for at most 64 KiB to drain.
+  KEEPALIVE written behind queued UPDATEs waits for about that much to
+  drain, not for the table.
   A peer that stops reading *entirely* is a different case: ironbgpd
   disconnects it once its TCP has acknowledged no whole message for the
   SendHoldTime (RFC 9687; at least 8 minutes), and reports it as
@@ -279,7 +294,7 @@ Remove the routes, then the lab:
 
 ```sh
 IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200 \
-  python3 ../common/hosts/burst.py unload --count 50000
+  python3 ../common/hosts/burst.py unload --count 400000 --range 10.0.0.0/8
 ironbgp route withdraw 203.0.113.10/32
 containerlab destroy -t topology.clab.yml --cleanup
 ```

@@ -33,6 +33,7 @@
   - [Lab 4: Back-pressure](learn/labs/04-back-pressure.md)
   - [Lab 5: Policy and communities](learn/labs/05-policy-communities.md)
   - [Lab 6: Failure drills](learn/labs/06-failure-drills.md)
+  - [Lab 7: Under attack](learn/labs/07-under-attack.md)
 
 # BGP for ironbgp operators
 

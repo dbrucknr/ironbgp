@@ -1047,6 +1047,7 @@ fn start_metrics(
         match crate::metrics::install(endpoint) {
             Ok(exporter) => {
                 supervisor.watch(Task::MetricsExporter, tokio::spawn(exporter));
+                crate::metrics::set_start_time(std::time::SystemTime::now());
                 crate::metrics::init_task_failures();
                 crate::metrics::init_listener_failures();
                 // Pre-register every statically-configured peer so a peer

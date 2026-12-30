@@ -1,0 +1,38 @@
+# An example Alertmanager configuration that sends ironbgpd's alerts by email.
+# Replace every example.org name. Keep the password in its own file, readable
+# only by Alertmanager.
+global:
+  smtp_smarthost: smtp.example.org:587
+  smtp_from: ironbgp@example.org
+  smtp_auth_username: ironbgp@example.org
+  smtp_auth_password_file: /etc/alertmanager/smtp-password
+
+route:
+  receiver: operators
+  # One email for each daemon and alert, however many peers it is about.
+  group_by: [alertname, instance]
+  group_wait: 10s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # Better: send this one to a service that raises an alarm when it stops.
+    # It is the only alert that notices a dead Prometheus or Alertmanager.
+    - matchers: [alertname = AlertingWorks]
+      receiver: nobody
+    - matchers: [severity = warning]
+      receiver: operators
+      group_wait: 5m
+      repeat_interval: 24h
+
+inhibit_rules:
+  # While the daemon can't be read, what it last said is old news.
+  - source_matchers: [alertname = IronbgpdUnreachable]
+    target_matchers: [alertname =~ "Ironbgp.*", alertname != IronbgpdUnreachable]
+    equal: [instance]
+
+receivers:
+  - name: nobody
+  - name: operators
+    email_configs:
+      - to: operators@example.org
+        send_resolved: true
