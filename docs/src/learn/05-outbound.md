@@ -265,7 +265,7 @@ every stage:
   (`RoomRequest`, `LOW_WATER`). A prefix leaves the pending set only once the
   queue has *accepted* the UPDATE that carries it.
 - **The kernel.** The session task writes to TCP, and the kernel is asked to
-  hold at most 64 KiB of unsent data (`NOTSENT_LOWAT` in
+  hold about 64 KiB of unsent data (`NOTSENT_LOWAT` in
   [`crates/ironbgp-session/src/transport/link.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/transport/link.rs)).
 
 Why so small? So the backlog stays in the daemon, where an urgent change can
