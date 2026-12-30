@@ -9434,8 +9434,8 @@ runs, as in a resynchronisation.
 ## ADR-115 — Published artifacts are attested by GitHub, list their crates, and are scanned; only a fixable finding stops a release
 
 **Date:** 2026-12-24
-**Status:** Accepted (issue #239, gate PR-9). The scanning policy is this record's
-conservative choice, for the owner to confirm.
+**Status:** Accepted (issue #239, gate PR-9). The owner confirmed the scanning policy on
+2026-12-30.
 
 ### Context
 

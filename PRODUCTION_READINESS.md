@@ -228,13 +228,13 @@ runbook has been rehearsed under load with
 
 ### PR-9: Harden release artifacts and runtime packaging
 
-**Open:** [#239](https://github.com/dbrucknr/ironbgp/issues/239). The publish
+**Closed** ([#239](https://github.com/dbrucknr/ironbgp/issues/239)). The publish
 workflow makes checksums, signed provenance and SBOMs, scans what it publishes,
 and builds from base images pinned by digest (ADR-115). v0.2.0-rc1 was
 published by it and checked with the
 [documented commands](docs/src/deploy/index.md#verifying-what-you-downloaded) on
-2026-12-30. The gate still needs the owner's confirmation of ADR-115's scanning policy. The
-image already runs as a non-root user (ADR-102), also with `no-new-privileges` as
+2026-12-30. The owner confirmed ADR-115's scanning policy the same day. The
+image runs as a non-root user (ADR-102), also with `no-new-privileges` as
 long as the daemon is the container's own command. The e2e tests and the labs run
 the daemon as that user too.
 
