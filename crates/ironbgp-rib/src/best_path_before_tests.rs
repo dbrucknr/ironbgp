@@ -13,22 +13,22 @@ use ironbgp_types::{AsPath, AsPathSegment, Asn, LocalPref, Med, NextHop, Nlri, O
 use proptest::prelude::*;
 
 use super::{
-    Candidate, NeighborAs, SetSteps, age_applies, neighbor_as, next_hop_resolves, peer_type_rank,
-    prefer_candidates, select_best_among,
+    Candidate, NeighborAs, neighbor_as, next_hop_resolves, peer_type_rank, prefer_candidates,
+    select_best_among,
 };
-use crate::{PeerId, Route, RouteBuilder, oracle::NextHopOracle};
+use crate::{PeerId, Route, RouteBuilder, RouteRef, oracle::NextHopOracle};
 
 // ── The selection before #522 ────────────────────────────────────────────────
 
-/// `select_best_among` as it was before #522, unchanged but for the name and
-/// the `neighbor` field `Candidate` gained.
+/// `select_best_among` as it was before #522, unchanged but for the name,
+/// the `neighbor` field `Candidate` gained and the age step #73 removed.
 fn select_best_among_before<'a, A: ipnetx::interfaces::IpAddress>(
-    candidates: impl IntoIterator<Item = (&'a PeerId, &'a Route<A>)>,
+    candidates: impl IntoIterator<Item = (&'a PeerId, RouteRef<'a, A>)>,
     oracle: &dyn NextHopOracle,
-) -> Option<(PeerId, &'a Route<A>)> {
+) -> Option<(PeerId, RouteRef<'a, A>)> {
     let reachable: Vec<_> = candidates
         .into_iter()
-        .filter(|(_, route)| next_hop_resolves(route, oracle))
+        .filter(|(_, route)| next_hop_resolves(*route, oracle))
         .collect();
 
     match reachable.as_slice() {
@@ -42,21 +42,17 @@ fn select_best_among_before<'a, A: ipnetx::interfaces::IpAddress>(
         .map(|(peer, route)| Candidate {
             peer,
             route,
-            igp_metric: route.next_hop.as_ref().and_then(|nh| oracle.igp_metric(nh)),
-            neighbor: neighbor_as(&route.as_path),
+            igp_metric: route.next_hop().and_then(|nh| oracle.igp_metric(&nh)),
+            neighbor: neighbor_as(route.as_path()),
         })
         .collect();
 
     let survivors = contenders_before(&reachable);
     let use_cost = survivors.iter().all(|c| c.igp_metric.is_some());
-    let steps = SetSteps {
-        use_cost,
-        use_age: age_applies(&survivors, use_cost),
-    };
     let mut groups: HashMap<NeighborAs, Vec<Candidate<'_, A>>> = HashMap::new();
     for c in reachable {
         groups
-            .entry(neighbor_as(&c.route.as_path))
+            .entry(neighbor_as(c.route.as_path()))
             .or_default()
             .push(c);
     }
@@ -66,13 +62,13 @@ fn select_best_among_before<'a, A: ipnetx::interfaces::IpAddress>(
         .filter_map(|group| {
             group
                 .into_iter()
-                .max_by(|a, b| prefer_candidates(a, b, steps))
+                .max_by(|a, b| prefer_candidates(a, b, use_cost))
         })
         .collect();
 
     group_winners
         .into_iter()
-        .max_by(|a, b| prefer_candidates(a, b, steps))
+        .max_by(|a, b| prefer_candidates(a, b, use_cost))
         .map(|c| (*c.peer, c.route))
 }
 
@@ -82,13 +78,15 @@ fn contenders_before<'s, 'a, A: ipnetx::interfaces::IpAddress>(
 ) -> Vec<&'s Candidate<'a, A>> {
     let mut left: Vec<&Candidate<'a, A>> = set.iter().collect();
     for step in [
-        |a: &Route<A>, b: &Route<A>| {
-            a.local_pref
+        |a: RouteRef<'_, A>, b: RouteRef<'_, A>| {
+            a.local_pref()
                 .unwrap_or(LocalPref::DEFAULT)
-                .cmp(&b.local_pref.unwrap_or(LocalPref::DEFAULT))
+                .cmp(&b.local_pref().unwrap_or(LocalPref::DEFAULT))
         },
-        |a: &Route<A>, b: &Route<A>| b.as_path.path_length().cmp(&a.as_path.path_length()),
-        |a: &Route<A>, b: &Route<A>| b.origin.cmp(&a.origin),
+        |a: RouteRef<'_, A>, b: RouteRef<'_, A>| {
+            b.as_path().path_length().cmp(&a.as_path().path_length())
+        },
+        |a: RouteRef<'_, A>, b: RouteRef<'_, A>| b.origin().cmp(&a.origin()),
     ] {
         let Some(best) = left
             .iter()
@@ -99,16 +97,20 @@ fn contenders_before<'s, 'a, A: ipnetx::interfaces::IpAddress>(
         };
         left.retain(|c| step(c.route, best) == Ordering::Equal);
     }
-    let med = |c: &Candidate<'a, A>| c.route.med.map_or(0, Med::as_u32);
+    let med = |c: &Candidate<'a, A>| c.route.med().map_or(0, Med::as_u32);
     let snapshot = left.clone();
     left.retain(|m| {
-        let nm = neighbor_as(&m.route.as_path);
+        let nm = neighbor_as(m.route.as_path());
         !snapshot
             .iter()
-            .any(|n| neighbor_as(&n.route.as_path) == nm && med(n) < med(m))
+            .any(|n| neighbor_as(n.route.as_path()) == nm && med(n) < med(m))
     });
-    if let Some(best) = left.iter().map(|c| peer_type_rank(c.route.peer_type)).max() {
-        left.retain(|c| peer_type_rank(c.route.peer_type) == best);
+    if let Some(best) = left
+        .iter()
+        .map(|c| peer_type_rank(c.route.peer_type()))
+        .max()
+    {
+        left.retain(|c| peer_type_rank(c.route.peer_type()) == best);
     }
     left
 }
@@ -154,7 +156,6 @@ struct Shape {
     peer_type: u8,
     bgp_id: Option<u8>,
     next_hop: u8,
-    received_at: u32,
 }
 
 fn shape() -> impl Strategy<Value = Shape> {
@@ -165,14 +166,10 @@ fn shape() -> impl Strategy<Value = Shape> {
             any::<bool>(),
         ),
         (0..=2u8, prop::option::of(0..=2u32), 0..=3u8),
-        (prop::option::of(1..=3u8), 1..=6u8, 0..=2u32),
+        (prop::option::of(1..=3u8), 1..=6u8),
     )
         .prop_map(
-            |(
-                (local_pref, path, confed_first),
-                (origin, med, peer_type),
-                (bgp_id, next_hop, received_at),
-            )| {
+            |((local_pref, path, confed_first), (origin, med, peer_type), (bgp_id, next_hop))| {
                 Shape {
                     local_pref,
                     path,
@@ -182,7 +179,6 @@ fn shape() -> impl Strategy<Value = Shape> {
                     peer_type,
                     bgp_id,
                     next_hop,
-                    received_at,
                 }
             },
         )
@@ -220,9 +216,7 @@ fn route(s: &Shape) -> Route<Ipv4Addr> {
     if let Some(id) = s.bgp_id {
         b = b.peer_bgp_id(Ipv4Addr::new(198, 51, 100, id));
     }
-    let mut route = b.build();
-    route.received_at = s.received_at;
-    route
+    b.build()
 }
 
 fn peer(i: usize) -> PeerId {
@@ -244,9 +238,8 @@ fn tied_shape() -> impl Strategy<Value = Shape> {
         prop::option::of(0..=2u32),
         prop::option::of(1..=2u8),
         1..=3u8,
-        0..=1u32,
     )
-        .prop_map(|(first, med, bgp_id, next_hop, received_at)| Shape {
+        .prop_map(|(first, med, bgp_id, next_hop)| Shape {
             local_pref: 100,
             path: vec![first],
             confed_first: false,
@@ -255,7 +248,6 @@ fn tied_shape() -> impl Strategy<Value = Shape> {
             peer_type: 0,
             bgp_id,
             next_hop,
-            received_at,
         })
 }
 
@@ -265,7 +257,7 @@ fn agree(shapes: &[Shape], oracle: &Table) -> Result<(), TestCaseError> {
         .enumerate()
         .map(|(i, s)| (peer(i), route(s)))
         .collect();
-    let pairs = || routes.iter().map(|(p, r)| (p, r));
+    let pairs = || routes.iter().map(|(p, r)| (p, r.view()));
     let now = select_best_among(pairs(), oracle).map(|(p, _)| p);
     let before = select_best_among_before(pairs(), oracle).map(|(p, _)| p);
     prop_assert_eq!(now, before);

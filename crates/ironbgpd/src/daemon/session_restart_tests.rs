@@ -312,6 +312,7 @@ impl Daemon {
             // Reconnections here are timed against other timers; damping
             // (`ironbgp_session::fsm::IdleHoldPolicy`) is tested on its own.
             max_idle_hold_time: Some(1),
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,
@@ -346,7 +347,10 @@ impl Daemon {
                 replay_timeout: 0,
                 forwarding_state_after_restart: false,
                 forwarding_state_after_crash: crate::config::CrashForwarding::Off,
-                originated_route_store: None,
+                max_originated_routes_v4: None,
+                max_originated_routes_v6: None,
+                originated_routes_warn_percent: 90,
+                peer_down_after: crate::config::DEFAULT_PEER_DOWN_AFTER,
                 planned_restart_record: None,
                 rpki: None,
                 tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
@@ -355,11 +359,11 @@ impl Daemon {
                 shutdown_message: None,
             },
             peers: vec![peer_cfg.clone()],
+            bmp_stations: vec![],
             sidecar_path: None,
             restored: Default::default(),
             planned_restart_record: None,
             previous_stop: Default::default(),
-            originated_store: Default::default(),
             restart_marker: None,
             restart_detection: Default::default(),
         };
@@ -546,7 +550,7 @@ impl Daemon {
 
     pub(super) async fn add_peer(&self) {
         self.commands
-            .send(DaemonCommand::AddPeer(self.peer_cfg.clone()))
+            .send(DaemonCommand::add_peer(self.peer_cfg.clone()))
             .await
             .unwrap();
     }
@@ -689,6 +693,96 @@ async fn removing_a_peer_cancels_its_pending_restart() {
     daemon.remove_peer().await;
 
     daemon.assert_no_dial(QUIET).await;
+}
+
+/// An UPDATE the daemon resets the session for, and reconnects after (RFC 7606
+/// §5.2: path attributes, no NLRI and no ORIGIN cannot be treated as a
+/// withdrawal; `session_reconnects_after_daemon_detected_update_error`).
+fn update_error_reset() -> UpdateMessage {
+    UpdateMessage {
+        withdrawn: vec![],
+        attributes: vec![PathAttribute::AsPath(AsPath::from_sequence(vec![
+            Asn::new(PEER_AS),
+        ]))],
+        announced: vec![],
+    }
+}
+
+/// Another reset queued for the same peer behind the latch. RFC 4486 §4: once
+/// the bound on automatic restarts is reached (here, with no
+/// `max_prefixes_restart`, at once), "the implementation would stop re-trying
+/// any BGP connections until some administrative intervention". RFC 4271
+/// §8.1.2: a reset for an UPDATE error is an `AutomaticStop` the daemon brings
+/// the session back from; queued behind the Cease, it must not.
+///
+/// The over-limit UPDATE and the UPDATE error are both queued before the event
+/// loop handles either: the state lock is held while they are put on its
+/// channel, so the loop, blocked on the lock, sees them in that order. With
+/// `earlier`, an UPDATE is handled first, so the over-limit one arrives on the
+/// drain-loop path (`drain_and_flush`); without, on the first-event path.
+///
+/// What the peer must see: the max-prefix Cease (in its Hard Reset form when
+/// the "N" bit was exchanged, RFC 8538 §3.1), and no second NOTIFICATION; then
+/// no dial and no session, after the event loop has handled the queued reset.
+async fn assert_stays_down_with_reset_queued_behind(earlier: Option<BgpMessage>, n_bit: bool) {
+    let daemon = Daemon::start_with(Some(1), None, CONNECT_RETRY, n_bit).await;
+    let mut conn = daemon.accept().await;
+    daemon.wait_until_registered().await;
+
+    {
+        let _held = daemon.state.write().await;
+        if let Some(BgpMessage::Update(update)) = earlier {
+            daemon
+                .event_tx
+                .send((PEER_IP, SessionEvent::RouteUpdate(update)))
+                .await
+                .unwrap();
+        }
+        let BgpMessage::Update(over_limit) = two_prefixes() else {
+            unreachable!()
+        };
+        for update in [over_limit, update_error_reset()] {
+            daemon
+                .event_tx
+                .send((PEER_IP, SessionEvent::RouteUpdate(update)))
+                .await
+                .unwrap();
+        }
+    }
+
+    assert_eq!(conn.notification().await, max_prefix_cease(n_bit));
+    // The session closes the connection after its NOTIFICATION; a second one
+    // would arrive before the close.
+    let after = tokio::time::timeout(TIMEOUT, conn.reader.next())
+        .await
+        .expect("the connection was left open after the Cease");
+    assert!(after.is_none(), "a message after the Cease: {after:?}");
+    daemon.event_loop_caught_up().await;
+    assert!(
+        daemon
+            .state
+            .read()
+            .await
+            .max_prefix_latched
+            .contains(&PEER_IP)
+    );
+    daemon.assert_no_dial(QUIET).await;
+    daemon.assert_inbound_refused().await;
+    assert!(!daemon.is_registered().await);
+}
+
+#[tokio::test]
+async fn reset_queued_behind_the_latch_does_not_undo_it_first_event_path() {
+    for n_bit in [false, true] {
+        assert_stays_down_with_reset_queued_behind(None, n_bit).await;
+    }
+}
+
+#[tokio::test]
+async fn reset_queued_behind_the_latch_does_not_undo_it_drain_loop_path() {
+    for n_bit in [false, true] {
+        assert_stays_down_with_reset_queued_behind(Some(announce(&[[192, 0, 2, 0]])), n_bit).await;
+    }
 }
 
 #[tokio::test]

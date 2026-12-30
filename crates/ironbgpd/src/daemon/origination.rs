@@ -1,14 +1,49 @@
 // daemon/origination.rs — Local route origination and withdrawal.
+use super::originated_limit::Key;
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// How soon a batch of changes is to reach the peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// In its turn, with every other change.
+    Ordinary,
+    /// One change made by a call of its own: ahead of the later changes already
+    /// pending, such as a large batch's (ADR-082).
+    Single,
+    /// Ahead of ordinary changes: each session sends urgent ones in
+    /// [`URGENT_RUN`](super::outbound_queue::URGENT_RUN) of every
+    /// `URGENT_RUN + 1` UPDATEs while both are pending.
+    Urgent,
+}
+
 impl DaemonState {
+    /// How many routes of each family are originated now, IPv4 first.
+    pub(super) fn originated_count(&self) -> [usize; 2] {
+        [
+            self.rib.originated_routes.len(),
+            self.rib.originated_routes_v6.len(),
+        ]
+    }
+
+    /// Publishes [`Self::originated_count`], for `/metrics`, and for `/readyz`
+    /// and `GetOriginationLimits` (ADR-093, ADR-099).
+    fn publish_originated_routes(&self) {
+        let [v4, v6] = self.originated_count();
+        crate::metrics::update_originated_routes(v4, v6);
+        self.originated_limit.set_originated(v4, v6);
+    }
+
     /// A single route: what is owed for it goes ahead of the later changes
     /// already pending, such as a large batch's (ADR-082).
     pub(crate) fn originate_route(&mut self, route: Route<Ipv4Addr>) {
-        let nlri = route.nlri.masked();
-        self.originate_routes(vec![route]);
-        self.put_single_change_ahead(&[nlri], &[]);
+        self.originate_routes_as(Class::Single, vec![route]);
+    }
+
+    /// [`originate_routes_as`](Self::originate_routes_as), as an ordinary batch.
+    #[cfg(test)]
+    pub(crate) fn originate_routes(&mut self, routes: Vec<Route<Ipv4Addr>>) {
+        self.originate_routes_as(Class::Ordinary, routes);
     }
 
     /// Injects a batch of routes into the Loc-RIB and advertises all of them
@@ -20,57 +55,180 @@ impl DaemonState {
     /// Originated routes bypass import policy; they go directly into Loc-RIB.
     /// Export policy still applies on the outbound side.
     ///
-    /// Routes with equal rare attributes share one allocation through
-    /// `originated_attrs` (ADR-025); every origination, of either family and
-    /// from any caller, passes through here or `originate_routes_v6`.
-    pub(crate) fn originate_routes(&mut self, routes: Vec<Route<Ipv4Addr>>) {
+    /// Routes with equal attributes share one stored record through
+    /// `originated_records` (ADR-113), and records with equal rare attributes
+    /// one allocation of those through `originated_attrs` (ADR-025); every
+    /// origination, of either family and from any caller, passes through here
+    /// or `originate_routes_v6_as`.
+    pub(crate) fn originate_routes_as(&mut self, class: Class, routes: Vec<Route<Ipv4Addr>>) {
         self.route_activity.originated(false, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
+        let mut fib_changes = Vec::new();
         for mut route in routes {
             // Bits beyond the prefix length are irrelevant (RFC 4271 §4.3):
             // track, report and advertise the one canonical spelling, which
             // is also what the RIB stores.
             route.nlri = route.nlri.masked();
-            if !not_interned() {
-                route.rare = self.originated_attrs.intern(route.rare.take());
-            }
             let nlri = route.nlri;
+            self.note_asked_v4(nlri);
             self.rib_mut().originated_routes.insert(nlri);
-            self.rib_insert_v4(PeerId::from(LOCAL_ORIGIN_PEER), route);
+            let fib_change = self.store_originated_v4(route);
+            if self.fib_manager.is_some() && !origination_skips_fib() {
+                fib_changes.push(fib_change);
+            }
             nlris.push(nlri);
         }
+        // The kernel route the daemon added for a learned route that one of
+        // these displaced is removed (local policy, ADR-109).
+        self.program_fib_v4(RibEffects::from_best(fib_changes));
         // WatchRoutes streams Loc-RIB best routes: report each prefix as
         // the table now has it, which is not this route when a learned one
         // wins best-path (issue #120).
         self.emit_route_events(&nlris);
         self.propagate_to_all_peers(&nlris);
-        self.flush_pending();
+        if class == Class::Urgent {
+            for &nlri in &nlris {
+                self.recent_urgent.add(nlri);
+            }
+        }
+        self.flush_as(class, &nlris, &[]);
         self.originated_attrs.maybe_sweep();
-        crate::metrics::update_originated_routes(
-            self.rib.originated_routes.len(),
-            self.rib.originated_routes_v6.len(),
+        self.publish_originated_routes();
+    }
+
+    /// Sends what the changes just made to `nlris` and `nlris_v6` buffered.
+    ///
+    /// Single and urgent ones are given their place before anything is pumped, or
+    /// older changes would take the room there is (#834), and in the hold that
+    /// made them: a batch is applied over several holds, and may be
+    /// cancelled between two, so its end is too late.
+    fn flush_as(&mut self, class: Class, nlris: &[Nlri<Ipv4Addr>], nlris_v6: &[Nlri<Ipv6Addr>]) {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::UrgentAfterThePump) {
+            self.flush_pending();
+        }
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::SingleAheadAfterThePump) {
+            self.flush_pending();
+        }
+        match class {
+            Class::Ordinary => {}
+            Class::Single => self.send_single(nlris, nlris_v6),
+            Class::Urgent => self.send_urgent(nlris, nlris_v6),
+        }
+        self.flush_pending();
+    }
+
+    /// The record for one more originated route with `attrs`.
+    fn originated_record(&mut self, attrs: RouteAttrs) -> AttrRecord {
+        if not_interned() {
+            return AttrRecord::new(attrs);
+        }
+        let Self {
+            originated_records,
+            originated_attrs,
+            ..
+        } = self;
+        let (record, held) = originated_records.intern(attrs, |mut attrs| {
+            attrs.rare = originated_attrs.intern(attrs.rare.take());
+            attrs
+        });
+        if held {
+            // Not seen by the interner, but it may replace a route with
+            // another set.
+            originated_attrs.released(1);
+        }
+        record
+    }
+
+    /// One originated route no longer uses `record`.
+    fn release_originated(&mut self, record: Option<&AttrRecord>) {
+        if let Some(record) = record
+            && !not_interned()
+        {
+            self.originated_records.release(record);
+        }
+    }
+
+    /// Makes `route` the local-origin candidate for its prefix, with the
+    /// record of the originated routes equal to it. The route it replaces
+    /// gives up its record after, so an equal one is kept.
+    fn store_originated_v4(&mut self, route: Route<Ipv4Addr>) -> BestPathChange<Ipv4Addr> {
+        let route = SharedRoute::new(route.nlri, self.originated_record(route.attrs));
+        let oracle = Arc::clone(&self.oracle_v4);
+        let (change, replaced) = self.rib_mut().loc_rib.insert_replacing(
+            PeerId::from(LOCAL_ORIGIN_PEER),
+            route,
+            &*oracle,
         );
+        self.release_originated(replaced.as_ref());
+        change
+    }
+
+    /// Removes the local-origin candidate for `nlri`, if there is one.
+    fn remove_originated_v4(&mut self, nlri: &Nlri<Ipv4Addr>) -> BestPathChange<Ipv4Addr> {
+        self.recent_urgent.remove(nlri);
+        let oracle = Arc::clone(&self.oracle_v4);
+        let (change, removed) = self.rib_mut().loc_rib.withdraw_removing(
+            &PeerId::from(LOCAL_ORIGIN_PEER),
+            nlri,
+            &*oracle,
+        );
+        self.release_originated(removed.as_ref());
+        change
+    }
+
+    /// Makes `route` the local-origin candidate for its prefix, with the
+    /// record of the originated routes equal to it. The route it replaces
+    /// gives up its record after, so an equal one is kept.
+    fn store_originated_v6(&mut self, route: Route<Ipv6Addr>) -> BestPathChange<Ipv6Addr> {
+        let route = SharedRoute::new(route.nlri, self.originated_record(route.attrs));
+        let oracle = Arc::clone(&self.oracle_v6);
+        let (change, replaced) = self.rib_mut().loc_rib_v6.insert_replacing(
+            PeerId::from(LOCAL_ORIGIN_PEER),
+            route,
+            &*oracle,
+        );
+        self.release_originated(replaced.as_ref());
+        change
+    }
+
+    /// Removes the local-origin candidate for `nlri`, if there is one.
+    fn remove_originated_v6(&mut self, nlri: &Nlri<Ipv6Addr>) -> BestPathChange<Ipv6Addr> {
+        self.recent_urgent_v6.remove(nlri);
+        let oracle = Arc::clone(&self.oracle_v6);
+        let (change, removed) = self.rib_mut().loc_rib_v6.withdraw_removing(
+            &PeerId::from(LOCAL_ORIGIN_PEER),
+            nlri,
+            &*oracle,
+        );
+        self.release_originated(removed.as_ref());
+        change
     }
 
     /// Injects a single IPv6 route into `loc_rib_v6` and propagates it.
     /// Ahead of the later changes already pending, as `originate_route`.
     pub(crate) fn originate_route_v6(&mut self, route: Route<Ipv6Addr>) {
-        let nlri = route.nlri.masked();
-        self.originate_routes_v6(vec![route]);
-        self.put_single_change_ahead(&[], &[nlri]);
+        self.originate_routes_v6_as(Class::Single, vec![route]);
+    }
+
+    /// [`originate_routes_v6_as`](Self::originate_routes_v6_as), as an ordinary batch.
+    #[cfg(test)]
+    pub(crate) fn originate_routes_v6(&mut self, routes: Vec<Route<Ipv6Addr>>) {
+        self.originate_routes_v6_as(Class::Ordinary, routes);
     }
 
     /// Injects a batch of IPv6 routes into `loc_rib_v6` and propagates all of
     /// them in a single pass (one `propagate_to_all_peers_v6` call).
-    pub(crate) fn originate_routes_v6(&mut self, routes: Vec<Route<Ipv6Addr>>) {
+    pub(crate) fn originate_routes_v6_as(&mut self, class: Class, routes: Vec<Route<Ipv6Addr>>) {
         self.route_activity.originated(true, routes.len());
         let mut nlris = Vec::with_capacity(routes.len());
         for mut route in routes {
             route.nlri = route.nlri.masked();
-            route.rare = self.originated_attrs.intern(route.rare.take());
             let nlri = route.nlri;
+            self.note_asked_v6(nlri);
             self.rib_mut().originated_routes_v6.insert(nlri);
-            let fib_change = self.rib_insert_v6(PeerId::from(LOCAL_ORIGIN_PEER), route);
+            let fib_change = self.store_originated_v6(route);
             self.program_fib_v6(RibEffects::from_best(vec![fib_change]));
             nlris.push(nlri);
         }
@@ -79,12 +237,14 @@ impl DaemonState {
         // wins best-path (issue #120).
         self.emit_route_events_v6(&nlris);
         self.propagate_to_all_peers_v6(&nlris);
-        self.flush_pending();
+        if class == Class::Urgent {
+            for &nlri in &nlris {
+                self.recent_urgent_v6.add(nlri);
+            }
+        }
+        self.flush_as(class, &[], &nlris);
         self.originated_attrs.maybe_sweep();
-        crate::metrics::update_originated_routes(
-            self.rib.originated_routes.len(),
-            self.rib.originated_routes_v6.len(),
-        );
+        self.publish_originated_routes();
     }
 
     /// Withdraws a single locally originated route.
@@ -92,13 +252,18 @@ impl DaemonState {
     /// No-op if the prefix was not previously originated.
     /// Ahead of the later changes already pending, as `originate_route`.
     pub(crate) fn withdraw_originated_route(&mut self, nlri: Nlri<Ipv4Addr>) {
-        self.withdraw_originated_routes(&[nlri]);
-        self.put_single_change_ahead(&[nlri.masked()], &[]);
+        self.withdraw_originated_routes_as(Class::Single, &[nlri]);
+    }
+
+    /// [`withdraw_originated_routes_as`](Self::withdraw_originated_routes_as), as an ordinary batch.
+    #[cfg(test)]
+    pub(crate) fn withdraw_originated_routes(&mut self, nlris: &[Nlri<Ipv4Addr>]) {
+        self.withdraw_originated_routes_as(Class::Ordinary, nlris);
     }
 
     /// Withdraws a batch of locally originated routes in a single propagation
     /// pass.
-    pub(crate) fn withdraw_originated_routes(&mut self, nlris: &[Nlri<Ipv4Addr>]) {
+    pub(crate) fn withdraw_originated_routes_as(&mut self, class: Class, nlris: &[Nlri<Ipv4Addr>]) {
         #[cfg(test)]
         if super::mutants::active(super::mutants::Mutant::Ipv4OriginatedWithdrawalIgnored) {
             return;
@@ -110,21 +275,28 @@ impl DaemonState {
             if self.rib_mut().originated_routes.remove(nlri) {
                 withdrawn.push(*nlri);
             }
-            let fib_change = self.rib_withdraw_v4(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
+            self.displacements.v4.clear(nlri);
+            let fib_change = self.remove_originated_v4(nlri);
             self.program_fib_v4(RibEffects::from_best(vec![fib_change]));
         }
         self.route_activity.withdrawn(false, withdrawn.len());
+        self.originated_limit.withdrawn(
+            withdrawn.iter().map(|n| Key::v4(*n)),
+            self.originated_count(),
+        );
         // As in `originate_routes`: the prefix as the table now has it,
         // so a learned route that was best stays (issue #120). A prefix that
         // was not originated is a no-op and reports nothing.
         self.emit_route_events(&withdrawn);
         self.propagate_to_all_peers(&nlris);
-        self.flush_pending();
+        if class == Class::Urgent && !withdrawn_not_remembered() {
+            for &nlri in &nlris {
+                self.recent_withdrawn.add(nlri);
+            }
+        }
+        self.flush_as(class, &nlris, &[]);
         self.originated_attrs.maybe_sweep();
-        crate::metrics::update_originated_routes(
-            self.rib.originated_routes.len(),
-            self.rib.originated_routes_v6.len(),
-        );
+        self.publish_originated_routes();
     }
 
     /// Withdraws a single locally originated IPv6 route.
@@ -132,13 +304,22 @@ impl DaemonState {
     /// No-op if the prefix was not previously originated.
     /// Ahead of the later changes already pending, as `originate_route`.
     pub(crate) fn withdraw_originated_route_v6(&mut self, nlri: Nlri<Ipv6Addr>) {
-        self.withdraw_originated_routes_v6(&[nlri]);
-        self.put_single_change_ahead(&[], &[nlri.masked()]);
+        self.withdraw_originated_routes_v6_as(Class::Single, &[nlri]);
+    }
+
+    /// [`withdraw_originated_routes_v6_as`](Self::withdraw_originated_routes_v6_as), as an ordinary batch.
+    #[cfg(test)]
+    pub(crate) fn withdraw_originated_routes_v6(&mut self, nlris: &[Nlri<Ipv6Addr>]) {
+        self.withdraw_originated_routes_v6_as(Class::Ordinary, nlris);
     }
 
     /// Withdraws a batch of locally originated IPv6 routes in a single
     /// propagation pass.
-    pub(crate) fn withdraw_originated_routes_v6(&mut self, nlris: &[Nlri<Ipv6Addr>]) {
+    pub(crate) fn withdraw_originated_routes_v6_as(
+        &mut self,
+        class: Class,
+        nlris: &[Nlri<Ipv6Addr>],
+    ) {
         let nlris: Vec<_> = nlris.iter().map(|n| n.masked()).collect();
         self.originated_attrs.released(nlris.len());
         let mut withdrawn = Vec::with_capacity(nlris.len());
@@ -146,29 +327,53 @@ impl DaemonState {
             if self.rib_mut().originated_routes_v6.remove(nlri) {
                 withdrawn.push(*nlri);
             }
-            let fib_change = self.rib_withdraw_v6(&PeerId::from(LOCAL_ORIGIN_PEER), nlri);
+            self.displacements.v6.clear(nlri);
+            let fib_change = self.remove_originated_v6(nlri);
             self.program_fib_v6(RibEffects::from_best(vec![fib_change]));
         }
         // As in `originate_routes_v6`: the prefix as the table now has it,
         // so a learned route that was best stays (issue #120). A prefix that
         // was not originated is a no-op and reports nothing.
         self.route_activity.withdrawn(true, withdrawn.len());
+        self.originated_limit.withdrawn(
+            withdrawn.iter().map(|n| Key::v6(*n)),
+            self.originated_count(),
+        );
         self.emit_route_events_v6(&withdrawn);
         self.propagate_to_all_peers_v6(&nlris);
-        self.flush_pending();
+        if class == Class::Urgent && !withdrawn_not_remembered() {
+            for &nlri in &nlris {
+                self.recent_withdrawn_v6.add(nlri);
+            }
+        }
+        self.flush_as(class, &[], &nlris);
         self.originated_attrs.maybe_sweep();
-        crate::metrics::update_originated_routes(
-            self.rib.originated_routes.len(),
-            self.rib.originated_routes_v6.len(),
-        );
+        self.publish_originated_routes();
     }
 }
 
-/// `Mutant::OriginationNotInterned` (test builds only): IPv4 originations
-/// keep their own attribute sets.
+/// `Mutant::WithdrawnNotRemembered` (test builds only).
+fn withdrawn_not_remembered() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::WithdrawnNotRemembered);
+    #[cfg(not(test))]
+    false
+}
+
+/// `Mutant::OriginationNotInterned` (test builds only): each origination
+/// keeps a record and a rare-attribute set of its own.
 fn not_interned() -> bool {
     #[cfg(test)]
     return super::mutants::active(super::mutants::Mutant::OriginationNotInterned);
+    #[cfg(not(test))]
+    false
+}
+
+/// `Mutant::Ipv4OriginationSkipsFib` (test builds only): what an IPv4
+/// origination displaces is not reported to the FIB, as before #323.
+fn origination_skips_fib() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::Ipv4OriginationSkipsFib);
     #[cfg(not(test))]
     false
 }

@@ -4,12 +4,15 @@
 use std::net::IpAddr;
 
 use ironbgp_session::{
+    fsm::SessionInfo,
     message::{CeaseError, NotificationError, NotificationMessage},
-    transport::{SessionCommand, TerminationReason},
+    transport::{SessionCommand, TerminationReason, UpdateSender},
 };
 
 use super::StopSenders;
-use crate::daemon::{DaemonState, max_prefix_cease::is_max_prefix_cease};
+use crate::daemon::{
+    DaemonState, max_prefix_cease::is_max_prefix_cease, session_queue::queue_commands,
+};
 use crate::proto;
 
 /// Handles one [`SessionEvent::Retired`](ironbgp_session::transport::SessionEvent::Retired):
@@ -43,11 +46,12 @@ pub(super) fn handle_session_retired(
     let torn_down =
         s.removal_torn_down.remove(&peer_ip) && !s.rib.peer_types.contains_key(&peer_ip);
     if !torn_down {
+        s.bmp.lost(peer_ip);
         // For a session that had no `Terminated` to report, such as one that
         // was between sessions with routes retained.  Suppress the
         // intermediate Changed(None) broadcast — the explicit Removed event
         // below is the authoritative notification.
-        s.on_terminated(peer_ip, TerminationReason::OperatorStop, false);
+        s.on_terminated(peer_ip, TerminationReason::OperatorStop(None), false);
     }
     s.pending_removal.remove(&peer_ip);
     // Permanent removal: erase all per-peer state so the peer no longer
@@ -67,6 +71,7 @@ pub(super) fn handle_session_retired(
                 local_as,
                 ..Default::default()
             }),
+            daemon_instance_id: String::new(),
         });
     }
 }
@@ -94,6 +99,8 @@ fn handle_session_task_death(s: &mut DaemonState, peer_ip: IpAddr, stop_senders:
     }
     let established = s.rib.peer_types.contains_key(&peer_ip);
     if established {
+        // The peer did not end it, which is what `Unclean` would say of it.
+        s.bmp.lost(peer_ip);
         handle_session_terminated(s, peer_ip, TerminationReason::Unclean);
     }
     let scheduled = s
@@ -106,6 +113,29 @@ fn handle_session_task_death(s: &mut DaemonState, peer_ip: IpAddr, stop_senders:
         restart_in_ms = u64::try_from(scheduled.delay.as_millis()).unwrap_or(u64::MAX),
         "session task died; torn down as a lost connection, replacement scheduled"
     );
+}
+
+/// Handles one [`SessionEvent::Established`](ironbgp_session::transport::SessionEvent::Established)
+/// of a peer that is not held down. Like [`handle_session_terminated`], the only
+/// handler: whether the event came first in its batch must not change what is
+/// recorded (GH #105).
+pub(super) fn handle_session_established(s: &mut DaemonState, peer_ip: IpAddr, info: SessionInfo) {
+    s.bmp.established(peer_ip, &info);
+    let progress = info.updates.as_ref().map(|u| u.progress.clone());
+    s.adopt_update_queue(peer_ip, info.updates.map(|updates| updates.sender));
+    s.record_open_form(peer_ip, info.without_capabilities);
+    s.on_session_established(
+        peer_ip,
+        info.peer_bgp_id,
+        info.peer_type,
+        info.peer_as,
+        info.hold_time,
+        &info.peer_capabilities,
+        info.local_addr,
+    );
+    crate::metrics::on_session_established(peer_ip);
+    s.peer_conditions
+        .established(peer_ip, progress.unwrap_or_default());
 }
 
 /// Handles one [`SessionEvent::Terminated`](ironbgp_session::transport::SessionEvent::Terminated).
@@ -121,11 +151,18 @@ pub(in crate::daemon) fn handle_session_terminated(
     peer_ip: IpAddr,
     termination_reason: TerminationReason,
 ) {
+    // Whatever is decided below, that connection is gone.
+    s.bmp.terminated(peer_ip, &termination_reason);
     // RFC 4486 §4 bounds *consecutive* restarts after a max-prefix CEASE. A
-    // session that ended for another reason breaks the run. The limit's own
+    // session that stayed up long enough to have recovered breaks the run
+    // (#737), and so does one that ended for another reason. The limit's own
     // stop, and the stop of a session held down after it, are the daemon's
     // NOTIFICATION, reported as `OperatorStop`.
-    if termination_reason != TerminationReason::OperatorStop && !s.is_max_prefix_held(peer_ip) {
+    s.prefix_restarts
+        .session_over(peer_ip, tokio::time::Instant::now());
+    if !matches!(termination_reason, TerminationReason::OperatorStop(_))
+        && !s.is_max_prefix_held(peer_ip)
+    {
         s.prefix_restarts.clear(peer_ip);
     }
     // Issue #218. While a restart window is open, no session has been
@@ -148,6 +185,7 @@ pub(in crate::daemon) fn handle_session_terminated(
     }
     // Recorded before `on_terminated` consumes the reason.
     crate::metrics::on_session_terminated(peer_ip, &termination_reason);
+    s.peer_conditions.ended(peer_ip);
     // A peer being removed stays marked until its session's `Retired`: no
     // restart window opens, and the Removed event that follows is the only
     // notification.
@@ -167,29 +205,38 @@ pub(super) fn hold_down(subcode: CeaseError) -> SessionCommand {
     })
 }
 
-/// The command for a NOTIFICATION that `on_route_update` asks for.
+/// The command for a NOTIFICATION that `on_route_update` asks for, on an
+/// UPDATE from `peer`'s session as the daemon knows it now.
 ///
 /// After a maximum-prefix CEASE the session stays stopped: the daemon starts it
 /// again itself if `max_prefixes_restart` is set, and otherwise only an
-/// operator does. Any other (an UPDATE error) reconnects by itself.
-pub(super) fn route_reset(notification: NotificationMessage) -> SessionCommand {
+/// operator does. It holds whatever connection the session has by then.
+///
+/// Any other (an UPDATE error) reconnects by itself, and names the session it
+/// is for: the daemon may be reading this UPDATE after that session has ended
+/// and another is up, which must not be reset for it (issue #173). Events come
+/// in order, so the queue adopted from the last `Established` is that of the
+/// session the UPDATE came on. `None` if the peer has no queue: it is gone.
+pub(super) fn route_reset(
+    s: &DaemonState,
+    peer: IpAddr,
+    notification: NotificationMessage,
+) -> Option<SessionCommand> {
     if is_max_prefix_cease(&notification) {
-        SessionCommand::Notification(notification)
-    } else {
-        SessionCommand::AutomaticStop(notification)
+        return Some(SessionCommand::Notification(notification));
     }
+    let session = UpdateSender(s.update_senders.get(&peer)?.clone());
+    Some(SessionCommand::AutomaticStop {
+        session,
+        notification,
+    })
 }
 
-/// Sends `command` to `peer`'s session, if it still has one.
-///
-/// The stop-sender lock is released before the send is awaited.
-pub(super) async fn send_to_session(
-    stop_senders: &StopSenders,
-    peer: IpAddr,
-    command: SessionCommand,
-) {
+/// Queues `command` for `peer`'s session, if it still has one, without waiting
+/// for a session that takes none: the event loop serves every peer.
+pub(super) fn send_to_session(stop_senders: &StopSenders, peer: IpAddr, command: SessionCommand) {
     let session = stop_senders.lock().unwrap().get(&peer).cloned();
     if let Some(session) = session {
-        let _ = session.send(command).await;
+        queue_commands(peer, &session, [command]);
     }
 }

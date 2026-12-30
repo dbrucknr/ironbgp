@@ -221,7 +221,8 @@ it. A change is mid-dump if some receiver's CLI showed its session
 Established in a reading that returned before the call, and a daemon
 `/metrics` scrape (every 5 ms) launched after the call shows End-of-RIB not
 yet sent to that receiver (with two receivers the dumps need not overlap); after-dump if a scrape that returned before it shows every End-of-RIB
-sent; otherwise boundary. The daemon's metrics only classify changes, never
+sent; otherwise boundary. A change under way while a receiver had no session is
+classed `outage` whatever the dump was doing (see [Sessions](#sessions)). The daemon's metrics only classify changes, never
 decide a verdict. A scrape can stall while the daemon is busy with the dump
 (about 0.25 s at 220k routes on the #379 build), which delays the end of the
 cadence but not the classification. The
@@ -234,6 +235,27 @@ before its call, a session drops or is replaced (per the 200 ms receiver
 readings), a receiver is not back at exactly N afterwards, or no change landed
 mid-dump. `--change-ghost` is its negative control: the first block is never
 sent but still awaited, so every run must fail at the deadline.
+
+### Sessions
+
+The 200 ms readings can miss a session that came and went between two of them,
+and never say why one ended. BIRD's own log does: the receivers log every
+session event with its time (`debug { states, events }`), and the harness reads
+each session's start, end and cause from there: the NOTIFICATION received, the
+TCP close, BIRD's own error, or a command on its CLI.
+
+- A session that ends while the harness was doing nothing to end it
+  (advertise, each dump once its receivers are re-enabled, burst, the far side
+  of a reset or a Graceful Restart expiry, watch-during-changes) fails the run.
+  The failure gives the phase, the time into it, the cause, and how long until
+  the next session.
+- A change made or still unseen during such an outage is reported as `outage`,
+  apart from the latency classes: it waited for a session, not for the daemon's
+  queues.
+- A log that can't be read, or that shows no session at all, fails the run too.
+
+`--change-reset` is the negative control: receiver 0 restarts its session during
+the first dump without the checks being told, so the run must fail and name it.
 
 ### State lock
 
@@ -251,12 +273,89 @@ one report per run and a [`capacity.csv`](results/capacity.csv) to compare
 them. The first, [2026-12-02](results/2026-12-02-capacity-3m.md), covers
 100k–4M routes and found the table-dump overflow in #281.
 
+## `limits`: the ceiling and bursts
+
+`limits` looks for where ironbgpd gives out as the table grows, and checks that
+bursts of changes leave the right routes behind. The method and its limits:
+[How we test ironbgp under load](../../docs/src/performance/load-tests.md).
+Linux only, no Docker. It writes `target/limits/results.md`.
+
+| Command | What it does |
+|---|---|
+| `limits climb` | Takes one table size after another (`--steps`, then on by `--beyond` until something gives) through: load, replace, withdraw some, lose the session and reload, run into the route limit, withdraw all. Each step has a daemon of its own. Stops at the first that fails and says which component gave out; late urgent blocks fail a step too, but the climb goes on |
+| `limits exhaust --memory-cap-mib N` | No route limit, and the daemon alone under a memory cap (a systemd user scope, no swap). Reports what happens when it runs out, or that it did not by `--exhaust-max` routes; what ironbgpd does is not judged. Fails if the run shows neither: the host's memory guard or the receiver stopped it, or ironbgpd ended for another reason |
+| `limits bursts` | On a full table, bursts of 1k to 1M routes: announce, withdraw, announce with other attributes, withdraw, announce again, withdraw half, with no pause, on one connection, on several with routes of their own, and on several changing the same routes |
+| `limits peers` | Two receivers. Urgent blocks to the first are timed while the second is well, is sent the whole table, or has stopped reading, in `--rounds` rounds at each of `--sizes` |
+| `limits controls` | The negative controls, below |
+
+`--readers` sets what the receiver does during a burst:
+
+| Reader | The session |
+|---|---|
+| `steady`, `slow` (`--slow-rate` octets a second) | must hold |
+| `pause-short`: reads and sends nothing for half the Hold Time | must hold |
+| `pause-past-hold`: reads nothing for 1.5 Hold Times, but sends KEEPALIVEs | must hold (RFC 4271 §4.4) |
+| `silent-past-hold`: neither, for as long | must end once (RFC 4271 §6.5), and the next must bring the last state |
+| `pause-past-send-hold`: reads nothing for longer than the Send Hold Time, but sends KEEPALIVEs | must end once (RFC 9687); about 11 minutes, so not in the default list |
+| `during-load`: has just reset its session | is sent the whole table meanwhile |
+
+**The receiver** is the harness's own, because BIRD can't be told to read slowly
+or to stop. It runs on a thread of its own in the harness process, so that one
+clock times a block from the call to its arrival. Its decoder was written from
+the RFCs and shares no code with ironbgpd, but it has the same authors: a
+misreading of an RFC that both share would not show here. `capacity` and the
+interoperability tests, with BIRD, FRR and GoBGP, are the evidence for that.
+
+**The oracle** is the client's record: every request, when it was sent and
+answered, and whether it was applied, refused whole, or neither is known. From
+it follows the state each route may end in. A route may be as some request left
+it, unless another request that was sent after that one's answer was applied
+too. With several connections changing the same routes, several states may be
+allowed; on one connection, only one is.
+
+| Check | Fails when |
+|---|---|
+| `requests` | a request got no clear answer |
+| `urgent-requests` | an urgent block or unblock failed. One refused with `ABORTED` is sent again, as the API asks, and the time counts as its delay |
+| `settled` | the receiver does not hold the last requested state within `--settle-secs` |
+| `missing-routes`, `stale-routes`, `wrong-attributes` | it then lacks a route, has one too many, or has one with any attribute that differs |
+| `session` | a session ended that the scenario did not end, or one did not end that had to |
+| `session-end` | a session that had to end did so for another cause, or not at its timer's time, by ironbgpd's log: a receiver that isn't reading can't tell |
+| `limit` | a request past `max_originated_routes_*` is accepted, or one that fits is refused (ADR-093). The route checks then show that a refused request changed nothing |
+| `refusals-reported` | the daemon counted other refusals than the client was told of |
+| `block-latency` | the p99 of urgent blocks, one every 20 ms, is over 500 ms during a load or burst, or 100 ms at rest, from when each was due to its arrival. Reported, not judged, while the receiver is slow or stopped |
+| `memory` | after a burst, RSS is not back within 5 % plus 16 MiB of its level before. Growth smaller than that goes unseen here, and is the soak's to find. A burst that takes the table past a size at which its hash tables double (about 3.67 million routes, for one) fails this once, without a leak: start from a `--base` beyond it to tell the two apart |
+| `daemon-log` | ironbgpd logged an error or a panic |
+| `second-table` | `peers`: the two receivers do not end with the same routes and attributes |
+| `second-session` | `peers`: the second receiver's session ended when the scenario did not end it |
+| `second-stuck` | `peers`: the second receiver held the whole table when it was to have stopped reading |
+
+Each has a negative control, run by `limits controls`: a lost route, a stale
+one, a wrong attribute, late blocks, memory still in use, a session reset nobody
+reported, one that comes in place of the Hold Timer's, a limit that does not
+refuse, a refusal not reported, a second receiver whose session ends once more
+than the scenario counts, an error in the daemon's log, a receiver that never reads again, and a killed daemon. A control
+passes only if the checks named for it fail and no other does. It also runs
+`exhaust` to each of its ends, and confirms that a run that shows nothing fails
+and says why.
+
+It can't show: what a router does with the routes; loss or delay on a real
+link, since the session runs over loopback; or, when a step fails with the
+receiver, the client and the machine all idle, more than that ironbgpd is what
+is left. IPv4 routes are originated with next hop 192.0.2.1, which must resolve
+on the host; a default route is enough, and the first route's arrival is
+checked before anything else.
+
 ## Baseline results (2026-06-17, Apple M2 Max, release binary)
 
 Historical figures. The handbook's [Performance and comparisons](https://dbrucknr.github.io/ironbgp/performance/index.html) page has later ones,
 including much lower ironbgpd memory use.
 
 ### Time to add routes
+
+The GoBGP times in this table stop when `AddPathStream` returns, which GoBGP
+does before it has applied the paths, and this harness never checks GoBGP's
+table; `capacity` waits for the table.
 
 | Phase | ironbgpd | GoBGP 4.5.0 | Ratio (ironbgpd/gobgp) |
 |---|---|---|---|
@@ -268,22 +367,21 @@ ironbgpd added routes ~2× faster than GoBGP in all three phases.
 
 ### Peak RSS
 
+**This no longer holds: ironbgpd now uses less memory than GoBGP.** The
+`capacity` harness (above) measured about 0.56 KB per originated route for
+ironbgpd and 0.87–0.92 KB for GoBGP 4.12 at 1–4M routes (Linux, 2026-12). The
+table and the explanation below it describe the 2026-06-17 versions only.
+
 | Phase | ironbgpd | GoBGP 4.5.0 |
 |---|---|---|
 | 10k  | 33.9 MB  | 50.7 MB  |
 | 100k | 265.1 MB | 121.3 MB |
 | 500k | 1.4 GB   | 451.8 MB |
 
-ironbgpd uses ~3× more memory than GoBGP at 500k routes (~2.6 KB/route vs
-~0.9 KB/route).  The gap is attributed to per-route attribute cloning rather
-than attribute interning — every route stores its own copy of next-hop, local-
-pref, and origin even when thousands of routes share the same values.
-
-This no longer holds. The `capacity` harness (above) measured about 0.56 KB
-per originated route for ironbgpd and 0.87–0.92 KB for GoBGP 4.12 at 1–4M
-routes (Linux, 2026-12). The GoBGP times in this table also stop when
-`AddPathStream` returns, which GoBGP does before it has applied the paths, and
-this harness never checks GoBGP's table; `capacity` waits for the table.
+ironbgpd used ~3× more memory than GoBGP at 500k routes (~2.6 KB/route vs
+~0.9 KB/route).  The gap was attributed to per-route attribute cloning rather
+than attribute interning — every route stored its own copy of next-hop, local-
+pref, and origin even when thousands of routes shared the same values.
 
 ---
 

@@ -71,6 +71,17 @@ async fn every_event_the_daemon_sends_converts() {
     let mut routes = watcher.watch_routes(None).await.unwrap();
     let mut peers = watcher.watch_peers().await.unwrap();
 
+    // Each names its process first, and once: below, `Instance` is unexpected.
+    let instance = daemon.originated().await.0;
+    assert_eq!(
+        until(&mut routes, "the first route event", |_| true).await,
+        RouteEvent::Instance(instance.clone())
+    );
+    assert_eq!(
+        until(&mut peers, "the first peer event", |_| true).await,
+        PeerEvent::Instance(instance)
+    );
+
     // The snapshot.
     let mut current = Vec::new();
     loop {

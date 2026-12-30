@@ -5,9 +5,6 @@
 //! `propagate_prefix_v6`, so this must hold after every event-loop operation
 //! — a violation would mean a peer is being told about a route ironbgpd
 //! itself no longer considers valid.
-//!
-//! Flagged as a coverage gap in TODO.md: "`ironbgpd` event-loop
-//! transitions don't have proptests yet."
 
 use std::{collections::HashMap, net::Ipv4Addr};
 
@@ -41,6 +38,7 @@ fn peer_cfg(address: IpAddr, remote_as: u32) -> config::PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,

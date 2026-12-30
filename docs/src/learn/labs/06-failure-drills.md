@@ -40,8 +40,8 @@ rather than start half right.
 
 ## Topology
 
-The standard `lab/frr-block` topology, with the observe lab's speaker
-configuration so that metrics are reachable:
+The standard `lab/frr-block` topology, with
+`lab/common/speaker/ironbgpd-metrics.toml` so that metrics are reachable:
 
 ```text
                         speaker: ironbgpd, AS 64496
@@ -57,9 +57,9 @@ configuration so that metrics are reachable:
 Deploy (from `lab/frr-block`):
 
 ```sh
-export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-IRONBGP_LAB_SPEAKER_CONF=../observe/speaker/ironbgpd.toml containerlab deploy -t topology.clab.yml
-export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
+export CLAB_LABDIR_BASE=/tmp
+IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-metrics.toml containerlab deploy -t topology.clab.yml
+ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
 ironbgp peer list
 ```
 
@@ -328,8 +328,8 @@ neighbor `Active` or `Idle`.
   up), and checks that the harness fails on the right assertion
   ([lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md)).
 
-**Optional extra.** `lab/xrd-restart` runs restart drills against Cisco
-XRd ([its README](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-restart/README.md)).
+**Optional extra.** `just lab-judge --router xrd --graceful-restart --scenario restart,speaker-outage,restarts` runs restart drills against Cisco
+XRd ([lab/xrd-judge](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-judge/README.md)).
 The XRd image is proprietary and not redistributable: you need your own
 licensed copy, and nothing in this lab depends on it.
 

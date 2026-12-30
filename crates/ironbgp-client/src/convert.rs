@@ -5,16 +5,17 @@ use std::net::IpAddr;
 use crate::types::{
     DaemonInstanceId, EndOfRibStatus, ExportAction, ExportDelivery, ExportEligibility,
     ExportFamilyScope, ExportPending, ExportQueue, ExportReadback, ExportScope, ExportStatus,
-    ExportSuppression, ExportWalk, OriginatedRequest, RouteSource,
+    ExportSuppression, ExportWalk, OriginatedRequest, OriginationLimit, OriginationLimits,
+    RouteSource,
 };
 use crate::{
     error::ConvertError,
     proto,
     types::{
-        AddPeerParams, AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, LargeCommunity,
-        Md5Password, NextHopRequirement, Origin, OriginateRouteParams, OriginatedNextHop,
-        PeerEvent, PeerState, PeerType, PolicyDirection, Prefix, ReplayOutcome, RoaValidity, Route,
-        RouteEvent, RpkiStatus, SessionState, StoredPolicy,
+        AddPeerParams, AdvertisedNextHop, Aggregator, AsSegment, AsSegmentType, BgpRole,
+        LargeCommunity, Md5Password, NextHopRequirement, Origin, OriginateRouteParams,
+        OriginatedNextHop, PeerEvent, PeerState, PeerType, PolicyDirection, Prefix, ReplayOutcome,
+        RoaValidity, Route, RouteEvent, RpkiStatus, SessionState, StoredPolicy,
     },
 };
 
@@ -367,11 +368,26 @@ impl TryFrom<proto::PeerState> for PeerState {
             negotiated_role: (!p.negotiated_role.is_empty()).then_some(p.negotiated_role),
             originated_next_hop_v4: OriginatedNextHop::try_from(p.originated_next_hop_v4)?,
             originated_next_hop_v6: OriginatedNextHop::try_from(p.originated_next_hop_v6)?,
+            opened_without_capabilities: p.opened_without_capabilities,
+            send_rate_limit: p.send_rate_limit,
         })
     }
 }
 
 // ── OriginateRouteParams → proto ──────────────────────────────────────────────
+
+impl From<BgpRole> for proto::BgpRole {
+    /// By name: the numbers are not those of the capability.
+    fn from(role: BgpRole) -> Self {
+        match role {
+            BgpRole::Provider => Self::Provider,
+            BgpRole::Rs => Self::Rs,
+            BgpRole::RsClient => Self::RsClient,
+            BgpRole::Customer => Self::Customer,
+            BgpRole::Peer => Self::Peer,
+        }
+    }
+}
 
 impl From<AddPeerParams> for proto::AddPeerRequest {
     fn from(p: AddPeerParams) -> Self {
@@ -396,13 +412,36 @@ impl From<AddPeerParams> for proto::AddPeerRequest {
             originated_next_hop_v4: p.originated_next_hop_v4.into(),
             originated_next_hop_v6: p.originated_next_hop_v6.into(),
             advertisement_interval: p.advertisement_interval.map(u32::from),
+            max_prefixes_v4: p.max_prefixes_v4,
+            max_prefixes_v6: p.max_prefixes_v6,
+            max_prefixes_restart: p.max_prefixes_restart.map(u32::from),
+            hold_time: p.hold_time.map(u32::from),
+            connect_retry_time: p.connect_retry_time.map(u32::from),
+            stale_route_time: p.stale_route_time.map(u32::from),
+            role: p
+                .role
+                .map_or(proto::BgpRole::Unspecified, proto::BgpRole::from)
+                .into(),
+            confederation_member: p.confederation_member,
+            blackhole_authorized_prefixes: p.blackhole_authorized_prefixes,
+            ebgp_multihop: p.ebgp_multihop.map(u32::from),
+            ttl_security_hops: p.ttl_security_hops.map(u32::from),
+            import_default_v6: action(p.import_default_v6),
+            next_hop_self: p.next_hop_self,
+            shutdown_message: p.shutdown_message,
+            idle_hold_time: p.idle_hold_time.map(u32::from),
+            max_idle_hold_time: p.max_idle_hold_time.map(u32::from),
+            automatic_retry_limit: p.automatic_retry_limit.map(u32::from),
+            send_rate_limit: p.send_rate_limit,
         }
     }
 }
 
 impl From<OriginateRouteParams> for proto::OriginateRouteRequest {
+    /// For any daemon process: the client adds the one it expects.
     fn from(p: OriginateRouteParams) -> Self {
         Self {
+            expect_daemon_instance_id: None,
             prefix: p.prefix,
             next_hop: p.next_hop,
             origin: match p.origin {
@@ -447,10 +486,12 @@ impl TryFrom<proto::RouteEvent> for RouteEvent {
 
         // Taken apart so that a route moves into its event: a snapshot has one
         // event for every route in the table.
+        // `daemon_instance_id` is an event of its own: see `watch::Message`.
         let proto::RouteEvent {
             r#type,
             route,
             withdrawn_prefix,
+            daemon_instance_id: _,
         } = p;
         let (event, message): (fn(Route) -> Self, _) = match Type::try_from(r#type) {
             Ok(Type::Current) => (Self::Current, "CURRENT RouteEvent"),
@@ -559,6 +600,30 @@ fn unknown(name: &'static str, value: i32) -> ConvertError {
     ConvertError::UnknownEnumValue(name, value)
 }
 
+impl TryFrom<proto::GetOriginationLimitsResponse> for OriginationLimits {
+    type Error = ConvertError;
+
+    fn try_from(r: proto::GetOriginationLimitsResponse) -> Result<Self, ConvertError> {
+        let missing = |field| ConvertError::MissingField {
+            message: "GetOriginationLimitsResponse",
+            field,
+        };
+        let limit = |l: proto::OriginationLimit| OriginationLimit {
+            max_routes: l.max_routes,
+            originated: l.originated,
+            in_progress: l.in_progress,
+        };
+        if r.daemon_instance_id.is_empty() {
+            return Err(missing("daemon_instance_id"));
+        }
+        Ok(Self {
+            daemon_instance_id: DaemonInstanceId(r.daemon_instance_id),
+            ipv4: r.ipv4.map(limit).ok_or_else(|| missing("ipv4"))?,
+            ipv6: r.ipv6.map(limit).ok_or_else(|| missing("ipv6"))?,
+        })
+    }
+}
+
 fn end_of_rib(value: i32) -> Result<EndOfRibStatus, ConvertError> {
     use proto::EndOfRibStatus as P;
     Ok(
@@ -618,6 +683,7 @@ fn suppression(value: i32) -> Result<ExportSuppression, ConvertError> {
             P::IbgpSplitHorizon => ExportSuppression::IbgpSplitHorizon,
             P::OriginatorUnknown => ExportSuppression::OriginatorUnknown,
             P::FamilyNotNegotiated => ExportSuppression::FamilyNotNegotiated,
+            P::NoLocalIpv4 => ExportSuppression::NoLocalIpv4,
             P::Unspecified => return Err(unknown("ExportSuppression", value)),
         },
     )
@@ -783,6 +849,7 @@ mod tests {
                         .then(minimal_proto_route),
                     withdrawn_prefix: matches!(payload, Payload::Prefix | Payload::Both)
                         .then(|| "10.0.0.0/8".to_owned()),
+                    daemon_instance_id: String::new(),
                 };
                 assert_eq!(
                     RouteEvent::try_from(event).is_ok(),
@@ -803,6 +870,7 @@ mod tests {
                 let event = proto::PeerEvent {
                     r#type: kind as i32,
                     peer: with_peer.then(minimal_proto_peer_state),
+                    daemon_instance_id: String::new(),
                 };
                 assert_eq!(
                     PeerEvent::try_from(event).is_ok(),
@@ -830,6 +898,7 @@ mod tests {
                 r#type: proto::RouteEventType::Withdrawn as i32,
                 route: None,
                 withdrawn_prefix: Some(bad.into()),
+                daemon_instance_id: String::new(),
             };
             assert!(
                 RouteEvent::try_from(withdrawal).is_err(),
@@ -925,6 +994,8 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: String::new(),
             negotiated_role: String::new(),
+            opened_without_capabilities: false,
+            send_rate_limit: None,
             originated_next_hop_v4: Default::default(),
             originated_next_hop_v6: Default::default(),
         }
@@ -1674,17 +1745,16 @@ mod tests {
     // ── AddPeerParams → proto::AddPeerRequest ─────────────────────────────────
 
     fn add_peer_request(md5_password: Option<Md5Password>) -> proto::AddPeerRequest {
-        proto::AddPeerRequest::from(AddPeerParams {
-            address: "10.0.0.1".parse().unwrap(),
-            remote_as: 65001,
+        proto::AddPeerRequest::from(add_peer_params(md5_password))
+    }
+
+    fn add_peer_params(md5_password: Option<Md5Password>) -> AddPeerParams {
+        AddPeerParams {
             port: Some(1179),
             import_default: Some(true),
-            export_default: None,
             md5_password,
-            originated_next_hop_v4: Default::default(),
-            originated_next_hop_v6: Default::default(),
-            advertisement_interval: None,
-        })
+            ..AddPeerParams::new("10.0.0.1".parse().unwrap(), 65001)
+        }
     }
 
     #[test]
@@ -1697,6 +1767,30 @@ mod tests {
         assert_eq!(req.export_default, proto::PolicyAction::Unspecified as i32);
         assert_eq!(req.md5_password, "");
         assert!(format!("{req:?}").contains("md5_password: <unset>"));
+        assert_eq!(
+            (
+                req.max_prefixes_v4,
+                req.max_prefixes_v6,
+                req.max_prefixes_restart
+            ),
+            (None, None, None),
+            "unset is sent as unset: no limit"
+        );
+    }
+
+    /// Issue #170: each maximum-prefix setting reaches the request in its own
+    /// field, the restart widened from 16 bits without change.
+    #[test]
+    fn add_peer_request_carries_the_maximum_prefix_limits() {
+        let req = proto::AddPeerRequest::from(AddPeerParams {
+            max_prefixes_v4: Some(500_000),
+            max_prefixes_v6: Some(100_000),
+            max_prefixes_restart: Some(u16::MAX),
+            ..add_peer_params(None)
+        });
+        assert_eq!(req.max_prefixes_v4, Some(500_000));
+        assert_eq!(req.max_prefixes_v6, Some(100_000));
+        assert_eq!(req.max_prefixes_restart, Some(u32::from(u16::MAX)));
     }
 
     proptest! {
@@ -1801,6 +1895,7 @@ mod tests {
             r#type,
             route,
             withdrawn_prefix: prefix.map(str::to_owned),
+            daemon_instance_id: String::new(),
         })
         .unwrap()
     }
@@ -1831,6 +1926,7 @@ mod tests {
                 r#type: v,
                 route: None,
                 withdrawn_prefix: None,
+                daemon_instance_id: String::new(),
             };
             assert!(
                 matches!(
@@ -1850,6 +1946,7 @@ mod tests {
             r#type: 1, // Current
             route: Some(bad_route),
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         };
         assert!(matches!(
             RouteEvent::try_from(ev),
@@ -1866,6 +1963,7 @@ mod tests {
             PeerEvent::try_from(proto::PeerEvent {
                 r#type,
                 peer: with_peer.then(minimal_proto_peer_state),
+                daemon_instance_id: String::new(),
             })
             .unwrap()
         };
@@ -1881,6 +1979,7 @@ mod tests {
             let event = proto::PeerEvent {
                 r#type: v,
                 peer: None,
+                daemon_instance_id: String::new(),
             };
             assert!(
                 matches!(
@@ -1899,6 +1998,7 @@ mod tests {
         let ev = proto::PeerEvent {
             r#type: 1,
             peer: Some(bad_peer),
+            daemon_instance_id: String::new(),
         };
         assert!(matches!(
             PeerEvent::try_from(ev),
@@ -2071,6 +2171,25 @@ mod tests {
     }
 
     #[test]
+    fn peer_state_carries_the_send_rate_limit() {
+        for limit in [None, Some(10_000)] {
+            let mut wire = minimal_proto_peer_state();
+            wire.send_rate_limit = limit;
+            assert_eq!(PeerState::try_from(wire).unwrap().send_rate_limit, limit);
+        }
+    }
+
+    #[test]
+    fn peer_state_carries_a_session_opened_without_capabilities() {
+        for opened in [false, true] {
+            let mut wire = minimal_proto_peer_state();
+            wire.opened_without_capabilities = opened;
+            let peer = PeerState::try_from(wire).unwrap();
+            assert_eq!(peer.opened_without_capabilities, opened);
+        }
+    }
+
+    #[test]
     fn originate_request_carries_the_next_hop_requirement() {
         let request = |requirement| {
             proto::OriginateRouteRequest::from(OriginateRouteParams {
@@ -2162,5 +2281,55 @@ mod tests {
             ExportReadback::try_from(response),
             Err(ConvertError::MissingField { field: "scope", .. })
         ));
+    }
+
+    /// A family without a limit is `None`, never a number; a family the answer
+    /// leaves out, or an answer that names no process, is an error, not zeros.
+    #[test]
+    fn origination_limits_keep_no_limit_apart_and_need_every_part() {
+        let wire = proto::GetOriginationLimitsResponse {
+            daemon_instance_id: "one".to_owned(),
+            ipv4: Some(proto::OriginationLimit {
+                max_routes: Some(5),
+                originated: 3,
+                in_progress: 1,
+            }),
+            ipv6: Some(proto::OriginationLimit {
+                max_routes: None,
+                originated: 4,
+                in_progress: 0,
+            }),
+        };
+        assert_eq!(
+            OriginationLimits::try_from(wire.clone()).unwrap(),
+            OriginationLimits {
+                daemon_instance_id: DaemonInstanceId("one".to_owned()),
+                ipv4: OriginationLimit {
+                    max_routes: Some(5),
+                    originated: 3,
+                    in_progress: 1,
+                },
+                ipv6: OriginationLimit {
+                    max_routes: None,
+                    originated: 4,
+                    in_progress: 0,
+                },
+            }
+        );
+        let without = |leave_out: &str| {
+            let mut wire = wire.clone();
+            match leave_out {
+                "ipv4" => wire.ipv4 = None,
+                "ipv6" => wire.ipv6 = None,
+                _ => wire.daemon_instance_id.clear(),
+            }
+            wire
+        };
+        for field in ["daemon_instance_id", "ipv4", "ipv6"] {
+            match OriginationLimits::try_from(without(field)) {
+                Err(ConvertError::MissingField { field: named, .. }) => assert_eq!(named, field),
+                other => panic!("{field}: {other:?}"),
+            }
+        }
     }
 }

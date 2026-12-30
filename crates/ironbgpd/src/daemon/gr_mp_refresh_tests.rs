@@ -87,13 +87,13 @@ fn v4_mp_withdraw(prefix: &str) -> UpdateMessage {
 fn held_v4(state: &DaemonState, prefix: Nlri<Ipv4Addr>) -> Option<bool> {
     state.adj_ribs_in[&a()]
         .get(&prefix)
-        .map(|r| r.staleness.is_stale())
+        .map(|r| r.staleness().is_stale())
 }
 
 fn held_v6(state: &DaemonState, prefix: Nlri<Ipv6Addr>) -> Option<bool> {
     state.adj_ribs_in_v6[&a()]
         .get(&prefix)
-        .map(|r| r.staleness.is_stale())
+        .map(|r| r.staleness().is_stale())
 }
 
 /// Whether `msgs` withdraw the IPv4 `prefix`, in either encoding.

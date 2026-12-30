@@ -88,9 +88,14 @@ fn every_automatic_teardown_to_idle_starts_the_idle_hold_timer() {
             announced: vec![],
         }))
     };
+    let automatic_stop = || FsmInput::AutomaticStop(cease(CeaseError::OutOfResources));
     let cases: Vec<(State, FsmInput)> = vec![
         (State::Connect, update()),
+        (State::Connect, automatic_stop()),
         (State::Active, update()),
+        (State::Active, automatic_stop()),
+        (State::OpenSent, automatic_stop()),
+        (State::OpenConfirm, automatic_stop()),
         (
             State::OpenSent,
             message(BgpMessage::Notification(cease(
@@ -116,10 +121,7 @@ fn every_automatic_teardown_to_idle_starts_the_idle_hold_timer() {
         ),
         (State::Established, FsmInput::HoldTimerExpired),
         (State::Established, FsmInput::SendHoldTimerExpired),
-        (
-            State::Established,
-            FsmInput::AutomaticStop(cease(CeaseError::OutOfResources)),
-        ),
+        (State::Established, automatic_stop()),
         (State::Established, message(BgpMessage::Open(open()))),
     ];
     for (state, input) in cases {

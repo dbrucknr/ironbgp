@@ -1,10 +1,12 @@
 // daemon/capabilities.rs — SpawnConfig and BGP capability advertisement.
+use super::family_gate::Negotiated;
 use super::gr_local::{
     FirstOpenForwarding, ForwardingState, LocalRestartBits, Replay, RestartState, SessionHistory,
-    StoreRead, first_open_forwarding, first_open_restart,
+    first_open_forwarding, first_open_restart,
 };
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use ironbgp_session::transport::listener::ListenerKeyError;
 
 pub(super) struct SpawnConfig {
     pub(super) local_as: u32,
@@ -44,14 +46,16 @@ pub(super) type Md5Keys<P = KernelTcpMd5> = Arc<ListenerKeys<P>>;
 /// Called before the peer is added to `incoming_senders`, so the listener
 /// never hands over a connection from the peer before its key is on the
 /// listening socket. A key that cannot be installed is logged at error
-/// level; the listener then rejects the peer's inbound connections (see
-/// [`ListenerKeys::set_peer`]). Outbound connections are governed
-/// separately, by the session's own [`TcpMd5Auth`].
+/// level and returned; until [`remove_listener_key`] forgets it, the listener
+/// rejects the peer's inbound connections (see [`ListenerKeys::set_peer`]).
+/// A peer in the config file is kept all the same, `AddPeer` is refused.
+/// Outbound connections are governed separately, by the session's own
+/// [`TcpMd5Auth`].
 pub(super) fn set_listener_key<P: TcpMd5Port>(
     keys: &ListenerKeys<P>,
     peer: IpAddr,
     auth: TcpMd5Auth,
-) {
+) -> Result<(), ListenerKeyError> {
     match keys.set_peer(peer, auth) {
         Ok(ListenerProtection::Enforced) => {
             tracing::debug!(%peer, "TCP MD5 key installed on the BGP listener");
@@ -64,8 +68,12 @@ pub(super) fn set_listener_key<P: TcpMd5Port>(
         }
         // `ListenerKeys` has already logged a warning.
         Ok(ListenerProtection::Unenforced(_)) => {}
-        Err(e) => tracing::error!(%peer, "{e}"),
+        Err(e) => {
+            tracing::error!(%peer, "{e}");
+            return Err(e);
+        }
     }
+    Ok(())
 }
 
 /// Removes `peer`'s key from the BGP listeners, logging a failure.
@@ -102,22 +110,15 @@ pub(super) fn warn_if_md5_best_effort(enforcement: Md5Enforcement, peers: &[conf
 
 impl SpawnConfig {
     /// The first-open F bit `cfg` asks for: `forwarding_state_after_restart`
-    /// and a planned restart (ADR-027), `forwarding_state_after_crash =
-    /// "store"` and the originated-route store read intact (ADR-073), or
-    /// `forwarding_state_after_crash = "replay"` and `CompleteReplay` before
-    /// any session (ADR-073's amendment).
+    /// and a planned restart (ADR-027), or `forwarding_state_after_crash =
+    /// "replay"` and `CompleteReplay` before any session (ADR-073's
+    /// amendment).
     pub(super) fn first_open_forwarding(cfg: &config::Config) -> FirstOpenForwarding {
-        let store = if cfg.originated_store.preserved {
-            StoreRead::Intact
-        } else {
-            StoreRead::NotIntact
-        };
         let decide = |replay| {
             first_open_forwarding(
                 cfg.daemon.forwarding_state_after_restart,
                 cfg.previous_stop,
                 cfg.daemon.forwarding_state_after_crash,
-                store,
                 replay,
             )
         };
@@ -260,6 +261,21 @@ pub(super) fn build_local_capabilities(
     caps
 }
 
+impl DaemonState {
+    /// Records whether the session just Established began with an OPEN of ours
+    /// without capabilities, for `PeerState` and the gauge (ADR-107). Before
+    /// `on_session_established`, whose `WatchPeers` event reads it.
+    pub(super) fn record_open_form(&mut self, peer: IpAddr, without_capabilities: bool) {
+        let rib = self.rib_mut();
+        if without_capabilities {
+            rib.opened_without_capabilities.insert(peer);
+        } else {
+            rib.opened_without_capabilities.remove(&peer);
+        }
+        crate::metrics::set_session_without_capabilities(peer, without_capabilities);
+    }
+}
+
 /// Whether IPv4 unicast is negotiated with a peer whose OPEN carried
 /// `peer_capabilities` (ADR-055, #426).
 ///
@@ -276,7 +292,9 @@ pub(super) fn build_local_capabilities(
 /// speaker, whose only family is IPv4 unicast: it is treated as negotiated,
 /// the rule the session applies to our own OPEN (`advertised_family` in
 /// `ironbgp-session`). Our side is not checked: every OPEN we send lists
-/// <1, 1> (`build_local_capabilities`).
+/// <1, 1> (`build_local_capabilities`), except one sent without capabilities
+/// because the peer refused them (RFC 5492 §3). The session then reports none
+/// for the peer either, which gives IPv4 unicast and nothing else.
 pub(super) fn negotiates_ipv4_unicast(peer_capabilities: &[Capability]) -> bool {
     let mut families = peer_capabilities
         .iter()
@@ -286,6 +304,16 @@ pub(super) fn negotiates_ipv4_unicast(peer_capabilities: &[Capability]) -> bool 
         })
         .peekable();
     families.peek().is_none() || families.any(|f| f == AfiSafi::IPV4_UNICAST)
+}
+
+/// The families negotiated with a peer whose OPEN carried
+/// `peer_capabilities`. IPv6 unicast needs its Multiprotocol capability (RFC
+/// 4760 §8); IPv4 unicast is [`negotiates_ipv4_unicast`]'s.
+pub(super) fn negotiated_families(peer_capabilities: &[Capability]) -> Negotiated {
+    Negotiated {
+        ipv4_unicast: negotiates_ipv4_unicast(peer_capabilities),
+        ipv6_unicast: peer_capabilities.contains(&Capability::MultiProtocol(AfiSafi::IPV6_UNICAST)),
+    }
 }
 
 /// The TTL of `peer`'s session (ADR-065): `ttl_security_hops` (RFC 5082
@@ -356,11 +384,7 @@ pub(super) fn peer_session(
         confederation_member: confed_member,
         peer_addr: SocketAddr::new(peer.address, peer.port),
         tcp_md5: session_tcp_md5(peer, cfg.md5_enforcement),
-        connect_retry_time: peer
-            .connect_retry_time
-            .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
-                std::time::Duration::from_secs(u64::from(s))
-            }),
+        connect_retry_time: peer.connect_retry(),
         idle_hold: peer.idle_hold_policy(),
         // RFC 9687 §6 RECOMMENDS enabling it without configuration.
         send_hold_time: SendHoldTime::RECOMMENDED,

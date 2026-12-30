@@ -143,6 +143,12 @@ pub(crate) struct RibSnapshot {
     /// advertised Role capability in OPEN. Populated on `Established`;
     /// removed on `Terminated` — mirrors `peer_bgp_ids`'s lifecycle exactly.
     pub(crate) negotiated_roles: HashMap<IpAddr, Role>,
+    /// Peers whose Established session began with an OPEN of ours without the
+    /// Capabilities parameter (RFC 5492 §3, ADR-107). Same lifecycle.
+    pub(crate) opened_without_capabilities: HashSet<IpAddr>,
+    /// Each peer's configured `send_rate_limit` (ADR-123). A peer with no entry
+    /// has none. A session reads it when it is Established.
+    pub(crate) send_rate_limits: HashMap<IpAddr, std::num::NonZeroU32>,
 }
 
 /// A peer's [`OriginatedNextHop`] setting for each address family.
@@ -199,13 +205,20 @@ impl RibSnapshot {
     /// route where this speaker puts its own (ADR-076): the session's local
     /// address when the session runs over IPv4 (RFC 4271 §5.1.3, "the IP
     /// address of the interface that the speaker uses to establish the BGP
-    /// connection"), else the BGP Identifier. An IPv4 route cannot carry the
-    /// IPv6 session address: that needs RFC 8950's Extended Next Hop Encoding,
-    /// which this speaker does not negotiate.
-    pub(crate) fn own_next_hop_v4(&self, peer: &IpAddr) -> Ipv4Addr {
+    /// connection"). `None` otherwise, and routes that need one are not sent
+    /// to `peer`, as for IPv6.
+    ///
+    /// An IPv4 route cannot carry the IPv6 session address: that needs RFC
+    /// 8950's Extended Next Hop Encoding, which this speaker does not
+    /// negotiate. Nor is the BGP Identifier used in its place (as it was
+    /// before #686): RFC 6286 §2.1 makes it "a 4-octet, unsigned, non-zero
+    /// integer", which need not be "a valid IP host address" (RFC 4271 §6.3)
+    /// or one the peer can reach, and a receiver treats an UPDATE with such a
+    /// next hop as withdrawn (RFC 7606 §3(e)).
+    pub(crate) fn own_next_hop_v4(&self, peer: &IpAddr) -> Option<Ipv4Addr> {
         match self.local_addrs.get(peer).map(IpAddr::to_canonical) {
-            Some(IpAddr::V4(address)) => address,
-            _ => self.local_bgp_id,
+            Some(IpAddr::V4(address)) => Some(address),
+            Some(IpAddr::V6(_)) | None => None,
         }
     }
 

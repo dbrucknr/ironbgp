@@ -17,8 +17,9 @@ the code on `main`. The procedure in [Bring it up](#5-bring-it-up) was run end
 to end against an FRR 10.7.1 router; the outputs shown are from that run.
 
 **Read this first.** ironbgp is under active development. For the deployment
-this chapter is built around, the project's own assessment is "pilot-ready"
-**with a redundant fallback**, and several gates are still open
+this chapter is built around, the project's own assessment is "pilot candidate":
+it can be prepared and tested for a single-peer pilot beside a fallback speaker,
+but **the work required before a pilot starts is not finished**
 ([PRODUCTION_READINESS.md, Current assessment](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)).
 [Section 8](#8-limits-and-known-issues) lists what you should know before you
 rely on it.
@@ -66,7 +67,7 @@ client generated from
 
 | Shape | What it looks like | Status |
 |---|---|---|
-| **API-driven route origination** (this chapter's main example) | A controller adds and removes routes over gRPC; `ironbgpd` announces them to one or a few eBGP routers; the host installs nothing. Typical use: a DDoS block or blackhole speaker, where the routers discard traffic for what is announced | "Pilot-ready" beside a redundant fallback ([deployment profiles](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#deployment-profiles)) |
+| **API-driven route origination** (this chapter's main example) | A controller adds and removes routes over gRPC; `ironbgpd` announces them to one or a few eBGP routers; the host installs nothing. Typical use: a DDoS block or blackhole speaker, where the routers discard traffic for what is announced | Pilot candidate, qualification pending: finish the readiness items before live use, and qualify more than one peer separately ([assessment](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md#current-assessment)) |
 | Internal BGP with bounded route counts | iBGP peers, route reflection (`is_rr_client`), confederations | Candidate: needs a soak test and failure drill of your own |
 | Receiving routes and forwarding on them | `ironbgpd` learns routes and installs them in the kernel (`fib_install = true`, the default) | Full-table edge use is not yet pilot-ready |
 | Sole internet-edge speaker | — | Not ready |
@@ -81,15 +82,14 @@ RFC 8538 "N" bit and stale timer; Route Refresh and Enhanced Route Refresh;
 Extended Messages (RFC 8654); route reflection and confederations; BGP Roles
 and OTC (RFC 9234); RFC 7606 error handling; the RFC 9687 Send Hold Timer;
 RPKI origin validation over RTR; the RFC 7999 BLACKHOLE community, received
-under an explicit per-peer agreement; TCP MD5 (IPv4 peers, Linux) and GTSM;
+under an explicit per-peer agreement; TCP MD5 (Linux) and GTSM;
 per-peer maximum-prefix limits; RFC 9003 shutdown messages.
 
 Not supported, or not yet: ADD-PATH ([#330](https://github.com/dbrucknr/ironbgp/issues/330)),
 ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), route flap
-damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending BMP
-([#335](https://github.com/dbrucknr/ironbgp/issues/335)), TCP MD5 for IPv6 peers
-([#188](https://github.com/dbrucknr/ironbgp/issues/188)), timer jitter
-([#206](https://github.com/dbrucknr/ironbgp/issues/206)), peer groups and
+damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending what
+each peer was sent or sent us over BMP (sessions and Loc-RIB only so far, [#335](https://github.com/dbrucknr/ironbgp/issues/335)), jitter on
+`advertisement_interval` ([#206](https://github.com/dbrucknr/ironbgp/issues/206)), peer groups and
 dynamic neighbours ([#245](https://github.com/dbrucknr/ironbgp/issues/245)),
 configuration reload ([#244](https://github.com/dbrucknr/ironbgp/issues/244)),
 RFC 9072 extended OPEN parameters, AS migration (local-as), route-server mode.
@@ -135,21 +135,54 @@ version of their own beyond `0.1.0`.
 
 **Container image.** Every push to `main` publishes
 `ghcr.io/dbrucknr/ironbgp:main` and an immutable `ghcr.io/dbrucknr/ironbgp:sha-<commit>`.
-Pin the `sha-` tag in production. The image runs `ironbgpd` as its entrypoint,
+Pin the digest in production, after
+[verifying it](deploy/index.md#verifying-what-you-downloaded). The image runs `ironbgpd` as its entrypoint,
 so its argument is the configuration path:
 
 ```sh
 docker run -d --name ironbgpd --network host \
+  --user "$(id -u ironbgpd):$(id -g ironbgpd)" \
   -v /etc/ironbgpd:/etc/ironbgpd \
   ghcr.io/dbrucknr/ironbgp:main /etc/ironbgpd/ironbgpd.toml
 ```
 
-The image's `HEALTHCHECK` asks `/readyz` on port `9180`, so set
-`health_port = 9180` (or change `IRONBGP_HEALTH_PORT`). The directory is
+Set `health_port = 9180` (or change `IRONBGP_HEALTH_PORT`) for the image's
+`HEALTHCHECK`, which then asks `/livez` there. Healthy means started and
+answering. A daemon that is not ready is still healthy, and the check's output
+names the reasons:
+
+```sh
+docker inspect --format '{{json .State.Health}}' ironbgpd
+# ... "Output":"healthy, but not ready: rpki_data_unavailable\n" ...
+```
+
+To make not ready unhealthy, run the image with `-e IRONBGP_HEALTHCHECK=ready`
+(strict mode; it needs `health_port`). Choose by what acts on the verdict:
+
+- **Docker and Compose** only mark an unhealthy container; neither restarts it.
+  Compose's `depends_on` with `condition: service_healthy` waits for the daemon
+  to be *ready* only in strict mode. By default it waits for it to have started.
+- **Docker Swarm**, and some tools that watch for unhealthy containers, replace
+  or restart it. Keep the default there: a restart drops every session and
+  withdraws every originated route.
+- **Kubernetes** does not use the image's `HEALTHCHECK`. Run
+  `ironbgpd-healthcheck` as an `exec` liveness probe with `timeoutSeconds: 3`,
+  without strict mode.
+
+In either mode, alert on `/readyz`. Without a health listener the check asks the
+management API on its default port, `50051`; with another `grpc_port`, set
+`IRONBGP_GRPC_PORT` to it. The check runs inside the container and needs no port
+published and no address wider than loopback
+([details](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#health-and-supervision)).
+The directory is
 mounted read-write because the daemon writes its
-[saved state](#persistent-state) beside the configuration. Add `NET_ADMIN`
-only if the container should install kernel routes; binding port 179 inside a
-container is allowed by Docker's default capabilities. More:
+[saved state](#persistent-state) beside the configuration. The image does not
+run as root: its own user is `10179:10179`, and `--user` above runs it as the
+host's `ironbgpd` user ([below](#user-directories-permissions)) instead, which
+owns the directory. Add `NET_ADMIN` only if the container should install kernel
+routes; Docker's default capabilities include the one for binding port 179.
+Which capabilities the image can use, and when it cannot:
+[Privileges](deploy/index.md#privileges). More:
 [Topologies](topologies/index.md#ironbgpd-and-gobgp-in-docker-compose).
 
 ### User, directories, permissions
@@ -167,7 +200,7 @@ sudo install -o root -g ironbgpd -m 0640 ironbgpd.toml /etc/ironbgpd/ironbgpd.to
 | `/etc/ironbgpd/ironbgpd.toml` | The configuration. May hold TCP MD5 passwords in clear text; the daemon never changes its mode, so keep it `0640` | you |
 | `/etc/ironbgpd/dynamic_peers.toml` | The **sidecar**: peers added and policy changed over the API. Always beside the configuration file, under this name. Written mode `0600` | the daemon |
 | `/etc/ironbgpd/tls/` | Management API certificates and key ([section 4](#4-secure-it)) | you |
-| `/var/lib/ironbgpd/` | Optional state: the planned-restart record and originated-route store, if you turn those features on | the daemon |
+| `/var/lib/ironbgpd/` | Optional state: the restart marker and the planned-restart record, if you turn those features on | the daemon |
 
 The daemon replaces its files by writing a new file and renaming it, so what
 must be writable is the **directory**: the configuration directory must be
@@ -225,17 +258,13 @@ hold_time = 90                # the default; negotiated down to the router's
 # Install nothing into this host's kernel. See "fib_install" below.
 fib_install = false
 
-# Graceful Restart: the router keeps our routes for up to 120 s after an
-# unclean loss of the session, and while this daemon restarts.
-graceful_restart_time = 120
-# Required with Graceful Restart on: tells a restart from a first start, for
-# the Restart State bit. On persistent storage the daemon's user can write.
-restart_marker = "/var/lib/ironbgpd/restart-marker"
-
-# After a start, hold every session until the controller has replayed its
-# routes (CompleteReplay), or for 30 s, so the router is not first sent an
-# empty table. Keep it well below graceful_restart_time minus your downtime.
-replay_timeout = 30
+# Graceful Restart: the router keeps our routes while this daemon restarts or
+# after it crashes, until the controller has sent them again. The router must
+# be set too: see deploy/graceful-restart.md for both sides and the timers.
+graceful_restart_time        = 120
+restart_marker               = "/var/lib/ironbgpd/restart-marker"
+replay_timeout               = 60
+forwarding_state_after_crash = "replay"
 
 # Health (/livez, /readyz) and Prometheus (/metrics). Both are unauthenticated
 # and bind 127.0.0.1 unless told otherwise.
@@ -243,9 +272,15 @@ health_port  = 9180
 metrics_port = 9179
 # metrics_address = "198.51.100.2"   # to be scraped from another host; firewall it
 
-# Stopping: tell the router to flush our routes, give it 20 s to read that,
-# and say why (RFC 9003).
-shutdown_mode     = "withdraw"
+# Refuse an origination that would pass these, before anything is applied.
+# Below the router's maximum-prefix for this session and within this host's
+# memory: reaching either of those loses every block at once.
+max_originated_routes_v4 = 1000000
+max_originated_routes_v6 = 200000
+
+# Stopping: let the router keep our routes ("withdraw", the default, makes it
+# drop them), give the sessions up to 20 s to close, and say why (RFC 9003).
+shutdown_mode     = "retain"
 shutdown_deadline = 20
 shutdown_message  = "ironbgpd: planned stop"
 
@@ -277,17 +312,15 @@ automatic_retry_limit = 0     # default 10; 0 = no bound (see below)
 What each decision is, and why it is set this way:
 
 **`fib_install = false`.** With the default, `true`, the daemon writes every
-selected route, learned or originated, into the Linux routing table
+selected route a peer sent into the Linux routing table
 `fib_table` (254, `main`) with protocol `bgp` and metric `fib_metric` (20),
 and keeps a journal of what it added so the next start can remove it. That is
 right when this host forwards traffic on what BGP learns. In the origination
 profile it is not:
 
-- Originated IPv4 routes are installed like learned ones
-  ([#323](https://github.com/dbrucknr/ironbgp/issues/323)), so every block the
-  controller sends would also become a route on the speaker host toward the
-  block's next hop. The host's own traffic to a blocked destination would
-  follow it.
+- There is nothing to install: an originated route is never written to the
+  kernel. One that becomes best has the kernel route the daemon added for a
+  learned route to the same prefix removed.
 - It needs `CAP_NET_ADMIN`, a writable journal (an unwritable one stops the
   start, and later freezes every kernel change and fails `/readyz`), and makes
   `shutdown_mode` and the start's clean-up act on kernel routes.
@@ -310,8 +343,21 @@ table gains a route to it. So:
   it unresolvable, even beneath a covering unicast route. Do not put the
   discard route on the speaker host.
 - Routes installed by BGP (any speaker's) never resolve a next hop.
-- If the snapshot is being resynchronised after a netlink error, `/readyz`
-  reports `kernel_fib_tracking_unavailable` as degraded.
+- When the link a next hop is on is set down, the next hop stops resolving and
+  the routes through it are withdrawn, even if the BGP session runs over
+  another link. They return with the link. A link that only loses its carrier
+  keeps its routes in the kernel, and the next hop still resolves.
+- While the snapshot is being resynchronised, `/readyz` reports
+  `kernel_fib_tracking_unavailable`: as not ready with `fib_required`, else as
+  degraded. That happens after a netlink error, and for a moment each time any
+  link goes down or any IPv4 address or nexthop object is removed, because the
+  kernel does not say which IPv4 routes went with it. If that keeps happening
+  (a flapping link, containers coming and going) the wait before each
+  resynchronisation grows from 100 ms to at most 10 s.
+- Every 5 minutes one family of the snapshot, IPv4 and IPv6 in turn, is compared
+  with the kernel. If they differ without a reported loss, the log has a warning
+  with one of the prefixes, `ironbgpd_fib_snapshot_checks_total{result="diverged"}`
+  rises, and the table is read again.
 
 Details: [Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables).
 When would you want `true`? When the host itself forwards on the routes: a
@@ -333,47 +379,90 @@ third-party next hop toward an eBGP peer only on a shared subnet; the daemon
 does not check the subnet ([#351](https://github.com/dbrucknr/ironbgp/issues/351)).
 The controller can also demand exactly its next hop
 (`NEXT_HOP_REQUIREMENT_EXACT`), which fails the call if any established peer
-would be sent something else. `MULTI_EXIT_DISC` is never sent to an external
-peer.
+would be sent something else. A `MULTI_EXIT_DISC` the controller sets on a
+route it originates is sent to external peers; one on a learned route is not
+(RFC 4271 §5.1.4).
 
-**`graceful_restart_time` and `replay_timeout`.** With a non-zero restart time
-the router keeps our routes as stale while the session is down, for up to that
-long, instead of dropping every block at once. `replay_timeout` makes a
-restarted daemon hold its sessions until the controller has sent its whole set
-and called `CompleteReplay`, so the router's first update after a restart
-already holds the blocks. The two only help if
+**The Graceful Restart settings and `shutdown_mode = "retain"`.** With the
+defaults, the router drops every route at each stop and crash. These keep them,
+if the router is set too and the timers fit:
+[Set up Graceful Restart](deploy/graceful-restart.md). If no controller will
+ever call `CompleteReplay`, leave out `replay_timeout` and
+`forwarding_state_after_crash`.
 
-> time down + time held (at most `replay_timeout`) + time to establish <
-> `graceful_restart_time` of the process that stopped, and < the router's own
-> stale timer.
+**`max_originated_routes_v4` and `_v6`.** A block list can grow without warning,
+during a large attack for example. Three limits can stop it, and only this one
+keeps the blocks already in place:
 
-`ironbgpd check` warns when `replay_timeout` is not shorter than the restart
-time; it cannot know your downtime. Leave `replay_timeout = 0` if no controller
-will ever call `CompleteReplay`: with it set, End-of-RIB is withheld until that
-call ([Planned restarts](#planned-restarts-and-graceful-restart)).
+| Reached first | What happens |
+|---|---|
+| The router's maximum-prefix limit for this session | By default Cisco IOS XR and FRR end the session, drop **every** route from it, both families, and stay down until someone runs `clear bgp` there. Junos only logs; with `teardown` it drops every route and then flaps |
+| This host's memory | The process is killed, and **every** originated route goes with it |
+| `max_originated_routes_v4` / `_v6` | The call that would pass it is refused whole with `RESOURCE_EXHAUSTED`; every route already originated stays, and withdrawals are still accepted |
+
+So set it **below the router's maximum-prefix limit** (its teardown value; if the
+router counts other sources against the same limit, leave room for them), and
+**within this host's memory budget**. At 2.9M IPv4 routes that share
+their attributes, the process took 122 bytes a route, and about 30 more for each
+receiver (measured 2026-12-23 with two). Routes with different attributes take
+more. This is not a guarantee: measure the process at your expected peak, with your number of peers
+and distinct attribute sets, and leave headroom for a replay. And set it above
+the largest table you expect, since reaching it means new blocks are not placed.
+
+The two families are counted apart. `/readyz` reports
+`originated_routes_near_limit` from 90 % of a limit
+(`originated_routes_warn_percent`), still ready. The file is read at start only.
+**Before lowering a limit, check that it covers the whole table**: a running
+daemon keeps its routes, but after the restart the controller's replay is refused
+past the new limit, and the blocks that do not fit are not placed.
+
+What to set on both sides, so that too many blocks never cost the ones in place
+([shown in the lab](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-judge/README.md#the-routers-maximum-prefix-limit-limits)
+on FRR, Cisco XRd and Juniper vJunos-router):
+
+- **Here**: both limits below the router's, by more than the largest
+  replacement. A controller that announces new blocks before it withdraws the
+  old ones needs room for both at once, or the call is refused; it can also
+  replace in smaller calls, or withdraw first and leave the addresses uncovered
+  for a moment. Keep `automatic_retry_limit = 0`.
+- **On the router**, as a second line of defence, an action that keeps the
+  session: `maximum-prefix N discard-extra-paths` on IOS XR (not together with
+  `soft-reconfiguration inbound`), `accepted-prefix-limit { maximum N;
+  drop-excess P; }` on Junos. A dropped block is **not placed, and nothing here
+  says so**: it stays missing, even announced again, until the router asks for
+  the routes (a soft clear inbound). Where policy requires a teardown, give it a
+  time after which the session may return (`restart`, `idle-timeout`).
+- **Alert on the session being down**: `/readyz` stays ready. The log lines
+  `NOTIFICATION received` and `session down` name the cause, `Cease/Maximum
+  Number of Prefixes Reached`; with Graceful Restart on, it may come inside a
+  Hard Reset and is then shown in parentheses after it. First withdraw below the
+  router's limit; then clear the session there if it does not return.
 
 **`connect_retry_time = 5` and `automatic_retry_limit = 0`.** After a lost
 session the daemon dials again after `idle_hold_time` (1 s, doubling to 60 s
 for a session that keeps failing). A dial that fails waits
-`connect_retry_time` before the next, 120 s by default, so blocks could be
-missing two more minutes after a router reboot. And after the router refuses
+up to `connect_retry_time` before the next (jitter takes off up to a quarter),
+120 s by default, so blocks could be missing two more minutes after a router reboot. And after the router refuses
 the session with a Cease ten times in a row (say, during maintenance), the
 daemon stops trying until someone calls `StartPeer`. With one router per
 daemon, `0` keeps it trying; this departs from RFC 4486 §4's SHOULD, so pair
 it with a session-down alert
-([PILOT_RUNBOOK.md, Configuration review](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review)
+([Pilot, Reconnecting](deploy/pilot.md#reconnecting)
 has the reasoning).
 
 **`max_prefixes_v4/_v6`.** Over the limit, the session is closed with Cease /
 Maximum Number of Prefixes Reached (inside a Hard Reset where both sides set
 "N") and **stays down** until `StartPeer` or a
-daemon restart, unless `max_prefixes_restart` (seconds) is set.
+daemon restart, unless `max_prefixes_restart` (seconds) is set. `AddPeer` takes
+the same three settings (`FEATURE_PEER_MAX_PREFIXES`); a peer removed and added
+again over the API has only the limits that request gives.
 
 **Settings to add when they apply:**
 
 | If… | Set |
 |---|---|
 | the router is more than one IP hop away | `ebgp_multihop = <hops>` on the peer. An eBGP session sends at TTL 1 otherwise and never connects |
+| the router has only an IPv6 link-local address (`fe80::…`) on the link | nothing in ironbgpd: it cannot dial that address, because there is no setting to name the interface, so the router must open the connection. `check` and the start warn about it, and `AddPeer` adds the peer with a WARN in the daemon's log. Connections from that address are accepted on every interface. Prefer an address that is not link-local |
 | the router uses GTSM | `ttl_security_hops = 1` on the peer (instead of `ebgp_multihop`) |
 | the router requires TCP MD5 | `md5_password` on the peer ([section 4](#4-secure-it)) |
 | you announce IPv6 routes over this IPv4 session | `local_ipv6 = "<this host's IPv6 address>"` in `[daemon]`. Without it an IPv4 session is sent no IPv6 route that needs our address, with a WARN at session up and `ironbgpd_bgp_ipv6_next_hop_missing{peer}` = 1 |
@@ -387,6 +476,40 @@ time; everything else in the file takes a restart, and every restart loses the
 originated routes until the controller replays them.
 
 ### Check it
+
+`ironbgpd --help` lists what the program can be asked to do, and
+`ironbgpd --version` says which version it is:
+
+```text
+ironbgpd: BGP daemon
+
+usage: ironbgpd <config.toml>
+       ironbgpd check <config.toml>
+       ironbgpd sidecar check   <config.toml>
+       ironbgpd sidecar export  <config.toml> <backup-file>
+       ironbgpd sidecar restore <config.toml> <backup-file>
+
+commands:
+  <config.toml>    run the daemon in the foreground with this configuration
+  check            say whether the daemon would start with it; change nothing
+  sidecar check    check the saved peers and policy kept beside it
+  sidecar export   back them up to a file
+  sidecar restore  restore them from such a backup
+
+options:
+  -h, --help       print this help
+  -V, --version    print the version
+
+environment:
+  RUST_LOG         what to log: error, warn, info, debug, trace, or a filter
+                   such as info,ironbgpd=debug (default: warnings, errors,
+                   sessions, and a summary of originated routes)
+  NO_COLOR         set to anything but the empty string: no colour in the log
+
+A file whose name starts with '-' is given as ./-name.
+```
+
+Check the configuration before a start:
 
 ```sh
 ironbgpd check /etc/ironbgpd/ironbgpd.toml
@@ -410,6 +533,17 @@ whether a directory is writable beyond its permission bits.
   default); consider `fib_required = true`, `[daemon.rpki]` for origin
   validation, and a `fib_journal` on tmpfs. See
   [Configuration](deploy/configuration.md#what-to-decide).
+
+  > **Warning.** If such a host also originates routes, give it a route of its
+  > own (static, connected or IGP) for every prefix it originates. An
+  > originated route is never installed, and while it is selected the daemon
+  > also removes the kernel route it had added for a peer's route to that
+  > prefix. Packets for the prefix then follow a less specific route. If that
+  > is a default route toward the router you advertise the prefix to, they loop
+  > between the two until their TTL ends; with no other route they are dropped
+  > as unreachable. The daemon logs `an originated route displaced this peer's
+  > route` and counts it in
+  > `ironbgpd_bgp_fib_displacement_removals_requested_total`.
 - **iBGP and route reflection.** Peers with `remote_as = local_as` are internal
   and default to `accept` both ways; `is_rr_client = true` makes one a
   reflector client, `cluster_id` sets the cluster.
@@ -454,7 +588,8 @@ A client is identified by a DNS or URI Subject Alternative Name of its
 certificate (`dns:<name>`, `uri:<uri>`), never by its Common Name. Writes are
 `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay`,
 `SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`, `OriginateRoute`,
-`OriginateRoutes`, `WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`;
+`OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`,
+`OriginateUrgentRoutes` and `WithdrawUrgentRoutes`;
 everything else is a read. A refused call is `PERMISSION_DENIED` and logged at
 WARN.
 
@@ -467,6 +602,12 @@ Know before you deploy:
 - Make the private key readable by the daemon user only.
 - Mutual TLS is not a reason to leave the port open: allow `grpc_port` from
   the controller and monitoring hosts only.
+- The port serves at most `max_connections` (default 64) connections; one more
+  is closed, and those that are open stay. Connections that have not finished
+  the TLS handshake are counted apart, at most 32 with the oldest making way,
+  so a flood without a certificate takes no place from a client. What that does
+  not cover is in
+  [Limits on the management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#limits-on-connections-and-requests).
 
 Creating certificates with OpenSSL, the rotation procedures and firewall rules:
 [Securing the management API](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#securing-the-management-api).
@@ -477,7 +618,7 @@ The CLI connects with `--address https://198.51.100.2:50051 --tls-ca … --tls-c
 
 | Protection | Setting | Notes |
 |---|---|---|
-| TCP MD5 (RFC 2385) | `md5_password = "…"` on the peer, 1–80 bytes | Linux, IPv4 peers, a kernel with `CONFIG_TCP_MD5SIG`. Where it cannot be enforced the session does not connect (`tcp_md5_enforcement = "required"`, the default); `"best-effort"` connects **unauthenticated** and is for development only. Changing a configured peer's key is a restart ([TCP MD5](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#tcp-md5-authentication-rfc-2385)) |
+| TCP MD5 (RFC 2385) | `md5_password = "…"` on the peer, 1–80 bytes | Linux, a kernel with `CONFIG_TCP_MD5SIG`. Where it cannot be enforced the session does not connect (`tcp_md5_enforcement = "required"`, the default); `"best-effort"` connects **unauthenticated** and is for development only. Changing a configured peer's key is a restart ([TCP MD5](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#tcp-md5-authentication-rfc-2385)) |
 | GTSM (RFC 5082) | `ttl_security_hops = 1` on the peer | Linux only; configure it on the router too. Cannot be combined with `ebgp_multihop` ([Session TTL](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#session-ttl-ebgp-multihop-and-gtsm)) |
 | Unknown sources | none needed | A connection from an address no peer has is closed |
 | Firewall | yours | Allow TCP 179 from your routers only |
@@ -506,6 +647,9 @@ filter that denies everything), since it learns nothing.
 
 ### The systemd unit
 
+To have all of this section and the user and directories above done for you, use the
+[Ansible playbook](https://github.com/dbrucknr/ironbgp/blob/main/deploy/ansible/README.md).
+
 ```ini
 # /etc/systemd/system/ironbgpd.service
 [Unit]
@@ -522,8 +666,11 @@ ExecStart=/usr/local/bin/ironbgpd /etc/ironbgpd/ironbgpd.toml
 # The daemon restarts nothing itself: a lost required task ends the process.
 Restart=on-failure
 RestartSec=5
-# Above shutdown_deadline (20 s in the example), or the stop is cut short.
+# More than 2 s above shutdown_deadline (20 s in the example), or the stop
+# can be cut short.
 TimeoutStopSec=30
+# Open file descriptors: above what the listeners and the peers can take.
+LimitNOFILE=8192
 # Port 179. Add CAP_NET_ADMIN to both lines only with fib_install = true.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
@@ -541,6 +688,8 @@ WantedBy=multi-user.target
 
 Notes:
 
+- On Red Hat and its rebuilds, `sudo` does not look in `/usr/local/bin`: write
+  `sudo /usr/local/bin/ironbgp …`.
 - `ExecStartPre=ironbgpd check …` is unnecessary: the start runs the same check
   and exits `1`, having bound and written nothing, if it fails.
 - Exit status `3` after `systemctl stop` means a `withdraw` stop could not
@@ -548,6 +697,13 @@ Notes:
   systemd records it as a failure; add `SuccessExitStatus=3` if you would
   rather alert on the log line. `Restart=on-failure` does not restart a unit
   you stopped.
+- `LimitNOFILE` has to cover the most the daemon can have open: 64 of its own,
+  `[daemon.management] max_connections` + 33, 34 for the metrics and health
+  ports, and 3 for each peer (with the defaults, 195 + 3 per peer). Below that
+  it warns when it starts (`the limit on open file descriptors is lower than
+  this configuration can need`), counting the peers it knows then; peers added
+  later need room too. systemd's usual soft limit, 1,024, is enough for some
+  270 peers.
 - Logs go to the journal, each line with its level as its syslog priority.
   The default level is WARN and above plus the session lines (each session up
   or down, each NOTIFICATION) and a summary of origination changes at most
@@ -605,7 +761,8 @@ The CLI cannot call `CompleteReplay`. A controller does
 when `replay_timeout` passes, with a WARN
 `replay timeout passed without CompleteReplay: starting BGP sessions with the routes originated so far; End-of-RIB is withheld until CompleteReplay`,
 and `/readyz` turns `degraded` with `replay_incomplete` until it is called.
-For a first test without a controller you can leave `replay_timeout = 0`.
+For a first test without a controller, leave out `replay_timeout` and
+`forwarding_state_after_crash`.
 
 ### Verify the session and the routes
 
@@ -724,7 +881,7 @@ Six services, in `proto/ironbgp/v1/management.proto`; the rendered reference is
 
 | Service | What a controller uses it for |
 |---|---|
-| `OriginationService` | `OriginateRoute`, `OriginateRoutes` (batch), `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes` (batch), `ListOriginatedRoutes` (paged, with `daemon_instance_id`), `GetExportStatus` (per-peer readback) |
+| `OriginationService` | `OriginateRoute`, `OriginateRoutes` (batch), `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes` (batch), `OriginateUrgentRoutes` and `WithdrawUrgentRoutes` (up to 1,024 that must go first), `ListOriginatedRoutes` (paged, with `daemon_instance_id`), `GetOriginationLimits`, `GetExportStatus` (per-peer readback) |
 | `PeerService` | `ListPeers`, `GetPeer`, `WatchPeers`, `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
 | `RibService` | `GetBestRoute`, `ListRoutes` (paged), `ListCandidates`, `WatchRoutes` |
 | `PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
@@ -736,6 +893,18 @@ The rules a controller has to build on:
 - **Success means local acceptance.** An `OriginateRoute` that returns OK means
   the daemon holds the route, subject to best-path selection, export policy and
   next-hop resolution. It does not mean the router has it.
+- **Name the process you write to.** A gRPC channel reconnects by itself, so after
+  a restart your next write can succeed on a new process that has none of your other
+  routes. Read `daemon_instance_id` (from `ListOriginatedRoutes`, or the first event
+  of a watch stream), keep it, and send it with every write as
+  `expect_daemon_instance_id`; on a batch, once, not on its entries. Another process
+  refuses the write whole, with `FAILED_PRECONDITION` and the status detail
+  `WrongDaemonInstance`, which carries its own ID. Then send your whole set again, to
+  that ID. Look for the detail: `FAILED_PRECONDITION` without it is something else (an
+  exact next hop that cannot be honoured). In `ironbgp-client`:
+  `expect_daemon_instance` once, and `ClientError::wrong_daemon_instance()`. An older
+  daemon ignores the field: check `GetFeatures` for `FEATURE_EXPECT_DAEMON_INSTANCE`
+  (`ironbgp-client` does).
 - **Originated routes are lost on every restart.** `daemon_instance_id`
   (returned by `ListOriginatedRoutes`) changes when the process does; a
   controller that sees a new one must send its whole set again.
@@ -747,10 +916,71 @@ The rules a controller has to build on:
   to **4 MiB** encoded; a larger one is refused with `OUT_OF_RANGE` and nothing
   is applied, so split large sets. Responses are a few bytes, whatever the
   batch size.
+- **Urgent changes.** `OriginateUrgentRoutes` and `WithdrawUrgentRoutes` are for
+  routes that should reach peers soon, while they may still be taking a large
+  batch or table. While a peer is owed urgent changes and others, it is sent
+  3 UPDATEs of urgent changes, then 1 of everything else. They take at most
+  **1,024 entries**; a longer batch is refused whole with `OUT_OF_RANGE`. In
+  everything else they are the batch calls. Four things to keep to:
+  - Use them only for what cannot wait. If everything is urgent, nothing is.
+  - Send them on a gRPC connection of their own: on one that is also carrying a
+    large batch, the batch's bytes arrive first.
+  - Don't have the same prefix in an ordinary batch at the same time. The last
+    change the daemon applies decides what is announced, so an older list still
+    being applied can overwrite a newer urgent change.
+  - A session that comes back is sent the routes last originated with the urgent
+    call first: up to 10,000 for each family, less those withdrawn since. The
+    daemon doesn't keep that list over its own restart, so replay those routes
+    with the urgent call too, in batches it takes.
+  - A router with Graceful Restart keeps your routes while the session is down.
+    When it is back, the last 10,000 prefixes of each family withdrawn with the
+    urgent call are withdrawn there early, unless they are originated again.
+    Any other route withdrawn meanwhile stays on the router until End-of-RIB,
+    which follows the whole table.
+
+  In `ironbgp-client`: `originate_urgent_routes` and `withdraw_urgent_routes`,
+  which return `ClientError::Unsupported` on an older daemon (gRPC's
+  `UNIMPLEMENTED`); use the batch calls there.
+- **Over the limit.** A call that would take a family past
+  `max_originated_routes_v4`/`_v6` is refused whole with `RESOURCE_EXHAUSTED`,
+  and nothing of it is applied. Prefixes already originated do not count again,
+  so updating them works at the limit, and so does withdrawing. Sending the same
+  call again does not help until something is withdrawn: raise an alarm, since
+  these blocks are **not in place**, and send the ones that matter most in calls
+  that fit. During a replay, don't call `CompleteReplay` while part of the set
+  is refused: End-of-RIB would have the router drop the blocks that are missing.
+- **Know the limit before you reach it.** `GetOriginationLimits` returns, for
+  each family, `max_routes` (absent if no limit is set), the routes `originated`
+  now, and the places held by requests `in_progress`, all as of one instant, with
+  the `daemon_instance_id`. Call it when the controller starts and after every
+  daemon restart: the limits are read once, when the daemon starts. Check that
+  the controller's own limit is below `max_routes`, and that there is one. A
+  request fits if it adds at most `max_routes - originated - in_progress` new
+  routes, unless another request takes the room first. It is answered while
+  batches are being applied and at the limit.
+- **A refusal for the limit says so to a program.** It carries the same numbers,
+  and how many routes the request `would_add`, in the status detail
+  `OriginationLimitExceeded` (in `ironbgp-client`,
+  `ClientError::origination_limit_exceeded()`), for each family whose limit it
+  would have passed. Check for the detail, not just for the code: gRPC libraries
+  also produce `RESOURCE_EXHAUSTED` by themselves, and then you don't know whether
+  the call was applied. Never parse the text.
+- **`ABORTED`: too many at once.** The daemon works on at most 64
+  `OriginateRoute`, 64 `WithdrawOriginatedRoute` and 4 batches of each kind at a
+  time, over all connections. One more is refused with `ABORTED` and its
+  message is thrown away: nothing of it was applied, so send the same call again
+  after a pause. Withdrawals have places of their own, so one is never refused
+  because originations are at their limit. `RESOURCE_EXHAUSTED` is the limit on
+  originated routes, which sending again does not cure.
+- **A connection that fails** tells you nothing about the calls on it: read
+  `ListOriginatedRoutes` or send the set again. Reconnect with a growing pause.
+  Keep one connection and use it for everything; it may be idle for as long as
+  you like.
 - **Read the inventory a page at a time.** `ListOriginatedRoutes` with
   `page_size` returns `next_page_token` until the last page; a page also ends
-  before 3 MiB. Without `page_size` it returns everything in one message, which
-  fails past the client's 4 MiB limit.
+  before 3 MiB. Without `page_size` it returns everything in one message, or
+  fails with `FAILED_PRECONDITION` if that is over 4 MiB. `ListRoutes` works the same
+  way.
 - **Communities** are raw 32-bit values in the API: `64496:666` is
   `64496 × 65536 + 666 = 4226810522`.
 - **Prefixes** are canonicalised: `203.0.113.10/24` is `203.0.113.0/24`.
@@ -763,8 +993,13 @@ The rules a controller has to build on:
   ([ADR-091](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-091--minrouteadvertisementinterval-is-a-per-peer-setting-released-when-the-interval-ends)).
   A peer given `advertisement_interval` (seconds, config or `AddPeer`) is sent
   a change to a prefix announced to it less than that long ago only when the
-  interval ends, carrying the last route selected. A first announcement, a
-  withdrawal and an announcement after a withdrawal are never held. Leave it
+  interval ends, carrying the last route selected. The interval runs from when
+  the UPDATE was handed to the session, not from when it was decided, so a
+  backlog cannot bring two closer. That holds whatever made the
+  change: an update, a lost session, Graceful Restart, an export re-evaluation;
+  and the table sent to a new session starts each prefix's interval (#180). A
+  first announcement, a withdrawal and an announcement after a withdrawal are
+  never held. Leave it
   unset on the sessions to the routers. Before ADR-091 eBGP peers had a fixed
   30 s; `advertisement_interval = 30` gives it back.
   `ironbgpd_bgp_mrai_held_total{peer}` counts what it holds.
@@ -845,6 +1080,23 @@ async fn reconcile(
 }
 ```
 
+**Watching instead of asking.** Between full passes, a controller can follow the
+daemon with `WatchRoutes` (`peer_address = "local"` limits the snapshot to originated
+routes) and `WatchPeers`:
+
+1. Open the stream. Its first event carries the `daemon_instance_id`, whatever the event
+   is, also when the table is empty. (`ironbgp-client` gives it as `RouteEvent::Instance`
+   and `PeerEvent::Instance`.)
+2. If it is not the ID you replayed to, the daemon restarted: send the whole set again,
+   with the new ID as `expect_daemon_instance_id`, then `CompleteReplay`.
+3. Apply the events to your view until the stream ends. It ends when the process does; a
+   stream cannot be resumed, so discard the view and go to 1, with a growing pause.
+4. Turn on HTTP/2 keepalives in your gRPC client. A host that loses power ends nothing: the
+   stream stays open and silent, as it does when nothing changes. `ironbgp-client` sends a
+   PING after 30 s of silence while a call is open and gives up 20 s later.
+5. Still run a full comparison now and then. It finds what a controller's own mistakes, or
+   another writer, changed.
+
 `IronbgpClient::connect("http://127.0.0.1:50051")` connects over loopback;
 `IronbgpClient::connect_tls` with a `ClientTls` for mutual TLS
 ([ironbgp-client](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-client/README.md)).
@@ -882,9 +1134,8 @@ and a one-line-per-command list is [Running the daemon and CLI](commands/daemon-
 
 The CLI has no command for `StartPeer`, `CompleteReplay`, `GetExportStatus`,
 `SoftReset` or the batch calls: use the client library or `grpcurl` as above.
-`ironbgp route list` fetches the whole Loc-RIB in one response, which fails on
-a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115)); use
-`route best` or `route list-originated`, which pages.
+`ironbgp route list` reads the whole Loc-RIB, a page at a time, and prints it
+when it has all of it; for one prefix use `route best`.
 
 ### Metrics and alerts
 
@@ -894,12 +1145,9 @@ these are the ones to alert on in this profile. Thresholds are starting
 points, not tested recommendations.
 
 ```promql
-# The router session is down (page). With automatic_retry_limit = 0 nothing
-# else tells you a router that refuses for ever.
-ironbgpd_bgp_session_up == 0
-
-# Sessions flapping
-increase(ironbgpd_bgp_sessions_terminated_total[15m]) > 3
+# The router has had no session for `peer_down_after` (default 60 s), its
+# sessions keep ending, it has stopped reading, or changes do not get out to it (page)
+ironbgpd_peer_condition == 1
 
 # Not ready, and why; degraded, and why
 ironbgpd_health_ready == 0
@@ -917,6 +1165,11 @@ ironbgpd_bgp_outbound_oldest_pending_seconds > 5
 # API peer changes not saved: a restart would undo them
 increase(ironbgpd_sidecar_write_failures_total[1h]) > 0
 
+# Blocks not placed: refused at max_originated_routes_v4/_v6 (page)
+increase(ironbgpd_originated_routes_refused_total[5m]) > 0
+# Near that limit
+ironbgpd_bgp_originated_routes / ironbgpd_originated_route_limit >= 0.9
+
 # The retry bound stopped a session (only with automatic_retry_limit > 0)
 increase(ironbgp_session_automatic_restarts_stopped_total[10m]) > 0
 
@@ -931,7 +1184,7 @@ finding work on several passes in a row. Enforcement latency, from the RPC to
 traffic dropping, can only be measured with probes across the router.
 
 A series for `replay_timeout` exists only when it is set; per-peer series are
-zeroed, not removed, when a peer is removed. More:
+removed with the peer. More:
 [Health and monitoring](deploy/health.md).
 
 ### Health and readiness
@@ -949,10 +1202,13 @@ Standard output; under systemd, the journal. Search for these:
 | Line | Means |
 |---|---|
 | `session established peer=… hold_time=…` | the session came up |
+| `connection to the peer failed … cause=… next_attempt=…` | a connection failed before the session was up, why, and when the next attempt is due; repeats are limited. See [what to check for each cause](deploy/troubleshooting.md#a-session-wont-establish) |
 | `session down peer=… reason=…` | it ended; `reason` is `notification`, `notification_sent`, `unclean`, `send_hold_timer_expired` or `operator_stop` |
 | `NOTIFICATION sent` / `NOTIFICATION received` with `notification=Code/Subcode` | why, by name |
 | `originated routes changed originated_ipv4=… total_ipv4=…` | the origination summary, at most every 10 s |
 | `replay timeout passed without CompleteReplay …` | the controller did not replay in time |
+| `log lines were lost … queue_full=… write_failed=…` | the log has a gap: standard output was not read fast enough, or could not be written. Routing is not affected. `ironbgpd_log_lines_dropped_total` counts the same lines ([When the log is not read](deploy/logging.md#when-the-log-is-not-read)) |
+| `ironbgpd panicked panic_message=… location=…` | a defect in the daemon. Keep the whole line and report it; `ironbgpd_panics_total` counts them. Running out of memory, a stack overflow and SIGKILL leave no such line ([Panics](deploy/logging.md#panics)) |
 
 Field names and recipes: [Logging](deploy/logging.md).
 
@@ -989,7 +1245,7 @@ not sent, and closes every session:
 | `withdraw` (default) | Cease / Hard Reset: it flushes our routes | Cease: it flushes | Cease: it flushes |
 | `retain` | Cease: it keeps our routes as stale | no NOTIFICATION: it keeps them as stale | Cease: it flushes |
 
-In the run above, the stop logged
+In the run above, which used `withdraw`, the stop logged
 `NOTIFICATION sent … notification=Cease/Hard Reset` and the router showed
 `Last reset …, Notification received (Cease/Administrative Shutdown/Hard Reset)`
 with no prefixes left.
@@ -1000,62 +1256,108 @@ with no prefixes left.
 | `1` | Something was not done in time (the `ERROR` line says what), or a second signal |
 | `3` | A `withdraw` stop where a peer had not ended its side of the connection by the deadline, so it may not have read the Cease and may keep our routes as stale until its timer ends. Raise `shutdown_deadline` (and `TimeoutStopSec` above it) |
 
-SIGKILL, a crash or a lost required task sends no NOTIFICATION: a Graceful
-Restart router keeps our routes as stale, as for any lost session.
+SIGKILL and a crash send no NOTIFICATION: a Graceful Restart router keeps our
+routes as stale, as for any lost session. It also does when a required task is
+lost, in either `shutdown_mode`. The daemon then exits with `1`, and may first
+close its sessions, with Cease subcode 0 where that costs no routes.
 ([Stopping ironbgpd](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#stopping-ironbgpd).)
 
 ### Planned restarts and Graceful Restart
 
-A restart costs the originated routes until the controller replays them. What
-the router does meanwhile:
-
-1. While the daemon is down and while it holds its sessions, there is no
-   session: with `retain`, or after a crash, a Graceful Restart router keeps our
-   routes as stale. With `withdraw` it has already flushed them.
-2. When the session returns, the new process's OPEN has the Forwarding State
-   bit clear, so a router that follows RFC 4724 §4.2 **removes the stale routes
-   at once**. With `replay_timeout`, the first UPDATE that follows already holds
-   the replayed set, so the gap lasts as long as that update takes, not as long
-   as the replay.
-3. End-of-RIB is sent only after `CompleteReplay`. It removes, at the router,
-   any stale route the replay did not include.
-
-So for a routine restart: use `shutdown_mode = "retain"` if you want the router
-to keep blocking while the daemon is away (and accept that a block withdrawn
-meanwhile lingers until End-of-RIB), make sure the controller replays and calls
-`CompleteReplay`, and keep the whole restart inside the budget in
-[section 3](#the-api-driven-origination-profile). The router can also keep the
-routes through the session's return, with no gap, if you opt in to
-`forwarding_state_after_restart` (planned restarts) or
-`forwarding_state_after_crash` (any restart: `"replay"` by configuration once the
-controller has completed its replay, or `"store"` on the evidence of a store); both
-need `fib_install = false`,
-`shutdown_mode = "retain"`, a non-zero restart time and `replay_timeout`, and a
-state path the daemon can write
-([Setting the F bit after a planned restart](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)).
-
-Where no gap is acceptable, run two speakers that announce the same set, and
-restart one at a time. Step-by-step procedures, the exact bounds and the open
-questions to put to your router team:
-[PILOT_RUNBOOK.md, Planned restart and upgrade](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#5-planned-restart-and-upgrade).
+A restart costs the originated routes until the controller replays them. With
+the configuration of [section 3](#the-api-driven-origination-profile) and a
+router that helps, the router keeps its copy meanwhile. What to set on both
+sides, the time budget, how to rehearse it and what goes wrong:
+[Set up Graceful Restart](deploy/graceful-restart.md). The procedure for a
+pilot:
+[Pilot, Planned restart and upgrade](deploy/pilot.md#planned-restart-and-upgrade).
 
 ### Upgrades and rollback
 
-There is no compatibility contract yet for the configuration, the sidecar, the
-API or kernel state across versions
-([#238](https://github.com/dbrucknr/ironbgp/issues/238)). An upgrade is a
-restart, with everything above. Before each one:
+An upgrade is a restart with another binary. Versions promise each other
+compatibility **from one release to the next and back**, starting with the first
+release after v0.1.0:
+[Compatibility between versions](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#compatibility-between-versions).
+
+**No upgrade or rollback between two versions has been rehearsed**, since only
+one release exists. Below, *tested* means that a test in this repository
+exercises the daemon's part of the step, with one version; every other step is
+**not rehearsed**.
+
+**Before**, with the old daemon running:
 
 1. Read the [changelog fragments](https://github.com/dbrucknr/ironbgp/tree/main/changelog.d)
-   since the commit you run, for changed defaults and refused settings.
-2. Back up the sidecar (`ironbgpd sidecar export`) and keep the old binary.
-3. Run the **new** binary's `ironbgpd check` on the current configuration.
-4. Stop, replace the binary, start, and watch the controller replay.
+   since the version you run: changed defaults and refused settings.
+2. Keep the old binary (or image digest) and copy the configuration. Back up the
+   sidecar with the **old** binary: `ironbgpd sidecar export <config> <new file>`
+   (*tested*).
+3. Run the **new** binary's `check` as the daemon's user:
+   `sudo -u ironbgpd ./ironbgpd check /etc/ironbgpd/ironbgpd.toml`. It reads the
+   configuration, the sidecar and the route journal, and changes nothing
+   (*tested*). If it reports an error, stop here: nothing has happened yet.
+4. Use none of the new version's settings, in the file or in `AddPeer`, until
+   you have decided not to go back.
+5. Make sure the router will keep the routes: the running daemon was **started**
+   with `shutdown_mode = "retain"`, and the
+   [Graceful Restart checks](deploy/graceful-restart.md#verify-it-before-you-rely-on-it)
+   pass. If not, every route goes at the stop and returns with the replay.
 
-To roll back, do the same with the old binary. An older release may not read a
-newer sidecar's stored policy and would run without those restrictions; put
-any you cannot lose into the configuration file first
-([The sidecar](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#the-sidecar)).
+**Upgrade.** With several speakers announcing the same set, do one at a time, and
+the next only after step 4 on the last.
+
+1. Stop the daemon and note the time. The router's restart clock starts here, and
+   **covers everything until a session is back, a failed attempt and the rollback
+   included** ([The time budget](deploy/graceful-restart.md#the-time-budget)).
+   Decide now the time at which you will go back.
+2. Replace the binary, and start it.
+3. The controller sees a new `daemon_instance_id`, replays its whole set and
+   calls `CompleteReplay` (*tested*).
+4. Check `ironbgpd --version`, `/readyz` without `degraded`, every session
+   `Established`, every dynamic peer and stored policy present
+   (`ironbgp peer list`, `ironbgp policy list`), and at the router the whole set,
+   none of it stale.
+
+**If the new version does not come up:**
+
+- **It exits with status 1 at once.** The log says why. Stop the unit, or systemd
+  goes on trying. A refused configuration or file is left as it was, and uses
+  nothing up (*tested*): start the old binary.
+- **It starts, but fails later or misbehaves.** Stop it and roll back.
+  `forwarding_state_after_crash = "replay"` still sets the F bit after this, if
+  the controller replays in time. With
+  `forwarding_state_after_restart` alone, a new version that got past its
+  configuration and then **failed** has used up the record of your planned stop
+  (*tested*), so the router drops the routes when the old version's session
+  returns, until they are sent again.
+
+**Rollback:**
+
+1. Run the **old** binary's `check`, with the new daemon still running if it is.
+   It refuses what it cannot read:
+
+   | It refuses | Do |
+   |---|---|
+   | a key or value in the configuration | put the old configuration back |
+   | the sidecar, as newer | in step 3, `ironbgpd sidecar restore <config> <backup>` with the **old** binary (*tested*). Peers and policy changed since the backup are lost: make them again |
+   | the route journal, by its version | in step 3, remove the kernel routes it names, then the file. Traffic on those routes stops until they are learned again |
+
+2. If the new version's session came up, first let it finish: `CompleteReplay`
+   called, and no stale route left at the router. A router that did not exchange
+   the "N" bit with us (IOS-XR) otherwise deletes at the second stop every route
+   still stale from the first (RFC 4724 §4.2, RFC 8538 §4.1). Skip this if the
+   new version is doing harm.
+3. Stop the new daemon, put the old binary back, make the repairs, run `check`
+   again, and start it.
+4. The controller replays again, and you check as in step 4 of the upgrade.
+
+With `fib_install = true` both directions remove the last process's kernel routes
+at the start and install them again as they are learned, so this host's
+forwarding has a gap, whatever the peers do.
+
+**Never go back to v0.1.0**: it ignores stored policy, and runs without those
+restrictions. A version that still had the originated-route store needs its
+[leftover file deleted first](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#coming-from-a-version-with-the-originated-route-store).
+
 A controller should check `GetFeatures` before relying on a newer request
 field, as `ironbgp-client` does before sending an exact next-hop request or a
 `preserve` setting.
@@ -1078,8 +1380,9 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | `PERMISSION_DENIED` | The client's certificate name is not in `write_clients` | Check the `management request denied` WARN for the names it carried |
 | Peer `Idle`, `ironbgpd_sessions_held` is 1 | `replay_timeout` holds sessions until `CompleteReplay` | Expected after a start; the controller must call it, or the timeout starts them |
 | Peer stays `Idle`/connecting, router shows no attempt | Firewall, or the router is more than one hop away (eBGP sends at TTL 1) | Check reachability both ways; set `ebgp_multihop` |
+| `could not connect: Invalid argument` for a peer at an `fe80::` address | An IPv6 link-local address cannot be dialled: ironbgpd has no setting to name the interface | Have the router open the connection, or use an address that is not link-local on both ends |
 | `NOTIFICATION received … OPEN Message Error/Bad Peer AS` | `local_as` / `remote_as` disagree with the router | Compare both ends |
-| `refusing to connect to <peer>: TCP MD5 is required but cannot be enforced` | MD5 set, but not enforceable here (IPv6 peer, no kernel support) | Run on a kernel with MD5, or remove the password on both ends |
+| `refusing to connect to <peer>: TCP MD5 is required but cannot be enforced` | MD5 set, but not enforceable here (not Linux, or no kernel support) | Run on a kernel with MD5, or remove the password on both ends |
 | MD5 session never connects | Password mismatch: the kernel drops the unsigned or wrongly signed SYN without a reply | Compare the passwords on both ends |
 | Peer `Idle` after many Ceases; `the peer keeps refusing the session with a Cease` | `automatic_retry_limit` reached | Fix the router, then `StartPeer`; consider `automatic_retry_limit = 0` |
 | Peer `Idle` after `max-prefix: …` | The router sent more than `max_prefixes_v4/_v6` | Find out why, then `StartPeer` |
@@ -1087,14 +1390,20 @@ with the exact log line, is in [Troubleshooting](deploy/troubleshooting.md).
 | Route in `list-originated` but not advertised | Its next hop does not resolve in `next_hop_table` | Give the host a route to it, or use the session address as next hop; remove any blackhole route covering it |
 | Router has our address as next hop, not the controller's | `originated_next_hop_v4 = "rewrite"`, the default | Signal blocks by community, or set `"preserve"` on that peer |
 | `OriginateRoute` fails `FAILED_PRECONDITION` | An exact next hop was asked for and some established peer would get another | As above |
+| A write fails `FAILED_PRECONDITION`, `expect_daemon_instance_id is not this process's` | The daemon restarted since the controller read the ID; nothing was applied | Have the controller send its whole set again, with the new ID |
 | `OriginateRoutes` fails `OUT_OF_RANGE` | The request is over 4 MiB | Split the batch |
+| `OriginateUrgentRoutes` or `WithdrawUrgentRoutes` fails `OUT_OF_RANGE` | More than 1,024 entries; nothing of it was applied | Split the batch, or send what can wait with the ordinary calls |
+| An origination fails `RESOURCE_EXHAUSTED` naming `max_originated_routes_v4`/`_v6` | The call would pass the limit on originated routes; nothing of it was applied | `ironbgp route limits` shows the limit and the count. Withdraw what is no longer needed. If the table is meant to be that large, raise the limit, and the router's maximum-prefix first |
+| A call fails `ABORTED`, `… requests of this kind (…) are in progress` | More calls of that kind at once than the daemon works on; nothing of it was applied | Send it again after a pause; send fewer at once. `ironbgpd_management_requests_refused_total{kind}` counts them |
+| `SoftReset` fails `ABORTED`, `… its command queue is full` | That peer's session is not taking commands just now; no ROUTE-REFRESH was sent | Send it again after a pause. If it keeps failing, the session is stuck: see [troubleshooting](deploy/troubleshooting.md) |
+| New management connections are closed at once; `management connections closed before they were served` (WARN) | `reason="max_connections"`: that many are open. `displaced`: more than 32 were starting at once | Find the client that opens them (`ss -tn sport = :50051`) and firewall the port; raise `max_connections` only if the clients are yours |
+| `/readyz` degraded with `originated_routes_near_limit` | A family is within 10 % of its limit | As above, before originations are refused. Don't restart the daemon |
 | A change to an existing route reaches the router seconds late; withdrawals and first announcements are prompt | The peer has an `advertisement_interval` (MRAI); there is none by default | Remove it, or set `0`, on that peer |
 | IPv6 routes reach no eBGP peer over an IPv4 session | No `local_ipv6` (`ironbgpd_bgp_ipv6_next_hop_missing` = 1) | Set `local_ipv6` |
-| After a restart the router has nothing | Originated routes are not saved | The controller must replay after every start |
+| After a stop, a crash or a restart the router has nothing | Originated routes are not saved, and Graceful Restart is not set on both sides | The controller must replay after every start; then [Set up Graceful Restart](deploy/graceful-restart.md#when-it-goes-wrong) |
 | `/readyz` degraded with `replay_incomplete` | The timeout started the sessions; no `CompleteReplay` since, so no End-of-RIB | Have the controller finish its replay and call it |
-| `/readyz` degraded with `kernel_fib_tracking_unavailable` | The next-hop table snapshot is resynchronising | Usually transient; if it persists, look for netlink errors in the log |
+| `/readyz` degraded with `kernel_fib_tracking_unavailable` | The next-hop table snapshot is resynchronising | Usually transient; the log gives the cause. If it keeps coming back, look for a flapping link or netlink errors |
 | A stop exits `3`; the router keeps our routes as stale | The router did not end the connection before the deadline | Clear it on the router or wait for its timer; raise `shutdown_deadline` |
-| `watch stream fell behind` (`DATA_LOSS`) on `WatchPeers` | The reader was more than 1,024 changes behind | Reconnect and rebuild from the snapshot |
 
 When the daemon is not the problem, it is usually the router's import policy,
 its maximum-prefix action, or the forwarding of the discard next hop. Check
@@ -1110,18 +1419,12 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 
 **For the origination profile**
 
-- **Replacing a route can take up to about 45 s** to leave the daemon toward an
-  eBGP router, against a provisional 5 s block target, and there is no setting
-  ([#512](https://github.com/dbrucknr/ironbgp/issues/512)).
-- **Originated routes do not survive a restart**, and a router that follows
-  RFC 4724 removes what it kept when the new session comes up, unless you use
-  the opt-in Forwarding State settings
-  ([#282](https://github.com/dbrucknr/ironbgp/issues/282)). The gap at a real
-  router after a restart has not been measured
-  ([#283](https://github.com/dbrucknr/ironbgp/issues/283)).
+- **Originated routes do not survive a restart.** The router can keep its copy
+  until the controller has sent them again, only if both sides are set
+  ([Set up Graceful Restart](deploy/graceful-restart.md)).
 - **The pilot rollback has not been rehearsed** under load
-  ([#288](https://github.com/dbrucknr/ironbgp/issues/288)), and nothing in the
-  repository has been run against vendor router software
+  ([#288](https://github.com/dbrucknr/ironbgp/issues/288)), and vendor router
+  software has been run only as virtual routers, never on hardware
   ([#287](https://github.com/dbrucknr/ironbgp/issues/287)). The 24-hour soak at
   scale is outstanding ([#286](https://github.com/dbrucknr/ironbgp/issues/286)).
 - **Full-table origination is slow to converge**: about 50 CPU-seconds at 2.9M
@@ -1133,17 +1436,11 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 
 **API and CLI**
 
-- `ironbgp route list` and `ironbgp-client`'s `list_routes` ask for the whole
-  table in one response, and `list_all_routes` pages by route count rather
-  than size, so attribute-rich pages can pass the 4 MiB message limit
-  ([#115](https://github.com/dbrucknr/ironbgp/issues/115)); paging under churn
-  has no cycle or duplicate guard in the client
-  ([#116](https://github.com/dbrucknr/ironbgp/issues/116)).
-- `AddPeer` answers before the peer is applied and saved, so a save failure is
-  seen only in the log and `ironbgpd_sidecar_write_failures_total`
-  ([#182](https://github.com/dbrucknr/ironbgp/issues/182)). It cannot set hold
-  time, ConnectRetry, prefix limits, the stale timer, multihop or GTSM: such
-  peers must be in the file ([#170](https://github.com/dbrucknr/ironbgp/issues/170)).
+- `ironbgp route list` and `ironbgp-client`'s `list_routes` hold the whole
+  table in memory, and do not notice a daemon restart between pages.
+- `RemovePeer` answers before the removal is applied and saved, so a save
+  failure is seen only in the log and `ironbgpd_sidecar_write_failures_total`.
+- `AddPeer` cannot make a peer a route reflection client: `is_rr_client` needs the file.
 - There is no configuration reload or `UpdatePeer`
   ([#244](https://github.com/dbrucknr/ironbgp/issues/244)): changes are
   restarts.
@@ -1154,21 +1451,21 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 - The Send Hold Timer (8 minutes, or twice the hold time) is the only thing
   that closes a session to a router that stops reading, and it is not
   configurable ([#205](https://github.com/dbrucknr/ironbgp/issues/205)).
-- No timer jitter ([#206](https://github.com/dbrucknr/ironbgp/issues/206)):
-  two daemons restarted together dial in step.
-- TCP MD5 for IPv6 peers is not supported
-  ([#188](https://github.com/dbrucknr/ironbgp/issues/188)).
+- `advertisement_interval` has no jitter
+  ([#206](https://github.com/dbrucknr/ironbgp/issues/206)). KEEPALIVEs and
+  repeated dials do: each interval is cut by up to a quarter at random
+  (RFC 4271 §10). The first dial after a start or a lost session has none.
 - A dead session task is replaced and reported, not prevented
   ([ADR-032](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)); a
-  lost required task ends the process without NOTIFICATIONs
-  ([#343](https://github.com/dbrucknr/ironbgp/issues/343)).
+  lost required task ends the process, and after some of them without
+  NOTIFICATIONs
+  ([ADR-120](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
 
 **With `fib_install = true` only**
 
 - A route that is selected but not in the kernel is still advertised
-  ([#317](https://github.com/dbrucknr/ironbgp/issues/317)); originated IPv4
-  routes are installed ([#323](https://github.com/dbrucknr/ironbgp/issues/323));
-  kernel routes are removed at every start rather than kept across a restart
+  ([#317](https://github.com/dbrucknr/ironbgp/issues/317)); kernel
+  routes are removed at every start rather than kept across a restart
   ([#314](https://github.com/dbrucknr/ironbgp/issues/314)).
 
 **Where to go next**
@@ -1177,7 +1474,6 @@ issues are on [GitHub](https://github.com/dbrucknr/ironbgp/issues).
 |---|---|
 | Every configuration key | [crates/ironbgpd/README.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#configuration) |
 | What survives a restart, the reconcile loop, the replay hold | [PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md) |
-| Running beside an existing speaker: go/no-go, rollout, rollback | [PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md) |
-| Describing your deployment's parameters | [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md) |
+| Describing your deployment, and running beside an existing speaker: go/no-go, rollout, rollback | [Pilot](deploy/pilot.md) |
 | Why it behaves as it does | [DECISIONS.md](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md) |
 | A hands-on course with a lab router | [Learn ironbgp](learn/index.md) |

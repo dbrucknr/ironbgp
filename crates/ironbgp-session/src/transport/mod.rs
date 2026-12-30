@@ -20,13 +20,18 @@
 #[cfg(test)]
 mod candidate_idle_tests;
 mod drains;
+mod failure_log;
+mod jitter;
 #[cfg(test)]
 mod late_dial_tests;
+mod line_budget;
 mod link;
 pub mod listener;
+mod malformed_log;
 mod outbox;
 #[cfg(test)]
 mod prop_tests;
+pub(crate) mod refusal_log;
 mod schedule;
 mod shutdown_log;
 mod sink;
@@ -51,10 +56,13 @@ use tokio::time::{Instant, Sleep};
 use tracing::Instrument as _;
 
 use crate::framing::FramingError;
+pub use crate::fsm::{
+    ConnectionRecord, InvalidSendHoldTime, SendHoldTime, SendProgress, SessionUpdates,
+    UpdateSender, UpdatesWritten,
+};
 use crate::fsm::{
     Fsm, FsmConfig, FsmInput, FsmOutput, RequiredCapability, SessionInfo, UpdateRecovery,
 };
-pub use crate::fsm::{InvalidSendHoldTime, SendHoldTime, UpdateSender};
 use crate::message::{
     AsnWidth, BgpMessage, Capability, CeaseError, DecodeFailureClass, MessageSizeLimit,
     NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
@@ -64,9 +72,13 @@ use crate::fsm::{Damping, refuses_retry};
 pub use crate::fsm::{IdleHoldPolicy, MIN_IDLE_HOLD_TIME};
 
 pub use drains::CloseDrains;
+use failure_log::{Failure, FailureLog};
+pub use jitter::TimerJitter;
 pub use link::{Acknowledged, BgpReader, BgpTransport, BgpWriter, MessagesWritten};
 use link::{CloseStep, FramedBgpTransport, Link, Outbound, ready_now};
+use malformed_log::MalformedLog;
 use outbox::Outbox;
+use refusal_log::{Refusal, RefusalLog, warn_or_debug};
 use schedule::{
     CLOSE_FLUSH_TIMEOUT, Deadlines, EventBacklogLimit, HoldGrace, Timer, Turns, WriteBatch,
 };
@@ -88,6 +100,9 @@ use shutdown_log::log_shutdown_communication;
 /// change some 0.5 s (p50) to 3.9 s (p99) from the wire, with the kernel's
 /// own unbounded buffer. At 30 ms round-trip time this depth did not slow the
 /// dump (ADR-022, amendment).
+///
+/// It bounds messages, not octets. To a peer with Extended Messages (RFC 8654)
+/// 16 UPDATEs may be up to 1 MiB, and are some 330 KB in a dump of /32s (#786).
 pub const UPDATE_CHANNEL: usize = 16;
 
 /// How long to wait for a staged, not-yet-validated second (collision
@@ -102,11 +117,17 @@ pub const UPDATE_CHANNEL: usize = 16;
 const COLLISION_CANDIDATE_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
 /// While a message is unacknowledged, the session asks the transport what
-/// the peer has acknowledged at least this many times per `SendHoldTime`
-/// (ADR-067). A message's acknowledgement is then seen at most
-/// `SendHoldTime / SEND_HOLD_CHECKS` after it arrives, so a peer whose
-/// window closes is closed at most `SendHoldTime × (1 + 1 / SEND_HOLD_CHECKS)`
-/// after it took its last message: 540 s at the default 480 s.
+/// the peer has acknowledged this often ([`SendProgress`], ADR-125), and at
+/// least [`SEND_HOLD_CHECKS`] times per `SendHoldTime`. One system call for a
+/// session with something outstanding, none for an idle one.
+const PROGRESS_CHECK: Duration = Duration::from_secs(2);
+
+/// How often, at least, per `SendHoldTime` the session asks what the peer has
+/// acknowledged while a message is not (ADR-067). A message's acknowledgement
+/// is then seen at most `SendHoldTime / SEND_HOLD_CHECKS` after it arrives, so
+/// a peer whose window closes is closed at most
+/// `SendHoldTime × (1 + 1 / SEND_HOLD_CHECKS)` after it took its last message:
+/// 540 s at the default 480 s, and 482 s with [`PROGRESS_CHECK`].
 ///
 /// Latency, not correctness: at any value the timer expires only when a
 /// fresh look finds no message acknowledged since the last restart, so a
@@ -208,16 +229,16 @@ enum CollisionPurpose {
 /// it completes after an inbound connection was adopted (issue #364; see
 /// `handle_dial_result`). `identity.origin` says which.
 ///
+/// Or the session's own first connection, once the second one had the peer's
+/// OPEN before it (`swap_with_candidate`, #791).
+///
 /// `open` is `None` until the candidate has sent (and had validated) its
-/// own OPEN message. Once `Some`, the candidate is no longer read from —
-/// it's held pending a decision, which for an `OpenSent` existing
-/// connection may not be possible yet (see `try_resolve_pending_candidate`):
-/// RFC 4271 §6.8's tiebreak only applies once the existing connection's own
-/// peer BGP Identifier is known, and examining an `OpenSent` connection at
-/// all is only sanctioned "if [the implementation] knows the BGP Identifier
-/// of the peer by means outside of the protocol" — which this
-/// implementation doesn't have, so it must wait for the primary's own OPEN
-/// (or for the primary to fail) rather than guess.
+/// own OPEN message, and what becomes of it is then settled at once: it is
+/// adopted, closed, or changes places with a connection still in `OpenSent`.
+/// RFC 4271 §6.8 has nothing to decide against that one: it examines
+/// connections in `OpenConfirm`, and one in `OpenSent` only "if [the
+/// implementation] knows the BGP Identifier of the peer by means outside of
+/// the protocol", which this one does not.
 ///
 /// `sent_open` is the OPEN this session sent on the candidate when it was
 /// staged, for a `Collision`-purpose candidate (issues #364 review, #366).
@@ -229,12 +250,19 @@ enum CollisionPurpose {
 /// as a candidate would each wait for an OPEN the other withholds. A
 /// `GracefulRestart`-purpose candidate is not sent one (see
 /// `stage_collision_candidate`).
+///
+/// `failure_counted` is whether the session's own connection failed while this
+/// candidate waited, and damping counted it. If the candidate is adopted, that
+/// failure was the loss of a duplicate and is taken back
+/// (`Damping::attempt_goes_on`, #611, #647). It goes with the candidate
+/// otherwise, and the failure stays counted.
 struct CollisionCandidate<T: BgpTransport> {
     link: Link<T>,
     identity: ConnectionIdentity,
     open: Option<OpenMessage>,
     purpose: CollisionPurpose,
     sent_open: Option<OpenMessage>,
+    failure_counted: bool,
 }
 
 /// Cease with `subcode`: the NOTIFICATION that closes a candidate this side
@@ -333,6 +361,12 @@ pub const DEFAULT_CONNECT_RETRY_TIME: std::time::Duration = std::time::Duration:
 /// sufficiently large to allow TCP initialization."
 pub const MIN_CONNECT_RETRY_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The shortest time the session waits on its `KeepaliveTimer`, whatever the
+/// jitter. RFC 4271 §4.4: "KEEPALIVE messages MUST NOT be sent more frequently
+/// than one per second." With a negotiated `HoldTime` of 3 to 5 s the interval
+/// is 1 s already, so it gets no jitter.
+const MIN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Configuration for a BGP session.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -344,7 +378,8 @@ pub struct SessionConfig {
     /// [`DEFAULT_CONNECT_RETRY_TIME`] for the RFC-recommended 120 s default.
     /// It paces dials in Connect and Active only: a session in Idle starts
     /// again on the `IdleHoldTimer` (`idle_hold`). A value below
-    /// [`MIN_CONNECT_RETRY_TIME`] is raised to it.
+    /// [`MIN_CONNECT_RETRY_TIME`] is raised to it. Each wait is this value less
+    /// up to a quarter ([`TimerJitter`]), and never below the minimum.
     pub connect_retry_time: std::time::Duration,
     /// How long the session stays in Idle before it starts again by itself
     /// after a failure (RFC 4271 §8.1.1 `IdleHoldTime`, with
@@ -357,7 +392,9 @@ pub struct SessionConfig {
     /// RFC-recommended greater of 8 minutes and twice the negotiated hold
     /// time.
     pub send_hold_time: SendHoldTime,
-    /// Capabilities advertised in the OPEN message.
+    /// Capabilities advertised in the OPEN message. Left out of one OPEN after
+    /// the peer refuses the parameter that carries them, where that is safe
+    /// (RFC 5492 §3).
     pub capabilities: Vec<Capability>,
     /// Capabilities the peer MUST advertise. See
     /// [`FsmConfig::required_capabilities`]. Empty by default.
@@ -441,15 +478,27 @@ pub enum SessionCommand {
     /// [`SessionEvent::Retired`] that follows reports
     /// [`NotificationDelivery::NotOwed`] when nothing was sent.
     StopForRestart(crate::message::NotificationMessage),
-    /// Reset an Established session on the caller's own authority: send the
-    /// NOTIFICATION, drop the connection, and reconnect after
-    /// [`SessionConfig::connect_retry_time`]. Ignored in other states.
+    /// Reset one Established session on the caller's own authority: send the
+    /// NOTIFICATION, drop the connection, and reconnect after the
+    /// `IdleHoldTimer` ([`SessionConfig::idle_hold`]).
+    ///
+    /// `session` names the session by its UPDATE queue, the
+    /// [`SessionUpdates::sender`] of its [`SessionEvent::Established`]. The
+    /// queue is closed when that session ends, and the command is then
+    /// ignored: a caller acts on events it may have read late, and what it
+    /// learned from one connection is no reason to drop the next (issue
+    /// #173). So it is never applied before Established, although
+    /// [`FsmInput::AutomaticStop`] is defined there: a connection still being
+    /// set up is always a later one than any session that can be named.
     ///
     /// For RFC 4271 §8.1.2 `AutomaticStop` conditions that should be retried
     /// and UPDATE errors the caller detects (§8.2.2 Event 28). To keep the
     /// session down, as after a maximum-prefix limit, use
     /// [`Self::Notification`]. See [`FsmInput::AutomaticStop`].
-    AutomaticStop(crate::message::NotificationMessage),
+    AutomaticStop {
+        session: UpdateSender,
+        notification: crate::message::NotificationMessage,
+    },
     /// An inbound TCP connection from this peer was accepted by the daemon's
     /// BGP listener.  The session applies RFC 4271 §6.8 collision detection
     /// and either adopts the incoming connection or discards it.
@@ -533,7 +582,11 @@ pub enum TerminationReason {
     /// [`SessionCommand::Stop`], [`SessionCommand::Notification`],
     /// [`SessionCommand::HardStop`], [`SessionCommand::StopForRestart`] or
     /// [`SessionCommand::Retire`].  Always flushes routes immediately.
-    OperatorStop,
+    ///
+    /// Carries the NOTIFICATION this side generated for it, whether or not it
+    /// could be written; `None` if it closed the connection without one, as
+    /// [`SessionCommand::StopForRestart`] may.
+    OperatorStop(Option<crate::message::NotificationMessage>),
     /// The RFC 9687 `SendHoldTimer` expired: nothing could be sent to the peer.
     ///
     /// This side generated a "Send Hold Timer Expired" NOTIFICATION (which the
@@ -688,9 +741,9 @@ pub fn spawn(config: SessionConfig) -> SpawnedSessionHandle {
     handle
 }
 
-/// The log target of session lifecycle lines: a NOTIFICATION sent or
-/// received, here, and in the daemon a session reaching Established or
-/// ending. Named under `ironbgpd`, so that a filter for the daemon's crate
+/// The log target of session lifecycle lines: a NOTIFICATION sent or received
+/// and a connection that failed before Established, here, and in the daemon a
+/// session reaching Established or ending. Named under `ironbgpd`, so that a filter for the daemon's crate
 /// (`RUST_LOG=ironbgpd=info`) includes it; `ironbgpd`'s default filter
 /// enables it at INFO (ADR-079).
 pub const SESSION_LOG_TARGET: &str = "ironbgpd::session";
@@ -715,23 +768,17 @@ pub fn session_span(config: &SessionConfig) -> tracing::Span {
 /// an error or a limit. A Hard Reset is judged by the NOTIFICATION it carries
 /// (RFC 8538 §3.1: its data is that message's code, subcode and data).
 fn administrative(n: &NotificationMessage) -> bool {
-    match n.error {
-        NotificationError::Cease(CeaseError::HardReset) => match n.data.as_slice() {
-            [code, subcode, ..] => administrative(&NotificationMessage {
-                error: NotificationError::from_codes(*code, *subcode),
-                data: Vec::new(),
-            }),
-            _ => false,
-        },
+    let carried = n.encapsulated().map(|(error, _)| error);
+    matches!(
+        carried.as_ref().unwrap_or(&n.error),
         NotificationError::Cease(
             CeaseError::AdministrativeShutdown
-            | CeaseError::PeerDeconfigured
-            | CeaseError::AdministrativeReset
-            | CeaseError::OtherConfigurationChange
-            | CeaseError::ConnectionCollisionResolution,
-        ) => true,
-        _ => false,
-    }
+                | CeaseError::PeerDeconfigured
+                | CeaseError::AdministrativeReset
+                | CeaseError::OtherConfigurationChange
+                | CeaseError::ConnectionCollisionResolution
+        )
+    )
 }
 
 /// Counts an Established session replaced under RFC 4724 §5's Graceful
@@ -762,14 +809,24 @@ fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, on: Connection) 
     }
     let (error_code, error_subcode) = n.error.codes();
     let connection = on.field();
-    if administrative(n) {
+    if !on.in_full() {
+        tracing::debug!(
+            target: SESSION_LOG_TARGET,
+            %peer,
+            connection,
+            error_code,
+            error_subcode,
+            notification = %n.names(),
+            "NOTIFICATION sent"
+        );
+    } else if administrative(n) {
         tracing::info!(
             target: SESSION_LOG_TARGET,
             %peer,
             connection,
             error_code,
             error_subcode,
-            notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
+            notification = %n.names(),
             "NOTIFICATION sent"
         );
     } else {
@@ -779,7 +836,7 @@ fn log_notification_sent(peer: IpAddr, n: &NotificationMessage, on: Connection) 
             connection,
             error_code,
             error_subcode,
-            notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
+            notification = %n.names(),
             "NOTIFICATION sent"
         );
     }
@@ -808,16 +865,18 @@ fn log_notification_received(peer: IpAddr, n: &NotificationMessage, on: Connecti
     let (error_code, error_subcode) = n.error.codes();
     let fsm_state = match on {
         Connection::Session(state) => Some(tracing::field::debug(state)),
-        Connection::CollisionCandidate => None,
+        Connection::CollisionCandidate { .. } => None,
     };
-    tracing::warn!(
+    warn_or_debug!(
+        on.in_full(),
         target: SESSION_LOG_TARGET,
         %peer,
         connection = on.field(),
         fsm_state,
         error_code,
         error_subcode,
-        notification = format_args!("{}/{}", n.error.code_name(), n.error.subcode_name()),
+        notification = %n.names(),
+        prefix_limit = n.prefix_limit().map(tracing::field::display),
         "NOTIFICATION received"
     );
 }
@@ -826,44 +885,35 @@ fn log_notification_received(peer: IpAddr, n: &NotificationMessage, on: Connecti
 /// given FSM state, or a collision candidate (RFC 4271 §6.8) staged beside it,
 /// which has no FSM of its own. A candidate's lines say so with
 /// `connection="collision_candidate"`; the session's have no such field.
+///
+/// The session's are paced by the `IdleHoldTime`. No timer paces a candidate's,
+/// so they are at DEBUG unless `in_full` ([`RefusalLog`]).
 #[derive(Clone, Copy)]
 enum Connection {
     Session(crate::fsm::State),
-    CollisionCandidate,
+    CollisionCandidate { in_full: bool },
 }
 
 impl Connection {
     fn field(self) -> Option<&'static str> {
         match self {
             Connection::Session(_) => None,
-            Connection::CollisionCandidate => Some("collision_candidate"),
+            Connection::CollisionCandidate { .. } => Some("collision_candidate"),
+        }
+    }
+
+    fn in_full(self) -> bool {
+        match self {
+            Connection::Session(_) => true,
+            Connection::CollisionCandidate { in_full } => in_full,
         }
     }
 }
 
-/// Test-only variant of [`spawn`] that overrides
-/// `collision_candidate_open_timeout`, so collision-candidate-deadline tests
-/// can use a short, real (unpaused) wall-clock wait instead of
-/// `tokio::time::pause`, which races its own auto-advance-when-idle
-/// behavior against this module's real-TCP collision tests badly enough to
-/// deadlock outright (not just flake) rather than actually simulate elapsed
-/// time correctly alongside real socket I/O.
-/// Test-only variant of [`spawn`] that also returns a receiver told the FSM
-/// state each time a collision candidate's OPEN has been validated and the
-/// candidate kept pending.
-#[cfg(test)]
-fn spawn_observing_candidates(
-    config: SessionConfig,
-) -> (
-    SpawnedSessionHandle,
-    mpsc::UnboundedReceiver<crate::fsm::State>,
-) {
-    let (handle, validated, _states) = spawn_observing_candidates_and_states(config);
-    (handle, validated)
-}
-
-/// [`spawn_observing_candidates`], plus a receiver told the FSM state after
-/// each input the session processes (see `Session::test_fsm_states`).
+/// Test-only variant of [`spawn`] that also returns two receivers: one told the
+/// FSM state each time a collision candidate's OPEN has been validated, before
+/// anything is done about it, and one told the FSM state after each input the
+/// session processes (see `Session::test_fsm_states`).
 #[cfg(test)]
 fn spawn_observing_candidates_and_states(
     config: SessionConfig,
@@ -874,6 +924,7 @@ fn spawn_observing_candidates_and_states(
 ) {
     let (mut session, handle) = Session::<FramedBgpTransport>::new(config);
     session.connect_factory = Some(Box::new(FramedBgpTransport::from_stream));
+    session.jitter = TimerJitter::none();
     let (validated, validated_rx) = mpsc::unbounded_channel();
     session.test_candidate_validated = Some(validated);
     let (states, states_rx) = mpsc::unbounded_channel();
@@ -882,6 +933,13 @@ fn spawn_observing_candidates_and_states(
     (handle, validated_rx, states_rx)
 }
 
+/// Test-only variant of [`spawn`] that overrides
+/// `collision_candidate_open_timeout`, so collision-candidate-deadline tests
+/// can use a short, real (unpaused) wall-clock wait instead of
+/// `tokio::time::pause`, which races its own auto-advance-when-idle
+/// behavior against this module's real-TCP collision tests badly enough to
+/// deadlock outright (not just flake) rather than actually simulate elapsed
+/// time correctly alongside real socket I/O.
 #[cfg(test)]
 fn spawn_with_collision_timeout(
     config: SessionConfig,
@@ -907,8 +965,19 @@ fn spawn_with_collision_timeout(
 /// Use this in tests that need a controllable transport without binding real
 /// TCP sockets, or in production integrations that supply their own I/O layer.
 pub fn spawn_with<T: BgpTransport>(config: SessionConfig, transport: T) -> SpawnedSessionHandle {
+    spawn_with_jitter(config, transport, TimerJitter::random())
+}
+
+/// [`spawn_with`], with the jitter of the session's timers from `jitter`, so
+/// that a test on paused time can say when each one expires.
+pub fn spawn_with_jitter<T: BgpTransport>(
+    config: SessionConfig,
+    transport: T,
+    jitter: TimerJitter,
+) -> SpawnedSessionHandle {
     let span = session_span(&config);
     let (mut session, handle) = Session::<T>::new(config);
+    session.jitter = jitter;
     session.pending_transport = Some(transport);
     tokio::spawn(session.run().instrument(span));
     handle
@@ -937,10 +1006,25 @@ struct Session<T: BgpTransport> {
     // Whether the input being processed is a NOTIFICATION from the peer that
     // RFC 4486 §4 bounds retries after (`refuses_retry`).
     refused_by_peer: bool,
+    // What the FSM is to hear of a message of its own that could not be sent
+    // (`write_failed`).
+    failed_send: Option<FsmInput>,
+    // RFC 4486 §4's bound on retries is reached, unless the attempt goes on
+    // over the collision candidate that is waiting (`report_retries_stopped`).
+    retries_exhausted: bool,
+    // A connection, or an attempt at one, that failed before Established and
+    // has not been logged yet (`report_failure`).
+    failed: Option<Failure>,
+    failure_log: FailureLog,
+    malformed_log: MalformedLog,
+    refusal_log: RefusalLog,
     write_batch: WriteBatch,
     event_backlog_limit: EventBacklogLimit,
-    // The interval the FSM last armed the KeepaliveTimer with, so that sending
-    // an UPDATE can restart it.
+    // Shortens the KeepaliveTimer and the ConnectRetryTimer each time one is
+    // armed (RFC 4271 §10).
+    jitter: TimerJitter,
+    // The interval the FSM last started the KeepaliveTimer with, before
+    // jitter, so that sending an UPDATE can restart it.
     keepalive_interval: Option<Duration>,
     // The value the FSM started the SendHoldTimer with, so that sending a
     // message can restart it. `None` while it is stopped.
@@ -974,8 +1058,8 @@ struct Session<T: BgpTransport> {
     // ends relative to an inbound connection.
     #[cfg(test)]
     test_dials: Option<mpsc::UnboundedSender<tokio::sync::oneshot::Sender<io::Result<TcpStream>>>>,
-    // Test-only: told each time a collision candidate's OPEN passes validation
-    // and the candidate is kept pending, so a test can wait for that instead
+    // Test-only: told each time a collision candidate's OPEN passes validation,
+    // before anything is done about it, so a test can wait for that instead
     // of sleeping.
     #[cfg(test)]
     test_candidate_validated: Option<mpsc::UnboundedSender<crate::fsm::State>>,
@@ -999,8 +1083,7 @@ struct Session<T: BgpTransport> {
     transport_identity: Option<ConnectionIdentity>,
     // A second incoming connection staged while resolving a potential RFC
     // 4271 §6.8 collision or RFC 4724 §4.2 GR override. `None` unless a
-    // genuine second connection is currently being staged or held pending
-    // the primary's own identity; see `CollisionCandidate`,
+    // genuine second connection is waiting for its OPEN; see `CollisionCandidate`,
     // `handle_collision_candidate_message`, and
     // `try_resolve_pending_candidate`.
     pending_collision_candidate: Option<CollisionCandidate<T>>,
@@ -1073,8 +1156,15 @@ impl<T: BgpTransport> Session<T> {
             turns: Turns::default(),
             hold_grace: HoldGrace::new(HoldGrace::DEFAULT_LIMIT),
             refused_by_peer: false,
+            failed_send: None,
+            retries_exhausted: false,
+            failed: None,
+            failure_log: FailureLog::default(),
+            malformed_log: MalformedLog::default(),
+            refusal_log: RefusalLog::default(),
             write_batch: WriteBatch::DEFAULT,
             event_backlog_limit: EventBacklogLimit::DEFAULT,
+            jitter: TimerJitter::random(),
             keepalive_interval: None,
             send_hold_interval: None,
             abort_on_close: false,
@@ -1112,29 +1202,25 @@ impl<T: BgpTransport> Session<T> {
             // FSM only emits SessionTerminated from that state.
             let established = self.fsm.is_established();
             let reason_from_input = established.then(|| match &input {
+                // The caller keeps the session down; always flush.
+                FsmInput::ManualStop => Some(TerminationReason::OperatorStop(Some(cease(
+                    CeaseError::AdministrativeShutdown,
+                )))),
+                FsmInput::NotificationToSend(n) => {
+                    Some(TerminationReason::OperatorStop(Some(n.clone())))
+                }
+                FsmInput::CloseWithoutNotification => Some(TerminationReason::OperatorStop(None)),
+                FsmInput::SendHoldTimerExpired => Some(TerminationReason::SendHoldTimerExpired),
                 // Peer sent a NOTIFICATION — carry it so the daemon can
                 // apply RFC 8538 logic (HardReset vs. non-HardReset).
-                FsmInput::MessageReceived(BgpMessage::Notification(n)) => {
-                    Some(TerminationReason::Notification(n.clone()))
+                // Otherwise it depends on what this side sends in response.
+                other => {
+                    received_notification(other).map(|n| TerminationReason::Notification(n.clone()))
                 }
-                // The caller keeps the session down; always flush.
-                FsmInput::ManualStop
-                | FsmInput::NotificationToSend(_)
-                | FsmInput::CloseWithoutNotification => Some(TerminationReason::OperatorStop),
-                FsmInput::SendHoldTimerExpired => Some(TerminationReason::SendHoldTimerExpired),
-                // A NOTIFICATION was received, if only in part (RFC 4724 §4).
-                FsmInput::DecodeFailed(failure) => match failure.class() {
-                    DecodeFailureClass::Notification(n) => {
-                        Some(TerminationReason::Notification(n.clone()))
-                    }
-                    _ => None,
-                },
-                // Depends on what this side sends in response.
-                _ => None,
             });
             // A teardown this side chose — `ManualStop`, `NotificationToSend`,
-            // or an `AutomaticStop` that applies (it is ignored outside
-            // Established) — must close any staged/pending collision
+            // or an `AutomaticStop` (which this task only ever gives the FSM
+            // in Established) — must close any staged/pending collision
             // candidate outright, whatever state the FSM ends up in. All three
             // land in Idle, exactly like `HoldTimerExpired` or a NOTIFICATION
             // from the peer, so `try_resolve_pending_candidate` cannot tell
@@ -1155,7 +1241,7 @@ impl<T: BgpTransport> Session<T> {
             if let Some(notification) = teardown_notification
                 && let Some(candidate) = self.pending_collision_candidate.take()
             {
-                self.close_candidate(candidate, notification);
+                self.close_candidate(candidate, notification, true);
             }
             // A candidate goes without a NOTIFICATION too when the session's
             // own connection does: the peer is to see the connections fail.
@@ -1179,33 +1265,45 @@ impl<T: BgpTransport> Session<T> {
             if matches!(input, FsmInput::CloseWithoutNotification) {
                 self.farewell = Farewell::Settled(NotificationDelivery::NotOwed);
             }
-            self.refused_by_peer = matches!(
-                &input,
-                FsmInput::MessageReceived(BgpMessage::Notification(n)) if refuses_retry(n)
-            );
+            self.refused_by_peer = is_refusal(&input);
+            match &input {
+                // The session is to be down now, so an earlier failure still
+                // waiting on a collision candidate no longer says why.
+                FsmInput::ManualStop
+                | FsmInput::NotificationToSend(_)
+                | FsmInput::CloseWithoutNotification => {
+                    self.failed = None;
+                    self.retries_exhausted = false;
+                }
+                // RFC 4271 §8.2.2 Connect, Event 9: the dial in progress is
+                // dropped for a new one.
+                FsmInput::ConnectRetryTimerExpired if self.connect_task.is_some() => {
+                    self.connection_failed(
+                        "no answer to the connection attempt before the ConnectRetryTimer expired"
+                            .to_owned(),
+                    );
+                }
+                _ => {}
+            }
             let outputs = self.fsm.process(input);
             // Set before `execute`, which puts it in the event.
             if let Some(reason) = reason_from_input {
                 self.termination_reason = reason.unwrap_or_else(|| local_reason(&outputs));
             }
             if !self.execute(outputs) {
-                // A TCP send failed; feed TcpFailed back into the FSM.
                 // The reason already set stands: a NOTIFICATION this side
                 // generated still counts when it could not be written.
-                let recovery = self.fsm.process(FsmInput::TcpFailed);
-                let _ = self.execute(recovery);
+                self.write_failed();
             }
             self.refused_by_peer = false;
             #[cfg(test)]
             if let Some(states) = &self.test_fsm_states {
                 let _ = states.send(self.fsm.state());
             }
-            // Cheap no-op unless a collision candidate is both staged and
-            // already holding a validated OPEN (see `CollisionCandidate`).
-            // Whatever `input` just did to `self.fsm`'s state — reaching
-            // OpenConfirm from OpenSent (learning the primary's own peer
-            // BGP Identifier for the first time) or dying entirely — may be
-            // exactly what a deferred candidate decision was waiting on.
+            // A no-op unless a collision candidate holds a validated OPEN.
+            // That is settled as the OPEN is read (#791), so none should be
+            // waiting here; one that is gets its decision on the state
+            // `input` has led to.
             self.try_resolve_pending_candidate();
             if let Some(exit) = self.exit {
                 self.finish(exit).await;
@@ -1235,6 +1333,8 @@ impl<T: BgpTransport> Session<T> {
         // Before `Retired` can be seen, so that its receiver can tell this
         // session's senders from those of a replacement.
         self.cmd_rx.close();
+        self.summarise_malformed();
+        self.summarise_refusals();
         let closing = self.closing.take();
         // The deadline `keep_closing` set when the connection began to close.
         let deadline = self
@@ -1309,6 +1409,9 @@ impl<T: BgpTransport> Session<T> {
         }
 
         loop {
+            // The FSM has acted on the last input, so the timer for the next
+            // attempt is armed.
+            self.report_ended_attempt();
             if let Some(input) = self.pump_updates(None) {
                 return input;
             }
@@ -1343,8 +1446,8 @@ impl<T: BgpTransport> Session<T> {
                 None => (None, None),
             };
             let closing = self.closing.as_mut();
-            // A staged candidate is read only until its OPEN has validated;
-            // after that it is held pending a decision (see
+            // A staged candidate is read only until its OPEN has validated,
+            // which settles what becomes of it (see
             // `try_resolve_pending_candidate`). Its writer carries our OPEN
             // (see `stage_collision_candidate`).
             let (candidate_reader, candidate_out) = match &mut self.pending_collision_candidate {
@@ -1365,9 +1468,8 @@ impl<T: BgpTransport> Session<T> {
                 }
 
                 result = flush_pending(out) => {
-                    if result.is_err() {
-                        self.drop_connection();
-                        return FsmInput::TcpFailed;
+                    if let Err(e) = result {
+                        return self.write_error(&e);
                     }
                 }
 
@@ -1448,6 +1550,8 @@ impl<T: BgpTransport> Session<T> {
                 // the session's history.
                 if self.fsm.state() == crate::fsm::State::Idle {
                     self.damping.manual_start();
+                    self.retries_exhausted = false;
+                    self.failure_log.start_over();
                 }
                 Some(FsmInput::ManualStart)
             }
@@ -1476,14 +1580,31 @@ impl<T: BgpTransport> Session<T> {
                 }
                 Some(input)
             }
-            Some(SessionCommand::AutomaticStop(msg)) => Some(FsmInput::AutomaticStop(msg)),
+            Some(SessionCommand::AutomaticStop {
+                session,
+                notification,
+            }) => {
+                // This task closes the queue as the session it names ends, so
+                // an open one means that session is Established now.
+                if session.0.is_closed() {
+                    tracing::debug!(
+                        peer = %self.config.peer_addr,
+                        state = ?self.fsm.state(),
+                        error = ?notification.error,
+                        "ignoring a reset meant for a session that has ended"
+                    );
+                    return None;
+                }
+                Some(FsmInput::AutomaticStop(notification))
+            }
             // `None` when the incoming connection is rejected or staged.
             Some(SessionCommand::IncomingConnection(stream)) => {
                 self.handle_incoming_connection(stream)
             }
             Some(SessionCommand::RouteRefresh(rr)) => {
                 if self.fsm.is_established() && !self.send_message(BgpMessage::RouteRefresh(rr)) {
-                    return Some(FsmInput::TcpFailed);
+                    // What the FSM is to hear of it, as in `write_failed`.
+                    return Some(self.failed_send.take().unwrap_or(FsmInput::TcpFailed));
                 }
                 None
             }
@@ -1510,22 +1631,33 @@ impl<T: BgpTransport> Session<T> {
         let Some(link) = &mut self.link else {
             return true;
         };
-        if let BgpMessage::Notification(n) = &msg {
+        let closing = if let BgpMessage::Notification(n) = &msg {
             log_notification_sent(
                 self.config.peer_addr.ip(),
                 n,
                 Connection::Session(self.fsm.state()),
             );
-        }
-        let queued = link.out.queue(msg);
-        if let Err(e) = &queued {
-            tracing::error!(peer = %self.config.peer_addr, error = %e, "could not queue a message");
-        }
-        if queued.is_err() || matches!(link.out.try_flush(), Some(Err(_))) {
+            true
+        } else {
+            false
+        };
+        let written = match link.out.queue(msg) {
+            Ok(_) => link.out.try_flush().unwrap_or(Ok(())),
+            Err(e) => {
+                tracing::error!(peer = %self.config.peer_addr, error = %e, "could not queue a message");
+                Err(e)
+            }
+        };
+        let Err(e) = written else {
+            return true;
+        };
+        // This side was closing the connection anyway, and has logged why.
+        if closing {
             self.drop_connection();
-            return false;
+        } else {
+            self.failed_send = Some(self.write_error(&e));
         }
-        true
+        false
     }
 
     /// Move one batch of the daemon's UPDATEs into the write buffer, if the
@@ -1558,8 +1690,7 @@ impl<T: BgpTransport> Session<T> {
                         error = %e,
                         "could not queue an UPDATE"
                     );
-                    self.drop_connection();
-                    return Some(FsmInput::TcpFailed);
+                    return Some(self.write_error(&e));
                 }
             };
             queued += bytes;
@@ -1572,10 +1703,8 @@ impl<T: BgpTransport> Session<T> {
         if queued == 0 {
             return None;
         }
-        let failed = matches!(link.out.try_flush(), Some(Err(_)));
-        if failed {
-            self.drop_connection();
-            return Some(FsmInput::TcpFailed);
+        if let Some(Err(e)) = link.out.try_flush() {
+            return Some(self.write_error(&e));
         }
         // RFC 4271 §8.2.2 Established: "Each time the local system sends a
         // KEEPALIVE or UPDATE message, it restarts its KeepaliveTimer, unless
@@ -1583,10 +1712,45 @@ impl<T: BgpTransport> Session<T> {
         if let Some(interval) = self.keepalive_interval
             && self.deadlines.get(Timer::Keepalive).is_some()
         {
-            self.deadlines
-                .arm(Timer::Keepalive, Instant::now() + interval);
+            self.arm_keepalive_timer(interval);
         }
         None
+    }
+
+    /// Arms the `KeepaliveTimer` with `interval` less a new jitter.
+    ///
+    /// Not called with a negotiated `HoldTime` of zero: "periodic KEEPALIVE
+    /// messages MUST NOT be sent" then (RFC 4271 §4.4), so the FSM never
+    /// starts the timer.
+    fn arm_keepalive_timer(&mut self, interval: Duration) {
+        let floor = if crate::mutants::active(crate::mutants::Mutant::KeepaliveJitterHasNoFloor) {
+            Duration::ZERO
+        } else {
+            MIN_KEEPALIVE_INTERVAL
+        };
+        let wait = self.jitter.apply(interval, floor);
+        self.deadlines.arm(Timer::Keepalive, Instant::now() + wait);
+    }
+
+    /// Arms the `ConnectRetryTimer` with the configured time less a new jitter.
+    fn arm_connect_retry_timer(&mut self) {
+        let wait = self
+            .jitter
+            .apply(self.config.connect_retry_time, MIN_CONNECT_RETRY_TIME);
+        self.deadlines
+            .arm(Timer::ConnectRetry, Instant::now() + wait);
+    }
+
+    /// Arms the `HoldTimer` with exactly `hold_time`: RFC 4271 §10 asks for no
+    /// jitter on it, and the peer relies on the negotiated value (§6.5).
+    fn arm_hold_timer(&mut self, hold_time: Duration) {
+        let wait = if crate::mutants::active(crate::mutants::Mutant::JitterOnHoldTimer) {
+            self.jitter.apply(hold_time, Duration::ZERO)
+        } else {
+            hold_time
+        };
+        self.deadlines.arm(Timer::Hold, Instant::now() + wait);
+        self.hold_grace.reset();
     }
 
     /// RFC 9687 §4.3: "Each time the local system sends a BGP message, it
@@ -1599,8 +1763,9 @@ impl<T: BgpTransport> Session<T> {
     ///
     /// The transport is asked after every write, and with `look` even if
     /// nothing was written (the timer's own paths). While a message is
-    /// outstanding it is also asked every [`SEND_HOLD_CHECKS`]th of the
-    /// `SendHoldTime`, so that an acknowledgement is seen within that long.
+    /// outstanding it is also asked every [`PROGRESS_CHECK`], or
+    /// [`SEND_HOLD_CHECKS`]th of the `SendHoldTime` if that is sooner, so that
+    /// an acknowledgement is seen within that long.
     ///
     /// Returns whether a message was sent since the transport was last asked.
     /// Every path from a write to here is synchronous, so "now" is at most
@@ -1617,17 +1782,20 @@ impl<T: BgpTransport> Session<T> {
             Some(ack) => (ack.newly > 0, ack.outstanding),
             None => (written, false),
         };
-        if let Some(interval) = self.send_hold_interval {
-            let now = Instant::now();
-            if sent {
-                self.deadlines.arm(Timer::SendHold, now + interval);
-            }
-            if !outstanding {
-                self.deadlines.cancel(Timer::SendHoldCheck);
-            } else if self.deadlines.get(Timer::SendHoldCheck).is_none() {
-                self.deadlines
-                    .arm(Timer::SendHoldCheck, now + interval / SEND_HOLD_CHECKS);
-            }
+        let now = Instant::now();
+        link.out.progress().looked(sent, outstanding, now);
+        if sent && let Some(interval) = self.send_hold_interval {
+            self.deadlines.arm(Timer::SendHold, now + interval);
+        }
+        // Without a SendHoldTimer too (a negotiated HoldTime of zero): the
+        // progress is still reported.
+        if !outstanding {
+            self.deadlines.cancel(Timer::SendHoldCheck);
+        } else if self.deadlines.get(Timer::SendHoldCheck).is_none() {
+            let wait = self.send_hold_interval.map_or(PROGRESS_CHECK, |hold| {
+                PROGRESS_CHECK.min(hold / SEND_HOLD_CHECKS)
+            });
+            self.deadlines.arm(Timer::SendHoldCheck, now + wait);
         }
         sent
     }
@@ -1695,12 +1863,14 @@ impl<T: BgpTransport> Session<T> {
                 // RFC 4271 §8.2.2 OpenSent, Event 10: "sends a NOTIFICATION
                 // message with the error code Hold Timer Expired".
                 if let Some(candidate) = self.pending_collision_candidate.take() {
+                    let in_full = self.refuse(Refusal::OpenTimeout);
                     self.close_candidate(
                         candidate,
                         NotificationMessage {
                             error: NotificationError::HoldTimerExpired,
                             data: vec![],
                         },
+                        in_full,
                     );
                 }
                 self.deadlines.cancel(Timer::CandidateOpen);
@@ -1718,7 +1888,41 @@ impl<T: BgpTransport> Session<T> {
                 self.deadlines.cancel(Timer::CloseFlush);
                 None
             }
+            Timer::MalformedSummary => {
+                self.summarise_malformed();
+                None
+            }
+            Timer::RefusalSummary => {
+                self.summarise_refusals();
+                None
+            }
         }
+    }
+
+    /// Logs the malformed path attributes that no line has told of yet.
+    fn summarise_malformed(&mut self) {
+        self.deadlines.cancel(Timer::MalformedSummary);
+        self.malformed_log
+            .summarise(self.config.peer_addr.ip(), Instant::now());
+    }
+
+    /// Counts a connection that did not become the session's, and returns
+    /// whether its lines are logged in full.
+    fn refuse(&mut self, refusal: Refusal) -> bool {
+        let in_full = self
+            .refusal_log
+            .record(self.config.peer_addr.ip(), refusal, Instant::now());
+        if let Some(due) = self.refusal_log.summary_due() {
+            self.deadlines.arm(Timer::RefusalSummary, due);
+        }
+        in_full
+    }
+
+    /// Logs the refused connections that no line has told of yet.
+    fn summarise_refusals(&mut self) {
+        self.deadlines.cancel(Timer::RefusalSummary);
+        self.refusal_log
+            .summarise(self.config.peer_addr.ip(), Instant::now());
     }
 
     /// The `HoldTimer` is overdue.
@@ -1797,12 +2001,14 @@ impl<T: BgpTransport> Session<T> {
             ttl::family_of(self.config.peer_addr.ip()),
             self.config.ttl,
         ) {
-            tracing::error!(
-                peer = %self.config.peer_addr,
-                ttl = %self.config.ttl,
-                error = %e,
-                "rejecting incoming connection: the session's TTL could not be set on it"
-            );
+            if self.refuse(Refusal::Ttl) {
+                tracing::error!(
+                    peer = %self.config.peer_addr,
+                    ttl = %self.config.ttl,
+                    error = %e,
+                    "rejecting incoming connection: the session's TTL could not be set on it"
+                );
+            }
             drop(stream);
             return None;
         }
@@ -1880,7 +2086,9 @@ impl<T: BgpTransport> Session<T> {
             // BGP-Identifier comparison applies here at all, so there's
             // nothing to stage or read.
             State::Established => {
-                tracing::warn!(
+                let in_full = self.refuse(Refusal::AlreadyEstablished);
+                warn_or_debug!(
+                    in_full,
                     peer = %self.config.peer_addr,
                     "BGP collision: already established, rejecting duplicate incoming connection"
                 );
@@ -1896,7 +2104,7 @@ impl<T: BgpTransport> Session<T> {
     /// the session's connection attempt: success is RFC 4271 Event 16
     /// (`Tcp_CR_Acked`) and returns `TcpConnected`; failure is Event 18 and
     /// returns `TcpFailed`. (A `link` can be left over in those states — a
-    /// candidate adopted after the primary failed into Idle, see `TODO.md` —
+    /// candidate adopted after the primary failed into Idle, #165 —
     /// but the FSM never sent an OPEN on it, so it is not the session's
     /// connection, and the dial replaces it as before.)
     ///
@@ -1951,7 +2159,10 @@ impl<T: BgpTransport> Session<T> {
                     self.link = Some(Link::new(self.connect_factory.as_ref().unwrap()(stream)));
                     FsmInput::TcpConnected
                 }
-                Err(_) => FsmInput::TcpFailed,
+                Err(e) => {
+                    self.connection_failed(format!("could not connect: {e}"));
+                    FsmInput::TcpFailed
+                }
             });
         }
 
@@ -2095,6 +2306,7 @@ impl<T: BgpTransport> Session<T> {
             open: None,
             purpose,
             sent_open,
+            failure_counted: false,
         });
         self.deadlines.arm(
             Timer::CandidateOpen,
@@ -2105,13 +2317,13 @@ impl<T: BgpTransport> Session<T> {
     /// Notes the NOTIFICATION with which the peer closes a collision candidate:
     /// the same line as the session's own connection (ADR-079), marked as the
     /// candidate's.
-    fn log_candidate_notification(&self, notification: &NotificationMessage) {
+    fn log_candidate_notification(&self, notification: &NotificationMessage, in_full: bool) {
         log_notification_received(
             self.config.peer_addr.ip(),
             notification,
-            Connection::CollisionCandidate,
+            Connection::CollisionCandidate { in_full },
         );
-        log_shutdown_communication(self.config.peer_addr, notification);
+        log_shutdown_communication(self.config.peer_addr, notification, in_full);
         tracing::debug!(
             peer = %self.config.peer_addr,
             notification = ?notification,
@@ -2126,11 +2338,12 @@ impl<T: BgpTransport> Session<T> {
         &self,
         mut candidate: CollisionCandidate<T>,
         notification: NotificationMessage,
+        in_full: bool,
     ) {
         log_notification_sent(
             self.config.peer_addr.ip(),
             &notification,
-            Connection::CollisionCandidate,
+            Connection::CollisionCandidate { in_full },
         );
         if candidate
             .link
@@ -2139,6 +2352,62 @@ impl<T: BgpTransport> Session<T> {
             .is_ok()
         {
             let _ = candidate.link.out.try_flush();
+        }
+    }
+
+    /// The peer is closing `candidate` itself, with `n` in place of an OPEN. A
+    /// candidate that has our OPEN is in `OpenSent`, where RFC 4271 §8.2.2
+    /// answers a version error (Event 24) with nothing and any other
+    /// NOTIFICATION (Event 25) with an FSM Error, as the session's own
+    /// connection does (`Fsm::on_open_sent`). `close_candidate` sends nothing
+    /// to one that has not had our OPEN.
+    fn close_notified_candidate(
+        &mut self,
+        candidate: CollisionCandidate<T>,
+        n: NotificationMessage,
+    ) {
+        let in_full = self.refuse(Refusal::PeerNotification);
+        self.log_candidate_notification(&n, in_full);
+        if let Some(sent) = &candidate.sent_open {
+            self.fsm.note_candidate_refusal(sent, &n);
+        }
+        if refuses_retry(&n) && candidate.purpose == CollisionPurpose::Collision {
+            self.count_candidate_refusal(candidate.failure_counted);
+        }
+        if crate::fsm::is_version_error(&n) {
+            drop(candidate);
+        } else {
+            self.close_candidate(
+                candidate,
+                NotificationMessage {
+                    error: NotificationError::FsmErrorOpenSent,
+                    data: vec![BgpMessage::Notification(n).type_code()],
+                },
+                in_full,
+            );
+        }
+    }
+
+    /// The peer has refused the attempt on a collision candidate. RFC 4486 §4
+    /// bounds the attempts it refuses (#647), and this one counts whether the
+    /// session's own connection fails before the refusal or after it.
+    /// `failure_counted` is the candidate's: damping has counted the attempt
+    /// it belongs to as a failure.
+    fn count_candidate_refusal(&mut self, failure_counted: bool) {
+        use crate::fsm::State;
+
+        if failure_counted {
+            if !self.damping.failed_attempt_was_refused() && self.fsm.state() == State::Idle {
+                self.deadlines.cancel(Timer::IdleHold);
+                self.retries_exhausted = true;
+            }
+        } else if matches!(
+            self.fsm.state(),
+            // In Connect and Active the attempt goes on: a connection that
+            // fails in OpenSent takes the session to Active, to dial again.
+            State::Connect | State::Active | State::OpenSent | State::OpenConfirm
+        ) {
+            self.damping.refused_on_the_other_connection();
         }
     }
 
@@ -2170,25 +2439,8 @@ impl<T: BgpTransport> Session<T> {
 
         let open = match msg {
             Some(Ok(BgpMessage::Open(open))) => open,
-            // The peer is closing this connection itself. A candidate that
-            // has our OPEN is in OpenSent, where RFC 4271 §8.2.2 answers a
-            // version error (Event 24) with nothing and any other
-            // NOTIFICATION (Event 25) with an FSM Error, as the session's
-            // own connection does (`Fsm::on_open_sent`). `close_candidate`
-            // sends nothing to one that has not had our OPEN.
             Some(Ok(BgpMessage::Notification(n))) => {
-                self.log_candidate_notification(&n);
-                if crate::fsm::is_version_error(&n) {
-                    drop(candidate);
-                } else {
-                    self.close_candidate(
-                        candidate,
-                        NotificationMessage {
-                            error: NotificationError::FsmErrorOpenSent,
-                            data: vec![BgpMessage::Notification(n).type_code()],
-                        },
-                    );
-                }
+                self.close_notified_candidate(candidate, n);
                 return;
             }
             Some(Ok(other)) => {
@@ -2200,12 +2452,14 @@ impl<T: BgpTransport> Session<T> {
                 // RFC 4271 §8.2.2 OpenSent, "any other event": "sends the
                 // NOTIFICATION with the Error Code Finite State Machine
                 // Error"; RFC 6608 §4, subcode 1, data the message type.
+                let in_full = self.refuse(Refusal::Open);
                 self.close_candidate(
                     candidate,
                     NotificationMessage {
                         error: NotificationError::FsmErrorOpenSent,
                         data: vec![other.type_code()],
                     },
+                    in_full,
                 );
                 return;
             }
@@ -2223,26 +2477,27 @@ impl<T: BgpTransport> Session<T> {
             }
         };
 
-        if let Err((error, data)) = self.fsm.validate_open(&open) {
-            tracing::warn!(
+        let in_full = self.refusal_log.has_room(Instant::now());
+        if let Err((error, data)) = self.fsm.validate_open(&open, in_full) {
+            let in_full = self.refuse(Refusal::Open);
+            warn_or_debug!(
+                in_full,
                 peer = %self.config.peer_addr,
                 candidate_bgp_id = %open.bgp_id,
                 error = ?error,
                 "rejecting collision candidate: OPEN failed validation; \
                  existing connection (if any) left undisturbed"
             );
-            self.reject_candidate_open(candidate, NotificationMessage { error, data });
+            self.reject_candidate_open(candidate, NotificationMessage { error, data }, in_full);
             return;
         }
 
         // RFC 4271 §6.8's own collision definition only applies to a
         // genuine reversed pair. This check doesn't depend on any
-        // FSM-state-specific logic — it's already fully known — so it's
-        // resolved here immediately rather than deferred, unlike the
-        // BGP-Identifier tiebreak below (which needs `try_resolve_pending_candidate`
-        // for the `OpenSent` case). Skipped entirely for a GR-purpose
-        // candidate (not a simultaneous-dial scenario at all — see
-        // `try_resolve_pending_candidate`'s doc comment).
+        // FSM-state-specific logic, so it comes before
+        // `try_resolve_pending_candidate`. Skipped entirely for a GR-purpose
+        // candidate (not a simultaneous-dial scenario at all — see that
+        // function's doc comment).
         //
         // Gated on `candidate.purpose` (fixed at staging time), not on
         // `self.fsm.state()` right now — the primary may have already moved
@@ -2272,7 +2527,9 @@ impl<T: BgpTransport> Session<T> {
                 .transport_identity
                 .is_some_and(|e| e.is_reversed_pair_with(candidate.identity))
         {
-            tracing::warn!(
+            let in_full = self.refuse(Refusal::Collision);
+            warn_or_debug!(
+                in_full,
                 peer = %self.config.peer_addr,
                 candidate_bgp_id = %open.bgp_id,
                 candidate_identity = ?candidate.identity,
@@ -2284,7 +2541,7 @@ impl<T: BgpTransport> Session<T> {
             // 4486 §4: a speaker that decides "to disallow a BGP connection
             // ... after the speaker accepts a transport protocol connection"
             // SHOULD send Cease / "Connection Rejected".
-            self.close_candidate(candidate, cease(CeaseError::ConnectionRejected));
+            self.close_candidate(candidate, cease(CeaseError::ConnectionRejected), in_full);
             return;
         }
 
@@ -2310,31 +2567,27 @@ impl<T: BgpTransport> Session<T> {
         if let FramingError::Codec(failure) = e
             && let Some(notification) = failure.reply_in_open_sent()
         {
-            self.close_candidate(candidate, notification);
+            let in_full = self.refuse(Refusal::Open);
+            self.close_candidate(candidate, notification, in_full);
         }
     }
 
     /// Attempts to resolve a staged, already-validated collision candidate
     /// (`pending_collision_candidate.open.is_some()`) against the *current*
     /// primary-connection state. Called right after a candidate clears
-    /// validation, and unconditionally after every `FsmInput` `run()`
-    /// processes — covering both events that might newly permit a decision
-    /// that couldn't be made when the candidate first validated: the
-    /// primary reaching `OpenConfirm` from `OpenSent` (learning its peer's
-    /// real BGP Identifier for the first time) or dying entirely. A cheap
-    /// no-op whenever there's no candidate, or it hasn't validated an OPEN
-    /// yet, or the primary's own state still doesn't permit a decision.
+    /// validation, and after every `FsmInput` `run()` processes. A no-op
+    /// when there's no candidate or it hasn't validated an OPEN yet.
     ///
     /// RFC 4271 §6.8's collision-resolution procedure only triggers when an
     /// existing connection's peer BGP Identifier equals the *new*
-    /// connection's, as carried in its own OPEN message. The pre-fix
-    /// version of this code ignored that in `OpenSent` — it just always
-    /// adopted, since the existing connection's ID isn't known yet — but
-    /// RFC 4271 §6.8 doesn't sanction examining an `OpenSent` connection at
-    /// all except "if [the implementation] knows the BGP Identifier of the
-    /// peer by means outside of the protocol," which this implementation
-    /// has no way to do. So rather than guessing, an `OpenSent` primary
-    /// defers the decision until its own OPEN arrives (or it dies).
+    /// connection's, as carried in its own OPEN message. In `OpenSent` that
+    /// is not known, and §6.8 doesn't sanction examining such a connection
+    /// except "if [the implementation] knows the BGP Identifier of the peer
+    /// by means outside of the protocol", which this one has no way to do.
+    /// So neither connection is closed: the candidate goes on, as its own
+    /// state machine would (§8.2.2 `OpenSent`, Event 19), and the primary
+    /// becomes the candidate until its own OPEN arrives
+    /// (`swap_with_candidate`, #791).
     ///
     /// Also applies the identical identity gap fix to the RFC 4724 §4.2 GR
     /// override, which previously had no identity check at all — any second
@@ -2367,6 +2620,14 @@ impl<T: BgpTransport> Session<T> {
         let purpose = candidate.purpose;
         let origin = candidate.identity.origin;
 
+        if purpose == CollisionPurpose::Collision
+            && self.fsm.state() == State::OpenSent
+            && !crate::mutants::active(crate::mutants::Mutant::SecondConnectionWaitsInOpenSent)
+        {
+            self.swap_with_candidate();
+            return;
+        }
+
         // `None` defers the decision.
         let Some(decision) = self.candidate_decision(purpose, origin, &open) else {
             return;
@@ -2378,7 +2639,9 @@ impl<T: BgpTransport> Session<T> {
             .expect("checked Some above; state() calls above don't touch this field");
 
         if let Err(notification) = decision {
-            tracing::warn!(
+            let in_full = self.refuse(Refusal::Collision);
+            warn_or_debug!(
+                in_full,
                 peer = %self.config.peer_addr,
                 candidate_bgp_id = %open.bgp_id,
                 fsm_state = ?self.fsm.state(),
@@ -2387,14 +2650,13 @@ impl<T: BgpTransport> Session<T> {
                  its BGP Identifier does not match the existing connection's peer, \
                  or the existing connection has moved on"
             );
-            self.close_candidate(candidate, notification);
+            self.close_candidate(candidate, notification, in_full);
             return;
         }
 
         match self.fsm.state() {
-            // The decision is only ever `Ok` for `OpenSent` when `purpose` is
-            // `Collision`, and that arm `return`s early to defer — so
-            // adopting while still `OpenSent` is impossible.
+            // In `OpenSent` a `Collision` candidate has changed places above
+            // and any other is refused, so none is adopted.
             State::OpenSent => unreachable!(
                 "try_resolve_pending_candidate: adopting is unreachable while OpenSent"
             ),
@@ -2406,6 +2668,8 @@ impl<T: BgpTransport> Session<T> {
                     "BGP collision: adopting validated candidate connection, closing existing"
                 );
                 let outputs = self.fsm.process(FsmInput::CollisionDetected);
+                // The FSM has given this connection up. That the Cease could
+                // not be written on it is no failure of the candidate's.
                 let _ = self.execute(outputs);
             }
             State::Established => {
@@ -2426,6 +2690,7 @@ impl<T: BgpTransport> Session<T> {
                 // keys on (TerminationReason::Unclean).
                 self.termination_reason = TerminationReason::Unclean;
                 let outputs = self.fsm.process(FsmInput::CollisionDetected);
+                // Sends nothing (RFC 4724 §5), so no send can fail.
                 let _ = self.execute(outputs);
             }
             // The session's connection failed and took it to Idle (issue
@@ -2450,11 +2715,13 @@ impl<T: BgpTransport> Session<T> {
                      collision candidate"
                 );
                 let outputs = self.fsm.process(FsmInput::AutomaticStartPassive);
+                // Sends nothing, so no send can fail.
                 let _ = self.execute(outputs);
                 if self.fsm.state() == State::Idle {
                     // The FSM would not start (RFC 7607 §2, a local AS of 0):
                     // Idle still refuses the connection.
-                    self.close_candidate(candidate, cease(CeaseError::ConnectionRejected));
+                    let in_full = self.refuse(Refusal::Collision);
+                    self.close_candidate(candidate, cease(CeaseError::ConnectionRejected), in_full);
                     return;
                 }
             }
@@ -2463,6 +2730,75 @@ impl<T: BgpTransport> Session<T> {
             }
         }
 
+        self.adopt_candidate(candidate, open);
+    }
+
+    /// The candidate's OPEN is valid and the session's own connection, in
+    /// `OpenSent`, has not had one: the two change places (#791).
+    ///
+    /// RFC 4271 §8.2.2 `OpenSent`, Event 19: the candidate's machine "sends a
+    /// KEEPALIVE message" and "changes its state to `OpenConfirm`". §6.8 has
+    /// "connections that are in the `OpenConfirm` state" to examine, and there
+    /// is none, so nothing is closed yet. Our OPEN has gone out on both
+    /// connections, so both are in `OpenSent`, and the one state machine can
+    /// stand for either: it follows the connection that moves on. The other
+    /// waits for its OPEN as the candidate, and if that comes, §6.8 is decided
+    /// then (see `candidate_decision`).
+    ///
+    /// Does nothing if there are no two such connections to exchange.
+    fn swap_with_candidate(&mut self) {
+        let (Some(link), Some(candidate), Some(identity)) = (
+            self.link.as_mut(),
+            self.pending_collision_candidate.as_mut(),
+            self.transport_identity,
+        ) else {
+            return;
+        };
+        let Some(open) = candidate.open.take() else {
+            return;
+        };
+        std::mem::swap(link, &mut candidate.link);
+        self.transport_identity = Some(candidate.identity);
+        self.local_addr = Some(candidate.identity.local);
+        candidate.identity = identity;
+        let sent_on_ours = self.fsm.current_open();
+        if let Some(sent) = std::mem::replace(&mut candidate.sent_open, sent_on_ours) {
+            self.fsm.current_open_was(&sent);
+        }
+        // As when a candidate is adopted: an earlier connection that failed
+        // while this one waited was the loss of a duplicate.
+        if std::mem::take(&mut candidate.failure_counted) {
+            self.damping.attempt_goes_on();
+        }
+        // The HoldTimer that connection has been running since our OPEN still
+        // ends the wait for the peer's (§8.2.2 `OpenSent`, Event 10). Read
+        // before the FSM restarts the timer for the other connection.
+        let limit = Instant::now() + self.collision_candidate_open_timeout;
+        let until = self
+            .deadlines
+            .get(Timer::Hold)
+            .map_or(limit, |hold| hold.min(limit));
+        self.deadlines.arm(Timer::CandidateOpen, until);
+        tracing::info!(
+            peer = %self.config.peer_addr,
+            peer_bgp_id = %open.bgp_id,
+            "the peer's OPEN came on a second connection first; carrying on over that one"
+        );
+        let outputs = self
+            .fsm
+            .process(FsmInput::MessageReceived(BgpMessage::Open(open)));
+        if !self.execute(outputs) {
+            self.write_failed();
+        }
+    }
+
+    /// Makes `candidate`, whose OPEN is `open`, the session's connection. The
+    /// FSM is in Active or Connect.
+    fn adopt_candidate(&mut self, candidate: CollisionCandidate<T>, open: OpenMessage) {
+        self.retries_exhausted = false;
+        if candidate.failure_counted {
+            self.damping.attempt_goes_on();
+        }
         let sent_open = candidate.sent_open;
         self.link = Some(candidate.link);
         self.transport_identity = Some(candidate.identity);
@@ -2477,7 +2813,13 @@ impl<T: BgpTransport> Session<T> {
         // A candidate staged with our OPEN already has it: the peer has seen
         // one OPEN on this connection, and a second would be an unexpected
         // message there (RFC 6608 §4). The FSM builds the same message
-        // (`Fsm::current_open`), so that one is withheld.
+        // (`Fsm::current_open`), so that one is withheld. Told of it, because
+        // the next OPEN could otherwise differ in its capabilities (RFC 5492
+        // §3): the peer refused them on the other connection, or this one was
+        // sent without them.
+        if let Some(sent) = &sent_open {
+            self.fsm.next_open_was_sent(sent);
+        }
         let mut outputs = self.fsm.process(FsmInput::TcpConnected);
         if let Some(sent) = &sent_open {
             outputs.retain(|output| match output {
@@ -2493,11 +2835,16 @@ impl<T: BgpTransport> Session<T> {
                 _ => true,
             });
         }
-        let _ = self.execute(outputs);
+        let open_sent = self.execute(outputs);
+        // The peer's OPEN had arrived before ours could fail, so the FSM hears
+        // of it first, and of the failure in OpenConfirm either way.
         let outputs = self
             .fsm
             .process(FsmInput::MessageReceived(BgpMessage::Open(open)));
-        let _ = self.execute(outputs);
+        let keepalive_sent = self.execute(outputs);
+        if !(open_sent && keepalive_sent) {
+            self.write_failed();
+        }
     }
 
     /// The decision `try_resolve_pending_candidate` acts on, for a validated
@@ -2516,11 +2863,9 @@ impl<T: BgpTransport> Session<T> {
         let collision_lost = || cease(CeaseError::ConnectionCollisionResolution);
         let rejected = || cease(CeaseError::ConnectionRejected);
         let decision = match self.fsm.state() {
-            // Primary's own identity still unknown — wait for its own OPEN
-            // (or for it to die, landing in Idle/Connect/Active below) to
-            // resolve this later. The reversed-pair check already ran (see
-            // `handle_collision_candidate_message`); only identity remains
-            // pending. A GR-purpose candidate has no business seeing
+            // Not reached outside a negative control: such a candidate has
+            // changed places with the primary (`swap_with_candidate`).
+            // A GR-purpose candidate has no business seeing
             // OpenSent (GR candidates are only ever staged while
             // Established) — stale context from a primary that has since
             // cycled all the way back through a fresh reconnect; drop it.
@@ -2579,8 +2924,8 @@ impl<T: BgpTransport> Session<T> {
                 }
             }
 
-            // The connection this candidate was staged against (or was
-            // waiting on, if deferred from OpenSent) is already gone —
+            // The connection this candidate was staged against (or that
+            // overtook it, `swap_with_candidate`) is already gone —
             // nothing left to protect. Adopt it directly, same as a fresh
             // accepted connection. (A deliberate teardown is handled
             // earlier, in `run()`, by evicting the candidate outright
@@ -2589,15 +2934,17 @@ impl<T: BgpTransport> Session<T> {
             //
             // In Idle (issue #165) only while the session is to start again
             // by itself (`IdleHoldTimer` armed): the candidate then completes
-            // its own handshake (see `try_resolve_pending_candidate`). With no
-            // automatic restart pending — RFC 4486 §4's bound on retries after
-            // a refusing Cease is reached, or an OPEN rejection the FSM does
-            // not retry — the session stays down, and Idle "refuses all
-            // incoming BGP connections for this peer" (RFC 4271 §8.2.2). A
-            // candidate disallowed after its transport connection was accepted
-            // gets Cease / Connection Rejected (RFC 4486 §4).
+            // its own handshake (see `try_resolve_pending_candidate`). Or while
+            // this candidate is what is left of the last attempt RFC 4486 §4's
+            // bound allows (`retries_exhausted`, #647): it is no further retry.
+            // With no automatic restart pending otherwise — an OPEN rejection
+            // the FSM does not retry — the session stays down, and Idle
+            // "refuses all incoming BGP connections for this peer" (RFC 4271
+            // §8.2.2). A candidate disallowed after its transport connection
+            // was accepted gets Cease / Connection Rejected (RFC 4486 §4).
             State::Idle
                 if self.deadlines.get(Timer::IdleHold).is_none()
+                    && !(self.retries_exhausted && purpose == CollisionPurpose::Collision)
                     && !crate::mutants::active(crate::mutants::Mutant::HeldDownSessionRevived) =>
             {
                 Err(rejected())
@@ -2638,8 +2985,8 @@ impl<T: BgpTransport> Session<T> {
     }
 
     /// Execute a batch of FSM outputs. Never blocks. Returns `false` if a TCP
-    /// send failed; the caller is responsible for feeding
-    /// [`FsmInput::TcpFailed`] back to the FSM.
+    /// send failed; the caller then calls [`Self::write_failed`], unless the
+    /// FSM has given that connection up already.
     ///
     /// A failed send drops the connection but does not abandon the batch. The
     /// FSM has already changed state, so the outputs that follow (timers,
@@ -2656,7 +3003,9 @@ impl<T: BgpTransport> Session<T> {
                         // TcpConnected so the FSM advances on the next loop tick.
                         // No real TcpStream here, so no endpoints to capture —
                         // harmless, since this test/mock-only path never stages
-                        // a real collision candidate to compare against.
+                        // a real collision candidate to compare against. The
+                        // transport says what its local address is, if any.
+                        self.local_addr = t.local_addr();
                         self.link = Some(Link::new(t));
                         self.pending_input = Some(FsmInput::TcpConnected);
                     } else if self.connect_factory.is_some() {
@@ -2681,15 +3030,14 @@ impl<T: BgpTransport> Session<T> {
                     all_sent &= self.send_message(msg);
                 }
                 FsmOutput::StartHoldTimer(d) => {
-                    self.deadlines.arm(Timer::Hold, Instant::now() + d);
-                    self.hold_grace.reset();
+                    self.arm_hold_timer(d);
                 }
                 FsmOutput::StopHoldTimer => {
                     self.deadlines.cancel(Timer::Hold);
                 }
                 FsmOutput::StartKeepaliveTimer(d) => {
                     self.keepalive_interval = Some(d);
-                    self.deadlines.arm(Timer::Keepalive, Instant::now() + d);
+                    self.arm_keepalive_timer(d);
                 }
                 FsmOutput::StopKeepaliveTimer => {
                     self.deadlines.cancel(Timer::Keepalive);
@@ -2703,11 +3051,7 @@ impl<T: BgpTransport> Session<T> {
                     self.deadlines.cancel(Timer::SendHold);
                     self.deadlines.cancel(Timer::SendHoldCheck);
                 }
-                FsmOutput::StartConnectRetryTimer(_) => {
-                    let delay = self.config.connect_retry_time.max(MIN_CONNECT_RETRY_TIME);
-                    self.deadlines
-                        .arm(Timer::ConnectRetry, Instant::now() + delay);
-                }
+                FsmOutput::StartConnectRetryTimer(_) => self.arm_connect_retry_timer(),
                 FsmOutput::StopConnectRetryTimer => {
                     self.deadlines.cancel(Timer::ConnectRetry);
                 }
@@ -2717,6 +3061,7 @@ impl<T: BgpTransport> Session<T> {
                 }
                 FsmOutput::SessionEstablished(mut info) => {
                     self.damping.established(Instant::now());
+                    self.failure_log.start_over();
                     #[cfg(feature = "lab-mutants")]
                     crate::lab_mutant::established();
                     // What the OPEN on this connection said, which is not
@@ -2746,12 +3091,10 @@ impl<T: BgpTransport> Session<T> {
                         link.reader.set_peer_type(info.peer_type);
                     }
                     info.local_addr = self.local_addr;
-                    // A queue of this session's own: nothing queued for an
-                    // earlier one can reach it, however far behind the
-                    // consumer is (#373).
-                    let (updates, update_rx) = mpsc::channel(UPDATE_CHANNEL);
-                    self.update_rx = Some(update_rx);
-                    info.updates = Some(UpdateSender(updates));
+                    // Asked of the connection the session now runs on, so a
+                    // collision can't leave the other one's OPENs here.
+                    info.connection = self.link.as_ref().and_then(Link::record);
+                    info.updates = Some(self.open_updates());
                     self.events.push(SessionEvent::Established(info));
                 }
                 FsmOutput::SessionTerminated => {
@@ -2780,6 +3123,48 @@ impl<T: BgpTransport> Session<T> {
         all_sent
     }
 
+    /// Opens the UPDATE queue of the session that has just reached Established.
+    ///
+    /// The queue is this session's own: nothing queued for an earlier one can
+    /// reach it, however far behind the consumer is (#373). So is the count,
+    /// which is the connection's: whatever writes this session's UPDATEs, now
+    /// or while closing, adds to it and to no other session's.
+    fn open_updates(&mut self) -> SessionUpdates {
+        let (updates, update_rx) = mpsc::channel(UPDATE_CHANNEL);
+        self.update_rx = Some(update_rx);
+        SessionUpdates {
+            sender: UpdateSender(updates),
+            written: self
+                .link
+                .as_ref()
+                .map(|link| link.out.updates_written().clone())
+                .unwrap_or_default(),
+            progress: self
+                .link
+                .as_ref()
+                .map(|link| link.out.progress().clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Tells the FSM how a message of its own came to be unsent: the
+    /// connection failed (Event 18), or the peer had ended the session first
+    /// ([`Self::write_error`]). If this side was closing the connection, the
+    /// FSM is done with it and the reason already set stands.
+    fn write_failed(&mut self) {
+        let input = self.failed_send.take().unwrap_or(FsmInput::TcpFailed);
+        if self.fsm.is_established()
+            && let Some(n) = received_notification(&input)
+        {
+            self.termination_reason = TerminationReason::Notification(n.clone());
+        }
+        self.refused_by_peer = is_refusal(&input);
+        let outputs = self.fsm.process(input);
+        // No state answers either with a message, so no send can fail.
+        let _ = self.execute(outputs);
+        self.refused_by_peer = false;
+    }
+
     /// Arm the `IdleHoldTimer` for the next automatic restart, or leave the
     /// session in Idle if RFC 4486 §4's bound on consecutive retries is
     /// reached.
@@ -2805,18 +3190,42 @@ impl<T: BgpTransport> Session<T> {
             self.deadlines.arm(Timer::IdleHold, now + hold);
         } else {
             self.deadlines.cancel(Timer::IdleHold);
-            tracing::error!(
-                peer = %self.config.peer_addr,
-                limit = ?self.config.idle_hold.cease_retry_limit,
-                "the peer keeps refusing the session with a Cease; no more automatic \
-                 restarts until the session is started again (RFC 4486 §4)"
-            );
-            metrics::counter!(
-                "ironbgp_session_automatic_restarts_stopped_total",
-                "peer" => self.config.peer_addr.ip().to_string()
-            )
-            .increment(1);
+            self.retries_exhausted = true;
         }
+        // A Graceful Restart candidate is no duplicate: it was made to replace
+        // an Established session, whose end counts as always.
+        if let Some(candidate) = &mut self.pending_collision_candidate
+            && candidate.purpose == CollisionPurpose::Collision
+        {
+            candidate.failure_counted = true;
+        }
+    }
+
+    /// Logs what there is to say of an attempt that is over.
+    fn report_ended_attempt(&mut self) {
+        self.report_failure();
+        self.report_retries_stopped();
+    }
+
+    /// Says that RFC 4486 §4's bound has stopped the session, once the attempt
+    /// that reached it is over: while a collision candidate waits, the attempt
+    /// may still establish over that one, and the peer has not refused it.
+    fn report_retries_stopped(&mut self) {
+        if !self.retries_exhausted || self.pending_collision_candidate.is_some() {
+            return;
+        }
+        self.retries_exhausted = false;
+        tracing::error!(
+            peer = %self.config.peer_addr,
+            limit = ?self.config.idle_hold.cease_retry_limit,
+            "the peer keeps refusing the session with a Cease; no more automatic \
+             restarts until the session is started again (RFC 4486 §4)"
+        );
+        metrics::counter!(
+            "ironbgp_session_automatic_restarts_stopped_total",
+            "peer" => self.config.peer_addr.ip().to_string()
+        )
+        .increment(1);
     }
 
     /// Turns one decoded (or failed-to-decode) message from the primary
@@ -2832,7 +3241,7 @@ impl<T: BgpTransport> Session<T> {
                     &n,
                     Connection::Session(self.fsm.state()),
                 );
-                log_shutdown_communication(self.config.peer_addr, &n);
+                log_shutdown_communication(self.config.peer_addr, &n, true);
                 FsmInput::MessageReceived(BgpMessage::Notification(n))
             }
             // A malformed UPDATE is *not* acted on here. The transport only
@@ -2841,16 +3250,12 @@ impl<T: BgpTransport> Session<T> {
             // then — in Established — lets the RFC 7606 recovery take effect.
             // There is deliberately no path from here to the event channel.
             Some(Ok(BgpMessage::MalformedUpdate(m))) => {
-                for e in &m.errors {
-                    tracing::warn!(
-                        peer = %self.config.peer_addr,
-                        type_code = e.type_code,
-                        detail = e.detail,
-                        policy = ?e.policy,
-                        "RFC 7606: malformed path attribute"
-                    );
+                self.malformed_log
+                    .report(self.config.peer_addr.ip(), &m, Instant::now());
+                if let Some(due) = self.malformed_log.summary_due() {
+                    self.deadlines.arm(Timer::MalformedSummary, due);
                 }
-                FsmInput::MalformedUpdate(UpdateRecovery::classify(m))
+                FsmInput::MalformedUpdate(UpdateRecovery::classify(*m))
             }
             Some(Ok(m)) => FsmInput::MessageReceived(m),
             // RFC 4271 §6: a message that does not decode is a protocol
@@ -2865,15 +3270,134 @@ impl<T: BgpTransport> Session<T> {
                 );
                 FsmInput::DecodeFailed(failure)
             }
-            Some(Err(e @ FramingError::Io(_))) => {
-                tracing::warn!(peer = %self.config.peer_addr, error = %e, "error reading from the peer");
+            Some(Err(FramingError::Io(e))) => {
+                // Before Established, `connection_failed` has it logged.
+                if self.fsm.is_established() {
+                    tracing::warn!(peer = %self.config.peer_addr, error = %e, "error reading from the peer");
+                }
+                self.connection_failed(format!("error reading from the peer: {e}"));
                 self.drop_connection();
                 FsmInput::TcpFailed
             }
             None => {
+                self.connection_failed("the peer closed the connection".to_owned());
                 self.drop_connection();
                 FsmInput::TcpFailed
             }
+        }
+    }
+
+    /// Drops the connection because writing to the peer failed with `e`, and
+    /// returns what the FSM is to hear of it: `TcpFailed`, unless a
+    /// NOTIFICATION has arrived and waits unread. The peer closes the
+    /// connection behind one, which is then why the write failed, and the
+    /// NOTIFICATION is what ended the session (RFC 4724 §4, #219). Whatever
+    /// else is unread is lost with the connection.
+    fn write_error(&mut self, e: &io::Error) -> FsmInput {
+        let unread = self
+            .link
+            .as_mut()
+            .and_then(|link| unread_notification(&mut link.reader));
+        let input = if let Some(notification) = unread {
+            tracing::debug!(
+                peer = %self.config.peer_addr,
+                error = %e,
+                "error writing to the peer, which had sent a NOTIFICATION"
+            );
+            self.handle_primary_message(Some(notification))
+        } else {
+            self.note_write_error(e);
+            FsmInput::TcpFailed
+        };
+        self.drop_connection();
+        input
+    }
+
+    /// Reports that writing to the peer failed, as a read error is reported: in
+    /// Established with a WARN, since the daemon's `session down` does not say
+    /// why, and before it by [`Self::connection_failed`].
+    fn note_write_error(&mut self, e: &io::Error) {
+        if self.fsm.is_established() {
+            tracing::warn!(peer = %self.config.peer_addr, error = %e, "error writing to the peer");
+        }
+        self.connection_failed(format!("error writing to the peer: {e}"));
+    }
+
+    /// Notes that the session's connection, or its attempt at one, has failed
+    /// for `cause`, to be logged by [`Self::report_failure`]. Call it before
+    /// the FSM hears of the failure: the state logged is the one it failed in.
+    ///
+    /// Does nothing in Established, where the daemon logs `session down`.
+    fn connection_failed(&mut self, cause: String) {
+        if !self.fsm.is_established() {
+            self.failed = Some(Failure {
+                state: self.fsm.state(),
+                cause,
+            });
+        }
+    }
+
+    /// Logs the failure [`Self::connection_failed`] noted, if any: at INFO if
+    /// [`FailureLog::record`] says so, otherwise at DEBUG.
+    ///
+    /// While a collision candidate is staged, the peer may have closed the
+    /// connection because it chose the other one (RFC 4271 §6.8). So the
+    /// failure waits until the candidate is dropped, or the session starts
+    /// another attempt, and is forgotten if the session carries on over the
+    /// candidate.
+    fn report_failure(&mut self) {
+        use crate::fsm::State;
+
+        if self.failed.is_none() {
+            return;
+        }
+        let state = self.fsm.state();
+        if self.link.is_some() {
+            self.failed = None;
+            return;
+        }
+        if self.pending_collision_candidate.is_some() && state != State::Connect {
+            return;
+        }
+        let Some(failure) = self.failed.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let timer = match state {
+            State::Idle => self.deadlines.get(Timer::IdleHold),
+            State::Active => self.deadlines.get(Timer::ConnectRetry),
+            _ => None,
+        };
+        let next_attempt = match timer {
+            Some(at) => next_attempt_in(at.saturating_duration_since(now)),
+            None if state == State::Connect => "under way".to_owned(),
+            None => "not scheduled".to_owned(),
+        };
+        let peer = self.config.peer_addr.ip();
+        let Failure {
+            state: fsm_state,
+            cause,
+        } = failure.clone();
+        if self.failure_log.record(now, failure) {
+            tracing::info!(
+                target: SESSION_LOG_TARGET,
+                %peer,
+                ?fsm_state,
+                cause,
+                next_attempt,
+                failures = self.failure_log.failures(),
+                "connection to the peer failed"
+            );
+        } else {
+            tracing::debug!(
+                target: SESSION_LOG_TARGET,
+                %peer,
+                ?fsm_state,
+                cause,
+                next_attempt,
+                failures = self.failure_log.failures(),
+                "connection to the peer failed"
+            );
         }
     }
 
@@ -2938,10 +3462,14 @@ impl<T: BgpTransport> Session<T> {
     /// What cannot be written at once is finished in the background, like the
     /// session's own closing connection (`close_connection`), bounded by
     /// [`CLOSE_FLUSH_TIMEOUT`].
+    ///
+    /// Not `in_full`, the NOTIFICATION's line is at DEBUG (see
+    /// [`Self::refuse`]).
     fn close_candidate(
         &mut self,
         candidate: CollisionCandidate<T>,
         notification: NotificationMessage,
+        in_full: bool,
     ) {
         self.deadlines.cancel(Timer::CandidateOpen);
         if candidate.sent_open.is_none() {
@@ -2950,7 +3478,7 @@ impl<T: BgpTransport> Session<T> {
         log_notification_sent(
             self.config.peer_addr.ip(),
             &notification,
-            Connection::CollisionCandidate,
+            Connection::CollisionCandidate { in_full },
         );
         let mut link = candidate.link;
         if link
@@ -3026,6 +3554,57 @@ fn candidate_wins_collision(
     }
 }
 
+/// The NOTIFICATION `input` brings from the peer, if any, though only part of
+/// it could be read (RFC 4724 §4 asks only that one was received).
+fn received_notification(input: &FsmInput) -> Option<&NotificationMessage> {
+    match input {
+        FsmInput::MessageReceived(BgpMessage::Notification(n)) => Some(n),
+        FsmInput::DecodeFailed(failure) => match failure.class() {
+            DecodeFailureClass::Notification(n) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `input` is a NOTIFICATION that counts towards RFC 4486 §4's bound.
+fn is_refusal(input: &FsmInput) -> bool {
+    matches!(
+        input,
+        FsmInput::MessageReceived(BgpMessage::Notification(n)) if refuses_retry(n)
+    )
+}
+
+/// The most messages [`unread_notification`] looks through.
+///
+/// A connection whose write failed is normally dead: its reads end by
+/// themselves, after what the kernel's receive buffer holds. This stops a
+/// peer that can still send, and does so without pause, from holding the
+/// session's task. At 19 octets or more each it is over 19 MiB, more than
+/// Linux buffers by default (6 MiB, `net.ipv4.tcp_rmem`). Beyond it the
+/// session ends as if the connection had failed.
+const MAX_UNREAD_MESSAGES: usize = 1 << 20;
+
+/// The NOTIFICATION, whole or malformed, among the messages that have arrived
+/// on a connection about to be dropped. Reads without waiting, and discards
+/// the messages before it.
+fn unread_notification<R: BgpReader>(reader: &mut R) -> Option<Result<BgpMessage, FramingError>> {
+    for _ in 0..MAX_UNREAD_MESSAGES {
+        match reader.recv_arrived()?? {
+            Ok(BgpMessage::Notification(n)) => return Some(Ok(BgpMessage::Notification(n))),
+            Ok(_) => {}
+            Err(FramingError::Codec(failure))
+                if matches!(failure.class(), DecodeFailureClass::Notification(_)) =>
+            {
+                return Some(Err(FramingError::Codec(failure)));
+            }
+            // Nothing behind this can be read.
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// The reason for a teardown nobody asked for, from the NOTIFICATION among the
 /// FSM's `outputs`, if it generates one.
 fn local_reason(outputs: &[FsmOutput]) -> TerminationReason {
@@ -3042,6 +3621,17 @@ fn local_reason(outputs: &[FsmOutput]) -> TerminationReason {
 }
 
 // ── TCP connect helper ────────────────────────────────────────────────────────
+
+/// When the next attempt is due, to a tenth of a second: the timer was armed
+/// for a round value a moment ago.
+fn next_attempt_in(left: Duration) -> String {
+    let tenths = (left + Duration::from_millis(50)).as_millis() / 100;
+    if tenths.is_multiple_of(10) {
+        format!("in {}s", tenths / 10)
+    } else {
+        format!("in {}.{}s", tenths / 10, tenths % 10)
+    }
+}
 
 /// Connect to `addr`, with `session_ttl` and, when `tcp_md5` is set, the TCP
 /// MD5 key on the socket first.
@@ -3068,8 +3658,8 @@ async fn tcp_connect<P: tcp_md5::TcpMd5Port + ?Sized>(
         TcpSocket::new_v6()?
     };
     if let Err(e) = ttl::apply(&socket, ttl::family_of(addr.ip()), session_ttl) {
-        // Logged here because the session loop folds every connect error into
-        // `TcpFailed`.
+        // This host's fault, not the peer's, so at ERROR; the session logs the
+        // failed attempt as well.
         tracing::error!(peer = %addr, ttl = %session_ttl, error = %e,
             "not connecting: the session's TTL could not be set");
         return Err(e);
@@ -3166,10 +3756,20 @@ async fn close_step<T: BgpTransport>(link: Option<&mut Link<T>>) -> CloseStep {
 
 #[cfg(test)]
 mod tests {
+    mod collision_failures;
     mod error_paths;
+    pub(super) mod failed_connection_log;
     mod gr_collision_override;
     mod link_port;
+    mod malformed_update_log;
+    mod recovery_damping;
+    mod refusal_limit;
+    mod refused_connection_log;
+    mod second_connection;
     mod session_log;
+    mod timer_jitter;
+    mod unread_notification;
+    mod updates_written;
 
     use std::io;
     use std::net::{IpAddr, Ipv4Addr};
@@ -3187,8 +3787,7 @@ mod tests {
         ConnectionOrigin, DEFAULT_CONNECT_RETRY_TIME, FramedBgpTransport, Link,
         MIN_CONNECT_RETRY_TIME, MessagesWritten, Session, SessionCommand, SessionConfig,
         SessionEvent, SessionHandle, SpawnedSessionHandle, TerminationReason, spawn,
-        spawn_observing_candidates, spawn_observing_candidates_and_states, spawn_with,
-        spawn_with_collision_timeout,
+        spawn_observing_candidates_and_states, spawn_with, spawn_with_collision_timeout,
     };
     use crate::framing::FramingError;
     use ironbgp_types::Nlri;
@@ -3438,25 +4037,75 @@ mod tests {
             "written is not sent"
         );
         assert_eq!(session.deadlines.get(Timer::SendHold), Some(start + period));
-        let check = start + period / super::SEND_HOLD_CHECKS;
+        let wait = super::PROGRESS_CHECK;
+        let check = start + wait;
         assert_eq!(session.deadlines.get(Timer::SendHoldCheck), Some(check));
 
         // Unacknowledged at the check: nothing changes, and it looks again.
-        tokio::time::advance(period / super::SEND_HOLD_CHECKS).await;
+        tokio::time::advance(wait).await;
         assert!(session.on_timer(Timer::SendHoldCheck).is_none());
         assert_eq!(session.deadlines.get(Timer::SendHold), Some(start + period));
         assert_eq!(
             session.deadlines.get(Timer::SendHoldCheck),
-            Some(check + period / super::SEND_HOLD_CHECKS)
+            Some(check + wait)
         );
 
         // Acknowledged: the next check restarts the timer, and stops looking.
         peer.acknowledge(1);
-        tokio::time::advance(period / super::SEND_HOLD_CHECKS).await;
+        tokio::time::advance(wait).await;
         let seen = tokio::time::Instant::now();
         assert!(session.on_timer(Timer::SendHoldCheck).is_none());
         assert_eq!(session.deadlines.get(Timer::SendHold), Some(seen + period));
         assert_eq!(session.deadlines.get(Timer::SendHoldCheck), None);
+    }
+
+    /// ADR-067's bound where it is the shorter: a short `SendHoldTime` is still
+    /// looked at eight times.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_send_hold_time_is_looked_at_eight_times() {
+        let period = Duration::from_secs(8);
+        let start = tokio::time::Instant::now();
+        let (mut session, _peer, _handle) = acking_session(period);
+        session.restart_send_hold_timer(false);
+        assert_eq!(
+            session.deadlines.get(Timer::SendHoldCheck),
+            Some(start + Duration::from_secs(1))
+        );
+    }
+
+    /// The peer is silent since the first look that found something
+    /// outstanding, then since the last that found an acknowledgement, and not
+    /// at all once everything is acknowledged. Without a `SendHoldTimer` too.
+    #[tokio::test(start_paused = true)]
+    async fn silence_runs_from_the_last_acknowledgement() {
+        for hold in [Some(Duration::from_secs(480)), None] {
+            let (mut session, peer, _handle) = acking_session(Duration::from_secs(480));
+            session.send_hold_interval = hold;
+            let progress = session.link.as_ref().unwrap().out.progress().clone();
+            assert_eq!(progress.silent_since(), None);
+            let link = session.link.as_mut().unwrap();
+            link.out.queue(BgpMessage::Keepalive).unwrap();
+            assert!(matches!(link.out.try_flush(), Some(Ok(()))));
+
+            let first = tokio::time::Instant::now();
+            session.restart_send_hold_timer(false);
+            let look = async |session: &mut Session<AckingTransport>| {
+                let due = session.deadlines.get(Timer::SendHoldCheck).expect("looks");
+                tokio::time::advance(due - tokio::time::Instant::now()).await;
+                assert!(session.on_timer(Timer::SendHoldCheck).is_none());
+                tokio::time::Instant::now()
+            };
+            look(&mut session).await;
+            assert_eq!(progress.silent_since(), Some(first), "{hold:?}");
+            peer.acknowledge(1);
+            let seen = look(&mut session).await;
+            look(&mut session).await;
+            assert_eq!(progress.silent_since(), Some(seen), "{hold:?}");
+            peer.acknowledge(1);
+            look(&mut session).await;
+            assert_eq!(progress.silent_since(), None, "{hold:?}");
+            assert_eq!(session.deadlines.get(Timer::SendHoldCheck), None);
+        }
     }
 
     /// The deadline's own look: a message acknowledged since the last check
@@ -3600,7 +4249,10 @@ mod tests {
         let SessionEvent::Established(info) = event else {
             panic!("expected Established, got {event:?}");
         };
-        info.updates.expect("a spawned session has a queue").0
+        info.updates
+            .expect("a spawned session has a queue")
+            .sender
+            .0
     }
 
     // ── Collision-candidate test helpers ────────────────────────────────────
@@ -4128,14 +4780,17 @@ mod tests {
         let (mut handle, mut peers, _listener) = spawn_with_failing_notifications(90).await;
         handle.start().await;
         let mut peer = next_peer(&mut peers).await;
-        complete_handshake(&mut handle, &mut peer, peer_open()).await;
+        let updates = complete_handshake(&mut handle, &mut peer, peer_open()).await;
 
         handle
             .stop_sender()
-            .send(SessionCommand::AutomaticStop(NotificationMessage {
-                error: NotificationError::Cease(CeaseError::OutOfResources),
-                data: vec![],
-            }))
+            .send(SessionCommand::AutomaticStop {
+                session: super::UpdateSender(updates),
+                notification: NotificationMessage {
+                    error: NotificationError::Cease(CeaseError::OutOfResources),
+                    data: vec![],
+                },
+            })
             .await
             .unwrap();
 
@@ -4282,7 +4937,7 @@ mod tests {
 
             let reason = expect_terminated(&mut handle, Duration::from_secs(1)).await;
             assert!(
-                matches!(reason, TerminationReason::OperatorStop),
+                matches!(reason, TerminationReason::OperatorStop(_)),
                 "{reason:?}"
             );
             assert!(
@@ -4359,7 +5014,7 @@ mod tests {
         let prefix_a: Nlri<StdIpv4Addr> = Nlri::new(StdIpv4Addr::new(10, 1, 0, 0), 24).unwrap();
         let prefix_b: Nlri<StdIpv4Addr> = Nlri::new(StdIpv4Addr::new(10, 2, 0, 0), 24).unwrap();
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![PathAttribute::Med(100)],
@@ -4372,6 +5027,7 @@ mod tests {
             }],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4426,7 +5082,7 @@ mod tests {
 
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![],
@@ -4442,6 +5098,7 @@ mod tests {
             }],
             treat_as_withdraw: false,
             session_reset: true,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4488,7 +5145,7 @@ mod tests {
 
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![],
@@ -4506,6 +5163,7 @@ mod tests {
             }],
             treat_as_withdraw: false,
             session_reset: true,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4562,7 +5220,7 @@ mod tests {
 
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 // ORIGIN and AS_PATH are both present and valid; NEXT_HOP
@@ -4581,6 +5239,7 @@ mod tests {
             }],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4630,7 +5289,7 @@ mod tests {
 
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 // NEXT_HOP was the only attribute on the wire, and it was
@@ -4647,6 +5306,7 @@ mod tests {
             }],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4810,7 +5470,7 @@ mod tests {
         // keeps ORIGIN.  The cleaned update still announces a prefix.
         let prefix: Nlri<StdIpv4Addr> = Nlri::new(StdIpv4Addr::new(192, 168, 1, 0), 24).unwrap();
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 // MED was bad and has been dropped; only ORIGIN and NEXT_HOP survive.
@@ -4827,6 +5487,7 @@ mod tests {
             }],
             treat_as_withdraw: false,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -4911,7 +5572,7 @@ mod tests {
         let mut handle = spawn_with(test_config(), mock);
         drive_to_established(&mut handle, &mut peer).await;
 
-        let malformed = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let malformed = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![PathAttribute::MpReachNlri(MpReachNlri {
@@ -4928,6 +5589,7 @@ mod tests {
             }],
             treat_as_withdraw: true,
             session_reset: false,
+            wire: vec![],
         });
         peer.recv_tx.send(Ok(malformed)).unwrap();
 
@@ -5341,20 +6003,16 @@ mod tests {
         );
     }
 
-    /// Codex's review of this PR's second version: RFC 4271 §6.8 doesn't
-    /// sanction resolving a collision against an `OpenSent` connection
-    /// unless the peer's BGP Identifier is already known "by means outside
-    /// of the protocol" — which this implementation doesn't have. A
-    /// candidate arriving while the primary is `OpenSent` must not be
-    /// decided on the spot; it must wait until the primary's own OPEN
-    /// supplies a real identity to compare against. Here, the candidate's
-    /// BGP ID (10.0.0.9) does *not* match what the primary's own peer turns
-    /// out to be (10.0.0.2, lower than local — would lose the tiebreak
-    /// anyway, but that's not even reachable since identity doesn't match):
-    /// the candidate must be rejected once the primary resolves, and the
-    /// primary itself must never have been disturbed in the meantime.
+    /// RFC 4271 §6.8 applies to a connection "whose BGP Identifier equals the
+    /// one in the OPEN message". The second connection has the peer's OPEN
+    /// first, with identifier 10.0.0.9, and goes on to `OpenConfirm` (§8.2.2
+    /// `OpenSent`, Event 19). The first one's OPEN then says 10.0.0.2: no
+    /// collision, so the identifiers are not compared and the connection that
+    /// is ahead is not disturbed. The other is refused with Cease /
+    /// Connection Rejected (RFC 4486 §4), not Connection Collision
+    /// Resolution.
     #[tokio::test]
-    async fn test_collision_candidate_deferred_in_open_sent_rejected_once_primary_id_known() {
+    async fn test_first_connection_with_another_id_is_rejected_once_the_second_is_ahead() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = test_config();
         config.peer_addr = listener.local_addr().unwrap();
@@ -5362,76 +6020,45 @@ mod tests {
         handle.start().await;
 
         let (stream, _) = listener.accept().await.unwrap();
-        let mut existing_peer = FramedBgpTransport::from_stream(stream);
+        let mut first_peer = FramedBgpTransport::from_stream(stream);
+        expect_our_open_on_candidate(&mut first_peer).await;
 
-        // Confirm the session is in OpenSent: it has sent its own OPEN, but
-        // we haven't replied yet.
-        let sent_open = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
-            .await
-            .expect("timed out waiting for OPEN")
-            .expect("closed before OPEN")
-            .expect("decode error");
-        assert!(matches!(sent_open, BgpMessage::Open(_)));
-
-        // Candidate arrives and validates while the primary is still
-        // OpenSent — its identity (10.0.0.9) is unrelated to what the
-        // primary will end up reporting.
-        let (incoming, mut candidate_peer) = candidate_pair().await;
+        let (incoming, mut second_peer) = candidate_pair().await;
         handle
             .incoming_sender()
             .send(SessionCommand::IncomingConnection(incoming))
             .await
             .unwrap();
-        let mismatched_candidate_id = Ipv4Addr::new(10, 0, 0, 9);
-        let mut candidate_open = peer_open();
-        if let BgpMessage::Open(ref mut o) = candidate_open {
-            o.bgp_id = mismatched_candidate_id;
+        expect_our_open_on_candidate(&mut second_peer).await;
+        let mut other_id = peer_open();
+        if let BgpMessage::Open(ref mut o) = other_id {
+            o.bgp_id = Ipv4Addr::new(10, 0, 0, 9);
         }
-        candidate_peer.send(candidate_open).await.unwrap();
-
-        // Give the deferred-resolution path a chance to (incorrectly, if
-        // the fix regressed) act before the primary's own OPEN arrives.
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-
-        // Now complete the primary's own handshake with its real identity
-        // (10.0.0.2) — unrelated to the candidate's remembered 10.0.0.9.
-        let primary_peer_id = Ipv4Addr::new(10, 0, 0, 2);
-        let mut primary_open = peer_open();
-        if let BgpMessage::Open(ref mut o) = primary_open {
-            o.bgp_id = primary_peer_id;
-        }
-        existing_peer.send(primary_open).await.unwrap();
-
-        let ka = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
+        second_peer.send(other_id).await.unwrap();
+        let ka = tokio::time::timeout(Duration::from_secs(1), second_peer.recv())
             .await
             .expect("timed out waiting for KEEPALIVE")
             .expect("closed before KEEPALIVE")
             .expect("decode error");
-        assert!(matches!(ka, BgpMessage::Keepalive));
-        existing_peer.send(BgpMessage::Keepalive).await.unwrap();
+        assert!(matches!(ka, BgpMessage::Keepalive), "{ka:?}");
 
+        first_peer.send(peer_open()).await.unwrap();
+        expect_candidate_closed_with(
+            &mut first_peer,
+            NotificationError::Cease(CeaseError::ConnectionRejected),
+        )
+        .await;
+
+        second_peer.send(BgpMessage::Keepalive).await.unwrap();
         let event = tokio::time::timeout(Duration::from_secs(1), handle.next_event())
             .await
             .expect("timed out waiting for Established")
             .expect("session channel closed");
         assert!(
-            matches!(event, SessionEvent::Established(_)),
-            "the primary connection must reach Established undisturbed — a \
-             deferred OpenSent candidate must never preempt it before the \
-             primary's own identity is known, got {event:?}"
+            matches!(event, SessionEvent::Established(ref info)
+                if info.peer_bgp_id == Ipv4Addr::new(10, 0, 0, 9)),
+            "{event:?}"
         );
-
-        // The candidate, now resolved against the primary's real (mismatched)
-        // identity, must be rejected: our OPEN, then Cease / Connection
-        // Rejected (RFC 4486 §4).
-        expect_our_open_on_candidate(&mut candidate_peer).await;
-        expect_candidate_closed_with(
-            &mut candidate_peer,
-            NotificationError::Cease(CeaseError::ConnectionRejected),
-        )
-        .await;
     }
 
     /// Which comes first for the session (#197): the staged candidate's OPEN,
@@ -5466,13 +6093,14 @@ mod tests {
     ///
     /// - `AfterCandidateOpen`: the candidate's OPEN is validated while the
     ///   primary is still `OpenSent` (the validation hook reports the state),
-    ///   and only then is the primary closed.
+    ///   and only then is the primary closed. The session has gone on over
+    ///   the candidate by then (#791), and does not change state for it.
     /// - `BeforeCandidateOpen`: the primary is closed and the session reports
     ///   `Active` (RFC 4271 §8.2.2, `OpenSent`, Event 18: "changes its state to
     ///   Active") before the candidate's OPEN is sent.
     ///
-    /// Returns once the candidate's OPEN is on its way and the session has
-    /// seen the primary fail. The candidate peer has already read our OPEN.
+    /// Returns once the candidate's OPEN is on its way and the primary is
+    /// closed. The candidate peer has already read our OPEN.
     /// Nothing here waits for a fixed time; each timeout only bounds a wait
     /// for something the test then asserts happened.
     async fn stage_candidate_and_fail_primary(
@@ -5527,7 +6155,6 @@ mod tests {
                     "the candidate's OPEN must be validated while the primary is alive"
                 );
                 drop(existing_peer);
-                wait_for_fsm_state(&mut states, State::Active).await;
             }
             PrimaryFails::BeforeCandidateOpen => {
                 drop(existing_peer);
@@ -5551,9 +6178,11 @@ mod tests {
     /// BGP Identifiers.
     ///
     /// So once the primary has failed, the staged candidate is the
-    /// connection Active accepts, whichever the session read first (#197).
-    /// It already has our OPEN, so its OPEN draws a KEEPALIVE (no second
-    /// OPEN) and the session reaches Established over it.
+    /// connection Active accepts. If its OPEN came first, it was answered
+    /// then (§8.2.2 `OpenSent`, Event 19), and the primary's failure is no
+    /// event of its machine (§8.2.1.2). Either way (#197) it already has our
+    /// OPEN, so its OPEN draws a KEEPALIVE (no second OPEN) and the session
+    /// reaches Established over it.
     async fn expect_candidate_adopted(order: PrimaryFails) {
         let (mut handle, mut candidate_peer, mut validated) =
             stage_candidate_and_fail_primary(order).await;
@@ -5586,10 +6215,10 @@ mod tests {
         );
     }
 
-    /// The candidate's OPEN is validated and deferred while the primary is
-    /// `OpenSent`; the primary then fails. See [`expect_candidate_adopted`].
+    /// The candidate's OPEN is validated while the primary is `OpenSent`; the
+    /// primary then fails. See [`expect_candidate_adopted`].
     #[tokio::test]
-    async fn test_collision_candidate_deferred_in_open_sent_adopted_when_primary_dies() {
+    async fn test_collision_candidate_ahead_of_its_primary_survives_the_primarys_failure() {
         expect_candidate_adopted(PrimaryFails::AfterCandidateOpen).await;
     }
 
@@ -5627,19 +6256,9 @@ mod tests {
         .await;
     }
 
-    /// The OPEN-first order passes the pairing check while the primary is
-    /// alive, so the defect above does not reach it. This control shows the
-    /// order test fails when the deferred candidate is not adopted.
-    #[tokio::test]
-    async fn test_negative_control_open_first_rejected_when_not_adopted() {
-        expect_candidate_rejected_under(
-            Mutant::CandidateNotAdoptedAfterPrimaryFails,
-            PrimaryFails::AfterCandidateOpen,
-        )
-        .await;
-    }
-
-    /// As above, for the failure-first order.
+    /// The check fails too when the candidate is not adopted. The OPEN-first
+    /// order adopts nothing; its control is
+    /// `second_connection::negative_control_a_waiting_second_connection_is_seen`.
     #[tokio::test]
     async fn test_negative_control_failure_first_rejected_when_not_adopted() {
         expect_candidate_rejected_under(
@@ -5649,103 +6268,51 @@ mod tests {
         .await;
     }
 
-    /// [Codex round 3] Counterpart to the "adopted when primary dies" test
-    /// above: a candidate validated and deferred while the primary is still
-    /// `OpenSent` must NOT be adopted if the primary's connection goes away
-    /// because the *operator* issued `ManualStop`, as opposed to a genuine
-    /// `TcpFailed`/`HoldTimerExpired` failure. RFC 4271 §6.8's collision
-    /// resolution exists to pick a winner between two live connection
-    /// attempts for the *same configured peer* — it has nothing to say
-    /// about a session the operator deliberately stopped, and `State::Idle`
-    /// alone can't distinguish the two causes (both `OpenConfirm`'s
-    /// `TcpFailed` and its `ManualStop` arms land there; see
-    /// `on_open_confirm`). `run()` evicts any pending candidate outright
-    /// the moment it processes `ManualStop`, closing that gap — pre-fix,
-    /// this deferred candidate would have been silently adopted once the
-    /// primary reached `Idle`, reopening a session the operator explicitly
-    /// asked to close.
+    /// The operator stops the session while it has two connections: the second
+    /// in `OpenConfirm`, the first still in `OpenSent`. RFC 4271 §8.2.2,
+    /// `OpenSent` and `OpenConfirm`, Event 2: each "sends the NOTIFICATION
+    /// with a Cease" and "drops the TCP connection". `State::Idle` alone does
+    /// not say why the session is there, so `run()` evicts the candidate as
+    /// it processes the stop: the first connection, whose OPEN could still
+    /// come, must not reopen a session the operator closed.
     #[tokio::test]
-    async fn test_collision_candidate_deferred_in_open_sent_closed_on_manual_stop() {
+    async fn test_both_connections_are_closed_on_manual_stop() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = test_config();
         config.peer_addr = listener.local_addr().unwrap();
-        let (mut handle, mut validated) = spawn_observing_candidates(config);
+        let mut handle = spawn(config);
         handle.start().await;
 
         let (stream, _) = listener.accept().await.unwrap();
-        let mut existing_peer = FramedBgpTransport::from_stream(stream);
+        let mut first_peer = FramedBgpTransport::from_stream(stream);
+        expect_our_open_on_candidate(&mut first_peer).await;
 
-        let sent_open = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
-            .await
-            .expect("timed out waiting for OPEN")
-            .expect("closed before OPEN")
-            .expect("decode error");
-        assert!(matches!(sent_open, BgpMessage::Open(_)));
-
-        // Candidate arrives and validates while the primary is still
-        // OpenSent — its identity is irrelevant here since the operator is
-        // about to stop the session before the primary's own identity is
-        // ever learned.
-        let (incoming, mut candidate_peer) = candidate_pair().await;
+        let (incoming, mut second_peer) = candidate_pair().await;
         handle
             .incoming_sender()
             .send(SessionCommand::IncomingConnection(incoming))
             .await
             .unwrap();
-        let candidate_id = Ipv4Addr::new(10, 0, 0, 9);
-        let mut candidate_open = peer_open();
-        if let BgpMessage::Open(ref mut o) = candidate_open {
-            o.bgp_id = candidate_id;
-        }
-        candidate_peer.send(candidate_open).await.unwrap();
-
-        // Wait until the session has read and validated it (#253: a fixed
-        // sleep let a slow run stop the session before that, and the test
-        // then covered an unvalidated candidate instead).
-        tokio::time::timeout(Duration::from_secs(5), validated.recv())
+        expect_our_open_on_candidate(&mut second_peer).await;
+        second_peer.send(peer_open()).await.unwrap();
+        let ka = tokio::time::timeout(Duration::from_secs(1), second_peer.recv())
             .await
-            .expect("timed out waiting for the candidate's OPEN to be validated")
-            .expect("session gone");
+            .expect("timed out waiting for KEEPALIVE");
+        assert!(matches!(ka, Some(Ok(BgpMessage::Keepalive))), "{ka:?}");
 
-        // The operator stops the session while the candidate is still
-        // deferred (validated, but held pending the primary's own identity).
         handle.stop().await;
+        for peer in [&mut first_peer, &mut second_peer] {
+            expect_candidate_closed_with(
+                peer,
+                NotificationError::Cease(CeaseError::AdministrativeShutdown),
+            )
+            .await;
+        }
 
-        // The primary receives the normal administrative-shutdown NOTIFICATION.
-        let notif = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
-            .await
-            .expect("timed out waiting for the Cease NOTIFICATION")
-            .expect("closed before NOTIFICATION")
-            .expect("decode error");
-        assert!(
-            matches!(
-                notif,
-                BgpMessage::Notification(NotificationMessage {
-                    error: NotificationError::Cease(CeaseError::AdministrativeShutdown),
-                    ..
-                })
-            ),
-            "expected Cease/AdministrativeShutdown on ManualStop, got {notif:?}"
-        );
-
-        // The deferred candidate must be closed outright — not adopted. It
-        // had our OPEN, so it gets the stop's Cease too (RFC 4271 §8.2.2
-        // OpenSent, Event 2: "sends the NOTIFICATION with a Cease").
-        expect_our_open_on_candidate(&mut candidate_peer).await;
-        expect_candidate_closed_with(
-            &mut candidate_peer,
-            NotificationError::Cease(CeaseError::AdministrativeShutdown),
-        )
-        .await;
-
-        // No session was created over the candidate: nothing further should
-        // ever come through the session's event channel.
         let no_event = tokio::time::timeout(Duration::from_millis(200), handle.next_event()).await;
         assert!(
             no_event.is_err(),
-            "no further session event should fire once the operator has \
-             stopped the session and the deferred candidate was discarded, \
-             got {no_event:?}"
+            "no session was established, and none may be after the stop: {no_event:?}"
         );
     }
 
@@ -5828,7 +6395,7 @@ mod tests {
         assert!(
             matches!(
                 terminated_event,
-                SessionEvent::Terminated(TerminationReason::OperatorStop)
+                SessionEvent::Terminated(TerminationReason::OperatorStop(_))
             ),
             "expected Terminated(OperatorStop) for the deliberate teardown, \
              got {terminated_event:?}"
@@ -6391,7 +6958,9 @@ mod tests {
             .await
             .expect("timed out waiting for Established")
             .expect("session channel closed before Established");
-        assert!(matches!(event, SessionEvent::Established(_)));
+        let SessionEvent::Established(info) = event else {
+            panic!("expected Established, got {event:?}");
+        };
 
         // The candidate has not sent its OPEN yet, so it stays staged.
         let (incoming, mut candidate_peer) = candidate_pair().await;
@@ -6402,10 +6971,13 @@ mod tests {
             .unwrap();
         handle
             .stop_sender()
-            .send(SessionCommand::AutomaticStop(NotificationMessage {
-                error: NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
-                data: vec![],
-            }))
+            .send(SessionCommand::AutomaticStop {
+                session: info.updates.expect("the session's queue").sender,
+                notification: NotificationMessage {
+                    error: NotificationError::Cease(CeaseError::MaximumNumberOfPrefixesReached),
+                    data: vec![],
+                },
+            })
             .await
             .unwrap();
 
@@ -6419,12 +6991,11 @@ mod tests {
     }
 
     /// The converse: an `AutomaticStop` outside Established leaves a staged
-    /// candidate alone. The stop is for an Established session
-    /// (`FsmInput::AutomaticStop`: "tears down an Established session"), and
-    /// the FSM ignores it in `OpenConfirm`, so the session carries on and the
-    /// collision is still RFC 4271 §6.8's to decide: "retain only the
-    /// connection initiated by the BGP speaker with the higher-valued BGP
-    /// Identifier". The candidate came from the peer, 10.0.0.2 against our
+    /// candidate alone. The stop names an Established session that has ended
+    /// (`SessionCommand::AutomaticStop`), so it is ignored in `OpenConfirm`,
+    /// the session carries on and the collision is still RFC 4271 §6.8's to
+    /// decide: "retain only the connection initiated by the BGP speaker with
+    /// the higher-valued BGP Identifier". The candidate came from the peer, 10.0.0.2 against our
     /// 10.0.0.1, so it is kept and gets our KEEPALIVE.
     ///
     /// Commands are applied in order, so a further connection sent after the
@@ -6433,7 +7004,7 @@ mod tests {
     /// further connection would have been staged and sent our OPEN.)
     #[tokio::test]
     async fn an_automatic_stop_outside_established_leaves_a_staged_candidate() {
-        let (handle, _existing_peer) = spawn_to_open_confirm_with(
+        let (handle, mut existing_peer) = spawn_to_open_confirm_with(
             Ipv4Addr::new(10, 0, 0, 2),
             COLLISION_CANDIDATE_OPEN_TIMEOUT,
             test_config(),
@@ -6449,10 +7020,14 @@ mod tests {
 
         handle
             .stop_sender()
-            .send(SessionCommand::AutomaticStop(NotificationMessage {
-                error: NotificationError::Cease(CeaseError::OutOfResources),
-                data: vec![],
-            }))
+            .send(SessionCommand::AutomaticStop {
+                // The queue of a session that is over.
+                session: super::UpdateSender(mpsc::channel(1).0),
+                notification: NotificationMessage {
+                    error: NotificationError::Cease(CeaseError::OutOfResources),
+                    data: vec![],
+                },
+            })
             .await
             .unwrap();
         let (further, mut further_peer) = candidate_pair().await;
@@ -6477,6 +7052,18 @@ mod tests {
             .expect("the candidate was closed")
             .expect("decode error");
         assert_eq!(reply, BgpMessage::Keepalive, "the candidate is kept");
+        // Had the stop been applied, this connection would have had its
+        // NOTIFICATION instead (§8.2.2 `OpenConfirm`, Event 8).
+        let closed = tokio::time::timeout(Duration::from_secs(1), existing_peer.recv())
+            .await
+            .expect("timed out waiting for the losing connection's NOTIFICATION")
+            .expect("closed without a NOTIFICATION")
+            .expect("decode error");
+        assert_eq!(
+            closed,
+            BgpMessage::Notification(super::cease(CeaseError::ConnectionCollisionResolution)),
+            "the collision, not the stop, ended the first connection"
+        );
     }
 
     /// `SpawnedSessionHandle::stop` sends `SessionCommand::Stop` and the session
@@ -6512,9 +7099,10 @@ mod tests {
         use super::super::tcp_md5::tests::{FakePort, enforced, kernel_unsupported};
         use super::super::tcp_md5::{Md5Enforcement, TcpMd5Auth};
         use super::super::ttl::SessionTtl;
+        use super::failed_connection_log::Lines;
 
         fn auth(enforcement: Md5Enforcement) -> TcpMd5Auth {
-            TcpMd5Auth::new("k".parse().unwrap(), enforcement)
+            TcpMd5Auth::new("hunter2".parse().unwrap(), enforcement)
         }
 
         async fn accepted(l: &TcpListener) -> bool {
@@ -6526,8 +7114,11 @@ mod tests {
         /// RFC 5925 §8 / RFC 2385 §2.0: with MD5 required and the host
         /// unable to enforce it, the connect fails before any SYN is sent,
         /// so the peer never sees an unauthenticated connection attempt.
+        /// The session reports the failed connect only as `TcpFailed`, so the
+        /// line logged here is what tells the operator why.
         #[tokio::test]
         async fn required_but_unenforceable_never_connects() {
+            let mut lines = Lines::capture_paused();
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = l.local_addr().unwrap();
             let port = FakePort::new(kernel_unsupported);
@@ -6544,6 +7135,16 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
             assert_eq!(*port.installs.lock().unwrap(), vec![addr.ip()]);
             assert!(!accepted(&l).await, "no connection may reach the peer");
+            let logged = lines.taken();
+            let refusal = logged
+                .iter()
+                .find(|line| line.message().contains("cannot be enforced"))
+                .expect("the refusal must be logged");
+            assert_eq!(refusal.level, tracing::Level::ERROR);
+            assert_eq!(refusal.fields["peer"], "127.0.0.1");
+            assert_eq!(refusal.fields["reason"], "kernel");
+            // At any level, in any field.
+            assert!(!format!("{logged:?} {err} {err:?}").contains("hunter2"));
         }
 
         /// The explicit `BestEffort` opt-in connects without enforcement.

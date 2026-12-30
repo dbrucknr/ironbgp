@@ -104,7 +104,9 @@ fn ports() -> String {
     format!("grpc_port = {grpc}\nbgp_port = {bgp}\nhealth_port = {health}\n")
 }
 
-const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+/// With the limits whose absence is itself a warning (ADR-093).
+const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\
+                    max_originated_routes_v4 = 1000\nmax_originated_routes_v6 = 1000\n";
 
 fn peer(address: &str, remote_as: u32, extra: &str) -> String {
     format!("\n[[peers]]\naddress = \"{address}\"\nremote_as = {remote_as}\n{extra}")
@@ -411,6 +413,49 @@ fn a_peer_in_both_is_a_warning_not_an_error() {
     assert!(stdout(&output).contains("1 warning"), "{}", stdout(&output));
 }
 
+/// Issue #760: `check` says that a peer at an IPv6 link-local address cannot be
+/// dialled, and accepts it, whether the file or the sidecar holds it: a daemon
+/// must start on the peers it saved itself, and the operator must learn which
+/// file to look in. fec0:: is outside fe80::/10 (RFC 4291 §2.4).
+#[test]
+fn check_warns_that_a_link_local_peer_cannot_be_dialled() {
+    let in_file = |address| Site::new(&format!("{BASE}{}{}", ports(), peer(address, 65002, "")));
+    let saved = Site::new(&format!("{BASE}{}", ports()))
+        .with_sidecar("version = 1\n[[peers]]\naddress = \"fe80::2\"\nremote_as = 65002\n");
+    for (site, warnings) in [(in_file("fe80::2"), 1), (saved, 1), (in_file("fec0::2"), 0)] {
+        let from_sidecar = site.dir.path().join("dynamic_peers.toml").exists();
+        let output = site.check();
+        let err = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{err}");
+        assert_eq!(err.matches("cannot be dialled").count(), warnings, "{err}");
+        assert_eq!(err.contains("dynamic_peers.toml"), from_sidecar, "{err}");
+        assert!(
+            stdout(&output).contains(&format!("{warnings} warning")),
+            "{}",
+            stdout(&output)
+        );
+    }
+}
+
+/// #621: `check` warns that nothing limits originated routes, and still
+/// accepts the configuration.
+#[test]
+fn check_warns_when_originated_routes_have_no_limit() {
+    let site = Site::new(&format!(
+        "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{}{}",
+        ports(),
+        peer("192.0.2.1", 65002, "")
+    ));
+    let output = site.check();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("max_originated_routes_v4/max_originated_routes_v6: is not set"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).contains("1 warning"), "{}", stdout(&output));
+}
+
 /// Issue #438: a key that its table does not define is refused by `check` and
 /// by a start, with the key, its table and its line, in every kind of table.
 /// Before, only the two management tables refused one: `max_prefix = 10`
@@ -511,6 +556,34 @@ fn check_does_not_tighten_the_sidecars_permissions() {
     assert_eq!(mode(&sidecar), 0o644);
 }
 
+/// #363: `check` and the kernel agree on whether metrics at `::` and health
+/// at `127.0.0.1` can share a port. What the kernel does is found by binding
+/// the two, not by asking for the setting the daemon reads.
+#[cfg(target_os = "linux")]
+#[test]
+fn check_and_the_kernel_agree_on_an_ipv6_wildcard_beside_an_ipv4_listener() {
+    let wildcard = TcpListener::bind("[::]:0").unwrap();
+    let port = wildcard.local_addr().unwrap().port();
+    let clash = TcpListener::bind(("127.0.0.1", port))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+    drop(wildcard);
+    let site = Site::new(&format!(
+        "{BASE}grpc_port = {}\nbgp_port = {}\nmetrics_port = {port}\nhealth_port = {port}\n\
+         metrics_address = \"::\"\n",
+        port ^ 1,
+        port ^ 2
+    ));
+    let output = site.check();
+    let err = stderr(&output);
+    if clash {
+        assert_eq!(output.status.code(), Some(1), "{err}");
+        assert!(err.contains("[daemon] health_port"), "{err}");
+        assert!(err.contains("bindv6only"), "{err}");
+    } else {
+        assert_eq!(output.status.code(), Some(0), "{err}");
+    }
+}
+
 #[test]
 fn check_wants_exactly_one_file() {
     let none = Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
@@ -525,6 +598,56 @@ fn check_wants_exactly_one_file() {
         .unwrap();
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr(&missing).contains("failed to read"));
+}
+
+/// #517: an option is answered or refused as one. Before, each was read as
+/// the path of a configuration file. Nothing is read or started for any of
+/// them, so a directory with no configuration will do.
+#[test]
+fn options_are_answered_or_refused_and_never_read_as_a_file() {
+    let run = |args: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_ironbgpd"))
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    for args in [&["--help"][..], &["-h"], &["check", "--help"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(stderr(&output), "", "{args:?}");
+        for expected in [
+            "ironbgpd <config.toml>",
+            "ironbgpd check <config.toml>",
+            "sidecar export",
+            "sidecar restore",
+            "RUST_LOG",
+            "--version",
+        ] {
+            assert!(
+                stdout(&output).contains(expected),
+                "{args:?}: no {expected:?}"
+            );
+        }
+    }
+    for args in [["--version"], ["-V"]] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert_eq!(
+            stdout(&output),
+            concat!("ironbgpd ", env!("CARGO_PKG_VERSION"), "\n")
+        );
+    }
+    for args in [&["--bogus"][..], &["check", "--bogus"]] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&output), "", "{args:?}");
+        let err = stderr(&output);
+        assert!(err.contains("unknown option '--bogus'"), "{args:?}: {err}");
+        assert!(err.contains("usage:"), "{args:?}: {err}");
+        assert!(!err.contains("failed to read"), "{args:?}: {err}");
+    }
 }
 
 /// A valid configuration still starts: the preflight is not a new way to fail.
@@ -551,7 +674,7 @@ fn a_valid_configuration_starts_and_keeps_running() {
 
 /// #531, the owner's decision: `restart_marker` is required whenever
 /// `graceful_restart_time > 0`. `check` and a start refuse the same way,
-/// naming the key and the runbook section; without Graceful Restart it is not
+/// naming the key and the set-up page; without Graceful Restart it is not
 /// needed; with it set to a directory that does not exist, or that nobody may
 /// write, `check` warns and still accepts.
 #[test]
@@ -564,7 +687,7 @@ fn graceful_restart_needs_a_restart_marker_and_check_warns_about_its_directory()
     assert!(
         text.contains("restart_marker")
             && text.contains("is required when graceful_restart_time > 0")
-            && text.contains("Where the restart marker goes"),
+            && text.contains("docs/src/deploy/graceful-restart.md"),
         "{text}"
     );
     let started = site
@@ -643,4 +766,165 @@ fn a_restart_marker_shared_with_the_planned_restart_record_is_refused_by_both() 
     assert_eq!(started.status.code(), Some(1));
     assert_eq!(stderr(&started), text, "check and start disagree");
     assert!(!shared.exists(), "a refused start created nothing");
+}
+
+/// #569: a configuration that still asks for the originated-route store is
+/// refused by `check` and by a start, in the same words, which name the
+/// replacement and never a silent change of what the operator relied on. The
+/// store file it left is not touched.
+#[test]
+fn a_config_that_asks_for_the_removed_store_is_refused_and_told_what_replaces_it() {
+    let store_mode = "\"replay\": the first OPEN after a crash";
+    let store_path = "Remove this line.";
+    for (setting, says) in [
+        ("forwarding_state_after_crash = true", store_mode),
+        ("forwarding_state_after_crash = \"store\"", store_mode),
+        (
+            "originated_route_store = \"/var/lib/ironbgpd/originated\"",
+            store_path,
+        ),
+        // With the replacement already set: still not ignored.
+        (
+            "forwarding_state_after_crash = \"replay\"\noriginated_route_store = \"x\"",
+            store_path,
+        ),
+    ] {
+        let site = Site::new(&format!(
+            "{BASE}fib_install = false\ngraceful_restart_time = 300\n\
+             restart_marker = \"marker\"\nreplay_timeout = 60\nshutdown_mode = \"retain\"\n\
+             {setting}\n"
+        ));
+        let mut store = site.config().into_os_string();
+        store.push(".originated");
+        fs::write(&store, b"IRONBGP-ORIG\0\x02\x01").unwrap();
+        let before = site.files();
+
+        let checked = site.check();
+        let text = stderr(&checked);
+        assert_eq!(checked.status.code(), Some(1), "{setting}: {text}");
+        for part in [
+            says,
+            "was removed with the originated-route store",
+            "(line ",
+        ] {
+            assert!(text.contains(part), "{setting}: {part:?} not in {text}");
+        }
+        assert!(!text.contains("expected one of"), "{setting}: {text}");
+
+        let started = site
+            .start(Duration::from_secs(30))
+            .expect("a refused start must exit, not run");
+        assert_eq!(started.status.code(), Some(1), "{setting}");
+        assert_eq!(stderr(&started), text, "check and start disagree");
+        assert_eq!(site.files(), before, "{setting}: a file was changed");
+    }
+}
+
+/// The Graceful Restart warnings reach the operator from `check` and from a
+/// start, word for word, and refuse neither. The start ends by itself because
+/// the test holds its management port, so its log is complete when read.
+#[test]
+fn check_and_a_start_give_the_same_graceful_restart_warnings() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let [bgp, health] = free_ports();
+    let dir = tempfile::tempdir().unwrap();
+    let site = Site::new(&format!(
+        "{BASE}grpc_port = {}\nbgp_port = {bgp}\nhealth_port = {health}\n\
+         fib_install = false\ngraceful_restart_time = 120\nrestart_marker = \"{}\"\n{}",
+        taken.local_addr().unwrap().port(),
+        dir.path().join("marker").display(),
+        peer("192.0.2.1", 65002, "export_default = \"accept\"\n"),
+    ));
+    let checked = site.check();
+    assert_eq!(checked.status.code(), Some(0), "{}", stderr(&checked));
+    assert!(
+        stdout(&checked).contains("ok (1 peer, 3 warnings)"),
+        "{}",
+        stdout(&checked)
+    );
+    let text = stderr(&checked);
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("warning: "))
+        .collect();
+    for subject in [
+        "[daemon] shutdown_mode: ",
+        "[daemon] forwarding_state_after_crash: ",
+        "[[peers]] 192.0.2.1 connect_retry_time: ",
+    ] {
+        assert_eq!(
+            warnings.iter().filter(|w| w.starts_with(subject)).count(),
+            1,
+            "{subject}: {text}"
+        );
+    }
+
+    let started = site
+        .start(Duration::from_secs(30))
+        .expect("the start must fail on the taken management port");
+    let log = stdout(&started);
+    assert!(log.contains("ironbgpd exiting"), "{log}");
+    for warning in warnings {
+        assert!(log.contains(warning), "not logged: {warning}\n{log}");
+    }
+}
+
+/// A file another version left (ADR-116) stops both `check` and a start,
+/// which name its version, and neither changes it. So `check` with the binary
+/// about to be started, an older one included, tells before the running one is
+/// stopped.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_of_a_later_version_is_refused_by_both_and_left_alone() {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let namespace = fs::read_link("/proc/self/ns/net").unwrap();
+    // This boot's, so the routes it names could still be in the kernel.
+    let journal = |version: u32| {
+        format!(
+            "ironbgp-fib-journal {version} {} {}\n+ 9999 20 192.0.2.0 24 blackhole\n",
+            boot.trim(),
+            namespace.display()
+        )
+    };
+    for (file, text, says) in [
+        (
+            "dynamic_peers.toml",
+            "version = 99\npeers = []\n".to_owned(),
+            "format version 99 is newer",
+        ),
+        (
+            "ironbgpd.toml.fib-journal",
+            journal(2),
+            "it is in format version 2",
+        ),
+        // Not to be read as version 1 with something after it.
+        (
+            "ironbgpd.toml.fib-journal",
+            journal(10),
+            "it is in format version 10",
+        ),
+    ] {
+        let site = Site::new(&format!(
+            "{BASE}{}fib_table = 9999\nnext_hop_table = 254\n",
+            ports()
+        ));
+        fs::write(site.dir.path().join(file), text).unwrap();
+        let before = site.files();
+
+        let checked = site.check();
+        assert_eq!(
+            checked.status.code(),
+            Some(1),
+            "{says}: {}",
+            stdout(&checked)
+        );
+        assert!(stderr(&checked).contains(says), "{}", stderr(&checked));
+
+        let started = site
+            .start(Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("started on a file of another version: {says}"));
+        assert_ne!(started.status.code(), Some(0));
+        assert!(stderr(&started).contains(says), "{}", stderr(&started));
+        assert_eq!(site.files(), before, "{says}");
+    }
 }

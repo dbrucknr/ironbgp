@@ -106,7 +106,7 @@ fn established(local_restart_time: u16, peer: PeerGr) -> DaemonState {
         LocalRestartBits::RE_ESTABLISHING,
         None,
     );
-    state.on_terminated(a(), TerminationReason::OperatorStop, false);
+    state.on_terminated(a(), TerminationReason::OperatorStop(None), false);
     establish_a(&mut state, peer);
     state.peer_max_prefixes_v4.insert(a(), 1);
     state.peer_max_prefixes_v6.insert(a(), 1);
@@ -188,7 +188,7 @@ fn the_cease_is_a_hard_reset_exactly_when_the_n_bit_was_exchanged() {
 fn the_n_bit_of_an_earlier_session_does_not_count() {
     for later in [PeerGr::Absent, PeerGr::WithoutNBit] {
         let mut state = established(120, PeerGr::NBit);
-        state.on_terminated(a(), TerminationReason::OperatorStop, false);
+        state.on_terminated(a(), TerminationReason::OperatorStop(None), false);
         establish_a(&mut state, later);
 
         assert_eq!(exceed(&mut state, false), plain_cease(), "{later:?}");

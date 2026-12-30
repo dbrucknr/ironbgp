@@ -124,7 +124,7 @@ proptest! {
             false,
         );
 
-        prop_assert_eq!(result.as_path, route.as_path, "AS_PATH must be unchanged for iBGP");
+        prop_assert_eq!(&result.as_path, &route.as_path, "AS_PATH must be unchanged for iBGP");
         prop_assert_eq!(result.next_hop, route.next_hop, "NEXT_HOP must be unchanged for iBGP");
         prop_assert_eq!(result.local_pref, route.local_pref, "LOCAL_PREF must be preserved for iBGP");
     }

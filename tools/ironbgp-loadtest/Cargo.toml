@@ -30,9 +30,9 @@ test = false
 
 [[bin]]
 name = "headtohead"
-path = "src/bin/headtohead.rs"
-# Its main starts real daemons (ironbgpd and BIRD, FRR, GoBGP containers);
-# its unit tests (the report, process lookup) start none.
+path = "src/bin/headtohead/main.rs"
+# Its main starts real daemons (ironbgpd and the other daemons' containers);
+# its unit tests (configs, parsers, the report, process lookup) start none.
 
 # The churn and soak harness (PR-6). Same reason for `test = false`.
 [[bin]]
@@ -51,10 +51,23 @@ serde      = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml       = "1"
 tokio   = { workspace = true, features = ["process", "io-util", "fs", "signal"] }
+# GoBGP's gRPC API (build.rs), for `headtohead --mode outbound`.
+prost        = { workspace = true }
+prost-types  = { workspace = true }
+tokio-stream = "0.1"
+tonic        = { workspace = true }
+tonic-prost  = { workspace = true }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 # The mock RTR cache is checked against the daemon's own RTR client.
 ironbgp-rpki = { workspace = true }
+# The kernel's CPU clock, which `headtohead`'s CPU reader is checked against.
+nix = { version = "0.31", default-features = false, features = ["time"] }
+# Paused time, for the harness's deadline tests.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

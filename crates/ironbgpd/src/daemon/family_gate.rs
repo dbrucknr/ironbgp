@@ -25,6 +25,7 @@
 //! requires.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -294,20 +295,52 @@ struct Pending {
     prefixes: u64,
 }
 
-/// The log rate limit for discards: the first per session and family label,
-/// then at most one summary per [`SUMMARY_INTERVAL`]. Keyed by the bounded
-/// [`FamilyLabel`], so a peer cycling through AFI/SAFI pairs adds at most
-/// five entries per peer.
-#[derive(Debug, Default)]
-pub(crate) struct DiscardLog {
-    pending: HashMap<(IpAddr, FamilyLabel), Pending>,
+/// Discards that no line has told of, taken by [`DiscardLog::take_due`] or
+/// [`DiscardLog::take_peer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Summary<K, S = IpAddr> {
+    pub(crate) source: S,
+    pub(crate) key: K,
+    pub(crate) parts: u64,
+    pub(crate) prefixes: u64,
+}
+
+/// The log rate limit for discards: the first per peer and key, then at most
+/// one summary per [`SUMMARY_INTERVAL`]. The key comes from a small closed set,
+/// so that the peer cannot add entries: here the bounded [`FamilyLabel`], so a
+/// peer cycling through AFI/SAFI pairs adds at most five.
+///
+/// The source `S` is a peer, except for the kernel's failures (`fib::failure_log`),
+/// where it is an address family.
+#[derive(Debug)]
+pub(crate) struct DiscardLog<K = FamilyLabel, S = IpAddr> {
+    pending: HashMap<(S, K), Pending>,
+}
+
+impl<K, S> Default for DiscardLog<K, S> {
+    fn default() -> Self {
+        Self {
+            pending: HashMap::new(),
+        }
+    }
 }
 
 impl DiscardLog {
     /// Records `discard` from `peer` at `now` and says what to log.
     pub(crate) fn record(&mut self, peer: IpAddr, discard: Discard, now: Instant) -> LogLine {
-        let key = (peer, FamilyLabel::of(discard.family));
-        let prefixes = discard.prefixes as u64;
+        self.count(peer, FamilyLabel::of(discard.family), discard.prefixes, now)
+    }
+}
+
+impl<K: Copy + Eq + Hash, S: Copy + Eq + Hash> DiscardLog<K, S> {
+    /// Records one discarded part from `source`, naming `prefixes` prefixes, at
+    /// `now` and says what to log.
+    pub(crate) fn count(&mut self, source: S, key: K, prefixes: usize, now: Instant) -> LogLine {
+        if mutant(Mutant::LinesUnbounded) {
+            return LogLine::First;
+        }
+        let key = (source, key);
+        let prefixes = prefixes as u64;
         let Some(p) = self.pending.get_mut(&key) else {
             self.pending.insert(
                 key,
@@ -334,9 +367,57 @@ impl DiscardLog {
         line
     }
 
-    /// Forgets `peer`, so that its next session logs its first discard again.
-    pub(crate) fn forget(&mut self, peer: IpAddr) {
-        self.pending.retain(|(ip, _), _| *ip != peer);
+    /// The summaries due at `now` though nothing more was discarded, for the
+    /// caller to log. A key that has been quiet for an interval is forgotten,
+    /// so its next discard is a first one again.
+    pub(crate) fn take_due(&mut self, now: Instant) -> Vec<Summary<K, S>> {
+        let mut due = vec![];
+        self.pending.retain(|&(source, key), p| {
+            if now.saturating_duration_since(p.logged_at) < SUMMARY_INTERVAL {
+                return true;
+            }
+            if p.parts == 0 {
+                return false;
+            }
+            due.push(Summary {
+                source,
+                key,
+                parts: std::mem::take(&mut p.parts),
+                prefixes: std::mem::take(&mut p.prefixes),
+            });
+            p.logged_at = now;
+            true
+        });
+        due
+    }
+
+    /// Forgets `peer`, and returns what no line has told of, for the caller to
+    /// log.
+    pub(crate) fn take_peer(&mut self, peer: S) -> Vec<Summary<K, S>> {
+        self.take_if(|source| source == peer)
+    }
+
+    /// [`Self::take_peer`] for every source.
+    pub(crate) fn take_all(&mut self) -> Vec<Summary<K, S>> {
+        self.take_if(|_| true)
+    }
+
+    fn take_if(&mut self, taken: impl Fn(S) -> bool) -> Vec<Summary<K, S>> {
+        self.pending
+            .extract_if(|&(source, _), _| taken(source))
+            .filter(|(_, p)| p.parts > 0)
+            .map(|((source, key), p)| Summary {
+                source,
+                key,
+                parts: p.parts,
+                prefixes: p.prefixes,
+            })
+            .collect()
+    }
+
+    /// Forgets `source`, so that its next session logs its first discard again.
+    pub(crate) fn forget(&mut self, source: S) {
+        self.pending.retain(|(from, _), _| *from != source);
     }
 
     #[cfg(test)]
@@ -395,6 +476,7 @@ enum Mutant {
     EndOfRibGateOff,
     MixedUpdateDropped,
     DiscardUncounted,
+    LinesUnbounded,
     MpIpv4EndOfRib,
 }
 

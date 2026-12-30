@@ -21,9 +21,9 @@ use ironbgp_client::{
 };
 use ironbgp_e2e::{
     ContainerGuard, DockerNetwork, GOBGPD_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE, SubnetPool,
-    alloc_grpc_port, alloc_test_id, container_network_ip, docker_start, wait_container_healthy,
-    wait_for_established, wait_for_gobgp_rib_entry, wait_for_gobgp_rib_withdrawn,
-    write_gobgp_config,
+    alloc_test_id, container_network_ip, daemon_directory, docker_start, published_port,
+    wait_container_healthy, wait_for_established, wait_for_gobgp_rib_entry,
+    wait_for_gobgp_rib_withdrawn, write_gobgp_config,
 };
 use tempfile::{NamedTempFile, TempDir};
 
@@ -74,7 +74,6 @@ struct Setup {
 impl Setup {
     fn start(management: &str, pki: &Pki) -> Self {
         let test_id = alloc_test_id();
-        let port = alloc_grpc_port();
         let network_name = format!("ironbgp-mgmt-test-{test_id}");
         let network = DockerNetwork::create_in(network_name.clone(), SubnetPool::TEN);
 
@@ -95,7 +94,7 @@ impl Setup {
 
         // The configuration and the certificates it names, in one mounted
         // directory: relative paths are taken from the file's directory.
-        let config_dir = tempfile::tempdir().expect("config dir");
+        let config_dir = daemon_directory();
         let write = |name: &str, contents: &str| {
             std::fs::write(config_dir.path().join(name), contents).expect("write config file");
         };
@@ -130,19 +129,19 @@ export_default = "accept"
             false,
             config_dir.path().to_str().expect("UTF-8 path"),
             "/etc/ironbgp",
-            Some(port),
+            Some(IRONBGPD_GRPC_PORT),
             Some("/etc/ironbgp/ironbgpd.toml"),
         );
         wait_container_healthy(&ironbgpd.0, Duration::from_secs(30));
 
         Self {
             gobgpd,
+            port: published_port(&ironbgpd.0, IRONBGPD_GRPC_PORT),
             _ironbgpd: ironbgpd,
             _gobgpd_config: gobgpd_config,
             _config_dir: config_dir,
             _network: network,
             peer,
-            port,
         }
     }
 
@@ -193,17 +192,7 @@ async fn every_mutation_fails(
 ) {
     let peer_ip = IpAddr::V4(peer);
     let peer = peer.to_string();
-    let add = AddPeerParams {
-        address: "10.255.255.1".parse().expect("address"),
-        remote_as: 65009,
-        port: None,
-        import_default: None,
-        export_default: None,
-        md5_password: None,
-        originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
-        originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
-        advertisement_interval: None,
-    };
+    let add = AddPeerParams::new("10.255.255.1".parse().expect("address"), 65009);
     let outcomes = [
         (
             "OriginateRoute",

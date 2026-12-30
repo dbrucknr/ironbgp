@@ -4,7 +4,9 @@
 use super::*;
 use crate::config::Config;
 
-const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+/// With the limits whose absence is itself a warning (ADR-093).
+const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\
+                    max_originated_routes_v4 = 1000\nmax_originated_routes_v6 = 1000\n";
 
 /// A configuration from `[daemon]` extras and `[[peers]]` bodies. Each peer
 /// gets `address` and `remote_as` unless it sets them.
@@ -281,25 +283,264 @@ fn the_replay_hold_is_compared_with_the_advertised_restart_time() {
     assert!(!mentions(&found, "replay_timeout"), "{found:?}");
 }
 
+// ── Graceful Restart settings that lose routes ───────────────────────────────
+
+/// The set-up page's configuration (docs/src/deploy/graceful-restart.md), as
+/// `[daemon]` lines and one peer, so that each test can break one setting.
+const GR_DAEMON: &str = "fib_install = false\n\
+                         graceful_restart_time = 120\n\
+                         restart_marker = \"/var/lib/ironbgpd/restart-marker\"\n\
+                         shutdown_mode = \"retain\"\n\
+                         replay_timeout = 60\n\
+                         forwarding_state_after_crash = \"replay\"";
+const GR_PEER: &str = "export_default = \"accept\"\nconnect_retry_time = 5";
+
+/// `text` with `old`, which must be there once, replaced.
+#[track_caller]
+fn with(text: &str, old: &str, new: &str) -> String {
+    assert_eq!(text.matches(old).count(), 1, "{old:?} in {text}");
+    text.replace(old, new)
+}
+
+/// Asserts that the configuration is accepted with exactly one warning, about
+/// `subject`, whose text has each of `needles`.
+#[track_caller]
+fn assert_one_warning(daemon: &str, peers: &[&str], subject: &str, needles: &[&str]) {
+    let report = config(daemon, peers).validate();
+    assert!(report.is_valid(), "{report}");
+    let found = report.warning_lines();
+    assert!(
+        found.len() == 1
+            && found[0].starts_with(&format!("{subject}: "))
+            && found[0].ends_with("docs/src/deploy/graceful-restart.md")
+            && needles.iter().all(|n| found[0].contains(n)),
+        "expected one warning about {subject} with {needles:?}, got {found:#?}"
+    );
+}
+
+#[track_caller]
+fn assert_silent(daemon: &str, peers: &[&str]) {
+    let report = config(daemon, peers).validate();
+    assert_eq!(report.issues().count(), 0, "{report}");
+}
+
+#[test]
+fn the_recommended_graceful_restart_configuration_has_nothing_to_report() {
+    assert_silent(GR_DAEMON, &[GR_PEER]);
+}
+
+/// RFC 8538 §3.1 and RFC 4724 §4: the Hard Reset or the Cease of a `withdraw`
+/// stop has the peer drop our routes, whatever the Restart Time.
+#[test]
+fn a_withdraw_stop_with_graceful_restart_is_a_warning() {
+    // Without the Forwarding State setting, which `withdraw` makes an error.
+    // A peer that accepts routes keeps the other rules out of the way.
+    let daemon = with(GR_DAEMON, "forwarding_state_after_crash = \"replay\"", "");
+    let peer = format!("{GR_PEER}\nimport_default = \"accept\"");
+    assert_silent(&daemon, &[&peer]);
+    for withdraw in ["", "shutdown_mode = \"withdraw\""] {
+        let daemon = with(&daemon, "shutdown_mode = \"retain\"", withdraw);
+        assert_one_warning(
+            &daemon,
+            &[&peer],
+            "[daemon] shutdown_mode",
+            &["every planned stop", "set shutdown_mode = \"retain\""],
+        );
+        // A host that forwards takes its routes away with it.
+        assert_silent(&with(&daemon, "fib_install = false", ""), &[&peer]);
+        // Nothing is kept at any stop without a Restart Time.
+        assert_silent(&with(&daemon, "graceful_restart_time = 120", ""), &[&peer]);
+    }
+    // With it, the error says the same: not twice.
+    let both = with(GR_DAEMON, "shutdown_mode = \"retain\"", "");
+    assert_eq!(errors(&both, &[GR_PEER]).len(), 1);
+    assert!(warnings(&both, &[GR_PEER]).is_empty());
+}
+
+/// RFC 4724 §4.2: "Once the session is re-established, if the "Forwarding
+/// State" bit for a specific address family is not set in the newly received
+/// Graceful Restart Capability, [...] the Receiving Speaker MUST immediately
+/// remove all the stale routes from the peer".
+#[test]
+fn no_forwarding_state_setting_on_an_originating_speaker_is_a_warning() {
+    let without = with(GR_DAEMON, "forwarding_state_after_crash = \"replay\"", "");
+    assert_one_warning(
+        &without,
+        &[GR_PEER],
+        "[daemon] forwarding_state_after_crash",
+        &["as soon as the session returns", "set it to \"replay\""],
+    );
+    // The narrower setting is a choice, not an omission.
+    assert_silent(
+        &format!("{without}\nforwarding_state_after_restart = true"),
+        &[GR_PEER],
+    );
+    // On any other speaker the settings may not be usable at all.
+    for (daemon, peer) in NOT_ORIGINATING_ONLY {
+        let daemon = with(&without, "fib_install = false", daemon);
+        let peer = format!("connect_retry_time = 5\n{peer}");
+        assert_silent(&daemon, &[&peer]);
+    }
+}
+
+/// `fib_install` line and peer of speakers that do not only originate, each by
+/// one difference: routes in the kernel; routes accepted, in one family or by
+/// iBGP's default (RFC 8212 covers eBGP only); nothing sent.
+const NOT_ORIGINATING_ONLY: &[(&str, &str)] = &[
+    ("fib_install = true", "export_default = \"accept\""),
+    (
+        "fib_install = false",
+        "export_default = \"accept\"\nimport_default = \"accept\"",
+    ),
+    (
+        "fib_install = false",
+        "export_default = \"accept\"\nimport_default_v6 = \"accept\"",
+    ),
+    ("fib_install = false", "remote_as = 65001"),
+    ("fib_install = false", "import_default = \"reject\""),
+];
+
+/// RFC 4724 §4.2 keeps routes only of a peer that listed their family, and
+/// with a Restart Time of 0 none is listed.
+#[test]
+fn no_graceful_restart_on_an_originating_speaker_is_a_warning() {
+    const PEER: &str = "export_default = \"accept\"";
+    for off in ["", "\ngraceful_restart_time = 0"] {
+        assert_one_warning(
+            &format!("fib_install = false{off}"),
+            &[PEER],
+            "[daemon] graceful_restart_time",
+            &["drop every route we originate", "set it to 120 to 300"],
+        );
+    }
+    for (daemon, peer) in NOT_ORIGINATING_ONLY {
+        assert_silent(daemon, &[peer]);
+    }
+    assert_silent("fib_install = false", &[]);
+    // One peer it learns from is enough.
+    let learns = "address = \"192.0.2.9\"\nimport_default = \"accept\"";
+    assert_silent("fib_install = false", &[PEER, learns]);
+}
+
+/// RFC 4724 §4.2: the peer deletes our routes one Restart Time after the loss.
+/// The second dial is at the latest at `idle_hold_time` (1 s by default) plus
+/// `connect_retry_time` (120 s by default, RFC 4271 §10, whose jitter only
+/// shortens it), so by hand: 1 + 118 = 119 is inside 120, and 1 + 119 = 120 is not.
+#[test]
+fn a_connect_retry_time_that_outlasts_the_restart_time_is_a_warning() {
+    const SUBJECT: &str = "[[peers]] 192.0.2.1 connect_retry_time";
+    let retry = |line: &str| with(GR_PEER, "connect_retry_time = 5", line);
+    assert_one_warning(
+        GR_DAEMON,
+        &[&retry("")],
+        SUBJECT,
+        &["is 120 (the default): ", "121 s after the loss", "(120 s, "],
+    );
+    assert_one_warning(
+        GR_DAEMON,
+        &[&retry("connect_retry_time = 119")],
+        SUBJECT,
+        &["is 119: ", "120 s after the loss"],
+    );
+    // No replay hold, so that only this rule can speak below the boundary.
+    let no_hold = "graceful_restart_time = 120\nrestart_marker = \"/var/lib/ironbgpd/m\"";
+    assert_silent(no_hold, &["connect_retry_time = 118"]);
+    assert_one_warning(no_hold, &["connect_retry_time = 119"], SUBJECT, &[]);
+    // `idle_hold_time` counts: 60 + 59 = 119, 60 + 60 = 120.
+    assert_silent(no_hold, &["idle_hold_time = 60\nconnect_retry_time = 59"]);
+    let late = "idle_hold_time = 60\nconnect_retry_time = 60";
+    assert_one_warning(no_hold, &[late], SUBJECT, &["120 s after the loss"]);
+    // 12 bits (RFC 4724 §3): 5000 is sent as 4095, and 1 + 4094 = 4095.
+    let long = with(no_hold, "120", "5000");
+    let found = warnings(&long, &["connect_retry_time = 4094"]);
+    assert!(mentions(&found, "connect_retry_time: is 4094"), "{found:?}");
+    let found = warnings(&long, &["connect_retry_time = 4093"]);
+    assert!(!mentions(&found, "connect_retry_time"), "{found:?}");
+    // Without a Restart Time there is nothing to outlast.
+    assert_silent("", &[""]);
+    // An idle hold too long by itself is an error, and the only finding.
+    let report = config(no_hold, &["idle_hold_time = 120"]).validate();
+    assert_eq!(report.issues().count(), 1, "{report}");
+}
+
+/// `AddPeer` runs the same rule on the peer alone.
+#[test]
+fn a_peer_added_at_runtime_gets_the_connect_retry_warning() {
+    let config = config(GR_DAEMON, &["export_default = \"accept\""]);
+    let report = validate_peer(&config.peers[0], &PeerContext::of(&config.daemon));
+    assert!(report.is_valid());
+    let found = report.warning_lines();
+    assert!(
+        found.len() == 1 && mentions(&found, "connect_retry_time"),
+        "{found:?}"
+    );
+}
+
+/// With a Restart Time of 120 s and a hold of 114 s, 6 s are left: a failed
+/// dial that costs 5 s still fits. With 115 s, 5 s are left, and it does not.
+#[test]
+fn a_replay_timeout_that_leaves_no_time_to_reconnect_is_a_warning() {
+    const SUBJECT: &str = "[daemon] replay_timeout";
+    let hold = |s: u16| {
+        with(
+            GR_DAEMON,
+            "replay_timeout = 60",
+            &format!("replay_timeout = {s}"),
+        )
+    };
+    assert_silent(&hold(114), &[GR_PEER]);
+    assert_one_warning(
+        &hold(115),
+        &[GR_PEER],
+        SUBJECT,
+        &["leaves 5 s of the 120 s", "192.0.2.1 alone costs up to 5 s"],
+    );
+    assert_one_warning(&hold(119), &[GR_PEER], SUBJECT, &["leaves 1 s"]);
+    // The slowest peer decides.
+    let slow = "address = \"192.0.2.9\"\nconnect_retry_time = 60";
+    assert_one_warning(
+        &hold(60),
+        &[GR_PEER, slow],
+        SUBJECT,
+        &["leaves 60 s", "192.0.2.9 alone costs up to 60 s"],
+    );
+    assert_silent(&hold(59), &[GR_PEER, slow]);
+
+    // At the Restart Time the existing warning speaks, alone. (Without the
+    // Forwarding State setting, for which it is an error.)
+    let at = "graceful_restart_time = 120\nrestart_marker = \"/var/lib/ironbgpd/m\"\n\
+              replay_timeout = 120";
+    let found = warnings(at, &[GR_PEER]);
+    assert!(
+        found.len() == 1 && mentions(&found, "120 is not shorter than"),
+        "{found:?}"
+    );
+    // A peer whose own retry is too long is the cause, and the only warning.
+    let found = warnings(&hold(60), &["export_default = \"accept\""]);
+    assert!(
+        found.len() == 1 && mentions(&found, "connect_retry_time: is 120"),
+        "{found:?}"
+    );
+}
+
 // ── TCP MD5 ──────────────────────────────────────────────────────────────────
 
-/// RFC 5925 §8: an endpoint configured to require TCP MD5 must sign and
-/// validate every segment. The host cannot toward an IPv6 peer, so under
-/// `required` the session can never connect.
+/// A key is accepted for a peer of either family, under either enforcement
+/// policy. Whether this host's kernel can enforce it is not something the
+/// configuration says: the session and the listener find out when they install
+/// it (RFC 5925 §8).
 #[test]
-fn md5_toward_an_ipv6_peer_cannot_be_enforced() {
-    let v6 = "address = \"2001:db8::1\"\nmd5_password = \"s3cret\"";
-    assert_one_error("", &[v6], "tcp_md5_enforcement is \"required\"");
-    let found = warnings("tcp_md5_enforcement = \"best-effort\"", &[v6]);
-    assert!(mentions(&found, "WITHOUT authentication"), "{found:?}");
-    assert!(errors("tcp_md5_enforcement = \"best-effort\"", &[v6]).is_empty());
-    // An IPv4 peer, and an IPv6 peer without a key, are untouched.
-    assert!(config("", &["md5_password = \"k\""]).validate().is_valid());
-    assert!(
-        config("", &["address = \"2001:db8::1\""])
-            .validate()
-            .is_valid()
-    );
+fn a_key_is_accepted_for_a_peer_of_either_family() {
+    for policy in ["required", "best-effort"] {
+        let daemon = format!("tcp_md5_enforcement = \"{policy}\"");
+        for address in ["192.0.2.1", "2001:db8::1", "fe80::1"] {
+            let peer = format!("address = \"{address}\"\nmd5_password = \"s3cret\"");
+            let found = errors(&daemon, &[&peer]);
+            assert!(found.is_empty(), "{policy}, {address}: {found:?}");
+            let found = warnings(&daemon, &[&peer]);
+            assert!(!mentions(&found, "MD5"), "{policy}, {address}: {found:?}");
+        }
+    }
 }
 
 // ── TTL: eBGP multihop and GTSM (ADR-065) ───────────────────────────────────
@@ -473,6 +714,35 @@ fn a_peer_address_must_be_a_host_that_could_answer() {
     }
 }
 
+/// Issue #760. RFC 4291 §2.4: link-local unicast is `1111111010`, fe80::/10,
+/// so febf:: is in it, and fe7f:: and fec0:: (site-local, which §2.5.7 has
+/// treated as global) are not. A connection the peer opens works, so it is no
+/// error. IPv4 link-local (169.254.0.0/16, RFC 3927 §2.1) can be dialled.
+#[test]
+fn a_link_local_ipv6_peer_is_warned_about_and_accepted() {
+    for (address, link_local) in [
+        ("fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+        ("fe80::", true),
+        ("fe80::1", true),
+        ("febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", true),
+        ("fec0::", false),
+        ("2001:db8::1", false),
+        ("::ffff:169.254.1.2", false),
+        ("169.254.0.1", false),
+        ("169.254.255.254", false),
+    ] {
+        let peer = format!("address = \"{address}\"");
+        assert!(errors("", &[&peer]).is_empty(), "{address}");
+        let found = warnings("", &[&peer]);
+        assert_eq!(found.len(), usize::from(link_local), "{address}: {found:?}");
+        assert_eq!(
+            mentions(&found, "cannot be dialled"),
+            link_local,
+            "{address}: {found:?}"
+        );
+    }
+}
+
 #[test]
 fn a_peer_address_may_appear_only_once() {
     let found = errors("", &["", "remote_as = 65003", "address = \"192.0.2.9\""]);
@@ -537,6 +807,36 @@ fn the_metrics_listener_is_checked_at_its_configured_address() {
     );
     // A specific non-loopback address is distinct from the loopback health address.
     assert!(errors(&format!("{same_port}metrics_address = \"192.0.2.10\""), &[]).is_empty());
+}
+
+/// #363: a listener at `::` takes its port on IPv4 too unless the socket is
+/// IPv6-only, so it clashes with one at an IPv4 address.
+#[test]
+fn an_ipv6_wildcard_listener_clashes_with_ipv4_ones_where_sockets_are_dual_stack() {
+    let same_port = "metrics_port = 19179\nhealth_port = 19179\n";
+    let found = |addresses: &str, dual_stack| {
+        let config = config(&format!("{same_port}{addresses}"), &[]);
+        let mut report = Report::default();
+        listeners::check_where(&config.daemon, dual_stack, &mut report);
+        report.error_lines()
+    };
+    for (metrics, health) in [
+        ("::", "127.0.0.1"),
+        ("::", "0.0.0.0"),
+        ("127.0.0.1", "::"),
+        ("0.0.0.0", "::"),
+    ] {
+        let addresses = format!("metrics_address = \"{metrics}\"\nhealth_address = \"{health}\"");
+        let errors = found(&addresses, true);
+        assert_eq!(errors.len(), 1, "{addresses}: {errors:?}");
+        assert!(errors[0].contains("also metrics_port's"), "{errors:?}");
+        assert!(errors[0].contains("bindv6only"), "{errors:?}");
+        assert!(found(&addresses, false).is_empty(), "{addresses}");
+    }
+    // A clash within one family is not put down to the socket option.
+    let v6 = found("metrics_address = \"::\"\nhealth_address = \"::1\"", true);
+    assert_eq!(v6.len(), 1, "{v6:?}");
+    assert!(!v6[0].contains("bindv6only"), "{v6:?}");
 }
 
 #[test]
@@ -615,7 +915,7 @@ fn a_peer_is_judged_the_same_alone_as_in_a_file() {
         "",
         &[
             "remote_as = 23456",
-            "address = \"2001:db8::1\"\nmd5_password = \"k\"",
+            "address = \"2001:db8::1\"\nconnect_retry_time = 0",
         ],
     );
     let context = PeerContext::of(&cfg.daemon);
@@ -735,24 +1035,17 @@ fn forwarding_state_after_restart_alone_is_refused_for_every_reason() {
     }
 }
 
-/// ADR-073 and its amendment: `forwarding_state_after_crash` claims the
-/// same thing as `forwarding_state_after_restart` (RFC 4724 §3), after any
-/// restart, so in either mode it needs every condition that one does, each
-/// refused on its own.
+/// ADR-073's amendment: `forwarding_state_after_crash` claims the same thing
+/// as `forwarding_state_after_restart` (RFC 4724 §3), after any restart, so it
+/// needs every condition that one does, each refused on its own.
 #[test]
 fn forwarding_state_after_crash_needs_every_condition_the_planned_setting_does() {
-    for mode in ["true", "\"store\"", "\"replay\""] {
-        crash_setting_needs_every_condition(mode);
-    }
     assert!(errors("forwarding_state_after_crash = false", &[""]).is_empty());
-}
-
-fn crash_setting_needs_every_condition(mode: &str) {
     let honest = HONEST_F_BIT.replace(
         "forwarding_state_after_restart = true",
-        &format!("forwarding_state_after_crash = {mode}"),
+        "forwarding_state_after_crash = \"replay\"",
     );
-    assert!(errors(&honest, &[""]).is_empty(), "{mode}");
+    assert!(errors(&honest, &[""]).is_empty());
     for (from, to, needle) in [
         (
             "graceful_restart_time = 300",
@@ -784,11 +1077,11 @@ fn crash_setting_needs_every_condition(mode: &str) {
         assert_one_error(&cfg, &[""], needle);
         assert!(
             errors(&cfg, &[""])[0].contains("forwarding_state_after_crash"),
-            "{mode}, {to}: the error names the setting that needs it"
+            "{to}: the error names the setting that needs it"
         );
     }
-    let found = errors(&format!("forwarding_state_after_crash = {mode}"), &[""]);
-    assert_eq!(found.len(), 4, "{mode}: {found:?}");
+    let found = errors("forwarding_state_after_crash = \"replay\"", &[""]);
+    assert_eq!(found.len(), 4, "{found:?}");
 }
 
 /// ADR-073's amendment, option 2: F = 1 after a crash by configuration
@@ -835,7 +1128,7 @@ fn negative_control_an_unchecked_replay_timeout_lets_replay_mode_through() {
 #[test]
 fn both_forwarding_state_settings_are_checked_apart() {
     let found = errors(
-        "forwarding_state_after_crash = true\nforwarding_state_after_restart = true",
+        "forwarding_state_after_crash = \"replay\"\nforwarding_state_after_restart = true",
         &[""],
     );
     assert_eq!(found.len(), 8, "{found:?}");
@@ -845,7 +1138,7 @@ fn both_forwarding_state_settings_are_checked_apart() {
 /// carry the Restart State bit, which must be set after a restart (RFC 4724
 /// §4.1) and clear on a first start (§4.2); only the restart marker tells them
 /// apart, and it has no default. Refused without it, naming the key and the
-/// runbook section.
+/// set-up page.
 #[test]
 fn graceful_restart_without_a_restart_marker_is_refused() {
     for time in [30, 120, 4095] {
@@ -854,7 +1147,7 @@ fn graceful_restart_without_a_restart_marker_is_refused() {
         assert!(
             found[0].contains("restart_marker")
                 && found[0].contains("is required when graceful_restart_time > 0")
-                && found[0].contains("Where the restart marker goes"),
+                && found[0].contains("docs/src/deploy/graceful-restart.md"),
             "{found:?}"
         );
     }
@@ -882,4 +1175,160 @@ fn negative_control_restart_marker_not_required() {
         outcome.is_err(),
         "the check must catch the dropped requirement"
     );
+}
+
+// ── The limit on originated routes (ADR-093) ────────────────────────────────
+
+/// #621: "`ironbgpd check` warns when no limit is set". The warning names what
+/// is unset, and there is none once both are set.
+#[test]
+fn an_unset_limit_on_originated_routes_is_a_warning() {
+    const MINIMAL: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+    for (set, named) in [
+        (
+            "",
+            Some("[daemon] max_originated_routes_v4/max_originated_routes_v6: is not set"),
+        ),
+        (
+            "max_originated_routes_v4 = 5\n",
+            Some("[daemon] max_originated_routes_v6: is not set"),
+        ),
+        (
+            "max_originated_routes_v6 = 5\n",
+            Some("[daemon] max_originated_routes_v4: is not set"),
+        ),
+        (
+            "max_originated_routes_v4 = 5\nmax_originated_routes_v6 = 5\n",
+            None,
+        ),
+    ] {
+        let config: Config = toml::from_str(&format!("{MINIMAL}{set}")).unwrap();
+        let report = config.validate();
+        assert!(report.is_valid(), "{set:?}: {report}");
+        let found = report.warning_lines();
+        match named {
+            Some(named) => assert!(
+                found.len() == 1 && found[0].contains(named),
+                "{set:?}: {found:?}"
+            ),
+            None => assert!(found.is_empty(), "{set:?}: {found:?}"),
+        }
+    }
+}
+
+/// 0 would read as "no limit" to some and "originate nothing" to others, so
+/// it is refused; the percentage is one.
+#[test]
+fn the_limits_on_originated_routes_are_at_least_one_and_the_fraction_a_percentage() {
+    for field in ["max_originated_routes_v4", "max_originated_routes_v6"] {
+        let text = format!("[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n{field} = 0\n");
+        let error = toml::from_str::<Config>(&text).err().unwrap().to_string();
+        assert!(error.contains("nonzero"), "{error}");
+    }
+    for bad in [0, 101, 255] {
+        assert_one_error(
+            &format!("originated_routes_warn_percent = {bad}"),
+            &[],
+            "originated_routes_warn_percent: ",
+        );
+    }
+    for ok in [1, 100] {
+        assert!(errors(&format!("originated_routes_warn_percent = {ok}"), &[]).is_empty());
+    }
+    assert_eq!(config("", &[]).daemon.originated_routes_warn_percent, 90);
+}
+
+// ── BMP stations ─────────────────────────────────────────────────────────────
+
+/// `[[bmp_station]]` tables with these bodies.
+fn station_errors(bodies: &[&str]) -> Vec<String> {
+    let mut text = BASE.to_owned();
+    for body in bodies {
+        text.push_str("[[bmp_station]]\n");
+        text.push_str(body);
+        text.push('\n');
+    }
+    let cfg: Config = toml::from_str(&text).unwrap();
+    cfg.validate().error_lines()
+}
+
+#[test]
+fn a_bmp_station_needs_an_address_and_a_port_that_can_be_dialled() {
+    for good in [
+        "address = \"192.0.2.10\"\nport = 1790",
+        "address = \"2001:db8::10\"\nport = 1\nsystem_name = \"edge router 1\"",
+    ] {
+        assert!(station_errors(&[good]).is_empty(), "{good}");
+    }
+    for (bad, needle) in [
+        ("address = \"192.0.2.10\"\nport = 0", "port: is 0"),
+        ("address = \"0.0.0.0\"\nport = 1", "address: is not"),
+        ("address = \"::\"\nport = 1", "address: is not"),
+        ("address = \"224.0.0.1\"\nport = 1", "address: is not"),
+        (
+            "address = \"::ffff:224.0.0.1\"\nport = 1",
+            "address: is not",
+        ),
+        ("address = \"ff02::1\"\nport = 1", "address: is not"),
+        ("address = \"255.255.255.255\"\nport = 1", "address: is not"),
+    ] {
+        let found = station_errors(&[bad]);
+        assert!(
+            found.len() == 1 && found[0].contains(needle),
+            "{bad}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bmp_station_is_configured_once() {
+    let one = "address = \"192.0.2.10\"\nport = 1790";
+    let other_port = "address = \"192.0.2.10\"\nport = 1791";
+    let mapped = "address = \"::ffff:192.0.2.10\"\nport = 1790";
+    assert!(station_errors(&[one, other_port]).is_empty());
+    for twice in [[one, one], [one, mapped]] {
+        let found = station_errors(&twice);
+        assert!(
+            found.len() == 1 && found[0].contains("configured twice"),
+            "{found:?}"
+        );
+    }
+}
+
+/// RFC 7854 §4.4: sysName is "an ASCII string", as in RFC 1213, which allows
+/// it 255 characters.
+#[test]
+fn a_bmp_system_name_is_printable_ascii_of_at_most_255() {
+    let with = |name: &str| {
+        station_errors(&[&format!(
+            "address = \"192.0.2.10\"\nport = 1790\nsystem_name = \"{name}\""
+        )])
+    };
+    assert!(with(&"a".repeat(255)).is_empty());
+    for bad in ["", "caf\u{e9}", "a\\nb", &"a".repeat(256)] {
+        let found = with(bad);
+        assert!(
+            found.len() == 1 && found[0].contains("system_name: must be"),
+            "{bad:?}: {found:?}"
+        );
+    }
+}
+
+/// RFC 7854 §4.3: "The sysDescr and sysName Information TLVs MUST be sent", so
+/// there is always a name that can be sent.
+#[test]
+fn a_bmp_station_is_always_told_a_name() {
+    let mut station = crate::config::BmpStationConfig {
+        address: "192.0.2.10".parse().unwrap(),
+        port: 1790,
+        system_name: Some("edge router 1".to_owned()),
+        views: vec![],
+    };
+    assert_eq!(station.reported_name(), "edge router 1");
+    station.system_name = None;
+    let host = nix::unistd::gethostname().unwrap();
+    assert_eq!(station.reported_name(), host.to_str().unwrap());
+    // As from a host whose name can't be sent.
+    station.system_name = Some("caf\u{e9}".to_owned());
+    assert_eq!(station.reported_name(), "ironbgpd");
 }

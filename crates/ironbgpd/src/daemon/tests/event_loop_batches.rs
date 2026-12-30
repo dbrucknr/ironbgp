@@ -9,7 +9,9 @@ use std::{
 
 use ironbgp_rib::oracle::NextHopOracle;
 use ironbgp_session::fsm::SessionInfo;
-use ironbgp_session::message::{Capability, GracefulRestartFamily, PathAttribute, UpdateMessage};
+use ironbgp_session::message::{
+    BgpMessage, Capability, GracefulRestartFamily, OpenMessage, PathAttribute, UpdateMessage,
+};
 use ironbgp_session::transport::{SessionCommand, SessionEvent, TerminationReason};
 use ironbgp_types::{AfiSafi, AsPath, Asn, NextHop, Nlri, Origin, PeerType};
 use tokio::sync::mpsc;
@@ -55,8 +57,12 @@ fn established_info(peer_as: u32) -> SessionInfo {
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(peer_as)],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
+        without_capabilities: false,
         updates: None,
+        connection: None,
     }
 }
 
@@ -103,6 +109,7 @@ fn make_state(peers: &[(IpAddr, u32)], channel_cap: usize) -> StateBundle {
             max_prefixes_restart: None,
             idle_hold_time: None,
             max_idle_hold_time: None,
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,
@@ -240,7 +247,9 @@ async fn coalesced_terminated_zeroes_session_up_and_counts_every_update() {
     event_tx
         .send((
             peer_ip,
-            SessionEvent::Terminated(ironbgp_session::transport::TerminationReason::OperatorStop),
+            SessionEvent::Terminated(ironbgp_session::transport::TerminationReason::OperatorStop(
+                None,
+            )),
         ))
         .await
         .unwrap();
@@ -273,6 +282,101 @@ async fn coalesced_terminated_zeroes_session_up_and_counts_every_update() {
         Some(3),
         "every UPDATE counts, not just the first of a batch"
     );
+}
+
+/// What `events` leave in `GetPeer`'s `opened_without_capabilities` and in the
+/// gauge, for one peer that `register_peer` announced.
+async fn open_form_after(events: Vec<SessionEvent>) -> (bool, Option<f64>) {
+    use crate::proto::{GetPeerRequest, peer_service_server::PeerService as _};
+
+    let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let (state, _rxs, stop_senders) = make_state(&[(peer_ip, 65002)], 64);
+    let (event_tx, event_rx) = mpsc::channel(16);
+    for event in events {
+        event_tx.send((peer_ip, event)).await.unwrap();
+    }
+    drop(event_tx);
+    let senders = Arc::clone(&stop_senders);
+    let snap = capture_metrics(async {
+        crate::metrics::register_peer(peer_ip);
+        run_event_loop(event_rx, Arc::clone(&state), stop_senders, None).await;
+    })
+    .await;
+    let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+    let reported = crate::grpc::peer_service_for_tests(state, cmd_tx, senders)
+        .get_peer(tonic::Request::new(GetPeerRequest {
+            address: peer_ip.to_string(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    (
+        reported.opened_without_capabilities,
+        gauge(
+            &snap,
+            "ironbgpd_bgp_session_without_capabilities",
+            peer_label(peer_ip),
+        ),
+    )
+}
+
+/// ADR-107: a session established by an OPEN without capabilities (RFC 5492 §3)
+/// looks like any other but for this field and gauge. They hold while it is
+/// Established and no longer, and a full session after it clears them. The
+/// first event of a batch and a coalesced one take different paths.
+#[tokio::test]
+async fn a_session_without_capabilities_is_reported_while_it_lasts() {
+    let established = |without_capabilities| {
+        SessionEvent::Established(SessionInfo {
+            without_capabilities,
+            peer_capabilities: vec![],
+            ..established_info(65002)
+        })
+    };
+    let ended = || SessionEvent::Terminated(TerminationReason::Unclean);
+
+    let normal = (false, Some(0.0));
+    let without = (true, Some(1.0));
+    assert_eq!(open_form_after(vec![]).await, normal, "never established");
+    assert_eq!(
+        open_form_after(vec![established(true)]).await,
+        without,
+        "first of its batch"
+    );
+    // `Terminated` ends a batch, so a first arm and a coalesced one follow it.
+    let refresh = || SessionEvent::RouteRefresh(AfiSafi::IPV4_UNICAST);
+    assert_eq!(
+        open_form_after(vec![refresh(), established(true)]).await,
+        without,
+        "coalesced"
+    );
+    assert_eq!(
+        open_form_after(vec![established(true), ended()]).await,
+        normal,
+        "ended"
+    );
+    assert_eq!(
+        open_form_after(vec![established(true), ended(), established(false)]).await,
+        normal,
+        "a full session after it"
+    );
+    assert_eq!(
+        open_form_after(vec![established(false), ended(), established(true)]).await,
+        without,
+        "after a full session"
+    );
+}
+
+/// `RemovePeer` forgets it: a peer added again starts without the mark.
+#[tokio::test]
+async fn remove_peer_clears_the_mark_of_a_session_without_capabilities() {
+    let peer_ip: IpAddr = "10.0.0.2".parse().unwrap();
+    let (state, _rxs, _stop) = make_state(&[(peer_ip, 65002)], 8);
+    let mut s = state.write().await;
+    s.record_open_form(peer_ip, true);
+    assert!(s.rib.opened_without_capabilities.contains(&peer_ip));
+    s.remove_peer(peer_ip);
+    assert!(!s.rib.opened_without_capabilities.contains(&peer_ip));
 }
 
 /// The mirror case: an Established that is *not* the first event of its
@@ -361,7 +465,7 @@ async fn terminated_first_event_refreshes_loc_rib_gauge() {
     event_tx
         .send((
             peer_ip,
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();
@@ -546,7 +650,7 @@ async fn idle_hold_reconnect_is_stopped_when_batch_ends_in_notification() {
         (DRAIN_PEER_A, SessionEvent::RouteUpdate(over_limit)),
         (
             DRAIN_PEER_A,
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ),
         // One batch: B starts it, the other two are drained behind it.
         (
@@ -567,7 +671,10 @@ async fn idle_hold_reconnect_is_stopped_when_batch_ends_in_notification() {
 
     let b_commands = drain_commands(&mut b);
     assert!(
-        matches!(b_commands.as_slice(), [SessionCommand::AutomaticStop(_)]),
+        matches!(
+            b_commands.as_slice(),
+            [SessionCommand::AutomaticStop { .. }]
+        ),
         "precondition: the batch must end on the NOTIFICATION path, got {b_commands:?}"
     );
     assert!(
@@ -690,7 +797,7 @@ async fn drain_loop_early_exit_refreshes_loc_rib_gauge() {
         ),
         (
             DRAIN_PEER_A,
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ),
         (DRAIN_PEER_B, session_reset_update(65003)),
     ] {
@@ -1024,6 +1131,7 @@ async fn event_loop_does_not_stop_a_peer_whose_queue_is_full() {
             max_prefixes_restart: None,
             idle_hold_time: None,
             max_idle_hold_time: None,
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,
@@ -1053,6 +1161,7 @@ async fn event_loop_does_not_stop_a_peer_whose_queue_is_full() {
             max_prefixes_restart: None,
             idle_hold_time: None,
             max_idle_hold_time: None,
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,
@@ -1296,6 +1405,7 @@ fn peer_cfg(address: IpAddr, remote_as: u32) -> config::PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -1690,7 +1800,7 @@ async fn add_peer_while_pending_removal_is_dropped() {
     ));
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_cfg(peer_ip, 65099)))
+        .send(DaemonCommand::add_peer(peer_cfg(peer_ip, 65099)))
         .await
         .unwrap();
     drop(cmd_tx);
@@ -1853,6 +1963,7 @@ async fn remove_peer_with_shutdown_message_sends_peer_deconfigured_without_it() 
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -1951,8 +2062,12 @@ async fn on_established_tracks_route_refresh_when_both_sides_negotiated() {
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(65020), Capability::RouteRefresh],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
+        without_capabilities: false,
         updates: None,
+        connection: None,
     };
 
     event_tx
@@ -1990,8 +2105,12 @@ async fn on_established_does_not_track_route_refresh_when_peer_omits_capability(
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(65021)],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
+        without_capabilities: false,
         updates: None,
+        connection: None,
     };
 
     event_tx
@@ -2027,8 +2146,12 @@ async fn on_terminated_clears_route_refresh_peers() {
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(65022), Capability::RouteRefresh],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
+        without_capabilities: false,
         updates: None,
+        connection: None,
     };
 
     event_tx
@@ -2088,6 +2211,7 @@ fn build_daemon_uses_per_peer_hold_time_override() {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -2201,6 +2325,7 @@ async fn add_peer_wires_per_peer_hold_time_into_session_config() {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -2208,7 +2333,10 @@ async fn add_peer_wires_per_peer_hold_time_into_session_config() {
         blackhole_authorized_prefixes: None,
     };
 
-    cmd_tx.send(DaemonCommand::AddPeer(peer_cfg)).await.unwrap();
+    cmd_tx
+        .send(DaemonCommand::add_peer(peer_cfg))
+        .await
+        .unwrap();
     drop(cmd_tx);
 
     // Give the command processor a moment to call spawn_fn.
@@ -2368,7 +2496,7 @@ async fn removing_an_established_peer_tears_it_down_once() {
         &stop_senders,
         REMOVED,
         vec![
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
             SessionEvent::Retired(ironbgp_session::transport::NotificationDelivery::NotOwed),
         ],
     )
@@ -2466,6 +2594,7 @@ async fn retired_withdraws_routes_retained_for_graceful_restart() {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -2480,7 +2609,7 @@ async fn retired_withdraws_routes_retained_for_graceful_restart() {
         &stop_senders,
         REMOVED,
         vec![
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
             SessionEvent::Retired(ironbgp_session::transport::NotificationDelivery::NotOwed),
         ],
     )
@@ -2741,7 +2870,11 @@ async fn bgp_listener_drops_unlisted_peer() {
     // it before the listener does.
     let listener = peer::bind_bgp_listener(SocketAddr::from(([127, 0, 0, 1], 0)), md5).unwrap();
     let port = listener.local_addr().port();
-    tokio::spawn(peer::serve_bgp_listener(listener, Arc::clone(&incoming)));
+    tokio::spawn(peer::serve_bgp_listener(
+        listener,
+        Arc::clone(&incoming),
+        crate::supervision::health::Health::new(),
+    ));
 
     // Connect from 127.0.0.1 — not present in incoming_senders.
     let mut conn = tokio::net::TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)))
@@ -2802,8 +2935,16 @@ async fn bgp_listener_v4_and_v6_coexist_on_same_port() {
             "the IPv6 listener could not share the IPv4 listener's port: {failures:?}"
         );
     };
-    tokio::spawn(peer::serve_bgp_listener(listener_v4, Arc::clone(&incoming)));
-    tokio::spawn(peer::serve_bgp_listener(listener_v6, Arc::clone(&incoming)));
+    tokio::spawn(peer::serve_bgp_listener(
+        listener_v4,
+        Arc::clone(&incoming),
+        crate::supervision::health::Health::new(),
+    ));
+    tokio::spawn(peer::serve_bgp_listener(
+        listener_v6,
+        Arc::clone(&incoming),
+        crate::supervision::health::Health::new(),
+    ));
 
     let _conn_v4 = tokio::net::TcpStream::connect(SocketAddr::new(IpAddr::V4(peer_v4), port))
         .await
@@ -2928,7 +3069,7 @@ async fn outcome_with_budget(
         .rib
         .loc_rib
         .best_routes()
-        .map(|(n, r)| format!("{n} {:?} {:?}", r.as_path, r.next_hop))
+        .map(|(n, r)| format!("{n} {:?} {:?}", r.as_path(), r.next_hop()))
         .collect();
     loc_rib.sort();
     let mut held = std::collections::BTreeSet::new();
@@ -2956,4 +3097,107 @@ async fn batch_boundaries_do_not_change_the_outcome() {
     assert_eq!(coalesced.0.len(), 15, "twenty announced, five withdrawn");
     assert_eq!(coalesced.1.len(), 15, "B holds the same fifteen");
     assert_eq!(split, coalesced);
+}
+
+/// BMP (RFC 7854 §3.3) hears of every session that starts and ends, whether its
+/// event came first in a batch or was coalesced behind another, and of one
+/// whose task died without a word, also while its peer is being removed. It does
+/// not hear of a session the daemon refuses to take on.
+#[tokio::test]
+async fn bmp_stations_hear_of_every_session_whatever_path_its_events_take() {
+    use ironbgp_bmp::message::{BmpMessage, PeerDownReason};
+
+    let [a, b, held]: [IpAddr; 3] =
+        ["10.0.0.2", "10.0.0.3", "10.0.0.4"].map(|a| a.parse().unwrap());
+    let (state, _rxs, stop_senders) = make_state(&[(a, 65002), (b, 65003), (held, 65004)], 64);
+    let stations = Arc::new(crate::bmp::Stations::new(1));
+    stations.subscribe(0);
+    {
+        let mut s = state.write().await;
+        s.bmp = Arc::clone(&stations);
+        s.max_prefix_latched.insert(held);
+    }
+    let up = |asn| {
+        let open: bytes::Bytes = BgpMessage::Open(OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 90,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 9),
+            capabilities: vec![],
+        })
+        .encode()
+        .into();
+        let mut info = established_info(asn);
+        info.connection = Some(ironbgp_session::fsm::ConnectionRecord {
+            local: "10.0.0.1:179".parse().unwrap(),
+            remote: "10.0.0.2:5000".parse().unwrap(),
+            sent_open: open.clone(),
+            received_open: open,
+        });
+        SessionEvent::Established(info)
+    };
+    let down = || SessionEvent::Terminated(TerminationReason::Unclean);
+    let died = || SessionEvent::Retired(ironbgp_session::transport::NotificationDelivery::NotOwed);
+    let (event_tx, mut event_rx) = mpsc::channel(64);
+    // A batch ends after a `Terminated` that came first, so the second one is
+    // coalesced behind an Established.
+    for event in [
+        (b, up(65003)),
+        (held, up(65004)),
+        (a, down()),
+        (a, up(65002)),
+        (b, down()),
+        (a, died()),
+    ] {
+        event_tx.send(event).await.unwrap();
+    }
+    let mut first = Some((a, up(65002)));
+    let mut removal = Some((b, died()));
+    event_tx.send((b, up(65003))).await.unwrap();
+    while let Some((peer, event)) = first.take().or_else(|| event_rx.try_recv().ok()) {
+        crate::daemon::event_loop::batch::on_session_events(
+            peer,
+            event,
+            &mut event_rx,
+            &state,
+            &stop_senders,
+            std::time::Duration::from_secs(3600),
+        )
+        .await;
+        if event_rx.is_empty()
+            && let Some(removal) = removal.take()
+        {
+            state.write().await.pending_removal.insert(b);
+            event_tx.send(removal).await.unwrap();
+        }
+    }
+
+    let mut heard = vec![];
+    while let crate::bmp::Next::Send(message) = stations.next(0) {
+        heard.push(match BmpMessage::decode(&message).unwrap() {
+            BmpMessage::PeerUp(up) => (up.peer.address().unwrap(), "up"),
+            BmpMessage::PeerDown { peer, reason } => (
+                peer.address().unwrap(),
+                match reason {
+                    PeerDownReason::RemoteNoNotification => "down: lost",
+                    PeerDownReason::LocalNoNotification { fsm_event: 0 } => "down: died here",
+                    other => panic!("{other:?}"),
+                },
+            ),
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(
+        heard,
+        [
+            (a, "up"),
+            (b, "up"),
+            (a, "down: lost"),
+            (a, "up"),
+            (b, "down: lost"),
+            (a, "down: died here"),
+            (b, "up"),
+            (b, "down: died here"),
+        ]
+    );
 }

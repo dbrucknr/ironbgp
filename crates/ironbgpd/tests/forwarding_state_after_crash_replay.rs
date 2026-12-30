@@ -23,7 +23,7 @@
 //!   peer's stale timer (RFC 8538 §4.1, mandatory) bounds it.
 //!
 //! What a real Graceful Restart peer does with the bit is the
-//! `lab/xrd-restart` scenarios' (#283); this file reads the bit and the
+//! restart scenarios' of `ironbgp-lab judge` (#283); this file reads the bit and the
 //! updates only.
 //!
 //! Negative controls, run by hand against the binary (recorded in the PR):
@@ -117,8 +117,7 @@ async fn run_then_crash(site: &Site, peer: &RoutePeer) -> Vec<bool> {
 
 /// #569: with the setting, a crash, and `CompleteReplay` before the
 /// sessions start, the first OPEN claims preserved forwarding for both
-/// families, and End-of-RIB follows exactly the replayed set. Nothing is
-/// kept on disk for it.
+/// families, and End-of-RIB follows exactly the replayed set.
 #[tokio::test]
 async fn after_a_crash_complete_replay_before_the_sessions_claims_preserved_forwarding() {
     let peer = RoutePeer::bind().await;
@@ -126,10 +125,6 @@ async fn after_a_crash_complete_replay_before_the_sessions_claims_preserved_forw
     // The first start claims it too: the replay came first, and a peer that
     // retains nothing from an earlier process loses nothing by it.
     assert_eq!(run_then_crash(&site, &peer).await, [true, true]);
-    assert!(
-        !site.originated_store().exists(),
-        "\"replay\" keeps no originated-route store"
-    );
 
     let mut daemon = site.start().await;
     let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
@@ -149,28 +144,61 @@ async fn after_a_crash_complete_replay_before_the_sessions_claims_preserved_forw
     );
 }
 
-/// The negative control for the setting: off, and in `"store"` mode with no
-/// store to read, the same crash and replay give F = 0.
+/// The negative control for the setting: off, the same crash and replay give
+/// F = 0.
 #[tokio::test]
 async fn without_the_setting_the_same_replay_claims_nothing() {
-    for mode in ["false", "\"store\""] {
-        let peer = RoutePeer::bind().await;
-        let site = site(&peer, mode);
-        assert_eq!(run_then_crash(&site, &peer).await, [false, false], "{mode}");
-        // A store in `"store"` mode is believed only once confirmed (#501);
-        // remove whatever the first process left, so that the claim, if any,
-        // could only come from the replay.
-        let _ = std::fs::remove_file(site.originated_store());
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, "false");
+    assert_eq!(run_then_crash(&site, &peer).await, [false, false]);
 
+    let mut daemon = site.start().await;
+    let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(
+        session.forwarding_state_bits(),
+        [false, false],
+        "RFC 4724 §4.1, without the configuration F only if preserved"
+    );
+    assert_eq!(session.initial_update().await, set(&KEPT));
+}
+
+/// A second crash after a completed replay claims it again, and End-of-RIB
+/// follows the new replay only: a peer's sweep (RFC 4724 §4.2) removes what
+/// the controller withdrew between the two.
+#[tokio::test]
+async fn consecutive_crashes_each_claim_preserved_forwarding() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, "\"replay\"");
+    run_then_crash(&site, &peer).await;
+    for replayed in [&KEPT[..], &KEPT[..1]] {
         let mut daemon = site.start().await;
-        let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
-        assert_eq!(
-            session.forwarding_state_bits(),
-            [false, false],
-            "{mode}: RFC 4724 §4.1, without the configuration F only if preserved"
-        );
-        assert_eq!(session.initial_update().await, set(&KEPT), "{mode}");
+        let mut session = replay_and_accept(&mut daemon, &peer, replayed).await;
+        assert_eq!(session.forwarding_state_bits(), [true, true]);
+        assert_eq!(session.initial_update().await, set(replayed));
+        daemon.kill();
     }
+}
+
+/// A planned restart (SIGTERM, `retain`) with only the crash setting on is
+/// covered by it: the setting is for any restart. The planned-restart record
+/// is not written (that setting is off) and plays no part.
+#[tokio::test]
+async fn a_planned_restart_is_covered_too() {
+    let peer = RoutePeer::bind().await;
+    let site = site(&peer, "\"replay\"");
+    let mut daemon = site.start().await;
+    let all = [KEPT[0], KEPT[1], WITHDRAWN_WHILE_DOWN];
+    let mut session = replay_and_accept(&mut daemon, &peer, &all).await;
+    assert_eq!(session.initial_update().await, set(&all));
+    daemon.signal("TERM");
+    let status = daemon.exit_status(TIMEOUT).await;
+    assert!(status.success(), "{status}:\n{}", daemon.log_text());
+    assert!(!site.planned_restart_record().exists());
+
+    let mut daemon = site.start().await;
+    let mut session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
+    assert_eq!(session.forwarding_state_bits(), [true, true]);
+    assert_eq!(session.initial_update().await, set(&KEPT));
 }
 
 /// #569: "A release by timeout gives F = 0", and ADR-062: End-of-RIB is
@@ -303,24 +331,50 @@ async fn replay_mode_without_a_replay_timeout_is_refused_at_start() {
     peer.assert_not_dialled().await;
 }
 
-/// A store `"store"` mode left behind is removed by a start in `"replay"`
-/// mode, which keeps none, so that a later start in `"store"` mode cannot
-/// believe routes changed without it (ADR-073 decision 2).
+/// #569, an upgrade: the originated-route store an earlier version left beside
+/// the configuration is the operator's file now. A start says it is there and
+/// what to do, and neither it, a replay, a change, a crash nor a second start
+/// touches it; nor does it bear on F, which the replay decides alone (the
+/// timeout still gives F = 0).
 #[tokio::test]
-async fn replay_mode_removes_a_store_left_by_store_mode() {
+async fn a_store_left_by_an_earlier_version_is_reported_and_never_touched() {
     let peer = RoutePeer::bind().await;
-    let mut site = site(&peer, "\"store\"");
-    run_then_crash(&site, &peer).await;
-    assert!(site.originated_store().exists());
+    let mut site = site(&peer, "\"replay\"");
+    // The header of a store that version believed (its "confirmed" byte set).
+    let contents = b"IRONBGP-ORIG\0\x02\x01";
+    let left = ["", ".corrupt", ".compacting"].map(|suffix| {
+        let mut path = site.config().into_os_string();
+        path.push(format!(".originated{suffix}"));
+        std::path::PathBuf::from(path)
+    });
+    for path in &left {
+        std::fs::write(path, contents).unwrap();
+    }
+    let untouched = |when: &str| {
+        for path in &left {
+            let now = std::fs::read(path).unwrap_or_else(|e| panic!("{when}: {path:?}: {e}"));
+            assert_eq!(now, contents, "{when}: {path:?}");
+        }
+    };
 
-    site.daemon_lines = site.daemon_lines.replace(
-        "forwarding_state_after_crash = \"store\"",
-        "forwarding_state_after_crash = \"replay\"",
+    assert_eq!(run_then_crash(&site, &peer).await, [true, true]);
+    untouched("after a crash");
+
+    site.daemon_lines = site
+        .daemon_lines
+        .replace("replay_timeout = 60", "replay_timeout = 1");
+    let daemon = site.start().await;
+    let session = peer.accept(&daemon).await;
+    assert_eq!(session.forwarding_state_bits(), [false, false]);
+    let log = daemon.log_text();
+    assert!(
+        log.contains(&format!(
+            "the originated-route store {}: was left by an earlier version",
+            left[0].display()
+        )),
+        "{log}"
     );
-    let mut daemon = site.start().await;
-    assert!(!site.originated_store().exists(), "the start removed it");
-    let session = replay_and_accept(&mut daemon, &peer, &KEPT).await;
-    assert_eq!(session.forwarding_state_bits(), [true, true]);
+    untouched("after a second start");
 }
 
 /// #531: after the crash, R and F are set on the first OPEN. The peer then

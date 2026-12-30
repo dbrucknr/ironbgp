@@ -36,6 +36,14 @@
 //!
 //! The daemon's management API has no stale flag, so retention is observed as
 //! the route staying in its Loc-RIB.
+//!
+//! When the route left is judged from the daemon's own record: the time of the
+//! log line that says the restart window expired, with how many routes the
+//! Loc-RIB held then, or of the one that says the session ended and its routes
+//! were withdrawn. The Loc-RIB is also read over the management API, and a read
+//! can contradict the record and fail the test, but no verdict needs a read at
+//! a particular moment: on a loaded machine the reader may get no CPU then
+//! (#630). The `with_the_reader_held_off` tests hold it off on purpose.
 
 mod common;
 
@@ -58,13 +66,10 @@ const STALE_ROUTE_TIME: u16 = 60;
 const SLACK: Duration = Duration::from_secs(3);
 /// How often the Loc-RIB is read.
 const POLL: Duration = Duration::from_millis(20);
-/// How close to the Restart Time a read must find the route still present.
 /// A removal earlier than the Restart Time by less than this is not caught.
-/// The daemon starts the time when it takes the session's end, after the peer
-/// sent its NOTIFICATION, so a retained route is still there throughout the
-/// last `RESOLUTION` before `notified + RESTART_TIME`. A read has to start in
-/// that window, and at one read every [`POLL`] many do; a reader held off for
-/// all of it fails the check rather than passing it.
+/// The daemon starts the time after the peer began to send its NOTIFICATION,
+/// so by one clock it never removes the route early at all. This allows for
+/// the wall clock of the log being adjusted against the test's monotonic one.
 const RESOLUTION: Duration = Duration::from_millis(250);
 const PREFIX: &str = "198.51.100.0/24";
 
@@ -205,17 +210,16 @@ struct Removal {
 }
 
 /// Whether recorded observations show a removal by a deadline. Judged from
-/// the bracket the reads recorded, never from when the judging runs: a read
-/// delayed past the deadline that finds the route gone does not show when it
-/// went.
+/// recorded times, never from when the judging runs: a read delayed past the
+/// deadline that finds the route gone does not show when it went.
 #[derive(Debug, PartialEq, Eq)]
 enum ByDeadline {
-    /// Gone before a read that ended by the deadline.
+    /// Known to be gone by the deadline.
     Shown,
     /// Present in a read that started at or after the deadline.
     Late,
-    /// The reads straddle the deadline: the last that found the route started
-    /// before it, the first that did not ended after it.
+    /// The observations straddle the deadline: the last read that found the
+    /// route started before it, and the first sign that it was gone came after.
     Unknown,
 }
 
@@ -233,39 +237,104 @@ fn judge(
     }
 }
 
-/// Reads the Loc-RIB until [`PREFIX`] is gone, and requires the reads to show
-/// that it went by `until` ([`judge`]). A late or unknown verdict fails.
+/// Reads the Loc-RIB until [`PREFIX`] is gone. Fails if a read that started at
+/// or after `until` still finds it.
 async fn removal(daemon: &mut Daemon, until: Instant) -> Removal {
     let mut last_present = None;
     loop {
         let start = Instant::now();
-        let present = holds(daemon).await;
-        let end = Instant::now();
-        let first_absent = (!present).then_some(end);
-        if present {
-            last_present = Some(start);
+        if !holds(daemon).await {
+            return Removal {
+                last_present,
+                first_absent: Instant::now(),
+            };
         }
-        match judge(last_present, first_absent, until) {
-            ByDeadline::Shown => {
-                return Removal {
-                    last_present,
-                    first_absent: end,
-                };
-            }
-            ByDeadline::Late => panic!(
-                "the route was still in the Loc-RIB {:?} after the deadline under test:\n{}",
-                start - until,
-                daemon.log_text()
-            ),
-            ByDeadline::Unknown if !present => panic!(
-                "inconclusive: the read that found the route gone ended {:?} after the deadline \
-                 under test and the one before started before it, so when it went is not shown",
-                end - until
-            ),
-            ByDeadline::Unknown => {}
-        }
+        last_present = Some(start);
+        assert_ne!(
+            judge(last_present, None, until),
+            ByDeadline::Late,
+            "the route was still in the Loc-RIB {:?} after the deadline under test:\n{}",
+            start - until,
+            daemon.log_text()
+        );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// The one line of the daemon's log about the peer that contains `message`,
+/// waited for: the log is written by a thread of its own, after the event.
+async fn logged(daemon: &Daemon, message: &str) -> String {
+    let peer = format!("peer={LOOPBACK} ");
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let log = daemon.log_text();
+        // Whole lines only: the last one may still be being written.
+        let whole = log.rfind('\n').map_or("", |end| &log[..end]);
+        let lines: Vec<&str> = whole
+            .lines()
+            .filter(|l| l.contains(message) && l.contains(&peer))
+            .collect();
+        match lines[..] {
+            [line] => return line.to_owned(),
+            [] => {}
+            _ => panic!("{message:?} was logged more than once:\n{log}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{message:?} was never logged:\n{log}"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// The value of `name=` in a log line.
+fn field<'a>(line: &'a str, name: &str) -> &'a str {
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no {name}= in {line:?}"))
+        .trim_matches('"')
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The time of day (UTC) at the start of a log line, `2026-12-23T15:38:39.5Z`.
+fn time_of_day(line: &str) -> Duration {
+    let time = line
+        .split_whitespace()
+        .next()
+        .and_then(|stamp| stamp.split_once('T'))
+        .and_then(|(_, time)| time.strip_suffix('Z'))
+        .unwrap_or_else(|| panic!("no timestamp at the start of {line:?}"));
+    let parts: Vec<f64> = time.split(':').map(|n| n.parse().unwrap()).collect();
+    let [hours, minutes, seconds] = parts[..] else {
+        panic!("no time of day in {line:?}");
+    };
+    Duration::from_secs_f64((hours * 60.0 + minutes) * 60.0 + seconds)
+}
+
+/// When a line logged less than a day ago was written, on the test's clock.
+fn written_at(line: &str) -> Instant {
+    let now = Instant::now();
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let today = Duration::from_nanos((wall.as_nanos() % DAY.as_nanos()).try_into().unwrap());
+    let logged = time_of_day(line);
+    // Midnight may have passed since.
+    let age = today
+        .checked_sub(logged)
+        .or_else(|| (today + DAY).checked_sub(logged))
+        .expect("a time of day is less than a day");
+    now.checked_sub(age).expect("logged since this host booted")
+}
+
+#[test]
+fn a_log_lines_time_of_day_is_read() {
+    let line = "2026-12-23T15:38:39.511449Z  WARN ironbgpd: x peer=127.0.0.1 routes=\"stale\"";
+    let at = time_of_day(line);
+    let expected = Duration::from_micros(((15 * 60 + 38) * 60 + 39) * 1_000_000 + 511_449);
+    assert!(at.abs_diff(expected) < Duration::from_micros(1), "{at:?}");
+    assert_eq!(field(line, "routes"), "stale");
 }
 
 /// The verdict on synthetic observations, including a reader delayed across
@@ -287,19 +356,90 @@ fn removal_is_judged_from_the_recorded_bracket() {
     assert_eq!(judge(Some(at(7)), None, until), ByDeadline::Unknown);
 }
 
-/// The lower bound on synthetic observations: only a read that found the
-/// route shows it was kept. A reader delayed across the bound sees it gone
-/// late, which shows nothing about when it went.
+/// The daemon's record of the restart window's end.
+#[derive(Debug, Clone, Copy)]
+struct Expiry {
+    /// When it began to remove the peer's routes.
+    at: Instant,
+    /// How many of them the Loc-RIB held at that moment.
+    held: u64,
+}
+
+async fn expiry(daemon: &Daemon) -> Expiry {
+    let line = logged(daemon, "GR restart window expired").await;
+    Expiry {
+        at: written_at(&line),
+        held: field(&line, "routes_ipv4").parse().unwrap(),
+    }
+}
+
+/// Whether the route was kept until `lower` and gone by `until`: the daemon
+/// still held it when it ended the window, and did that between the two. A
+/// read that finished before `lower` without the route contradicts the record.
+/// One that ended later shows nothing, however late it was.
+fn kept_between(
+    first_absent: Instant,
+    expiry: Expiry,
+    lower: Instant,
+    until: Instant,
+) -> Result<(), &'static str> {
+    if first_absent < lower {
+        Err("a read found the route gone before the Restart Time")
+    } else if expiry.held != 1 {
+        Err("the route had already left the Loc-RIB when the restart window expired")
+    } else if expiry.at < lower {
+        Err("the restart window expired before the Restart Time")
+    } else if expiry.at > until {
+        Err("the restart window expired too long after the Restart Time")
+    } else {
+        Ok(())
+    }
+}
+
+/// The verdict on synthetic observations. Only the daemon's record, and a read
+/// that ended too early, decide it.
 #[test]
-fn retention_is_shown_by_the_presence_side_of_the_bracket() {
+fn retention_is_judged_from_the_daemons_record() {
     let t0 = Instant::now();
     let at = |ms: u64| t0 + Duration::from_millis(ms);
-    let lower = at(4750);
-    // Last seen at 3.9 s, removed at 4 s, the next read ending at 5.1 s.
-    assert!(!shown_present_at(Some(at(3900)), lower));
-    assert!(!shown_present_at(None, lower));
-    assert!(shown_present_at(Some(at(4750)), lower));
-    assert!(shown_present_at(Some(at(5000)), lower));
+    let (lower, until) = (at(4750), at(8000));
+    let judge = |absent, expired, held| {
+        let expiry = Expiry {
+            at: at(expired),
+            held,
+        };
+        kept_between(at(absent), expiry, lower, until).is_ok()
+    };
+    assert!(judge(5020, 5000, 1));
+    // The reader got no CPU until long after (#630).
+    assert!(judge(12_000, 5000, 1));
+    // The window ended early, whether or not a read saw it.
+    assert!(!judge(4020, 4000, 1));
+    assert!(!judge(5100, 4000, 1));
+    // Or late.
+    assert!(!judge(12_000, 11_000, 1));
+    // The route went before the window did, whether or not a read saw it.
+    assert!(!judge(3000, 5000, 0));
+    assert!(!judge(5100, 5000, 0));
+    // The record is contradicted.
+    assert!(!judge(3000, 5000, 1));
+}
+
+/// Whether the Loc-RIB is read all along, or only once the Restart Time is
+/// well past, as when the machine gives this process no CPU until then.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    Running,
+    HeldOff,
+}
+
+impl Reader {
+    async fn wait(self, ended: Instant) {
+        if self == Self::HeldOff {
+            let resume = ended + restart_time() + Duration::from_secs(1);
+            tokio::time::sleep_until(resume.into()).await;
+        }
+    }
 }
 
 /// RFC 8538 §4 with RFC 4724 §4.2: a Graceful Cease from a peer that
@@ -307,12 +447,23 @@ fn retention_is_shown_by_the_presence_side_of_the_bracket() {
 /// and then removes it. The peer does not reconnect.
 #[tokio::test]
 async fn a_graceful_cease_retains_the_route_until_the_restart_time() {
+    graceful_cease(Reader::Running).await;
+}
+
+/// #630: the same verdict when nothing is read during the window.
+#[tokio::test]
+async fn a_graceful_cease_is_judged_with_the_reader_held_off() {
+    graceful_cease(Reader::HeldOff).await;
+}
+
+async fn graceful_cease(reader: Reader) {
     // Our OPEN and the peer's both carry N.
     let (mut daemon, mut session, _peer, _site) = established(N_BIT).await;
 
     // Subcode 6, Other Configuration Change: "Graceful Cease" in RFC 8538
     // §5.1's table.
-    let (notified, closed) = session
+    let ending = Instant::now();
+    session
         .notify_and_close(cease(CeaseError::OtherConfigurationChange))
         .await;
     let (reason, counted) = classified(&daemon).await;
@@ -322,46 +473,37 @@ async fn a_graceful_cease_retains_the_route_until_the_restart_time() {
         "a received NOTIFICATION was not what ended the session:\n{}",
         daemon.log_text()
     );
-
-    // The deadline is the Restart Time from when the daemon took the session's
-    // end, which was after the NOTIFICATION was sent and before it was seen
-    // counted.
-    let removed = removal(&mut daemon, counted + restart_time() + SLACK).await;
-    eprintln!(
-        "NOTIFICATION sent at 0; daemon's close read at {:?}; counted by {:?}; \
-         route last seen at {:?}, first missed by {:?}; Restart Time {RESTART_TIME} s",
-        closed - notified,
-        counted - notified,
-        removed.last_present.map(|t| t - notified),
-        removed.first_absent - notified,
-    );
-    // Retained until the Restart Time, counted from the NOTIFICATION (the
-    // daemon took the session's end after it).
-    assert_kept_until(&removed, notified, &daemon);
-    // And removed by it (`removal` fails a removal not shown by `counted +
-    // RESTART_TIME + SLACK`).
+    assert_kept_until_the_restart_time(&mut daemon, ending, counted, reader).await;
 }
 
-/// Whether a read that found the route present started at or after `lower`:
-/// the presence side of the bracket. A read that found it gone, however late
-/// it ended, does not show it was there until then.
-fn shown_present_at(last_present: Option<Instant>, lower: Instant) -> bool {
-    last_present.is_some_and(|t| t >= lower)
-}
-
-/// The route was still in the Loc-RIB at the Restart Time after `from`, less
-/// [`RESOLUTION`]: shown by a read that found it, never by the end of a read
-/// that did not.
-fn assert_kept_until(removed: &Removal, from: Instant, daemon: &Daemon) {
-    let lower = from + restart_time().saturating_sub(RESOLUTION);
-    assert!(
-        shown_present_at(removed.last_present, lower),
-        "the route was not shown present {RESOLUTION:?} before the {RESTART_TIME} s Restart \
-         Time: last seen {:?} after the session's end, first missed {:?} after it\n{}",
-        removed.last_present.map(|t| t - from),
-        removed.first_absent - from,
-        daemon.log_text()
+/// The route stayed until the Restart Time and then went. The daemon took the
+/// session's end, from which the Restart Time runs, after `ending` (just
+/// before the peer began to end it) and before `counted`.
+async fn assert_kept_until_the_restart_time(
+    daemon: &mut Daemon,
+    ending: Instant,
+    counted: Instant,
+    reader: Reader,
+) {
+    let lower = ending + restart_time().saturating_sub(RESOLUTION);
+    let until = counted + restart_time() + SLACK;
+    reader.wait(ending).await;
+    let removed = removal(daemon, until).await;
+    let expiry = expiry(daemon).await;
+    let observed = format!(
+        "after the peer began to end the session: counted by {:?}; route last seen at {:?}, \
+         first missed by {:?}; window expired at {:?} with {} route(s) held; Restart Time \
+         {RESTART_TIME} s",
+        counted - ending,
+        removed.last_present.map(|t| t - ending),
+        removed.first_absent - ending,
+        expiry.at.saturating_duration_since(ending),
+        expiry.held,
     );
+    eprintln!("{observed}");
+    if let Err(why) = kept_between(removed.first_absent, expiry, lower, until) {
+        panic!("{why}: {observed}\n{}", daemon.log_text());
+    }
 }
 
 /// RFC 4724 §4: without "N" from the peer the daemon is not "such a BGP
@@ -369,6 +511,16 @@ fn assert_kept_until(removed: &Removal, from: Instant, daemon: &Daemon) {
 /// normal procedures: the route goes at once, not at the Restart Time.
 #[tokio::test]
 async fn the_same_cease_without_the_peers_n_bit_flushes_at_once() {
+    cease_without_n(Reader::Running).await;
+}
+
+/// #630: the same verdict when nothing is read before the Restart Time.
+#[tokio::test]
+async fn a_flush_is_judged_with_the_reader_held_off() {
+    cease_without_n(Reader::HeldOff).await;
+}
+
+async fn cease_without_n(reader: Reader) {
     let (mut daemon, mut session, _peer, _site) = established(0).await;
 
     let (notified, _) = session
@@ -377,21 +529,36 @@ async fn the_same_cease_without_the_peers_n_bit_flushes_at_once() {
     let (reason, _) = classified(&daemon).await;
     assert_eq!(reason, "notification", "{}", daemon.log_text());
 
-    assert_flushed_at_once(&mut daemon, notified).await;
+    assert_flushed_at_once(&mut daemon, notified, reader).await;
 }
 
 /// The route left the Loc-RIB before the Restart Time could have removed it:
-/// no Graceful Restart window was opened. A route that was retained cannot be
-/// removed before `notified + RESTART_TIME`, so this fails on one.
-async fn assert_flushed_at_once(daemon: &mut Daemon, notified: Instant) {
-    let removed = removal(daemon, notified + restart_time()).await;
+/// no Graceful Restart window was opened. The Restart Time runs from after the
+/// daemon has received the NOTIFICATION, so a route that was retained is still
+/// there a Restart Time after the daemon says it received it, and this fails
+/// on one. (Not after the peer sent it: a daemon short of CPU can take seconds
+/// to read it.) That it was gone is shown by a read, or by the daemon's line
+/// that the session ended with its routes withdrawn, which it writes once they
+/// are.
+async fn assert_flushed_at_once(daemon: &mut Daemon, notified: Instant, reader: Reader) {
+    let received = written_at(&logged(daemon, "NOTIFICATION received").await);
+    let until = received + restart_time();
+    reader.wait(received).await;
+    let removed = removal(daemon, until).await;
+    let down = logged(daemon, "session down").await;
+    assert_eq!(field(&down, "routes"), "withdrawn", "{down}");
+    let gone = removed.first_absent.min(written_at(&down));
     eprintln!(
-        "route first missed {:?} after the NOTIFICATION",
+        "after the NOTIFICATION was sent: received at {:?}; route gone by {:?}, first missed by \
+         {:?}",
+        received.saturating_duration_since(notified),
+        gone.saturating_duration_since(notified),
         removed.first_absent - notified
     );
-    assert!(
-        removed.first_absent < notified + restart_time(),
-        "the route was kept until the Restart Time: {removed:?}\n{}",
+    assert_eq!(
+        judge(removed.last_present, Some(gone), until),
+        ByDeadline::Shown,
+        "the route was not shown gone before the Restart Time: {removed:?}\n{}",
         daemon.log_text()
     );
 }
@@ -408,7 +575,7 @@ async fn a_hard_reset_flushes_at_once_with_the_n_bit() {
     let (reason, _) = classified(&daemon).await;
     assert_eq!(reason, "notification", "{}", daemon.log_text());
 
-    assert_flushed_at_once(&mut daemon, notified).await;
+    assert_flushed_at_once(&mut daemon, notified, Reader::Running).await;
 }
 
 /// The classification control. RFC 4724 §4.2: a TCP termination with no
@@ -420,10 +587,10 @@ async fn a_hard_reset_flushes_at_once_with_the_n_bit() {
 async fn a_tcp_termination_is_counted_unclean_and_also_retains() {
     let (mut daemon, mut session, _peer, _site) = established(N_BIT).await;
 
-    let (closed, _) = session.close_without_notification().await;
+    let ending = Instant::now();
+    session.close_without_notification().await;
     let (reason, counted) = classified(&daemon).await;
     assert_eq!(reason, "unclean", "{}", daemon.log_text());
 
-    let removed = removal(&mut daemon, counted + restart_time() + SLACK).await;
-    assert_kept_until(&removed, closed, &daemon);
+    assert_kept_until_the_restart_time(&mut daemon, ending, counted, Reader::Running).await;
 }

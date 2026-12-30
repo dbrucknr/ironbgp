@@ -5,12 +5,11 @@ use std::net::Ipv4Addr;
 use super::{
     Report, Subject,
     asn::{self, is_last_asn},
+    graceful_restart::{MAX_RESTART_TIME, PAGE, advertised_restart_time},
 };
 use crate::config::DaemonConfig;
 use crate::shutdown::ShutdownMode;
 
-/// RFC 4724 §3: the Restart Time field is 12 bits.
-const MAX_RESTART_TIME: u16 = 4095;
 /// The Linux `local` table, which holds the host's own addresses.
 const KERNEL_LOCAL_TABLE: u32 = 255;
 
@@ -49,6 +48,7 @@ pub(super) fn check(config: &DaemonConfig, report: &mut Report) {
     check_fib(config, report);
     check_forwarding_state(config, report);
     check_restart_marker(config, report);
+    check_originated_limit(config, report);
     if let Some(rpki) = &config.rpki {
         if rpki.host.trim().is_empty() {
             report.error(
@@ -123,7 +123,7 @@ fn check_timers(config: &DaemonConfig, report: &mut Report) {
     // (RFC 4724 §4.2), counted from when the old session dropped, so a hold of
     // the same length cannot be shorter than the time they wait. The time
     // they wait is the one advertised, after the clamp above.
-    let advertised = restart.min(MAX_RESTART_TIME);
+    let advertised = advertised_restart_time(restart);
     if advertised > 0 && config.replay_timeout >= advertised {
         report.warning(
             daemon("replay_timeout"),
@@ -187,11 +187,44 @@ fn check_restart_marker(config: &DaemonConfig, report: &mut Report) {
     if config.graceful_restart_time > 0 && config.restart_marker.is_none() {
         report.error(
             daemon("restart_marker"),
-            "is required when graceful_restart_time > 0: the daemon keeps a marker there to \
+            format!(
+                "is required when graceful_restart_time > 0: the daemon keeps a marker there to \
              tell a restart from a first start for the Restart State bit (RFC 4724 §4.1, \
              §4.2). Set it to a path on persistent storage the daemon's user can write, such \
-             as restart_marker = \"/var/lib/ironbgpd/restart-marker\"; see PILOT_RUNBOOK.md, \
-             \"Where the restart marker goes\"",
+             as restart_marker = \"/var/lib/ironbgpd/restart-marker\"; see {PAGE}"
+            ),
+        );
+    }
+}
+
+/// ADR-093 (#621): a table that grows without a limit of its own meets one
+/// that removes every originated route at once, so leaving it unset is worth a
+/// warning; it stays allowed because it is how the daemon has always behaved.
+fn check_originated_limit(config: &DaemonConfig, report: &mut Report) {
+    let unset = match (
+        config.max_originated_routes_v4,
+        config.max_originated_routes_v6,
+    ) {
+        (Some(_), Some(_)) => None,
+        (None, Some(_)) => Some("max_originated_routes_v4"),
+        (Some(_), None) => Some("max_originated_routes_v6"),
+        (None, None) => Some("max_originated_routes_v4/max_originated_routes_v6"),
+    };
+    if let Some(field) = unset {
+        report.warning(
+            daemon(field),
+            "is not set: nothing limits how many routes the management API can originate. A \
+             table that outgrows the receiving router's maximum-prefix limit, or this host's \
+             memory, loses every originated route at once; set a limit below both (ADR-093)",
+        );
+    }
+    if !(1..=100).contains(&config.originated_routes_warn_percent) {
+        report.error(
+            daemon("originated_routes_warn_percent"),
+            format!(
+                "{} is not a percentage from 1 to 100",
+                config.originated_routes_warn_percent
+            ),
         );
     }
 }
@@ -219,7 +252,7 @@ fn check_forwarding_state_for(setting: &'static str, config: &DaemonConfig, repo
              routes would remove the ones not yet replayed at End-of-RIB (RFC 4724 §4.2)",
         );
     }
-    let advertised = config.graceful_restart_time.min(MAX_RESTART_TIME);
+    let advertised = advertised_restart_time(config.graceful_restart_time);
     if advertised > 0 && config.replay_timeout >= advertised {
         report.error(
             field.clone(),

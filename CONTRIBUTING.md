@@ -246,11 +246,11 @@ These are the ones that have bitten us. All are in pedantic and invisible on mac
 
 ## End-to-end tests
 
-The e2e suite runs `ironbgpd` and GoBGP as Docker containers. See
+The e2e suite runs `ironbgpd` and its peers (GoBGP, BIRD, FRR and mock peers) as Docker containers. See
 [TESTING.md](TESTING.md) for full details.
 
 ```sh
-just e2e          # Build both images and run all 41 e2e tests
+just e2e          # Build the images and run all the e2e tests
 just e2e-images   # Build images only (skips tests)
 ```
 

@@ -10,7 +10,10 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::{
+    fmt::Write as _,
+    time::{Duration, Instant},
+};
 
 use common::*;
 use ironbgp_client::DaemonClient as _;
@@ -294,6 +297,63 @@ async fn a_malformed_community_withdraws_the_route_it_was_replacing() {
     )
     .await;
     wait_for_routes(&mut daemon, &["2001:db8:1::/48"]).await;
+}
+
+/// Issue #596, ADR-097: the daemon serves the count of every malformed
+/// attribute, and its log has the first five of them, from UPDATEs on a real
+/// session. The bound itself is tested in `ironbgp-session`, on a paused
+/// clock; this run is far shorter than the hour it is over.
+#[tokio::test]
+async fn malformed_attributes_are_counted_in_the_metrics_and_five_are_logged() {
+    let peer = FakePeer::bind().await;
+    let mut site = Site::new(peer.table("import_default = \"accept\""));
+    site.choose_metrics_port = true;
+    let mut daemon = site.start().await;
+    let mut session = peer.accept_without_graceful_restart().await;
+    let malformed = update_frame(&[&ORIGIN_IGP, &AS_PATH, &NEXT_HOP, &COMMUNITY_SHORT], &KEPT);
+    for _ in 0..8 {
+        send(&mut session, &malformed).await;
+    }
+    // The barrier: UPDATEs are handled in order.
+    send(
+        &mut session,
+        &update_frame(&[&ORIGIN_IGP, &AS_PATH, &NEXT_HOP], &LATER),
+    )
+    .await;
+    wait_for_routes(&mut daemon, &["192.0.2.0/24"]).await;
+
+    let text = scrape(LOOPBACK, daemon.metrics_port)
+        .await
+        .expect("the metrics endpoint answers");
+    let series: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("ironbgp_session_malformed_attributes_total{"))
+        .collect();
+    let [one] = series.as_slice() else {
+        panic!("one series: {series:?}")
+    };
+    for part in [
+        "peer=\"127.0.0.1\"",
+        "type_code=\"8\"",
+        "action=\"treat_as_withdraw\"",
+        "} 8",
+    ] {
+        assert!(one.contains(part), "no {part:?} in {one}");
+    }
+
+    let log = daemon.log_text();
+    let logged: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains("RFC 7606: malformed path attribute"))
+        .collect();
+    assert_eq!(logged.len(), 5, "{log}");
+    let mut update = String::new();
+    for octet in &malformed {
+        write!(update, "{octet:02x}").unwrap();
+    }
+    for part in ["198.51.100.0/24", &update] {
+        assert!(logged[0].contains(part), "no {part:?} in {}", logged[0]);
+    }
 }
 
 /// RFC 7606 §7.5: "if the LOCAL_PREF attribute is received from an external

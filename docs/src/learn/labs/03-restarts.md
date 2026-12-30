@@ -75,8 +75,8 @@ finishes its goodbye before it exits, so FRR should have acted on it before
 the link goes; after a SIGKILL the two are close together. Each step below
 says how to tell them apart: FRR's `Last reset` line names the cause. If you
 see `Interface down`, you are seeing the lab's cable, not ironbgpd's
-decision. The [`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-restart/README.md)
-lab avoids this by running the session over the management network, which
+decision. The judge's XRd lab ([`lab/xrd-judge`](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-judge/README.md))
+avoids this by running the session over the management network, which
 stays up while the speaker restarts.
 
 ## What each stop sends, and its exit status
@@ -118,9 +118,9 @@ that (`DEFAULT_DEADLINE_SECS` in `policy.rs`).
 
 ## Steps
 
-Run from `lab/frr-block`, with `IRONBGP_LAB_SPEAKER_IMAGE`, `CLAB_LABDIR_BASE` and
-`IRONBGP_ADDRESS` exported as in Lab 1. Destroy any lab still deployed
-from Lab 2 first.
+Remove any lab still deployed from Lab 2 first (`just demo-down`). Run from
+`lab/frr-block`, with `export CLAB_LABDIR_BASE=/tmp` and the `ironbgp`
+function from Lab 1.
 
 ### Step 0: three configuration files
 
@@ -140,8 +140,9 @@ done
 ../../target/debug/ironbgpd check /tmp/ironbgp-labs/retain.toml
 ```
 
-This step needs `cargo build -p ironbgpd` for the `check` command. Each
-check prints `ok (1 peer, 0 warnings)`. **Predict:** what does the check say
+This step needs `cargo build -p ironbgpd` for the `check` command. The
+checks print `ok (1 peer, 3 warnings)` for `withdraw` and 2 for `retain`: the
+one that goes is about what Step 1 shows. **Predict:** what does the check say
 for `shutdown_mode = "keep"`? (It refuses it: `unknown variant `keep`,
 expected `withdraw` or `retain``, and exits 1.)
 
@@ -345,7 +346,7 @@ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp ipv4 unicast 203.0.
   the same way.
 - This topology shows ironbgpd's side of a stop (its goodbye, its log, its
   exit status) but not a router holding routes over a link that survives;
-  `lab/xrd-restart` covers that.
+  the judge's [Graceful Restart scenarios](https://github.com/dbrucknr/ironbgp/blob/main/lab/frr-judge/README.md#graceful-restart---graceful-restart) cover that.
 - Exit status 3 is specific to `withdraw`: it means "I said goodbye, but
   cannot confirm the router read it" (ADR-075). Monitoring should treat it as
   a failure to look into.
@@ -361,9 +362,8 @@ rm -r /tmp/ironbgp-labs
 
 ## Optional extra: the same with Cisco XRd
 
-[`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-restart/README.md)
-runs these scenarios and more (a planned restart with the F bit, a crash with
-the originated-route store, a slow controller) against Cisco XRd vRouter, with
-a script that acts as the controller and judges every verdict from the
-router. XRd is licensed by Cisco and its image is not redistributable: you
+`just lab-judge --router xrd --graceful-restart --scenario restart,speaker-outage,restarts` runs these stops and more (a `withdraw` stop, `retain` with and
+without the F bit, a crash, a controller slower than the replay timeout)
+against Cisco XRd vRouter, and judges each from the router
+([lab/xrd-judge](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd-judge/README.md)). XRd is licensed by Cisco and its image is not redistributable: you
 need your own copy, and nothing in this course depends on it.

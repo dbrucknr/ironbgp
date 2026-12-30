@@ -149,9 +149,31 @@ pub(super) fn retire_off_lock<T: Send + 'static>(table: T) {
         drop(table);
         return;
     }
+    #[cfg(test)]
+    retired::note::<T>();
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => drop(runtime.spawn_blocking(move || drop(table))),
         Err(_) => drop(table),
+    }
+}
+
+/// What this thread has handed to [`retire_off_lock`], for tests.
+#[cfg(test)]
+pub(super) mod retired {
+    use std::any::TypeId;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TYPES: RefCell<Vec<TypeId>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note<T: 'static>() {
+        TYPES.with(|types| types.borrow_mut().push(TypeId::of::<T>()));
+    }
+
+    /// Whether a `T` was retired since the last call, of any type.
+    pub(crate) fn take<T: 'static>() -> bool {
+        TYPES.with(|types| types.take().contains(&TypeId::of::<T>()))
     }
 }
 

@@ -63,12 +63,12 @@
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -78,7 +78,8 @@ use ironbgp_client::{
     DaemonClient, IronbgpClient,
     types::{NextHopRequirement, Origin, OriginateRouteParams},
 };
-use tokio::{io::AsyncReadExt, io::AsyncWriteExt, process::Command, time::sleep};
+use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+use tokio::{io::AsyncWriteExt, process::Command, time::sleep};
 use tonic::transport::Channel;
 
 #[allow(
@@ -103,6 +104,17 @@ type Res<T> = Result<T, String>;
 
 #[path = "capacity/events.rs"]
 mod events;
+#[path = "../shared/host.rs"]
+mod host;
+#[path = "capacity/sessions.rs"]
+mod sessions;
+#[path = "../shared/workload.rs"]
+mod workload;
+
+use host::{
+    ChildGuard, Guard, cpu_power_settings, metric, proc_cpu_secs, proc_status_kib, quantile,
+};
+use workload::{Afi, base_prefix_of, burst_prefix_of, change_prefix_of, cidr, v6};
 
 // ── Topology ──────────────────────────────────────────────────────────────────
 
@@ -171,30 +183,10 @@ const GOBGP_CONTAINER: &str = "capacity-gobgp";
 
 // ── Workload ──────────────────────────────────────────────────────────────────
 
-/// The address family of every originated route (`--family`). The sessions
-/// stay on IPv4 transport either way; IPv6 routes travel in `MP_REACH_NLRI`
-/// (RFC 4760).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-enum Afi {
-    Ipv4,
-    Ipv6,
-}
-
 static AFI: std::sync::OnceLock<Afi> = std::sync::OnceLock::new();
 
 fn afi() -> Afi {
     *AFI.get_or_init(|| Afi::Ipv4)
-}
-
-impl Afi {
-    /// The family's name: ironbgpd's `afi` metric label, and the
-    /// `family` column of the report and `results/capacity.csv`.
-    fn label(self) -> &'static str {
-        match self {
-            Afi::Ipv4 => "ipv4",
-            Afi::Ipv6 => "ipv6",
-        }
-    }
 }
 
 /// The family's `afi` label in ironbgpd's metrics.
@@ -210,50 +202,19 @@ fn host_len() -> u8 {
     }
 }
 
-/// The IPv6 address `top` (its first 16 bits) followed by `rest`.
-fn v6(top: u16, rest: u128) -> IpAddr {
-    IpAddr::V6(Ipv6Addr::from((u128::from(top) << 112) | rest))
-}
-
-/// The `i`-th prefix of the base set.
-///
-/// IPv4: one in 32 is a /24 (from 128.0.0.0/7), the rest are host routes
-/// (/32, from 16.0.0.0 up): roughly a blocklist of hosts plus a shorter
-/// denylist.
-///
-/// IPv6, of every 32: 24 /128s (`2a00::/16`, each in its own /64), 7 /64s
-/// (`2b00::/16`) and one /48 (`2c00::/16`): hosts, subscriber subnets and
-/// sites.
+/// See `base_prefix_of`.
 fn base_prefix(i: u32) -> (IpAddr, u8) {
     base_prefix_of(afi(), i)
 }
 
-fn base_prefix_of(afi: Afi, i: u32) -> (IpAddr, u8) {
-    match afi {
-        Afi::Ipv4 if i % 32 == 31 => {
-            let k = i / 32;
-            (IpAddr::V4(Ipv4Addr::from(0x8000_0000_u32 + (k << 8))), 24)
-        }
-        Afi::Ipv4 => (IpAddr::V4(Ipv4Addr::from(0x1000_0000_u32 + i)), 32),
-        Afi::Ipv6 => match i % 32 {
-            31 => (v6(0x2c00, u128::from(i / 32) << 80), 48),
-            24..=30 => (v6(0x2b00, u128::from(i) << 64), 64),
-            _ => (v6(0x2a00, (u128::from(i) << 64) | 1), 128),
-        },
-    }
-}
-
-/// The `j`-th burst prefix, a host route disjoint from the base set
-/// (64.0.0.0 up; `2d00::/16`).
+/// See `burst_prefix_of`.
 fn burst_prefix(j: u32) -> (IpAddr, u8) {
-    match afi() {
-        Afi::Ipv4 => (IpAddr::V4(Ipv4Addr::from(0x4000_0000_u32 + j)), 32),
-        Afi::Ipv6 => (v6(0x2d00, (u128::from(j) << 64) | 1), 128),
-    }
+    burst_prefix_of(afi(), j)
 }
 
-fn cidr((a, l): (IpAddr, u8)) -> String {
-    format!("{a}/{l}")
+/// See `change_prefix_of`.
+fn change_prefix(k: u32) -> IpAddr {
+    change_prefix_of(afi(), k)
 }
 
 // ── Arguments ─────────────────────────────────────────────────────────────────
@@ -406,6 +367,11 @@ struct Args {
     /// its prefix is still awaited, so the phase must fail at the deadline.
     #[arg(long, hide = true)]
     change_ghost: bool,
+    /// Harness validation only: receiver 0 restarts its session during the
+    /// first dump without the judge being told, so the run must fail and name
+    /// the session's end, and the changes it delayed must be classed `outage`.
+    #[arg(long, hide = true)]
+    change_reset: bool,
     /// gr-expiry: the Restart Time receiver 0 advertises, in seconds.
     #[arg(long, default_value_t = 20)]
     gr_restart_time: u32,
@@ -420,34 +386,14 @@ struct Args {
 
 // ── Process statistics ────────────────────────────────────────────────────────
 
-fn proc_status_kib(pid: u32, field: &str) -> Option<u64> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    s.lines()
-        .find(|l| l.starts_with(field))?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
-}
-
-/// User plus system CPU seconds of `pid`.
-#[allow(clippy::cast_precision_loss)]
-fn proc_cpu_secs(pid: u32) -> Option<f64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &stat[stat.rfind(')')? + 2..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    let ticks: u64 = f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?;
-    Some(ticks as f64 / 100.0)
-}
-
-fn mem_available_kib() -> Option<u64> {
-    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
-    s.lines()
-        .find(|l| l.starts_with("MemAvailable:"))?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
+/// Whether `pid` is a process: running, or exited and not yet reaped.
+///
+/// `kill(pid, 0)` rather than `/proc/<pid>`, which macOS does not have (#410).
+/// Both see an unreaped zombie. Only `ESRCH` says there is no such process: a
+/// daemon in a container can belong to another user, which is `EPERM`.
+fn process_exists(pid: u32) -> bool {
+    let pid = i32::try_from(pid).expect("a process ID");
+    kill(Pid::from_raw(pid), None) != Err(Errno::ESRCH)
 }
 
 fn proc_ppid(pid: u32) -> Option<u32> {
@@ -557,12 +503,14 @@ async fn remove_container(name: &str) -> Res<()> {
 fn bird_config(i: usize, extended: bool, cli: bool) -> String {
     format!(
         "router id 10.255.255.{rid};\n\
-         log stderr {{ info, warning, error, fatal }};\n\
+         {log_time}\
+         log stderr all;\n\
          {cli}\
          protocol device {{ }}\n\
          # Host routes, so the recursive next hop resolves via the default route. Nothing exported.\n\
          {igp}\
          protocol bgp dut {{\n\
+         {debug}\
          \x20 local {addr} port {port} as {asn};\n\
          \x20 neighbor {dut} port {dut_port} as {dut_as};\n\
          \x20 multihop;\n\
@@ -572,6 +520,8 @@ fn bird_config(i: usize, extended: bool, cli: bool) -> String {
          \x20 enable extended messages {ext};\n\
          \x20 {afi} {{ import all; export none; }};\n\
          }}\n",
+        log_time = sessions::BIRD_LOG_TIME,
+        debug = sessions::BIRD_DEBUG,
         afi = afi_label(),
         igp = match afi() {
             Afi::Ipv4 => "protocol kernel { ipv4 { import all; export none; }; learn; }\n",
@@ -680,7 +630,8 @@ struct Sample {
     done: Instant,
     /// BGP state, e.g. "Established", "Active", "Idle"; "?" if unread.
     state: String,
-    /// The "Since" column: changes whenever the protocol changes state.
+    /// The "Since" column: changes whenever the protocol changes state, and
+    /// by a millisecond without one. Compare with `same_since`.
     since: String,
     imported: u64,
     withdraws_received: u64,
@@ -692,6 +643,63 @@ impl Sample {
     fn established(&self) -> bool {
         self.state == "Established"
     }
+}
+
+/// How far apart two readings of "Since" may be and still count as one
+/// session.
+///
+/// **Why they differ at all.** BIRD 3.4.1 keeps a state change's time `t` on
+/// its monotonic clock and works out the wall time again at each `show
+/// protocols`: `current_real_time() - (current_time() - t)` (`lib/timer.c`,
+/// `tm_format_time`). Those are two global atomics that any BIRD thread
+/// updates, from two `clock_gettime` calls and two compare-and-swaps
+/// (`sysdep/unix/io.c`, `times_update`), so the offset between them varies
+/// slightly, and a few microseconds are enough to change the millisecond shown.
+///
+/// **Too small a value fails a good run**, and is visible. BIRD's source gives
+/// no upper bound (a thread can be descheduled between the two clocks), so
+/// this is a margin over what was seen: 1 ms, in 4 of the 10,997 pairs of
+/// consecutive Established readings in the 47 receiver traces of 2026-12-12 to
+/// 2026-12-15, all 4 in one run.
+///
+/// **Too large a value could hide a replaced session**, but only one that
+/// replaced a session no older than this when it was last read: the new
+/// "Since" is later than the last reading that showed the old session.
+/// Readings start `POLL` apart, so an old session seen in two of them was
+/// older than this by the second. This holds
+/// however fast the two sides reconnect, which BIRD does not bound: with
+/// Graceful Restart it takes a new connection at once
+/// (`bgp_incoming_connection_single`).
+const SINCE_JITTER_MS: u64 = 5;
+
+/// Milliseconds since midnight of a "Since" written `HH:MM:SS.mmm`, BIRD's
+/// default for a protocol (`TM_ISO_SHORT_MS`). `None` for anything else, such
+/// as the date BIRD shows once the change is 20 hours old.
+fn since_ms(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() != 12 || b[2] != b':' || b[5] != b':' || b[8] != b'.' {
+        return None;
+    }
+    let number = |digits: &[u8]| {
+        digits.iter().try_fold(0, |n, c| {
+            c.is_ascii_digit().then(|| n * 10 + u64::from(c - b'0'))
+        })
+    };
+    let (h, m) = (number(&b[..2])?, number(&b[3..5])?);
+    let (sec, ms) = (number(&b[6..8])?, number(&b[9..])?);
+    (h < 24 && m < 60 && sec < 60).then_some(((h * 60 + m) * 60 + sec) * 1000 + ms)
+}
+
+/// Whether two "Since" readings show the same session: equal, or times of
+/// day at most `SINCE_JITTER_MS` apart, across midnight too. Readings that
+/// are not both times of day must be equal.
+fn same_since(a: &str, b: &str) -> bool {
+    const DAY_MS: u64 = 86_400_000;
+    a == b
+        || since_ms(a).zip(since_ms(b)).is_some_and(|(a, b)| {
+            let apart = a.abs_diff(b);
+            apart.min(DAY_MS - apart) <= SINCE_JITTER_MS
+        })
 }
 
 fn parse_bird(out: &str, at: Instant, done: Instant) -> Sample {
@@ -827,80 +835,7 @@ impl Drop for Monitor {
     }
 }
 
-// ── Memory guard ──────────────────────────────────────────────────────────────
-
-/// Kills the daemon under test if `MemAvailable` falls below the limit.
-struct Guard {
-    dut_pid: Arc<AtomicU32>,
-    tripped: Arc<AtomicBool>,
-    min_avail_kib: Arc<AtomicU32>,
-}
-
-impl Guard {
-    fn start(min_gib: u64) -> Self {
-        let dut_pid = Arc::new(AtomicU32::new(0));
-        let tripped = Arc::new(AtomicBool::new(false));
-        let min_avail_kib = Arc::new(AtomicU32::new(u32::MAX));
-        let limit_kib = min_gib * 1024 * 1024;
-        {
-            let (dut_pid, tripped, min_avail_kib) = (
-                Arc::clone(&dut_pid),
-                Arc::clone(&tripped),
-                Arc::clone(&min_avail_kib),
-            );
-            tokio::spawn(async move {
-                loop {
-                    if let Some(avail) = mem_available_kib() {
-                        min_avail_kib
-                            .fetch_min(u32::try_from(avail).unwrap_or(u32::MAX), Ordering::Relaxed);
-                        if avail < limit_kib && !tripped.swap(true, Ordering::Relaxed) {
-                            let pid = dut_pid.load(Ordering::Relaxed);
-                            eprintln!(
-                                "MEMORY GUARD: MemAvailable {} MiB < {} GiB; killing pid {pid}",
-                                avail / 1024,
-                                limit_kib / 1024 / 1024
-                            );
-                            if pid != 0 {
-                                let _ = std::process::Command::new("kill")
-                                    .args(["-9", &pid.to_string()])
-                                    .status();
-                            }
-                        }
-                    }
-                    sleep(Duration::from_millis(250)).await;
-                }
-            });
-        }
-        Self {
-            dut_pid,
-            tripped,
-            min_avail_kib,
-        }
-    }
-
-    fn check(&self) -> Res<()> {
-        if self.tripped.load(Ordering::Relaxed) {
-            Err("memory guard tripped: MemAvailable fell below the limit".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 // ── Daemon under test ─────────────────────────────────────────────────────────
-
-#[allow(clippy::large_enum_variant)]
-/// Owns an ironbgpd process: dropping it kills and reaps the process, so no
-/// early return or `?` can leave a daemon running that holds the ports and
-/// answers the next run. Dropping a bare `std::process::Child` does neither.
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 /// Owns a container by name: dropping it removes the container.
 struct ContainerGuard(&'static str);
@@ -936,7 +871,7 @@ impl DutHandle {
     fn exited(&mut self) -> bool {
         match self {
             DutHandle::Ironbgpd { child, .. } => !matches!(child.0.try_wait(), Ok(None)),
-            DutHandle::Gobgp { pid, .. } => !Path::new(&format!("/proc/{pid}")).exists(),
+            DutHandle::Gobgp { pid, .. } => !process_exists(*pid),
         }
     }
 
@@ -1021,7 +956,7 @@ async fn start_dut(args: &Args, dut: Dut, dir: &Path, log_name: &str) -> Res<Dut
             let pid = child.0.id();
             let endpoint = format!("http://127.0.0.1:{IRONBGP_GRPC_PORT}");
             for _ in 0..150 {
-                if !Path::new(&format!("/proc/{pid}")).exists() {
+                if !process_exists(pid) {
                     break;
                 }
                 if let Ok(mut c) = IronbgpClient::connect(endpoint.clone())
@@ -1326,31 +1261,7 @@ async fn updates_sent(dut: &mut DutHandle, i: usize) -> Option<u64> {
 }
 
 async fn scrape_metrics() -> Res<String> {
-    let fut = async {
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", IRONBGP_METRICS_PORT))
-            .await
-            .map_err(|e| e.to_string())?;
-        s.write_all(b"GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut body = String::new();
-        s.read_to_string(&mut body)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>(body)
-    };
-    tokio::time::timeout(Duration::from_secs(30), fut)
-        .await
-        .map_err(|_| "metrics: no answer within 30 s".to_string())?
-}
-
-fn metric(text: &str, name: &str) -> Option<f64> {
-    text.lines()
-        .find(|l| l.starts_with(name) && l[name.len()..].starts_with(' '))?
-        .rsplit(' ')
-        .next()?
-        .parse()
-        .ok()
+    host::scrape_metrics(IRONBGP_METRICS_PORT).await
 }
 
 // ── Results ───────────────────────────────────────────────────────────────────
@@ -1467,6 +1378,14 @@ impl Baseline {
     }
 }
 
+/// The first receiver whose session in `after` is not the one in `before`.
+fn first_replaced(before: &[Baseline], after: &[Baseline]) -> Option<usize> {
+    before
+        .iter()
+        .zip(after)
+        .position(|(b, a)| !same_since(&b.since, &a.since))
+}
+
 /// Whether a fresh session's reading `s` proves that `target` announcements
 /// were received again since `base` was read. Either the counter grew by
 /// `target` over the baseline (it kept counting across a Graceful Restart),
@@ -1529,7 +1448,9 @@ fn judge_wait(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> Verdict<Vec<Rea
             if s.at < spec.from || s.state == "?" {
                 continue;
             }
-            let fresh = spec.old.is_none_or(|old| s.since != old[i].since);
+            let fresh = spec
+                .old
+                .is_none_or(|old| !same_since(&s.since, &old[i].since));
             let resent = spec.old.is_none_or(|old| {
                 zeroed |= s.updates_received < old[i].updates;
                 resent(s, old[i].updates, zeroed, target)
@@ -1540,7 +1461,7 @@ fn judge_wait(hist: &[(usize, Vec<Sample>)], spec: &WaitSpec) -> Verdict<Vec<Rea
                         r.established = Some(s.at);
                         up_since = Some(&s.since);
                     }
-                    Some(u) if u != s.since && !spec.allow_drop => {
+                    Some(u) if !same_since(u, &s.since) && !spec.allow_drop => {
                         return Verdict::Failed(format!(
                             "receiver {i}: session dropped (re-established since {}) while \
                              waiting for {target} routes, holding {} at that reading",
@@ -1654,7 +1575,7 @@ fn judge_held(i: usize, held: &[Sample], spec: &WaitSpec, common: Option<Instant
                 offset(s, spec.from)
             ));
         }
-        if !s.established() || s.since != first.since || s.imported != target {
+        if !s.established() || !same_since(&s.since, &first.since) || s.imported != target {
             return Verdict::Failed(format!(
                 "receiver {i}: held {target} routes at +{:.2} s, then {} (since {}) with {} \
                  at +{:.2} s, before every receiver held them",
@@ -1699,7 +1620,7 @@ async fn wait_receivers(
     };
     wait_judged(mon, which, &spec, || {
         guard.check()?;
-        if Path::new(&format!("/proc/{dut_pid}")).exists() {
+        if process_exists(dut_pid) {
             Ok(())
         } else {
             Err("the daemon under test exited".into())
@@ -1780,7 +1701,7 @@ fn judge_undisturbed(
                 offset(s, from)
             ));
         }
-        if !s.established() || s.since != since {
+        if !s.established() || !same_since(&s.since, since) {
             return Verdict::Failed(format!(
                 "receiver {i}: session disturbed ({} since {})",
                 s.state, s.since
@@ -1917,6 +1838,7 @@ async fn one_run(
         }
         let mon = Monitor::start();
         let t0 = Instant::now();
+        detail.sessions.open("live advertise", &all_receivers(), t0);
         for i in 0..receivers() {
             start_receiver(args, i, dir).await?;
         }
@@ -1990,6 +1912,7 @@ async fn one_run(
                 return Err(format!("live advertise: {e}"));
             }
         };
+        detail.sessions.close();
         let done = reached.iter().filter_map(|x| x.full).max().expect("full");
         m.insert("live_advertise.secs".into(), secs(done - st.t0));
         m.insert("live_advertise.cpu_secs".into(), st.cpu());
@@ -2042,6 +1965,7 @@ async fn one_run(
             // Lock holds from here to every receiver full are the dump's.
             let lock0 = lock_scrape(dut).await;
             let t0 = Instant::now();
+            detail.sessions.open("advertise", &all_receivers(), t0);
             for i in 0..receivers() {
                 start_receiver(args, i, dir).await?;
             }
@@ -2084,6 +2008,7 @@ async fn one_run(
                 detail.locks.push(("advertise".into(), h));
             }
             sleep(Duration::from_secs(2)).await;
+            detail.sessions.close();
             record_mem(m, pid, "advertised");
             if let (Some(rss), Some(base)) =
                 (m.get("advertised.rss_mib"), m.get("baseline.rss_mib"))
@@ -2136,6 +2061,9 @@ async fn one_run(
 
         // ── 3. Bursts ───────────────────────────────────────────────────────
         if args.phases.contains(&Phase::Burst) && args.burst_scales.contains(&scale) {
+            detail
+                .sessions
+                .open("burst", &all_receivers(), Instant::now());
             for &k in &args.bursts {
                 let extra: Vec<(IpAddr, u8)> = (0..k).map(burst_prefix).collect();
                 for rep in 1..=args.burst_reps {
@@ -2172,7 +2100,6 @@ async fn one_run(
                         m.insert(format!("{key}.rep{rep}.secs"), secs(done - t0));
                         m.insert(format!("{key}.rep{rep}.api_secs"), secs(api));
                         m.insert(format!("{key}.rep{rep}.cpu_secs"), st.cpu());
-                        // The sessions must not have been reset by the burst.
                         // The sessions must not have been reset by the burst:
                         // "since" changes with every state change, so a
                         // reading after the wait with the baseline's "since"
@@ -2180,12 +2107,8 @@ async fn one_run(
                         let after = take_baselines(&mon)
                             .await
                             .map_err(|e| format!("burst {k} {label}: {e}"))?;
-                        for (i, (b, a)) in base.iter().zip(&after).enumerate() {
-                            if a.since != b.since {
-                                return Err(format!(
-                                    "burst {k} {label}: receiver {i} session reset"
-                                ));
-                            }
+                        if let Some(i) = first_replaced(&base, &after) {
+                            return Err(format!("burst {k} {label}: receiver {i} session reset"));
                         }
                         println!(
                             "  burst {k} {label} #{rep}: API {:.2} s, every receiver {:.2} s",
@@ -2196,6 +2119,8 @@ async fn one_run(
                 }
             }
         }
+
+        detail.sessions.close();
 
         // ── 4. Reset receiver 0 ─────────────────────────────────────────────
         if args.phases.contains(&Phase::Reset) {
@@ -2217,6 +2142,11 @@ async fn one_run(
             let est = r[0].established.expect("est");
             let full = r[0].full.expect("full");
             let full_done = r[0].full_done.expect("full");
+            // The harness ends receiver 0's session once; the others must hold
+            // throughout.
+            detail.sessions.open_reset("reset", 0, t0);
+            detail.sessions.open("reset", &all_receivers()[1..], t0);
+            detail.sessions.close();
             m.insert("reset.secs".into(), secs(full - est));
             m.insert("reset.cpu_secs".into(), st.cpu());
             // Both counters are cumulative across the session reset (a
@@ -2493,17 +2423,6 @@ fn cli_root() -> PathBuf {
 
 fn cli_dir(i: usize) -> PathBuf {
     cli_root().join(format!("r{i}"))
-}
-
-/// The `k`-th change prefix: a host route from 100.64.0.0/10 (IPv6:
-/// `fd64::/16`), disjoint from the base set (16.0.0.0 up and 128.0.0.0/7;
-/// `2a00::/16` to `2c00::/16`) and the burst set (64.0.0.0 up; `2d00::/16`).
-fn change_prefix(k: u32) -> IpAddr {
-    assert!(k < (1 << 22) - 1, "change prefixes exhausted");
-    match afi() {
-        Afi::Ipv4 => IpAddr::V4(Ipv4Addr::from(0x6440_0001_u32 + k)),
-        Afi::Ipv6 => v6(0xfd64, u128::from(k) + 1),
-    }
 }
 
 /// The `j`-th block made during dump `dump`'s teardown: from 100.127.0.0/16
@@ -2833,6 +2752,9 @@ enum DumpClass {
     After,
     /// Neither shown (the dump ended within a scrape of the call).
     Boundary,
+    /// A receiver had no session while the change was under way: its time is
+    /// the outage's, not the daemon's (`sessions.rs`).
+    Outage,
 }
 
 impl DumpClass {
@@ -2841,6 +2763,7 @@ impl DumpClass {
             DumpClass::Mid => "mid-dump",
             DumpClass::After => "after-dump",
             DumpClass::Boundary => "boundary",
+            DumpClass::Outage => "outage",
         }
     }
 }
@@ -3166,7 +3089,7 @@ fn judge_session_held(i: usize, samples: &[Sample], from: Instant, to: Instant) 
                 offset(s, from)
             ));
         }
-        if !s.established() || s.since != anchor.since {
+        if !s.established() || !same_since(&s.since, &anchor.since) {
             return Verdict::Failed(format!(
                 "receiver {i}: session dropped or replaced ({} since {}) at +{:.2} s",
                 s.state,
@@ -3184,7 +3107,7 @@ fn judge_session_held(i: usize, samples: &[Sample], from: Instant, to: Instant) 
 
 fn alive(guard: &Guard, pid: u32) -> Res<()> {
     guard.check()?;
-    if Path::new(&format!("/proc/{pid}")).exists() {
+    if process_exists(pid) {
         Ok(())
     } else {
         Err("the daemon under test exited".into())
@@ -3296,6 +3219,7 @@ async fn change_during_dump(
     let mut teardown_api: Vec<f64> = Vec::new();
     let mut k = 0_u32;
     let mut ghost = args.change_ghost;
+    let mut reset = args.change_reset;
     for dump in 1..=args.change_dumps {
         // Every receiver drops its session and empties.
         let t_off = Instant::now();
@@ -3380,6 +3304,11 @@ async fn change_during_dump(
             // A fresh session at every receiver: a full table dump.
             let t_on = Instant::now();
             t_dump = Some(t_on);
+            detail.sessions.open(
+                format!("change-during-dump #{dump}"),
+                &all_receivers(),
+                t_on,
+            );
             for (i, c) in clis.iter_mut().enumerate() {
                 c.cmd("enable dut")
                     .await
@@ -3431,6 +3360,9 @@ async fn change_during_dump(
                 alive(guard, pid)?;
                 spawn(&mut set, permit, std::mem::take(&mut ghost));
                 started += 1;
+                if std::mem::take(&mut reset) {
+                    clis[0].cmd("restart dut").await?;
+                }
                 sleep(interval).await;
             }
             while !ended() {
@@ -3532,9 +3464,14 @@ async fn change_during_dump(
         for r in &mut records[first_record..] {
             r.class = classify(&probes, &up, r.start);
         }
+        let read = detail.sessions.read(&all_receivers()).await;
+        detail.sessions.classify(&mut records[first_record..], 0);
         let _ = std::fs::write(dir.join("dump-probes.tsv"), &probe_log);
         write_changes(dir, &records);
         phase?;
+        read?;
+        // The next dump's `disable dut` ends the sessions.
+        detail.sessions.close();
         let count = |c| {
             records[first_record..]
                 .iter()
@@ -3542,14 +3479,21 @@ async fn change_during_dump(
                 .count()
         };
         println!(
-            "  change-during-dump #{dump}: {} changes mid-dump, {} after, {} at the boundary",
+            "  change-during-dump #{dump}: {} changes mid-dump, {} after, {} at the boundary, \
+             {} during an outage",
             count(DumpClass::Mid),
             count(DumpClass::After),
-            count(DumpClass::Boundary)
+            count(DumpClass::Boundary),
+            count(DumpClass::Outage)
         );
     }
     #[allow(clippy::cast_precision_loss)]
-    for c in [DumpClass::Mid, DumpClass::After, DumpClass::Boundary] {
+    for c in [
+        DumpClass::Mid,
+        DumpClass::After,
+        DumpClass::Boundary,
+        DumpClass::Outage,
+    ] {
         let v = records.iter().filter(|r| r.class == c).count();
         m.insert(format!("change.{}.count", c.name()), v as f64);
     }
@@ -3613,21 +3557,6 @@ fn write_changes(dir: &Path, records: &[ChangeRecord]) {
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
-}
-
-/// Nearest-rank quantile of `v` (sorted in place); `None` if empty.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn quantile(v: &mut [f64], q: f64) -> Option<f64> {
-    if v.is_empty() {
-        return None;
-    }
-    v.sort_by(f64::total_cmp);
-    let rank = ((q * v.len() as f64) - 1e-9).ceil().max(1.0) as usize;
-    Some(v[rank.min(v.len()) - 1])
 }
 
 // ── Prometheus text ──────────────────────────────────────────────────────────
@@ -3877,6 +3806,8 @@ struct RunDetail {
     changes: Vec<ChangeRecord>,
     /// Lock histograms per window (`advertise`, `change-during-dump`).
     locks: Vec<(String, LockHists)>,
+    /// The receivers' sessions, and the spans in which they must hold.
+    sessions: sessions::SessionLog,
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -3921,18 +3852,6 @@ fn run_verdict(res: Res<()>, guard_tripped: bool, daemon_exited: bool) -> Res<()
         (Err(e), Some(l)) => Err(format!("{l}; {e}")),
         (Err(e), None) => Err(e),
     }
-}
-
-fn cpu_power_settings() -> String {
-    let read = |f: &str| {
-        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu0/cpufreq/{f}"))
-            .map_or_else(|_| "unknown".into(), |s| s.trim().to_string())
-    };
-    format!(
-        "governor {}, EPP {}",
-        read("scaling_governor"),
-        read("energy_performance_preference")
-    )
 }
 
 /// What a later run needs to be comparable with this one: the source commit
@@ -4116,7 +4035,8 @@ fn render_changes(s: &mut String, outcomes: &[RunOutcome]) {
          API: call start to response. Visible at rI: call start until a reading of \
          receiver I that shows the change returned; resolution: the most that reading \
          can be late. Mid-dump: some receiver Established and not yet sent End-of-RIB \
-         when the call started; after-dump: every End-of-RIB sent; boundary: neither shown.\n"
+         when the call started; after-dump: every End-of-RIB sent; boundary: neither shown; outage: a \
+         receiver had no session while the change was under way.\n"
     );
     let mut head = String::from("| daemon | scale | class | op | n | API |");
     let mut rule = String::from("|---|---|---|---|---|---|");
@@ -4138,6 +4058,7 @@ fn render_changes(s: &mut String, outcomes: &[RunOutcome]) {
             (DumpClass::Mid, Some(false)),
             (DumpClass::After, None),
             (DumpClass::Boundary, None),
+            (DumpClass::Outage, None),
         ] {
             let v: Vec<&&ChangeRecord> = all
                 .iter()
@@ -4377,6 +4298,7 @@ async fn main() -> std::process::ExitCode {
                 guard.dut_pid.store(0, Ordering::Relaxed);
                 let exited = slot.as_mut().is_some_and(DutHandle::exited);
                 let res = run_verdict(res, guard.tripped.load(Ordering::Relaxed), exited);
+                let res = sessions::judge_run(res, &mut detail.sessions).await;
                 cleanup_all(&dir, slot).await;
                 if let Err(e) = &res {
                     println!("  FAILED: {e}");
@@ -4818,9 +4740,28 @@ mod tests {
 
     // ── Daemon ownership ────────────────────────────────────────────────────
 
-    fn running(pid: u32) -> bool {
-        // A reaped process has no /proc entry; an unreaped zombie still does.
-        Path::new(&format!("/proc/{pid}")).exists()
+    /// What makes `!process_exists` proof that a process was reaped, not only
+    /// that it stopped.
+    #[test]
+    fn a_process_exists_until_it_is_reaped() {
+        let mut child = std::process::Command::new("true")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn true");
+        // End of file: the child has closed its output, which it does only by
+        // exiting. It has not been waited for.
+        let mut out = child.stdout.take().expect("piped");
+        std::io::Read::read_to_end(&mut out, &mut Vec::new()).expect("read to the end");
+        assert!(process_exists(child.id()), "exited, not reaped");
+        child.wait().expect("reap");
+        assert!(!process_exists(child.id()), "reaped");
+    }
+
+    /// `kill` refuses to signal another user's process: it exists all the same.
+    /// (Run as root, it is allowed.)
+    #[test]
+    fn another_users_process_exists() {
+        assert!(process_exists(1));
     }
 
     /// Spawns a stand-in daemon into `slot`, then fails, as a setup step
@@ -4840,12 +4781,9 @@ mod tests {
         let mut slot = None;
         let err = spawn_then_fail(&mut slot).expect_err("injected");
         let pid = slot.as_ref().map(|c| c.0.id()).expect("owned");
-        assert!(running(pid), "{err}");
+        assert!(process_exists(pid), "{err}");
         drop(slot);
-        assert!(
-            !running(pid),
-            "pid {pid} still has a /proc entry after drop"
-        );
+        assert!(!process_exists(pid), "pid {pid} was not reaped by drop");
     }
 
     // ── Observation latency in coverage ─────────────────────────────────────
@@ -5188,6 +5126,172 @@ mod tests {
         let mut lost = r;
         lost[4] = unread(t0, 800);
         assert!(failed(&judge_session_held(0, &lost, t0, at(t0, 1500))));
+    }
+
+    /// "Since" as recorded on 2026-12-12 (IPv4 3M, run 1), in readings around
+    /// +11.664 s. The packet capture shows one TCP connection, with no FIN or
+    /// RST until 14:59:24.93, so all of these are one session.
+    const RECORDED: [&str; 5] = [
+        "14:59:12.270",
+        "14:59:12.270",
+        "14:59:12.269",
+        "14:59:12.270",
+        "14:59:12.270",
+    ];
+    /// The same receiver's previous session, from the same trace.
+    const RECORDED_BEFORE: &str = "14:59:04.263";
+
+    /// The recorded readings, 200 ms apart from `from_ms`, each holding
+    /// `imported` routes.
+    fn recorded(t0: Instant, from_ms: u64, imported: u64) -> Vec<Sample> {
+        (from_ms..)
+            .step_by(200)
+            .zip(RECORDED)
+            .map(|(ms, since)| up(t0, ms, since, imported))
+            .collect()
+    }
+
+    /// The verdict that failed on 2026-12-12.
+    #[test]
+    fn since_jitter_is_not_a_replaced_session_for_session_held() {
+        let t0 = Instant::now();
+        let mut r = recorded(t0, 0, 0);
+        let judge = |r: &[Sample]| judge_session_held(0, r, t0, at(t0, 800));
+        assert_eq!(judge(&r), Verdict::Done(()));
+        r[2].since = "14:59:13.270".into();
+        assert!(failed(&judge(&r)), "a session a second newer");
+    }
+
+    #[test]
+    fn since_jitter_is_not_a_replaced_session_for_undisturbed() {
+        let t0 = Instant::now();
+        let mut r = recorded(t0, 0, N);
+        let judge =
+            |r: &[Sample]| judge_undisturbed(1, r, N, RECORDED[0], 0, at(t0, 100), at(t0, 800));
+        assert_eq!(judge(&r), Verdict::Done(()));
+        r[2].since = "14:59:13.270".into();
+        assert!(failed(&judge(&r)), "a session a second newer");
+    }
+
+    /// Before a receiver is full.
+    #[test]
+    fn since_jitter_is_not_a_replaced_session_while_filling() {
+        let t0 = Instant::now();
+        let mut r = recorded(t0, 200, 0);
+        r.push(up(t0, 1200, RECORDED[0], N));
+        let judge = |r: &[Sample]| judge_wait(&[(0, r.to_vec())], &spec(t0, 5000));
+        assert!(matches!(judge(&r), Verdict::Done(_)), "{:?}", judge(&r));
+        r[2].since = "14:59:13.270".into();
+        assert!(failed(&judge(&r)), "a session a second newer");
+    }
+
+    /// After a receiver is full, while another is still filling.
+    #[test]
+    fn since_jitter_is_not_a_replaced_session_while_holding() {
+        let t0 = Instant::now();
+        let mut r0 = recorded(t0, 200, N);
+        let r1 = every(200, 1000, |ms| {
+            up(t0, ms, "t2", if ms < 1000 { 0 } else { N })
+        });
+        r0.push(up(t0, 1200, RECORDED[0], N));
+        let judge =
+            |r0: &[Sample]| judge_wait(&[(0, r0.to_vec()), (1, r1.clone())], &spec(t0, 5000));
+        assert!(matches!(judge(&r0), Verdict::Done(_)), "{:?}", judge(&r0));
+        r0[2].since = "14:59:13.270".into();
+        assert!(failed(&judge(&r0)), "a session a second newer");
+    }
+
+    /// After a reset, the old session read once more a millisecond off is
+    /// not the new one: taking it for the new one would put `established`
+    /// too early and then fail the real new session as a drop.
+    #[test]
+    fn since_jitter_is_not_a_new_session_after_a_reset() {
+        let t0 = Instant::now();
+        let old = [Baseline {
+            since: RECORDED_BEFORE.into(),
+            updates: N,
+            withdraws: 0,
+        }];
+        let mut s = spec(t0, 5000);
+        s.old = Some(&old);
+        let mut r = vec![up(t0, 0, "14:59:04.264", N), down(t0, 200, "Active")];
+        r.extend(recorded(t0, 400, N).into_iter().map(|s| Sample {
+            updates_received: 2 * N,
+            ..s
+        }));
+        let Verdict::Done(reached) = judge_wait(&[(0, r)], &s) else {
+            panic!("the new session resent every route");
+        };
+        assert_eq!(reached[0].established, Some(at(t0, 400)));
+    }
+
+    #[test]
+    fn since_jitter_is_not_a_reset_by_a_burst() {
+        let t0 = Instant::now();
+        let base = |since: &str| Baseline::of(&up(t0, 0, since, N));
+        let before = [base(RECORDED[0]), base(RECORDED[0])];
+        assert_eq!(
+            first_replaced(&before, &[base(RECORDED[2]), base(RECORDED[0])]),
+            None
+        );
+        assert_eq!(
+            first_replaced(&before, &[base(RECORDED[2]), base("14:59:13.270")]),
+            Some(1)
+        );
+    }
+
+    /// `HH:MM:SS.mmm`, `ms` after midnight (the next day's, from 24 hours).
+    fn clock(ms: u64) -> String {
+        let (s, ms) = (ms / 1000 % 86_400, ms % 1000);
+        format!("{:02}:{:02}:{:02}.{ms:03}", s / 3600, s / 60 % 60, s % 60)
+    }
+
+    /// Every distance up to 20 ms either way, around a plain time, a second,
+    /// a minute, an hour and midnight.
+    #[test]
+    fn since_readings_are_one_session_up_to_the_jitter_bound() {
+        assert_eq!(clock(53_952_270), RECORDED[0]);
+        for t in [53_952_270, 53_953_000, 53_940_000, 54_000_000, 86_400_000] {
+            for start in t - 20..=t + 20 {
+                for apart in 0..=20 {
+                    let (a, b) = (clock(start), clock(start + apart));
+                    assert_eq!(same_since(&a, &b), apart <= 5, "{a} then {b}");
+                    assert_eq!(same_since(&b, &a), apart <= 5, "{b} then {a}");
+                }
+            }
+        }
+        // Half a day, and a day less a second.
+        assert!(!same_since("00:00:00.000", "12:00:00.000"));
+        assert!(!same_since("00:00:00.000", "23:59:59.000"));
+        assert!(!same_since(RECORDED_BEFORE, RECORDED[0]));
+    }
+
+    /// A reading that is not a time of day has no distance: only an equal one
+    /// matches.
+    #[test]
+    fn since_readings_that_are_not_times_must_be_equal() {
+        for odd in [
+            "",
+            "2026-12-12",
+            "14:59:12",
+            "14:59:12.27",
+            "14:59:12.2701",
+            "14:59:12,270",
+            "14:59:1x.270",
+            "14:59:+2.270",
+            "24:59:12.270",
+            "14:60:12.270",
+            "14:59:60.270",
+        ] {
+            assert!(same_since(odd, odd), "{odd:?}");
+            assert!(!same_since(odd, RECORDED[0]), "{odd:?}");
+            assert!(!same_since(RECORDED[0], odd), "{odd:?}");
+        }
+        assert!(!same_since("2026-12-12", "2026-12-13"));
+        // Out of range, though a millisecond from a time by arithmetic.
+        assert!(!same_since("24:00:00.000", "23:59:59.999"));
+        assert!(!same_since("14:60:00.000", "14:59:59.999"));
+        assert!(!same_since("14:59:60.000", "14:59:59.999"));
     }
 
     /// A saved report must say which family its numbers are for: the

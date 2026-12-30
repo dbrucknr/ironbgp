@@ -249,8 +249,8 @@ fn conventional_gr_keeps_stale_higher_local_pref_route_selected() {
         Some(IpAddr::V4(PEER_A)),
         "the retained LOCAL_PREF-300 route must stay selected over the fresh LOCAL_PREF-100 one"
     );
-    assert_eq!(best.staleness, Staleness::GrStale, "it is marked stale");
-    assert_eq!(best.local_pref, Some(LocalPref::new(300)));
+    assert_eq!(best.staleness(), Staleness::GrStale, "it is marked stale");
+    assert_eq!(best.local_pref(), Some(LocalPref::new(300)));
 
     let changes = fib.v4_changes();
     assert!(
@@ -308,7 +308,11 @@ fn stale_marking_of_sole_route_sends_no_duplicate_update() {
     state.flush_pending();
 
     assert_eq!(
-        state.rib.loc_rib.best(&prefix).map(|r| r.staleness),
+        state
+            .rib
+            .loc_rib
+            .best(&prefix)
+            .map(ironbgp_rib::RouteRef::staleness),
         Some(Staleness::GrStale)
     );
     let msgs = received(observer_rx(&mut rxs));
@@ -370,7 +374,11 @@ fn stale_marking_of_sole_v6_route_sends_no_duplicate_update() {
     state.flush_pending();
 
     assert_eq!(
-        state.rib.loc_rib_v6.best(&prefix).map(|r| r.staleness),
+        state
+            .rib
+            .loc_rib_v6
+            .best(&prefix)
+            .map(ironbgp_rib::RouteRef::staleness),
         Some(Staleness::GrStale)
     );
     let msgs = received(observer_rx(&mut rxs));
@@ -402,7 +410,7 @@ fn restart_time_expiry_falls_back_to_the_fresh_alternative() {
         state.rib.loc_rib.best_peer(&prefix).map(PeerId::ip),
         Some(IpAddr::V4(PEER_B))
     );
-    assert_eq!(best.staleness, Staleness::Fresh);
+    assert_eq!(best.staleness(), Staleness::Fresh);
     assert_eq!(
         fib_next_hops(&fib.v4_changes(), prefix).last(),
         Some(&NextHop::V4(NEXT_HOP_B)),
@@ -445,7 +453,11 @@ fn reannouncement_replaces_stale_route_and_end_of_rib_removes_the_rest() {
             "{prefix}: A's LOCAL_PREF-300 route stays selected before End-of-RIB"
         );
         assert_eq!(
-            state.rib.loc_rib.best(&prefix).map(|r| r.staleness),
+            state
+                .rib
+                .loc_rib
+                .best(&prefix)
+                .map(ironbgp_rib::RouteRef::staleness),
             Some(staleness),
             "{prefix}"
         );
@@ -468,7 +480,7 @@ fn reannouncement_replaces_stale_route_and_end_of_rib_removes_the_rest() {
             .rib
             .loc_rib
             .best_routes()
-            .all(|(_, r)| r.staleness == Staleness::Fresh),
+            .all(|(_, r)| r.staleness() == Staleness::Fresh),
         "no stale route may remain after End-of-RIB"
     );
 }

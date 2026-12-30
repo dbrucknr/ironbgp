@@ -10,12 +10,18 @@
 //! | Server adapter: certificate names and the request gate | `gate` |
 //! | Server adapter: counting requests refused for their size | `too_large` |
 //! | Server adapter: a panicking handler is a required task lost | `catch_panic` |
+//! | Listener: which connections are served, TLS, keepalive | `connections` |
+//! | Server adapter: how many requests are worked on at once | `request_limits` |
+//! | Refusals a program can read: status details | `refusal` |
 //! | Startup adapter: configuration and PEM files | here |
 
 pub(crate) mod access;
 mod catch_panic;
+pub(crate) mod connections;
 mod gate;
 pub(crate) mod lifecycle;
+pub(crate) mod refusal;
+pub(crate) mod request_limits;
 mod too_large;
 
 #[cfg(test)]
@@ -26,29 +32,28 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use rustls::{
-    RootCertStore,
-    pki_types::{CertificateDer, pem::PemObject as _},
+    RootCertStore, ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _},
+    server::WebPkiClientVerifier,
 };
-use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+use tokio_rustls::TlsAcceptor;
 
 use crate::config::{ManagementConfig, ManagementTlsConfig};
 use access::{AccessPolicy, PolicyError};
 pub(crate) use catch_panic::{CatchPanic, HandlerPanics};
+pub(crate) use connections::Connections;
 pub(crate) use gate::AccessGate;
 pub(crate) use lifecycle::Lifecycle;
+pub(crate) use request_limits::{InProgress, RequestLimits};
 pub(crate) use too_large::CountTooLarge;
-
-/// A client that connects and then says nothing must not hold a handshake open.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Mutual TLS, loaded and checked. Holds the private key, and has no `Debug`
 /// that could print it.
 pub(crate) struct MutualTls {
-    pub(crate) server: ServerTlsConfig,
+    pub(crate) acceptor: TlsAcceptor,
     pub(crate) policy: Arc<AccessPolicy>,
 }
 
@@ -58,6 +63,7 @@ pub(crate) struct ManagementListener {
     pub(crate) reflection: bool,
     /// `None` is plaintext with no authentication.
     pub(crate) tls: Option<MutualTls>,
+    pub(crate) max_connections: usize,
     /// Closed by the shutdown sequence: from then on a change is refused.
     pub(crate) lifecycle: Lifecycle,
 }
@@ -120,6 +126,7 @@ impl ManagementListener {
             address,
             reflection: config.reflection,
             tls,
+            max_connections: usize::from(config.max_connections.get()),
             lifecycle: Lifecycle::default(),
         })
     }
@@ -144,25 +151,16 @@ fn load_tls(config: &ManagementTlsConfig, base: &Path) -> Result<MutualTls, Mana
     let certificate = read(&config.certificate)?;
     let private_key = read(&config.private_key)?;
     let client_ca = read(&config.client_ca)?;
-    check_ca_bundle(&client_ca)
+    let roots = ca_bundle(&client_ca)
         .map_err(|why| ManagementError::ClientCa(base.join(&config.client_ca), why))?;
 
     // Test builds link a second rustls crypto provider, and with two, rustls
     // refuses to pick one. An error means a provider is already installed.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let server = ServerTlsConfig::new()
-        .identity(Identity::from_pem(certificate, private_key))
-        .client_ca_root(Certificate::from_pem(client_ca))
-        .timeout(HANDSHAKE_TIMEOUT);
-    // Builds the TLS acceptor now, so a bad certificate or a key that does not
-    // match it stops startup rather than the server task.
-    Server::builder()
-        .tls_config(server.clone())
-        .map_err(|e| ManagementError::Tls(error_chain(&e)))?;
-
+    let server = server_config(&certificate, &private_key, roots).map_err(ManagementError::Tls)?;
     Ok(MutualTls {
-        server,
+        acceptor: TlsAcceptor::from(Arc::new(server)),
         policy: Arc::new(policy),
     })
 }
@@ -170,7 +168,7 @@ fn load_tls(config: &ManagementTlsConfig, base: &Path) -> Result<MutualTls, Mana
 /// Every certificate in the bundle must be usable. The TLS library would
 /// silently skip a broken one, which during a CA rotation would lock out the
 /// clients it signed.
-fn check_ca_bundle(pem: &[u8]) -> Result<(), String> {
+fn ca_bundle(pem: &[u8]) -> Result<RootCertStore, String> {
     let mut roots = RootCertStore::empty();
     for certificate in CertificateDer::pem_slice_iter(pem) {
         let certificate = certificate.map_err(|e| e.to_string())?;
@@ -179,18 +177,28 @@ fn check_ca_bundle(pem: &[u8]) -> Result<(), String> {
     if roots.is_empty() {
         return Err("no certificate found".to_owned());
     }
-    Ok(())
+    Ok(roots)
 }
 
-/// `tonic`'s transport error says only "transport error"; the reason is in its
-/// sources.
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
+/// TLS for HTTP/2, in which every client must present a certificate that
+/// chains to `roots`. A key that does not match the certificate is an error.
+fn server_config(
+    certificate: &[u8],
+    private_key: &[u8],
+    roots: RootCertStore,
+) -> Result<ServerConfig, String> {
+    let chain = CertificateDer::pem_slice_iter(certificate)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("certificate: {e}"))?;
+    let key =
+        PrivateKeyDer::from_pem_slice(private_key).map_err(|e| format!("private_key: {e}"))?;
+    let clients = WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut config = ServerConfig::builder()
+        .with_client_cert_verifier(clients)
+        .with_single_cert(chain, key)
+        .map_err(|e| e.to_string())?;
+    config.alpn_protocols.push(b"h2".to_vec());
+    Ok(config)
 }

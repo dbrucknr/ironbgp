@@ -100,7 +100,7 @@ data path remains serial under the event loop write lock — this is correct per
 
 ### Consequences
 
-- Resolves performance items 4 and 5 from TODO.md.
+- A whole-table read over gRPC no longer holds up the event loop.
 - The CoW copy cost (deep clone of `RibSnapshot`) is O(N routes). This triggers only when
   a `ListRoutes` gRPC call is active simultaneously with a BGP UPDATE. At a 1 req/s
   management-plane rate and BGP update rates of ~10k routes/s during convergence, the
@@ -298,6 +298,17 @@ tables is an **interpretation**; the RFC does not discuss several.
 - The code also exempts some cases and restricts others. **This record does not accept
   them**; see ADR-009.
 
+### Amendment, 2026-12-27: originated routes
+
+The rule applies to learned routes only. §9.1.2.1 is about routes "that would become unresolvable
+if they were installed in the Routing Table", and since ADR-109 an originated route is never
+installed. Excluding one that covers its own next hop protected nothing: with `fib_install = true`,
+a block such as 192.0.2.0/24 with next hop 192.0.2.1 was accepted, logged once and never
+advertised. An originated route's next hop must still resolve.
+
+This is an **interpretation**: §9.1.2 says "if the route was installed", and does not say what to do
+with a route the speaker will never install.
+
 ---
 
 ## ADR-008 — Routes the kernel does not hold are still advertised
@@ -355,6 +366,7 @@ None yet. The present behaviour:
 | Same prefix and table, lower metric than the resolving route | excluded unless attached | Without the exclusion the route is installed beside the resolving one, is preferred, and a lookup of `NEXT_HOP` matches it: it would resolve through itself |
 | A BGP route, this daemon's or another speaker's | never resolves a next hop, so mutual recursion between BGP routes cannot arise | Narrower than §9.1.2.1, which lets a resolvable route resolve another: **local policy** |
 | `fib_install = false` | nothing is excluded as self-recursive | **Interpretation:** no route is installed, so none can change resolution |
+| `fib_install = true`, route writer not opened (`fib_required = false`) | excluded as if it had been opened (#313) | **Interpretation:** §9.1.2 asks what would happen "if the route was installed", not whether it can be. It differs from the row above |
 | Not Linux | nothing is excluded | No kernel table is read; every next hop counts as resolvable |
 
 ### The same prefix, table and metric
@@ -536,8 +548,11 @@ error case: the looped UPDATE is well formed, and RFC 7606 does not revise RFC 4
 - An AS_PATH-looped route stays in the Adj-RIB-In, ineligible, counted toward
   max-prefix, and re-judged on soft reconfiguration.
 - Aligning the two, in either direction, would be a separate decision.
-- The check runs only on a reflector; applying the ORIGINATOR_ID check on other iBGP
-  speakers is issue #356.
+- The ORIGINATOR_ID check runs on every internal session, on a reflector's client or a
+  plain iBGP speaker too (issue #356, 2026-12-23): §8 addresses it to any "router that
+  recognizes the ORIGINATOR_ID attribute". The CLUSTER_LIST check runs only on a
+  reflector (a daemon with at least one `is_rr_client` peer): no other speaker has a
+  CLUSTER_ID, whatever `cluster_id` says.
 
 ---
 
@@ -728,8 +743,10 @@ of the deadline are operational choices, configurable, and not RFC requirements.
   closing connection has written its NOTIFICATION or given up.
 - Retain without N cannot preserve the peer's routes (RFC 4724 §4: a NOTIFICATION means the
   normal procedures); a close without NOTIFICATION for that case is #340, decided in ADR-026.
-- Real-kernel evidence (IPv4, IPv6, blackholes, retain and restart cleanup, failed writes,
-  journal contents) remains a deployment gate in `PRODUCTION_READINESS.md`.
+- Real-kernel evidence for IPv4, IPv6, blackholes, `retain`, a SIGKILL and the next start's
+  cleanup is in `tools/ironbgp-e2e/tests/shutdown_fib.rs` (added 2026-12-23, issue #342).
+  Removals the kernel refuses during a stop are tested only in-process
+  (`PRODUCTION_READINESS.md`, PR-3).
 
 ---
 
@@ -833,7 +850,8 @@ they are not evidence of identical semantics for originated routes.
   Acceptance at the receiving router stays a check made there (#278).
 - The preservation setting and the exact-next-hop request need their own RFC-derived tests
   for IPv4 and IPv6, including the `SHALL NOT` case, and an assertion at a receiving router.
-- #323 (an originated IPv4 route passed to the FIB) and #322 are decided separately.
+- #323 (an originated IPv4 route passed to the FIB) is decided in ADR-109; #322 is decided
+  separately.
 
 ---
 
@@ -1054,8 +1072,8 @@ with every other network on the host; the fixed pools keep test networks apart f
 - The per-family `*_test_subnet(test_id)` helpers are gone; addresses come from
   `DockerNetwork::subnet()`.
 - A network left behind by a killed test keeps its subnet; later tests pass over it.
-- Whole-test retries are not a remedy for setup collisions. The e2e retry in
-  `.config/nextest.toml` stays for the host-port race it documents.
+- Whole-test retries are not a remedy for setup collisions. The e2e retry that stayed for
+  a race for host ports is gone too: Docker now chooses those (issue #598).
 
 ## ADR-023 — Automatic restarts: a damped IdleHoldTimer, bounded per RFC 4486 §4
 
@@ -1100,10 +1118,44 @@ the number of consecutive automatic retries" after a refusing Cease.
 Rejected: retrying immediately (no hold): a peer that rejects every OPEN would be dialled
 in a loop. Unbounded retries after a refusing Cease: contrary to RFC 4486 §4's SHOULD.
 Jitter on the hold: §10 asks it for ConnectRetry, not IdleHold; left with the ConnectRetry
-jitter item in `TODO.md`.
+jitter issue, #206.
 
 ### Consequences
 
+- *2026-12-23 (#206):* the ConnectRetryTimer and the KeepaliveTimer have §10's jitter: a
+  factor from 0.75 to 1.0, drawn each time one is set, not configurable. It only shortens, so
+  a configured time stays the longest wait. Two floors come first: 1 s between KEEPALIVEs
+  (§4.4's MUST NOT, so a hold time of 3 to 5 s gets no jitter) and the 1 s
+  `MIN_CONNECT_RETRY_TIME`. The IdleHoldTimer still has none, so the first dials of daemons
+  that start together, or lose sessions together, are in step and later ones are not.
+- *2026-12-18 (#611, owner decision):* damping counts failed attempts to recover the peer,
+  not connections. RFC 4271 §8.2.2 allows damping after a collision and says nothing of the
+  accounting. A duplicate that a collision (§6.8) discards while the session carries on over
+  the other connection does not count. If the other then fails before Established, the two
+  are one failure. Whether a connection was such a duplicate is known only once the
+  candidate is adopted, so the failure is counted at once, which paces the retry if nothing
+  comes of the candidate, and taken back at the adoption (`Damping::attempt_goes_on`). Only
+  that one failure is taken back, never those before it. The end of an Established session
+  that a Graceful Restart candidate replaces (RFC 4724 §5) is not a duplicate's, and counts.
+  Before, a peer that resolved the collision first had each attempt counted twice: 2 s, 8 s,
+  32 s where 1 s, 2 s, 4 s was meant.
+- *2026-12-23 (#647):* the RFC 4486 §4 bound counts the same attempts. What it bounds is
+  "consecutive automatic retries", and a retry with two colliding connections is one. An attempt
+  whose own connection the peer refuses counts once, whether the peer refuses the candidate that
+  carries on too or that one fails otherwise, and not at all if it establishes. So the attempt that
+  reaches the bound waits for its candidate, at most the candidate's OPEN timeout, before the
+  session stops. As before, a refusal of the candidate alone does not count. *2026-12-25
+  (#791):* it does count if the session's own connection fails as well, in either order (ADR-063).
+- *2026-12-23 (#737):* the count of `max_prefixes_restart` restarts is also cleared by a session
+  that was Established for an hour. Before, only an operator, a new configuration or a session that
+  ended for another reason cleared it, so overruns months apart added up to a hold-down. RFC 4486 §4
+  bounds "consecutive automatic retries" and does not say what ends a run. Clearing at Established
+  would remove the bound: a peer over its limit establishes every time. The 60 s of the session's
+  damping would remove it for a peer that needs longer than that to send its table, so it is not
+  reused. The hour is local policy. A peer that overruns within an hour of each start is
+  held down after `automatic_retry_limit` restarts, as before. Accepted limitation: one that takes
+  longer each time is never held down, but restarted about once an hour at most; the limit still
+  ends each of those sessions, and without `max_prefixes_restart` the first overrun holds it down.
 - A lost session redials after about 1 s; a dial that then fails waits
   `connect_retry_time` in Active, accepting the peer's connection.
 - A peer that answers every OPEN with Administrative Shutdown stops being dialled after
@@ -1175,7 +1227,7 @@ events and every management request waited (PR-1, ADR-020).
 - The Loc-RIB keeps one more index entry per prefix with a best route.
 - Other whole-table work under the lock is not walked yet: peer teardown propagation, GR
   stale marking, RPKI re-evaluation and dropping an Adj-RIB-Out. These remain PR-1 work
-  (#281 part 4, #107).
+  (#281 part 4, #107; now #666).
 
 ### Amendment (2026-12-04): what may wait ahead of a change, outside the daemon
 
@@ -1199,6 +1251,11 @@ cannot pass sat ahead of it:
 
 Most of what is still ahead of a change is the receiver's own socket buffer, which the
 sender cannot shrink.
+
+*Correction, 2026-12-26 (#786):* the queue is bounded in messages, not in octets. 16 UPDATEs are
+about 64 KiB only at 4,096 octets each. To a peer with Extended Messages (RFC 8654) an UPDATE may
+have 65,535 octets, so the queue may hold up to 1 MiB; during a dump of IPv4 /32s it holds about
+330 KB. The measurements below are with 4,096-octet messages.
 
 **Measurements.** 3M routes, 4,096-octet messages, one BIRD receiver, delay to the wire
 in tcpdump from the call's start. Added round-trip time was netem delay in the
@@ -1287,6 +1344,30 @@ when it is sent. An entry that owes nothing leaves its set the way one never hel
   sent. A set kept aside stays allocated until then.
 
 Measuring the cost is left to a quiet benchmark window.
+
+### Amendment (2026-12-24): "the same route" means the same UPDATE to that peer
+
+**Context (#77).** `Route::advertises_same` compared fields that are not encoded, or not toward
+every peer: the kind of source, `next_hop_required`, and toward another AS `CLUSTER_LIST`,
+`ORIGINATOR_ID` (RFC 4456 §8) and non-transitive extended communities (RFC 4360 §6). A change in
+one of them alone sent the peer an UPDATE identical to its last, against RFC 4271 §9.2's "SHOULD
+NOT".
+
+**Decision.** It takes the kind of peer, and ignores what that peer is never sent. Every field is
+classified by destructuring, so a new one does not compile until it is placed. When in doubt it
+says "different": a repeat is harmless, a change never sent is not. The tests hold it to the
+encoder: two routes are the same exactly when their UPDATEs are equal.
+
+**A route sent twice around a ROUTE-REFRESH is accepted (#595).** If a change is pending when the
+request arrives, the pump may send it before the walk reaches the prefix, and the walk then sends
+it again. RFC 2918 §4 owes the peer the whole Adj-RIB-Out, so the only cost is one more copy of
+the routes that were pending. To avoid it the walk would have to skip a prefix because of what
+was sent before it got there. A wrong skip leaves the peer without a route it asked for, as in
+#702, and nothing would correct it.
+
+**The Loc-RIB reports `Announced` when the winning route is stored again, changed or not** (its
+contract, `LocRib::insert`). The comparison above decides what is sent, per peer; a second one
+there would save work only for peers that repeat themselves, which has not been measured.
 
 ---
 
@@ -1402,8 +1483,8 @@ built one by one from management requests, so nothing shared them.
   policy) copies them as before. The interner's own reference only means that a copy that
   would otherwise have been made in place is now made by `Arc::make_mut`.
 - Persistence and replay are unchanged: originated routes are ephemeral and never stored.
-  (Superseded in part by ADR-073: with `forwarding_state_after_crash` on they are stored, as
-  evidence for the F bit, and still never restored.)
+  (ADR-073 stored them for a time, as evidence for the F bit, never restored; its amendment
+  of 2026-12-24 removed that store.)
 
 ### Open question: received routes
 
@@ -1411,6 +1492,9 @@ The same interner could serve received routes (a GoBGP-style path-attribute cach
 UPDATE decoder or `AdjRibIn::insert`). That would share sets across UPDATEs and peers, but it
 puts a lookup on the receive path and a peer could fill it with distinct sets, so it needs
 its own bound and measurement. Not decided; the origination-only deployment does not need it.
+
+*Amendment 2026-12-22 (ADR-104):* decided. Received routes are interned too, by a second
+interner of the same type, with a heartbeat "settle" added to the eviction rule.
 
 ---
 
@@ -1700,7 +1784,7 @@ flush), and BIRD logged no removal of a wanted block only with the setting after
 
 **The budget.** `D + S + P + C` must fit comfortably inside `RT` (validation refuses
 `replay_timeout ≥ RT` with the setting on, but cannot know `D`, `S` or `C`), and `R + E` inside
-`ST`. The operator questions are in `PILOT_RUNBOOK.md` section 6.
+`ST`. The operator questions are in `docs/src/deploy/pilot.md`.
 
 ### Alternatives
 
@@ -1750,7 +1834,7 @@ Accepted by the owner. It is recorded here and as an operational boundary in
   raises an alarm.
 - **Mitigation.** It needs an operator to act. On `planned_restart_record_stuck` with "NOT
   tainted", delete the record before the next start, or turn the setting off until it is gone
-  (`PILOT_RUNBOOK.md` section 5).
+  (`docs/src/deploy/pilot.md`).
 
 ### Consequences
 
@@ -1785,7 +1869,7 @@ the restart window is removed.
 
 **The defect.** R came from `[daemon] restarting` alone, for `graceful_restart_time` seconds after
 startup. With the pilot's `forwarding_state_after_crash = "replay"` and `restarting = false`
-(`PILOT_RUNBOOK.md`), the first OPEN after a crash carried F = 1 with R = 0: a claim that the
+(`docs/src/deploy/pilot.md`), the first OPEN after a crash carried F = 1 with R = 0: a claim that the
 forwarding state was preserved "during the previous BGP restart" (RFC 4724 §3) from a speaker that
 said it had not restarted. The same held after a recorded planned restart (decision 1 above) and
 after a crash with an intact store (ADR-073).
@@ -1846,8 +1930,9 @@ that counted every start as a restart while `forwarding_state_after_crash` was o
    flushed is left in place, so that a later start still has a chance to see it.
 8. **Unavailable detection degrades the start; it does not stop it.** That is how the daemon
    treats every other piece of restart state: an unwritable planned-restart record warns and
-   degrades (decision 1 above), and an unusable originated-route store clears F and degrades
-   (ADR-073). Failing the start would turn a disk fault into a BGP outage over a signalling bit,
+   degrades (decision 1 above), and an unusable originated-route store cleared F and degraded
+   (ADR-073, until the store was removed). Failing the start would turn a disk fault into a BGP
+   outage over a signalling bit,
    and its fallback, R = 0, is the behaviour before #531.
 9. **A start refused at its configuration creates no marker; any start that gets past it
    does,** before it binds a listener. A start that then fails (a port it cannot bind) leaves the
@@ -2228,6 +2313,30 @@ Rejected:
   task) is not covered: it holds no state and has no code path that can panic, so it is
   not supervised.
 
+### Amendment, 2026-12-27: a session that is alive and takes no commands (#532)
+
+A session task that died is covered above. One that is alive but never gets back to its
+`select!` is not: its command queue fills, and whoever waits for room in it waits for good.
+No peer is known to be able to cause this, since the task waits for neither the peer nor the
+event loop. It would take a defect, and one session's defect must not stop the rest.
+
+- **No task that serves every peer waits for a session.** The command processor and the event
+  loop queue a command, or leave it waiting in its place in line in a task of its own. The
+  listener closes a connection that finds no room, as a session in Idle does (RFC 4271 §8.2.2);
+  the peer tries again, and so does the session.
+- **`RemovePeer` still completes only with the session's end.** Until then the address stays
+  taken and the peer's routes stay. Only the end of the task closes its connection, so a peer
+  said to be gone sooner could still hold a session with us, and one added again would meet it.
+
+- **`SoftReset` is refused with `ABORTED` when the queue is full,** at once and with nothing
+  queued. It waited before, and 16 such calls held every place for other changes. A caller can
+  repeat a refresh, so it does not wait in line; calls that did would have no bound.
+
+Rejected: **a deadline after which `RemovePeer` treats the session as dead.** Nothing can end a
+task that does not yield, so the deadline would only change what is reported, to something untrue.
+Also rejected: **a watch over the forwarding tasks.** The reason above stands: they
+only receive and send, and end early only once the event loop has gone, which ends the process.
+
 ---
 
 ## ADR-033 — Whole-table management reads walk the RIB in chunks, without a held snapshot
@@ -2258,8 +2367,8 @@ in the deployment profile, a block.
    runs appears as it was when its chunk was read, and one removed before its chunk is
    absent. No prefix appears twice.
 4. Pagination keeps its guarantees across pages and across the chunks of a page:
-   - pages follow the listing's order: prefix string for `ListRoutes`, address (IPv4,
-     then IPv6) for `ListOriginatedRoutes`;
+   - pages follow the listing's order: prefix string for `ListRoutes` (address since #115,
+     see ADR-112), address (IPv4, then IPv6) for `ListOriginatedRoutes`;
    - the page token is the last prefix returned, and the next page starts at the first
      prefix after it, whether or not the token's prefix still exists;
    - a prefix present for the whole listing appears in exactly one page;
@@ -2279,6 +2388,7 @@ in the deployment profile, a block.
   subscription, which follow `EndInitial` with their state then, once each.)
 * A paged `ListRoutes` call reads every key to sort by prefix string, then converts its page
   a chunk per hold. A route removed in between is left out of the page.
+  (Superseded by ADR-112: a page starts at its token and reads no further than it needs.)
 * Other users of `snapshot()` that keep the clone only while the read guard is held (route
   refresh, metrics) never overlap a write and are unchanged.
 
@@ -2386,7 +2496,7 @@ Rejected:
 - The re-run is bounded, but what it changed is propagated in the same hold. When a
   change withdraws or restores every route, building that outbound work made a hold of
   up to 31 ms in the daemon and up to about 100 ms in the in-process survey, against
-  single holds of 7–25 s before. Bounding that propagation is part of #107.
+  single holds of 7–25 s before. Bounding that propagation was part of #107 (now #666).
 - The index costs about 45 MiB at 3M originated routes (RSS +2,074 MiB after
   origination, against +2,029 MiB before).
 - The token is only as complete as the oracle makes it. `DaemonOracle` builds it from
@@ -3337,6 +3447,49 @@ longer refused for not pairing with the connection that is gone.
 - `tests/error_recovery.rs`'s staged-connection test expected the session to dial again
   and the staged connection to be closed; it now expects recovery over the staged
   connection.
+- *2026-12-18 (#643):* a candidate whose connection fails as it is adopted, when our OPEN or
+  KEEPALIVE is written, is a failed connection like any other. The FSM is given the
+  candidate's OPEN, which had already arrived, and then Event 18 (`TcpConnectionFails`) in
+  `OpenConfirm`, so the retry waits for the damped `IdleHoldTimer`. This holds for an OPEN
+  that fails too (RFC 4724 §5's override): §8.2.2 does not order events that are pending
+  together, and the other order would wait in Active for the `ConnectRetryTimer`.
+- *2026-12-25 (#791):* the candidate no longer waits for the session's connection to reach
+  `OpenConfirm`. If its OPEN is valid and that connection is still in `OpenSent`, the two
+  change places: the session goes on over the candidate, which gets our KEEPALIVE (§8.2.2
+  `OpenSent`, Event 19), and the first connection becomes the candidate, under the
+  `HoldTimer` it had. Before, a peer silent on our dial could not complete its own
+  connection until that timer's 240 s were over. The one state machine can do this because
+  both connections are in `OpenSent` with our OPEN sent. §6.8 is decided when the first
+  connection's OPEN comes, with the same survivor as before if the session is still in
+  `OpenConfirm`. What this changes:
+  - If the session is Established by then and the late OPEN has the same BGP Identifier, §6.8
+    closes the late connection, whichever side opened it: "Unless allowed via configuration, a
+    connection collision with an existing BGP connection that is in the Established state
+    causes closing of the newly created connection." A peer that at that moment closes the other one, because its identifiers
+    say so, leaves neither, and both sides retry. Separate state machines, as the RFC
+    describes them, have the same race.
+  - **Local policy, not §6.8:** §6.8 applies to a connection "whose BGP Identifier equals the
+    one in the OPEN message", so two connections with different identifiers are no collision
+    and it does not say which to keep. This daemon keeps one session for each configured peer,
+    so one has to go. The one whose OPEN is processed first now stays, where the session's own
+    used to, and the other gets Cease / Connection Rejected (RFC 4486 §4). An identifier is
+    not authentication, so neither choice says more about who the peer is.
+  - An OPEN refused on the connection set aside, for a missing required capability say,
+    does not hold the session down (point 2): it is an event of the other machine. RFC 5492
+    §3's "SHOULD NOT be re-established automatically" is read as being about dialling the
+    refused peering again, not about a connection that is already open and whose OPEN meets
+    the same requirements.
+  - A refusal on it that RFC 4486 §4 bounds counts for the attempt if the session's own
+    connection fails too, before the refusal or after it (#647). This now holds for every
+    collision candidate. If the failure was counted first, damping changes that one count to a
+    refusal (`Damping::failed_attempt_was_refused`). At the bound, a session in Idle stops
+    retrying; if the next attempt has started, that one is the last unless it establishes.
+  - Each connection keeps the capabilities its OPEN carried. The configured set changes after
+    the first Established session (the Restart State bit of RFC 4724 §3, for one), and a
+    connection from before that can still be taken up. RFC 5492 §3 lets a capability be used
+    only if both sides advertised it, so what counts is what was sent on that connection.
+  - Rejected: giving up the first connection sooner once a valid candidate waits. It needs
+    a timer the RFC does not have, and drops a slow but healthy connection.
 
 ## ADR-064 — A management batch is applied in bounded holds, in request order, and is not atomic
 
@@ -3347,7 +3500,9 @@ not hold: a batch kept the store's journal for all of its holds. A batch now tak
 journal for one hold at a time; see "Amendment: one hold at a time with the store too" at
 the end. *Amended 2026-12-13 (#548, ADR-088):* with the store, a batch of originations writes
 all its entries first and no longer holds the journal while it applies; a single change still
-waits for at most one hold, at the state lock.
+waits for at most one hold, at the state lock. *Amended 2026-12-24 (#569):* the store is
+removed (ADR-073), and with it the journal, those two amendments and their metrics. Decision 1
+holds as first written.
 
 ### Context
 
@@ -3410,7 +3565,8 @@ of 100 ms.
    the replay hold and End-of-RIB (ADR-019, #282) are unchanged. *Later:* with
    `forwarding_state_after_crash` on, ADR-073 writes every accepted change to the
    originated-route store, one hold at a time (amendment below). That store is evidence
-   for the F bit only; nothing is originated from it after a restart.
+   for the F bit only; nothing is originated from it after a restart. *Removed
+   2026-12-24 (#569).*
 7. **Metrics.** Each hold is one sample of `ironbgpd_state_lock_hold_seconds{kind}`
    (`grpc_originate_batch`, `grpc_withdraw_batch`, and the read holds of the check,
    `grpc_originate_batch_check`), so the histogram's count is the number of holds and
@@ -3450,6 +3606,11 @@ controller cannot observe that either: a listing of a large table is itself read
 chunks (ADR-033). What the controller relies on is that an answered batch is fully
 applied, that a refused one changed nothing, and that anything else is an unknown
 outcome it reconciles. All three still hold.
+
+*Amendment 2026-12-19, accepted 2026-12-21 (#673, ADR-101):* "Nothing reads two prefixes together" is true
+inside this daemon and false at the router, which forwards by longest prefix match over all
+the routes it holds. A batch still need not be atomic, but the order between overlapping
+routes matters: ADR-101 says what a peer is promised.
 
 ### What the `EXACT` check can and cannot promise now
 
@@ -3708,7 +3869,7 @@ What the RFCs say, read from the text (rfc-editor.org, 2026-12-06):
    mode: a GTSM session that does not drop anything is not one.
 7. **`AddPeer` is unchanged.** Peers added over gRPC get the defaults (TTL 1 for eBGP,
    no GTSM). Carrying the two settings in `AddPeerRequest` and the sidecar is left for
-   when a dynamic multihop peer is needed (`TODO.md`).
+   when a dynamic multihop peer is needed (#170).
 
 ### Why TTL 1 for eBGP, a changed default
 
@@ -3905,7 +4066,8 @@ received a route, let alone installed it.
 ## ADR-067 — A message is sent, for the `SendHoldTimer`, when the peer's TCP has acknowledged it
 
 **Date:** 2026-12-07
-**Status:** Accepted (issue #204; amends the "sent" of #102 / PR #161)
+**Status:** Accepted (issue #204; amends the "sent" of #102 / PR #161) The look every eighth of the `SendHoldTime` is every 2 seconds since ADR-125, so a peer is closed after
+480 to 482 seconds.
 
 ### Context
 
@@ -4033,7 +4195,7 @@ carries no new data, so its acknowledgement does not move `snd_una`.
 
 - Linux only. macOS has `SO_NWRITE` (`so_snd.sb_cc`, which for TCP holds data until it is
   acknowledged), but nothing has been run there, so a written message still counts as
-  sent on macOS and the issue stands there (`TODO.md`). macOS also sets no
+  sent on macOS and the issue stands there (#204). macOS also sets no
   `TCP_NOTSENT_LOWAT`, so its local buffer is larger.
 - The `SendHoldTimer` restarts up to `SendHoldTime / 8` after the acknowledgement that
   earned it, never before it.
@@ -4417,7 +4579,7 @@ Three causes, each found by timing the piece:
   (and possibly selected) after the session is down, for as many holds as it takes;
   RFC 4271 §9.1 (routes of a peer whose session closed are unfeasible) then needs every
   reader to filter them, which is a larger change. Out of the first deployment's profile,
-  where peers send nothing; it stays open in #107.
+  where peers send nothing; #666 tracks it.
 - **An event batch's first event** runs to completion. Its cost is bounded by the event:
   an UPDATE (at most 4,096 octets, or 65,535 with RFC 8654), an Established (O(1) set-up
   and one pump within budget), a ROUTE-REFRESH (marks a walk, one pump), or a Terminated
@@ -4513,6 +4675,9 @@ seventeen tables can split several.
 **Date:** 2026-12-08
 **Status:** Accepted (issue #282, the owner's decision of 2026-12-08). Partially amends
 ADR-019 decisions 1, 5 and 6; ADR-027 and ADR-062 are unchanged.
+***Amended 2026-12-24 (#569): the store is removed.*** F = 1 after a crash comes from
+`forwarding_state_after_crash = "replay"` alone. Decisions 1 to 5 describe what was removed; what
+holds now is in "Option 2 as built" and "Amendment: the store is removed", at the end.
 *Amended 2026-12-13:* what F = 1 after a crash must establish, and retiring the store (option 2, F = 1 by configuration); see the end.
 *Amended 2026-12-10 (#501):* a store begun by a start that did not believe its predecessor
 is believed only once confirmed; see "Amendment: a new store is confirmed before it is
@@ -4979,6 +5144,44 @@ End-of-RIB at the timeout (`Mutant::EndOfRibAtTimeout`, and the same change made
 the binary; both caught). Still to do: the XRd scenario, the router's stale timer, then removing
 the store.
 
+### Amendment: the store is removed (#569, 2026-12-24)
+
+The last step of the amendment of 2026-12-13. The condition it set is met: the XRd scenario ran
+with SIGKILL and no route in the replay was removed or installed again at the router
+(`sigkill-replay`, 2026-12-14; its control `sigkill-replay-timeout` had F = 0 and the routes not
+yet replayed flushed). A finite stale timer at the target router remains a check for each
+deployment (`docs/src/deploy/pilot.md`).
+
+**Removed:** the store and its format, `[daemon] originated_route_store`, the `"store"` mode, the
+`originated_store_*` reasons on `/readyz`, the `ironbgpd_originated_store_*` metrics and
+`ironbgpd_single_change_waited_past_one_hold_total`, which counted waits at the store's journal
+only. ADR-088 goes with it, and so do ADR-064's two amendments for the store. A single change
+again takes one lock, the state lock.
+
+**What stays true,** re-read in RFC 4724 §4.1 and RFC 8538 §4.1 on 2026-12-24: F = 1 on a first
+OPEN after a crash only with the setting ("Unless allowed via configuration") and only if
+`CompleteReplay` released the hold before any session started; End-of-RIB never without
+`CompleteReplay` (ADR-062). ADR-027's planned restart is unchanged.
+
+**A configuration that asks for the store is refused**, at startup and by `ironbgpd check`, with a
+message that names the replacement:
+- `"store"` and `true` are not taken for `"replay"`. The two differ where it matters: the store
+  gave F = 1 however long the replay took, and `"replay"` gives F = 0 once `replay_timeout` has
+  passed. An operator has to see that and check the timeout against the time a replay takes.
+- `originated_route_store` is refused whatever the mode. Ignoring it would leave an operator
+  believing in a file nothing writes.
+
+**A store file left on disk is never read, changed or removed.** Earlier versions removed a
+leftover store at each start with the mode off, because a stale one that a later start believes
+sets F = 1 on false evidence. This version cannot make that error, but a rollback to an earlier
+one can. So a start, and `check`, warn while a file is at the old default path and say to delete
+it. A file that `originated_route_store` put elsewhere is not found; the refusal of that key says
+to delete the file it names.
+
+**Given up:** F = 1 after a crash whose replay outlasts `replay_timeout`. The cost is that the
+router removes the blocks not yet replayed when the session returns, as with the setting off. The
+remedy is a longer `replay_timeout`, within the Restart Time.
+
 ---
 
 ## ADR-075 — A stop gives its peers until just before the deadline to end their side, and a `withdraw` stop that cannot confirm one exits 3
@@ -5130,6 +5333,27 @@ The clauses, read from the RFC text:
    RFC 6286 §2.1 made the BGP Identifier "a 4-octet, unsigned, non-zero integer", not
    necessarily an address, so this fallback is right only where `bgp_id` is an IPv4 address
    of this speaker that the peer can reach. An IPv4 session needs no such care.
+   **Amended 2026-12-20 (#686):** the router ID is no longer a fallback. With a loopback or
+   otherwise non-host `bgp_id`, which RFC 6286 allows, the fallback put a NEXT_HOP on the
+   wire that is not "a valid IP host address" (RFC 4271 §6.3), and the receiver treats such
+   an UPDATE as withdrawn (RFC 7606 §3(e)), with nothing in ironbgpd to show it. Now a session
+   with no IPv4 local address has no IPv4 next hop of ours, as item 4 does for IPv6: IPv4
+   routes that need one are not sent to it (`GetExportStatus`:
+   `EXPORT_SUPPRESSION_NO_LOCAL_IPV4`), the daemon logs a WARN at session up, and
+   `ironbgpd_bgp_ipv4_next_hop_missing{peer}` is 1 until the session ends. Routes that keep
+   their next hop (toward an iBGP peer without `next_hop_self`, or an originated route under
+   `preserve`) are still sent. Not chosen: a `local_ipv4` setting like `local_ipv6`. No
+   deployment carries IPv4 over an IPv6 session, and peering over IPv4 gives the session
+   address, the RFC 4271 §5.1.3 default; one can be added if a deployment needs it.
+   `GetExportStatus` for an IPv4 peer with no session judges it as the session over IPv4 it
+   will have, so an eligible route stays ELIGIBLE, with `export_next_hop` "" (our address on
+   that session is not known yet; it used to show the router ID, which the session then never
+   sent). The 0.0.0.0 that stands for that unknown address inside the readback never leaves
+   it: the readback holds the state read-only, and a debug assertion refuses a route with
+   NEXT_HOP 0.0.0.0 at the Adj-RIB-Out. Production code has no test-only branch here: the
+   unit-test harness gives a session a local address of the peer's family (203.0.113.254 or
+   2001:db8::fe) when a test names none, as every TCP session has, and an injected transport
+   can report one (`BgpTransport::local_addr`).
 3. **IPv6 route:** the session's local address when the session runs over IPv6 and that
    address may stand alone in the next hop (not `::`, multicast or link-local); otherwise
    `[daemon] local_ipv6`. The session's address wins over `local_ipv6`: RFC 4271 §5.1.3's
@@ -5360,6 +5584,14 @@ what peers and controllers send. The per-UPDATE summary (`daemon/route.rs`) and 
   §6.8) are logged the same way, with `connection="collision_candidate"` and no
   `fsm_state`: the candidate has no FSM of its own.
 
+*Amended 2026-12-19:* after a Hard Reset, `notification` also names the NOTIFICATION it
+carries, in both lines (`Cease/Hard Reset (Cease/Maximum Number of Prefixes Reached)`);
+`error_code` and `error_subcode` stay those on the wire. `prefix_limit` gives the family and
+bound a maximum-prefix Cease states (RFC 4486 §4).
+
+*Amended 2026-12-18 (#636, ADR-095):* also `connection to the peer failed`, INFO or DEBUG, for
+a connection that fails before Established.
+
 The names come from RFC 4271 §4.5 ("If no appropriate Error Subcode is defined, then a zero
 (Unspecific) value is used"), RFC 4486 §3, RFC 6608, RFC 7313, RFC 9687 and the IANA BGP
 error registries; a value with no registered name is `Unknown`.
@@ -5523,9 +5755,14 @@ the matching domains were unregistered. That check was a search, not legal clear
 ## ADR-082 — A single change goes ahead of the later changes a session still owes
 
 **Date:** 2026-12-10
-**Status:** Accepted (issue #281). *Reconfirmed 2026-12-12 (#523):* the figures below were
+**Status:** Accepted (issue #281). *Reconfirmed 2026-12-12 (#523):* the figures below were Since #834 the change is put ahead before anything is pumped; until then, older changes took the room there was at that moment.
 measured without the originated-route store; with it, the one-hold bound this ADR builds on
 did not hold until ADR-064's amendment of that date. The decision is unchanged.
+*Amendment 2026-12-19, accepted 2026-12-21 (#673, ADR-101):* "decides nothing about what a peer ends up
+holding", below, is true of the final table only. A router forwards by longest prefix match
+at every moment, so a withdrawal sent ahead of the routes that replace it uncovers their
+addresses. Under ADR-101 a single withdrawal still goes ahead of the backlog, except of the
+earlier announcements that overlap it, which go with it.
 
 ### Context
 
@@ -5584,8 +5821,8 @@ version of it.
   UPDATEs, so a later version of a prefix could overtake an earlier one there; that is
   why ADR-022's amendment did not add one. The daemon's pending set has no versions,
   so the lane goes there. What a change still waits for is bounded by the session's
-  queue (16 UPDATEs) and the kernel's unsent data (64 KiB), as before, and then by the
-  peer's own receive buffer.
+  queue (16 UPDATEs, which with Extended Messages can be far more than 64 KiB: #786) and
+  the kernel's unsent data (64 KiB), as before, and then by the peer's own receive buffer.
 - **Push back on the batch call until the peer has taken it.** It would bound the
   backlog, but a controller's batch would then take as long as the slowest peer, and
   single changes would still queue behind what is in flight.
@@ -5673,7 +5910,10 @@ each UPDATE from the table when it is sent.
    route subscribers. `WatchPeers` keeps its 1,024-event broadcast (a peer change is a few
    events per session event, and its snapshot is one event per peer, so a reconnect is
    cheap); its `DATA_LOSS` endings are now counted in
-   `ironbgpd_watch_lagged_total{stream="peers"}`.
+   `ironbgpd_watch_lagged_total{stream="peers"}`. (Superseded by #625: every route change
+   sent a peer event, so a busy table ended these streams. A subscriber now reads the peers
+   once for all the events waiting and is sent those that differ from what it was last sent;
+   it is never cut off, and the counter is gone.)
 
 ### The wire contract
 
@@ -5696,8 +5936,10 @@ changes, and the API documentation (`WatchRoutes` in `management.proto`, the
 
 A client that builds a table from the stream, the use the API documents, is unaffected
 except that it now converges. A client that wanted each change as a log record was
-never served (the stream ended on lag) and is not now; `TODO.md` records what resuming
-would need.
+never served (the stream ended on lag) and is not now. Resuming a stream after a
+reconnect, without a new snapshot, would need a sequence number on every change, a
+bounded record of recent changes, and a defined fallback to a snapshot when the record
+does not reach back far enough (#668).
 
 ### Consequences
 
@@ -5869,6 +6111,11 @@ RFC 8212 changes §9.1.3 (above); none changes §3.2 or §9.2's resend and MRAI 
 - The routes of one received UPDATE are stamped with one `received_at`, read once when
   the UPDATE is processed, so that "arrive in the same second" holds for all of them: built
   one by one, an UPDATE decoded across a second boundary kept two sets in every Adj-RIB-Out.
+- **Amended 2026-12-23 (ADR-113, step 1):** a set no longer keeps `received_at`. Nothing
+  read it from an Adj-RIB-Out, and it kept routes alike in every attribute in one set per
+  second of arrival. A route read back equals the one stored in every other field and has
+  `received_at` 0. A batch and an UPDATE still carry one time each, in the Adj-RIB-In and
+  the Loc-RIB. (Step 2, the same day: no `Route` has a `received_at` any more.)
 - `insert` hashes the set once and looks it up; `get` copies the set's fields. Both are
   constant time. Measured at 2.9M originated routes and one FRR peer (#506): steady RSS
   1,126 → 834 MiB, the Adj-RIB-Out 356 → 68 MiB in a heap profile, a second peer 380 →
@@ -6074,7 +6321,7 @@ on a session task's panic, which ADR-032 recovers from.
 
 - A defect in a handler ends the daemon, as one in the event loop does, rather
   than leaving the RIB and Adj-RIB-Out in disagreement until a restart. The exit
-  is abrupt, as for any required task (no NOTIFICATION).
+  is abrupt (no NOTIFICATION; ADR-120 keeps it so).
 - Not covered: a panic while a `WatchRoutes` or `WatchPeers` stream is polled for
   its next message, which happens outside the request's future. Those streams
   read state.
@@ -6090,7 +6337,8 @@ on a session task's panic, which ADR-032 recovers from.
 ## ADR-088 — The originated-route store flushes by group commit; originations are written ahead and applied in lock order
 
 **Date:** 2026-12-13
-**Status:** Accepted (issue #548). Amends ADR-073 decision 2 ("appended and flushed under a
+**Status:** Superseded 2026-12-24 (#569): the store is removed (ADR-073, "Amendment: the store
+is removed"), and nothing below is in the code. Accepted 2026-12-13 (issue #548). Amended ADR-073 decision 2 ("appended and flushed under a
 lock held from before it is applied until after") and ADR-064's amendment of 2026-12-12
 (#523, "one hold at a time with the store too"). ADR-073's guarantee is unchanged.
 
@@ -6456,12 +6704,78 @@ existing non-validating outbound policies." RFC 8481 §5 (unchanged by RFC 9324)
 **Status:** Accepted. The default, at first left open, was decided by the owner on
 2026-12-14: none toward every peer (decision 3)
 
+*Amendment 2026-12-19 (#673):* a destination's stamp holds an announcement back only while the
+peer's Adj-RIB-Out has a route for it. Four paths take a route out without passing the gate, and
+left the stamp: a lost session (`repropagate_peer_prefixes_v4`/`_v6`), stale routes pruned, a
+re-evaluation walk, and a route too large for an UPDATE. An announcement inside the interval then
+waited for its end at a peer that held nothing. The gate now asks the Adj-RIB-Out, which every
+path keeps, rather than have each path clear the stamp. A change held behind a route that then
+proves too large to send is released at once.
+
+*Amendment 2026-12-22 (#180, the owner's decision of 2026-12-21):* replacements wait for the
+interval like any other change. Until then only `propagate_to_all_peers`/`_v6` passed the gate.
+A lost session's replacements and the Graceful Restart paths (`repropagate_peer_prefixes_v4`/`_v6`,
+`prune_stale_nlri`/`_v6`), and every walk's visit (the initial table dump, a ROUTE-REFRESH, an
+export re-evaluation), were neither held nor recorded. So the first change after a dump went at
+once, and a walk sent a change the gate was holding. RFC 4271 §9.2.1.1 ("Two UPDATE messages
+sent by a BGP speaker to a peer that advertise feasible routes [...] MUST be separated by at
+least MinRouteAdvertisementIntervalTimer") has no exception for them, and none of the RFCs that
+update 4271 amends it. Every path now decides through `MraiTracker::decide`, which is the gate
+when the peer has an interval and nothing otherwise. A visit's announcement is recorded, and its
+change to a route the peer holds is held like any change. A ROUTE-REFRESH re-sends the route the
+peer holds (RFC 2918 §4), and the held change follows when the interval ends. Withdrawals on
+every path still bypass the gate (decision 4), including those owed to a peer that holds our
+routes stale (ADR-103). With no interval, the default, nothing changes. The costs, toward a
+peer with an interval only: a convergence replacement waits up to the interval after the route it
+replaces was announced; and the table dump keeps a stamp for every prefix it announces, where
+only changed prefixes had one before. That is one map entry per prefix per such peer, freed when
+the session ends (`MraiTracker::remove_peer`). Tests: `daemon::mrai_all_paths_tests`, both families, with control
+`MraiOnChangesOnly`; and `a_stale_withdrawal_is_not_held_by_mrai`, with control
+`MraiHoldsWithdrawals`.
+
+*The interval starts at the send (2026-12-22, #180, Codex review via the owner).* The stamp was
+taken when the gate passed an announcement. A decision can wait in a full session queue: decided
+at 0, sent at 31 s, its change at 31 s then went at once toward a 30 s peer, two UPDATEs for the
+destination 0 s apart. §9.2.1.1 measures between "UPDATE messages sent", so the stamp is now taken
+where the pump hands the UPDATE to the session (`MraiTracker::sent`), on every path. The gate only reads the stamp. A consequence:
+two routes selected before either is sent are one UPDATE, of the last, at once, since no UPDATE
+was sent before it. Each announcement sent now searches the stamps
+once more (`mrai_gate_cost_tests`). A walk's step that makes a hold now wakes the event loop
+for its release, as a change's does (#721 review: a re-evaluation's hold waited for the 1 s
+heartbeat). No path now leaves an unsent route under a stamp inside its interval, so the release
+of a hold behind a route too large (`end_hold`) is a safeguard. Tests:
+`mrai_all_paths_tests::{a_dump_stalled_past_the_interval_starts_it_at_the_send,
+changes_stalled_past_the_interval_start_it_at_the_send, control_a_short_stall_holds_every_change}`,
+both families, a stall of 31 s and the 1 s control; `system_model_tests::
+a_decision_sent_after_an_expiry_starts_the_interval`, with invariant 10 now measured from the
+send; `mrai_timing_tests::a_reevaluation_late_in_the_interval_is_released_at_its_end`, through the
+event loop. Controls: `MraiStampsAtDecision` (`control_a_stamp_at_the_decision_is_caught`, the
+model case) and `MraiLoopNotWoken` (`control_an_unwoken_loop_after_a_walk_is_caught`).
+
+*A repeat does not postpone a held change (2026-12-23, #721 review).* The first version of the
+above had a ROUTE-REFRESH's re-send start the interval again and move the end of a hold with it, so
+a peer with a 30 s interval that asked every 20 s was never sent the change. §9.2.1.1: "the last
+route selected SHALL be advertised at the end of MinRouteAdvertisementIntervalTimer". While a change
+is held, a re-send of the route the peer holds now moves neither the stamp nor the hold, and the
+change goes when the interval that held it ends. It can so follow the repeat by less than the
+interval. That is a recorded deviation from the section's "separated by at least", which RFC 2918
+§4's re-advertisement on request already is: the repeat is itself sent inside the interval, and
+says nothing new. The other ways were rejected: leaving a held prefix out of the refresh would leave
+the peer's request unanswered for it, and sending the change with the refresh would let a peer's
+requests bypass the interval. With no change held, a re-send still starts the interval. Test:
+`mrai_all_paths_tests::refreshes_do_not_postpone_a_held_change`; control
+`MraiResendRestartsInterval`.
+
+*Not covered, with ADR-103:* toward a peer with an interval, a replay after a restart that
+changes a route the table dump already sent is held. The peer gets the older version first, its
+End-of-RIB may go before the newer one arrives, and the newer one follows when the interval ends.
+
 ### Context
 
 A changed route toward an eBGP peer could wait up to about 45 s (issue #512): the
 interval was a constant 30 s, and held routes were released by a timer that ticked
 every 15 s, so a hold that ended just after a tick waited for the next. There was no
-setting. The API-driven origination profile (`ROUTE_ORIGINATION_PROFILE.md`) has a
+setting. The API-driven origination profile (`docs/src/deploy/pilot.md`) has a
 provisional `block_latency` target of 5 s. The owner's direction for the issue:
 "follow the RFCs, or what other daemons do."
 
@@ -6559,7 +6873,7 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
      announcement of its prefix, and the profile's target for a new block or a
      changed one is 5 s. The controller is the only source of change, so the
      flapping that MRAI damps is a controller problem, which
-     `ROUTE_ORIGINATION_PROFILE.md` addresses where the controller is.
+     `docs/src/deploy/pilot.md` addresses where the controller is.
    - None toward iBGP is also §9.2.1.1's option (b), "SHOULD NOT apply to routes
      sent to internal peers".
 
@@ -6574,15 +6888,20 @@ provisional `block_latency` target of 5 s. The owner's direction for the issue:
      the destination's stamp, so announce, withdraw, announce sends three UPDATEs at
      once. RFC 4271 limits the third ("and/or withdrawal"). For origination this is
      what is wanted: a block lifted by mistake and put back must return at once.
+     The withdrawal counts from its decision, not its send (2026-12-23, found by the
+     system model): if a new route is selected before the withdrawal has gone, the peer
+     gets the new route at once and no withdrawal, so two announcements can be closer
+     than the interval. Holding the new route would leave the peer on one already
+     rejected, and sending the withdrawal first would leave it with none
+     (`a_route_that_overtakes_an_unsent_withdrawal_does_not_wait`).
    - MinASOriginationIntervalTimer (§9.2.1.2) is not implemented. An originated
      change is limited only by its peer's `advertisement_interval`. A 15 s delay on
      every originated change would defeat the profile's targets, and the section
      states no requirement beyond defining the parameter.
 5. **Recorded limitations, not fixed here** (`RFC_AUDIT.md` §9.2.1.1):
-   - The stamp is taken when the outbound decision is made, not when the UPDATE is
-     handed to the session. Behind a backlog (a full-table dump), two UPDATEs for a
-     destination can reach the wire less than the interval apart. With no interval
-     (the default) there is none to keep.
+   - ~~The stamp is taken when the outbound decision is made, not when the UPDATE is
+     handed to the session.~~ Fixed 2026-12-22 (#180, Codex review): the stamp is taken
+     where the UPDATE is handed to the session (see the #180 amendment above).
    - A released route is queued as an ordinary later change, not put ahead of a
      backlog as a single management change is (ADR-082), so it can wait behind a
      large batch. With no interval nothing is released.
@@ -6668,3 +6987,3434 @@ measurement workload (#589's `import_workload`), SipHash on `IpAddr` was about
   `BuildHasher`.
 - `peer_maps_are_keyed_at_random` fails if the alias is changed to a hasher
   with fixed keys.
+
+## ADR-093 — Originated routes are limited per family, and a request claims its places before it is applied
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #621, gate PR-13)
+
+### Context
+
+Nothing limited how many routes the management API could originate. A table that grows
+with external input, as a block list does during an attack, was bounded only by the
+receiving router's maximum-prefix limit, which resets the session, or by the host's
+memory, where the process is killed. Both remove every originated route at once.
+ENGINEERING_PRINCIPLES.md ("Design the overflow") asks that a bound wait, refuse before
+applying anything, or drop and recover.
+
+Two properties of the write path make a plain "count, then apply" wrong:
+
+- a batch is checked whole, then applied in many holds of the state lock, with other
+  changes between them (ADR-064);
+- with the originated-route store, a single change waited for a flush between its check
+  and its apply (ADR-088; the store has since been removed, #569).
+
+### Decision
+
+1. **Settings** (`[daemon]`): `max_originated_routes_v4` and `max_originated_routes_v6`,
+   each at least 1, each unset by default. Unset means no limit, as before, and
+   `ironbgpd check` and a start warn. `0` is refused: it could be read as "no limit" or
+   as "none". The families are counted apart because the router's limits are.
+2. **What is counted** is distinct prefixes originated (host bits ignored), the routes
+   `ListOriginatedRoutes` returns. Originating a prefix that is already originated, with
+   the same or other attributes, adds nothing, so it works at the limit. Entries of a
+   batch that name one prefix count once.
+3. **A request is refused whole**, with `RESOURCE_EXHAUSTED`, before anything is written
+   to the store or applied. A batch of both families is refused if either would pass its
+   limit; the message names each limit that would be passed, the count now and what the
+   request would add. A family to which the request adds nothing cannot refuse it.
+4. **Withdrawals are never checked.**
+5. **A request claims its places when it is checked, and holds them until it ends**
+   (`daemon/originated_limit.rs`). What is compared with the limit is the routes
+   originated now, plus the *slots* of the other requests in flight, plus what this one
+   would add. A claim's slots are the routes it may yet add:
+   - at the check, one for each distinct prefix that is not originated;
+   - an applied entry that adds a route gives up its slot;
+   - a **withdrawal of a prefix the claim has still to apply** gives it one more. The
+     entry was a replacement and now adds a route; without this, the place the
+     withdrawal freed could go to another request, and the batch would then pass the
+     limit;
+   - a claim that ends, however it ends (done, refused, cancelled, stopped by a
+     shutdown), gives up the rest: it is released when the handler is dropped.
+6. **A batch is looked up in holds of the read lock**, with the batch's usual limits
+   (`grpc_originate_batch_limit` in `ironbgpd_state_lock_hold_seconds`). The claim is
+   registered first, so a withdrawal between two of these holds is seen. Its slots count
+   against others only once it is accepted: a batch that will be refused cannot crowd
+   out a single change.
+7. **Signals.** `ironbgpd_originated_route_limit{afi}`;
+   `ironbgpd_originated_routes_refused_total{afi}`, the new routes refused in the family
+   whose limit would be passed; a WARN when a family comes near its limit and for
+   refusals, at most once in 10 s. The heartbeat writes them after it releases the state
+   lock, so a stalled log reader cannot hold it (ADR-080).
+8. **Readiness.** From `originated_routes_warn_percent` (default 90) of a limit,
+   `/readyz` reports `originated_routes_near_limit` as **degraded**: it still answers 200
+   and is ready. It can never make the daemon not ready. A restart would withdraw every
+   route, the loss this limit prevents, and cure nothing. The probe reads a count kept
+   beside the state, not the state lock.
+
+### Why the count cannot pass the limit
+
+Let *O* be the originated prefixes of a family, *S* the sum of the accepted claims' slots.
+The claim: after every hold of the state lock, *S* is at least the number of prefixes that
+accepted requests have still to apply and that are not in *O*, and |*O*| + *S* ≤ limit
+whenever a request is accepted.
+
+- Accepting is done under the state lock and the limit's mutex, and requires
+  |*O*| + *S* + new ≤ limit. Two requests cannot both be given the last place.
+- Applying an entry that adds a route moves one from *S* to |*O*|. One that adds none
+  changes neither.
+- A withdrawal takes one from |*O*| and gives one slot to each claim that names the prefix
+  and has still to apply it.
+- So the number of prefixes that are originated or still to be applied never grows except
+  at an acceptance, where it stays within the limit; |*O*| is never more than that.
+
+Only the RPCs of `OriginationService` originate, all through these two paths:
+
+| Path | Limited |
+|---|---|
+| `OriginateRoute` | yes, one claim of one prefix |
+| `OriginateRoutes` | yes, one claim for the batch |
+| A controller's replay after a start | yes: it is the two RPCs above; `CompleteReplay` originates nothing |
+| The originated-route store (ADR-073) | originates nothing: read as evidence for the F bit only |
+| Configuration file, sidecar | neither can define a route |
+
+### A limit lowered below the previous table
+
+A restart starts with nothing originated, with or without the store, so there are no routes
+to drop or to keep over the limit at a start, and the count can never be over the limit:
+the limit is read once, when the table is empty. What can go wrong is the replay: the
+calls that would pass the new limit are refused, with the message and signals above, and
+those blocks are not in place. The documents say to check the count before lowering the
+limit, and not to call `CompleteReplay` while part of the set is refused, since End-of-RIB
+has a Graceful Restart peer remove what was not replayed. Refusing to start was rejected: it
+would lose the whole table. If a later change restores routes from disk, it must keep those
+over the limit, refuse growth and report it; `OriginatedLimit` then needs no change, since a
+request that adds nothing is accepted whatever the count.
+
+### Costs
+
+- **No limit set:** one test of two options per call and per withdrawal batch, and two
+  relaxed atomic stores beside the existing gauges.
+- **A batch, with a limit:** the request's prefixes sorted with their positions (24 bytes an
+  entry, one allocation a batch, off the async workers; with the store on it is the
+  array ADR-088 already builds), one lookup per distinct prefix in the originated set in
+  bounded holds of the read lock, and a mutex taken once per 64 entries. Nothing is
+  allocated per route.
+- **A single change, with a limit:** one lookup and one small allocation.
+- **A withdrawal while an origination is in flight:** a binary search per withdrawn prefix
+  in each claim.
+- **A refusal** costs the parse and the lookup, and writes nothing.
+
+Not benchmarked. The load of a full table with a limit set is to be measured in a quiet
+window against the same build without one.
+
+### Consequences
+
+- The sum can overstate. Two requests in flight that both add one prefix hold a slot each
+  until the first ends. A request can then be refused where it would just have fitted, only
+  within the last places of the limit and only while the other is in flight; sent again, it
+  is accepted. The message says how many places requests in progress hold.
+- For the same reason the sum can pass the limit while the count does not: a prefix withdrawn
+  while two requests in flight replace it gives each a slot. New routes are then refused until
+  one of them ends; a request that only replaces routes is still accepted (decision 2).
+- A batch that is larger than the room left is refused even if part of it would fit. The
+  controller decides what matters most; the daemon does not choose blocks for it.
+- A controller must treat `RESOURCE_EXHAUSTED` from an origination as "not in place", not as
+  a transient error.
+
+### Options considered
+
+- **Check each hold of a batch as it is applied.** A batch would be refused part way, with its
+  first entries applied.
+- **Count every entry of a batch as new.** No lookup, but a replay or an update of existing
+  routes would be refused near the limit, when the controller most needs both.
+- **Hold the state lock, or an origination lock, from the check to the end of the batch.** Exact
+  and simple, but a single block would wait for a whole batch (ADR-064, #523).
+- **Hold back every place freed by a withdrawal while any batch is in flight.** No search per
+  withdrawal, but at the limit a controller that withdraws one block to place another would be
+  refused whenever a batch is running.
+- **An exact union of the claims**, a reference count per prefix in flight. Removes the
+  overstatement above at the cost of a hash insert and removal per route of every batch.
+- **Apply as much of a batch as fits.** The caller would not know which routes are in place
+  without reading them back, and a refusal would no longer mean "nothing was applied".
+- **Not ready at the limit.** Invites an automatic restart (decision 8).
+
+### Evidence
+
+`grpc_originated_limit_tests.rs`, through the RPCs, against a model that is a map of prefixes
+and two limits:
+
+- `the_count_never_passes_the_limit_and_a_refusal_changes_nothing` (proptest): random single
+  changes, batches with repeats, withdrawals and replacements in both families, with and
+  without the store: refused exactly when the model says, naming the limit and the count; a
+  refusal leaves the routes and the store's bytes as they were; every withdrawal succeeds.
+- `requests_between_the_holds_of_a_batch_never_pass_the_limit` (proptest): the same requests
+  between the holds of a batch, one to three entries a hold.
+- `a_single_change_waiting_for_its_flush_keeps_its_place`, with the flush held by the test.
+- `a_batch_cut_off_gives_up_the_places_it_had_not_filled`, and the issue's cases one by one.
+- Negative controls (`daemon::mutants`), each failing for the reason it should:
+  `OriginatedLimitUnchecked` (the check removed), `OriginatedLimitCountsReplacements`,
+  `OriginatedLimitForgetsInFlight`, `OriginatedLimitForgetsWithdrawals`.
+
+`daemon/originated_limit.rs`: a withdrawal between two holds of the check, a request not yet
+accepted, a repeated prefix, the threshold, the log. `tests/originated_limit.rs`, against the
+binary: a peer keeps every route while calls are refused, `/readyz` answers 200 and
+`degraded`, and the reason clears; a limit lowered below the stored table refuses the replay
+and not the start. `validation/tests.rs` and `tests/check_command.rs`: the warning.
+
+## ADR-094 — Log lines go through a bounded queue to a thread of their own; at the bound they are dropped, counted and reported
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #623).
+
+### Context
+
+The `fmt` subscriber wrote each line to standard output on the thread that
+logged it. Under systemd that is the journal's stream socket; in a container, a
+pipe to the runtime. When the other end stops reading, the write blocks for as
+long as it likes. With the daemon's output on a pipe nobody read, two blocked
+async workers (of two) were enough to stop KEEPALIVEs
+(`tests/stalled_log_reader.rs`, run against the old writer). One line, the
+originated-route summary, was written by the heartbeat while it held the state
+lock, against ADR-080.
+
+A log is the one output the daemon can do without for a while. Its sessions
+and the state lock are not.
+
+### Decision
+
+**One queue, one writing thread** (`log_queue.rs`). Logging a line formats it,
+as before, and copies it into a queue in memory. A thread that does nothing
+else writes the queue to standard output. A line is copied in whole and only one
+thread writes, so lines cannot interleave.
+
+**The bound is in bytes**: 4 MiB (`LIMIT`) of lines waiting, and at most as much
+again in the batch being written. A line longer than the limit is taken only
+when no other is waiting, so the longest line adds to the bound. The limit sets
+how long a burst or a stall is ridden out, and nothing else: the tests run the
+same contract at a limit of one byte.
+
+**At the bound a line is dropped**, the newest first: what came before a fault
+usually explains it. Every lost line is counted in
+`ironbgpd_log_lines_dropped_total{reason}` (`queue_full`, or `write_failed` for
+a closed pipe or a full disk). When the reader is back, a WARN line on the
+target `ironbgpd::log`, `log lines were lost`, gives the number since the last
+such line, next to where they are missing.
+
+**Severity decides how much of the queue a line may use**: INFO, DEBUG and TRACE
+half, WARN three quarters, ERROR all. Otherwise an ERROR would be lost because
+DEBUG, whose volume follows the table, had filled the queue. WARN has its own
+share because some WARN lines are once per route while a fault lasts (ADR-078).
+It is one comparison, not a second queue, so the order of lines is kept.
+
+**Per-route lines wait for a slow reader.** The per-route lines of a batch
+(ADR-080) are produced faster than the journal takes them, and with the old
+writer the call waited for them. It still does: those lines are logged on the
+blocking pool with no lock held, so the thread may wait for room
+(`with_back_pressure`). If the reader takes nothing at all for 1 s, the rest of
+the batch's lines are handled like any other, and so are the lines of later
+batches until the reader takes something again. A stalled reader costs one
+batch about a second, and not its answer, however long the stall lasts. (Until
+#709 it cost every batch a second while the reader stayed stalled. At four
+batches in progress at most, that kept the API to about four answers a
+second, and refused the rest.) A blocking write shows no progress until all
+of it is taken, so lines are written at most 4 KiB at a time: a reader of a pipe
+that takes less than that in 1 s counts as stalled.
+
+**Lines that wait fill at most half of their level's share** (amended
+2026-12-24). They refill the queue as soon as there is room, so while a batch
+logged they kept the INFO share full, and any other INFO line was dropped with
+the reader in good health: in one test run, all three lines of a stop. The other
+half is left for lines that do not wait.
+
+**The end of the process waits for the queue, for at most 2 s.** The daemon ends
+through `log_output::exit` or `log_output::refuse`, and a panic that unwinds
+`main` flushes as it passes. `process::exit` runs no destructors, so nothing
+else may call it once the queue is in use. The 2 s come after
+`shutdown_deadline`, and only when the log is not being read.
+
+**`check` and `sidecar` write directly.** They hold no session and no lock, and
+their log lines stay in order with what they print.
+
+**No I/O under the state lock stays the rule** (ADR-080). The queue makes a line
+logged under it cost a copy rather than a write, but formatting still takes
+time under the lock, and lines move out where that is simple.
+
+**Not `tracing-appender`.** Read at 0.2.4, its non-blocking writer bounds the
+queue in lines (128,000 by default), not bytes; treats every level alike;
+counts drops but never reports them; discards write errors without counting
+them; and flushes only when its guard is dropped, which `process::exit` skips,
+with a fixed deadline. Each would have needed code around it, and the queue is a
+few hundred lines with no new dependency.
+
+### Consequences
+
+- A stalled log reader costs log lines, never a session, a change or a stop.
+- **Lines logged and not yet written are lost if the process is killed**:
+  SIGKILL, an abort, the kernel's OOM killer. Before, a line was with the reader
+  when the logging call returned. With a reader that keeps up the window is the
+  time the writing thread takes to wake; after a stall it is the whole queue.
+- The daemon's standard error is still written directly: what a refused start
+  says. (A panic's report was too; since ADR-098 it is a line in the log.)
+- A flood faster than the reader (DEBUG per UPDATE to the journal, a WARN per
+  route from a failing kernel) now loses lines, where before it slowed the
+  daemon down, the event loop included. The metric says so.
+- The order between standard error and the log, and
+  the line format (priorities, colour) are unchanged; what is printed to
+  standard error at a refused start still follows the log's last line.
+
+## ADR-095 — A failed connection is logged with its cause; INFO lines that a peer can repeat are bounded by time
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #636).
+
+### Context
+
+A connection that failed before Established left nothing in the log: a refused or
+unanswered dial, a peer that accepted and closed, a failed write. The session then waited for
+the ConnectRetryTimer, 120 s by default, with no reason given. Reporting each failure at INFO
+meets ADR-079's "at most once per event", but these events repeat for as long as the peer is
+down. A peer that connects to us in Active and closes at once repeats them as fast as it
+likes: no timer of ours paces it. Logging only a change of cause does not bound them either,
+because a cause can alternate on every attempt. One peer that accepts and closes can show up
+as an end of stream, a reset or a failed write, depending on timing.
+
+### Decision
+
+- **The line.** `connection to the peer failed`, on `ironbgpd::session`, with `peer`,
+  `fsm_state`, `cause`, `next_attempt` and `failures`. `next_attempt` is read from the timer
+  that is armed after the FSM has acted on the failure. If none is, it says `not scheduled`.
+- **INFO or DEBUG.** INFO for the first failure since the session was started or was last
+  Established, for a `cause` or `fsm_state` that differs from the last INFO line's, and for
+  an unchanged one an hour after that line (a reminder, so that a recent stretch of the log
+  shows a peer that has been down for days). Apart from the first, at most five INFO lines in
+  any hour. Every other failure is at DEBUG.
+- **What resets it.** Reaching Established and a start by the operator make the next failure
+  the first again. They do not renew the five lines, so a session that flaps adds one line
+  each time it comes up. A peer that is removed and added again is a new session.
+- **The bound is on time, not on the number of failures**, and its state has a fixed size.
+  Per peer: about 24 lines a day for an unchanged cause, at most 120 a day whatever the peer
+  does, and one more for each time the session was started or Established.
+- **Collisions.** While a collision candidate (RFC 4271 §6.8) is staged, the peer may have
+  closed the connection because it chose the other one. The line then waits until the
+  candidate is gone or the next attempt starts, and is not written if the session carries on
+  over the candidate.
+
+### Consequences
+
+- The five lines and the hour decide how soon a change is seen, not whether: while failures
+  continue, the current cause is at INFO within an hour.
+- A read error before Established is this line and no longer a WARN per attempt, which a peer
+  could repeat without bound. In Established it is still a WARN.
+- A local fault in the socket's setup (TCP MD5, the TTL) keeps its own ERROR line on each
+  attempt, and this line comes after it.
+- Not logged as failures: a stop, a connection closed with a NOTIFICATION by either side, and
+  the end of an Established session, which is `session down`.
+- Other lines that a peer can repeat (#596) can use the same rule.
+- Tests: `transport/failure_log.rs` has a property test of the bound against the full history
+  of lines. `transport/tests/failed_connection_log.rs` checks each failure's line and that the
+  exclusions write none. `ironbgpd/tests/failed_connection_default_log.rs` checks that the
+  line is printed with `RUST_LOG` unset.
+
+---
+
+## ADR-096 — Management connections and requests are bounded, each in pools that cannot starve BGP or a withdrawal
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #624, gate PR-2).
+
+### Context
+
+The management server took any number of connections and worked on any number of requests.
+Each connection is a file descriptor. At the process's limit the BGP listener cannot accept,
+a session cannot dial and the route store cannot be compacted, so a session that resets stays
+down for as long as the flood lasts. Reproduced on the binary with a limit of 220 descriptors:
+260 idle connections to the management port took every one, and a configured peer could not
+connect in 20 s. The metrics port did the same: the exporter's own HTTP listener has no limit
+either, and at the descriptor limit it retries `accept` in a loop without a pause. (The issue
+took it to share the health port's limit of 16.) Requests hold memory: up to 4 MiB each as they
+arrive and, for a batch, about ten times that once decoded (an estimate from the code).
+
+### Decision
+
+1. **Connections are served from a pool of `[daemon.management] max_connections`**, default 64.
+   Past it the **new** connection is closed, so a controller that is connected never loses its
+   connection to make room.
+2. **Connections that are starting have a pool of their own**, 32. Starting means: the TLS
+   handshake is not finished, or the 24 octets every HTTP/2 client sends first (RFC 9113 §3.4)
+   have not arrived. Past it the **oldest** is closed. Each has 10 s. So neither a flood without
+   a certificate nor idle sockets can take a place from `max_connections`, and they cannot keep
+   a client out by sitting in the second pool: the client only has to finish its handshake
+   before 32 more connections arrive.
+3. **A place is owned by what it pays for**: the starting task, or a permit inside the
+   connection's I/O object. Every end of either (close, failure, timeout, cancellation, panic)
+   drops it together with the descriptor.
+4. **An idle connection stays; a vanished one is found by TCP keepalive** (a probe after 60 s,
+   then 6 at 10 s). The client's kernel answers the probes, so a controller that is busy, stopped
+   or slow is never cut off.
+5. **Requests are worked on in lanes**: 4 `OriginateRoutes`, 4 `WithdrawOriginatedRoutes`, 64 of
+   each single change, 16 other changes, 48 reads, 16 `WatchPeers` and reflection, 8
+   `WatchRoutes` (each holds its client's prefixes, so its memory grows with the table,
+   ADR-083). Past a lane's limit a request is refused, and its message is never
+   decoded.
+6. **The refusal is `ABORTED`**, and `ABORTED` from this API always means "nothing was applied;
+   send it again". A controller needs no message to tell it from `RESOURCE_EXHAUSTED`, the limit
+   on originated routes (ADR-093), or from `UNAVAILABLE`, which can be a batch stopped part way.
+7. **A withdrawal never waits for an origination's place.** It has its own lanes, and the places
+   of all the other lanes together are at least 32 fewer than the streams one connection may
+   have (200), checked at compile time. So a withdrawal gets through even on a connection whose
+   every other use is at its limit.
+8. **A place lasts as long as the memory and the stream.** It is held by the response's data
+   until the last of it is written to the connection: the HTTP/2 server takes a whole message
+   when the client's window has room for one octet, so the end of the body says nothing. A
+   batch's is held until it has been parsed too, even if its caller has left, since a blocking
+   task cannot be stopped. A message has 60 s to arrive; only a reflection client, which sends a
+   stream of them, has no limit. A withdrawal's place is given back when it is answered, so a
+   client that stops reading cannot use up the withdrawals' places for everybody.
+9. **`/metrics` is served by the same small HTTP server as `/livez`**: 16 connections each, with
+   a deadline of 10 s and 2 s.
+10. **The limits add up to a number the operator can check.** 64 descriptors of the daemon's own,
+    `max_connections` + 33, 34 for the two HTTP ports, 3 for each peer. Below it the daemon warns
+    at startup and starts: refusing would withdraw every route over a risk.
+11. **Every refusal is counted**, and logged at most once in 10 s for each reason. A failed
+    `accept` is retried after 100 ms.
+
+### Sizes
+
+None of them decides correctness: with one place in a pool, what is refused is still refused
+whole and what is accepted still works. 64 connections are a controller, its replacement during
+a hand-over, monitoring and some operators. Four batches keep the state lock busy, since a
+batch is applied one hold at a time whatever their number (ADR-064); more cost memory only.
+Messages in progress are at most 8 × 4 MiB for batches, before they are decoded, and 216 × 4 MiB
+for the rest if a hostile client makes every one the largest size; a real single change is under
+a kilobyte. Not benchmarked.
+
+### Consequences
+
+- A client that sends more than 64 single changes or 4 batches of a kind at once, over all
+  connections, now gets `ABORTED` for the excess, where before they were all worked on.
+- TLS is done by the daemon (`tokio-rustls`, which tonic used underneath) rather than by tonic,
+  because tonic does not say when a handshake ends. The client's names are read once for each
+  connection, not for each request.
+- A client over the cap sees its connection close, like any transport failure, and no status.
+- *2026-12-26 (#793):* a refused request's message is read and thrown away before the refusal is
+  sent, for at most 1 s and 16 KiB. Until then it was left unread. When the refusal overtook the
+  message, the HTTP/2 library (h2, from 0.4.16) charged the message's small DATA frame to the
+  connection for good, and after some 2,300 of them closed it as a flood, failing every call on it
+  without a status. A controller that sends refused changes again, as point 6 tells it to, got there
+  within one burst. Nothing is kept of what is thrown away, so the bound on memory stands.
+  **Why 1 s:** a message whose segment was lost comes after a retransmission timeout, commonly 200 ms
+  and at least 1 s by RFC 6298 §2.4 ("SHOULD be rounded up to 1 second"). Such a wait delays nothing
+  else, since what was sent behind the message cannot arrive before it.
+  **The price:** a client that itself holds messages back, on every stream, delays a withdrawal on
+  that same connection by up to 1 s.
+  **What is left:** a message later than that is still charged. A client that is refused some 2,300
+  times on one connection, and is that late each time, loses the connection. It then has to connect
+  again and reconcile, as after any lost connection.
+  Rejected: raising the library's limit, which hyper and tonic do not expose and which would only
+  move the point; making requests wait for a place (above).
+- `/metrics` closes the connection after each scrape and answers only `GET` and `HEAD`.
+- **Not protected:** a controller that must reconnect while `max_connections` are held, by any
+  certificate from `client_ca` or by anyone without TLS; or during a flood of more than 32
+  connections in one handshake's time; the CPU of handshakes; scrapes and probes while their own
+  port is flooded; every other kind of request, while clients of the API hold all of its places
+  by not reading the answers. A vanished client that data was being sent to is found only when the
+  kernel gives up retransmitting, about 15 minutes.
+
+### Options considered
+
+- **One pool.** 64 idle sockets without a certificate would keep every controller out.
+- **Refusing the newest while starting.** The same, for 10 s at a time, for ever.
+- **HTTP/2 keepalive.** The client's own code answers those pings, so a client that is stopped or
+  blocked for longer than the timeout loses its connection, and its batch with it.
+- **`TCP_USER_TIMEOUT`**, to find a vanished client sooner while data is unacknowledged. It also
+  ends a connection whose client is alive and has not read for that long.
+- **Making requests wait for a place.** A waiting message fills its connection's flow-control
+  window, and a withdrawal behind it could not arrive.
+- **`UNAVAILABLE` for a refusal.** It already means an unknown outcome here.
+- **A share of the places for clients with write access.** It would keep a leaking monitor from
+  locking out a controller. Left out until that is seen: raise `max_connections`, or fix the
+  monitor.
+- **A limit for each source address.** Clients behind one address would share it, and a flood from
+  many addresses passes it.
+- **Raising the soft descriptor limit at startup.** The operator's limit is theirs; the warning says
+  what is needed.
+
+### Evidence
+
+`tests/management_flood.rs`, against the binary: the peer, the connected controller and a new one
+during a flood of each port and of all three; without the change three of the four fail. At a limit
+of 40 descriptors the daemon warns at startup, retries `accept` at a pace and recovers.
+`management/tests/limits.rs`, over real sockets: the cap, the oldest displaced (plaintext and TLS),
+places given back after each kind of failed start, a panic, a cut-off call; the withdrawal of
+decision 7; the batch whose caller left; answers left unread behind a window of one octet.
+Negative controls: `ConnectionsUnlimited`, `NewestDisplaced`, `PlaceLeakedOnFailedStart`,
+`WithdrawalsShareLanes`.
+Run by hand, two network namespaces joined by a link: with the link down, a connection was gone
+after 122 s; one whose client was stopped (`SIGSTOP`) was still open after 260 s.
+
+---
+
+## ADR-097 — Malformed path attributes are all counted; their WARN lines are bounded for each peer
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #596).
+
+### Context
+
+Each RFC 7606 error in a received UPDATE wrote one WARN line, and nothing counted them. One
+UPDATE can hold hundreds of errors, so a peer decided how much was logged: a table with many
+AS_SET routes (RFC 9774 §3) floods the log without any ill intent. The line also said little:
+RFC 7606 §6 asks for more, "At a minimum, such facilities must include logging an error
+listing the NLRI involved and containing the entire malformed UPDATE message when such an
+attribute is detected." (§8 asks authors of new attributes to consider debugging
+facilities; §6 is the clause for implementations. No later RFC updates RFC 7606.)
+
+### Decision
+
+- **The metric.** `ironbgp_session_malformed_attributes_total{peer, type_code, action}` counts
+  every error, logged or not. The prefix is the one this crate's other metrics have.
+  - `type_code` is the number of an attribute the decoder knows (17 of them), and `other` for
+    the rest: the peer chooses that octet. The log has the octet itself.
+  - `action` is the approach RFC 7606 gives for that error: `session_reset`,
+    `treat_as_withdraw` or `attribute_discard`. The UPDATE gets the strongest of its errors'
+    (§3(h)), or a session reset by §5.2. So at most 54 series a peer, whatever it sends.
+- **In full, at WARN:** the first five errors in any hour, with the type code, action, detail,
+  the first 8 prefixes and their number, and the first 512 octets of the message and its
+  length. An UPDATE up to 512 octets is there whole. The limits keep a line within the 2,048
+  octets a syslog receiver "SHOULD be able to accept" (RFC 5424 §6.1).
+- **The rest, at WARN:** one summary, ten minutes after the first error left out, with their
+  number and the latest. A timer writes it, so the end of a burst is reported though nothing
+  follows, and so does the end of the session's task. Every error is in exactly one full line
+  or one summary.
+- **DEBUG** has each malformed UPDATE whole, with all its prefixes, and each error.
+- **The bound.** At most 11 lines in any hour for each peer, 264 a day: 5 in full and 6
+  summaries; and one more when the session's task ends. It belongs to the session's task, so
+  a reconnect does not renew it. A peer that is removed and added again is a new session.
+
+ADR-095's rule is used (a bound on time, with state of a fixed size), but not its
+`FailureLog`. That one reports a change of cause and starts over when a session is
+Established, and either would let this peer write more lines by alternating or by flapping.
+
+### Consequences
+
+- An error after the first five may be the first of its type, and is then only in the summary
+  (if it is the latest), at DEBUG and in the metric, whose `type_code` shows it.
+- A longer message is whole only at DEBUG, which is off by default. `update_octets` says when
+  the WARN line has only its start.
+- The metric covers what the decoder finds. What the daemon refuses after decoding (a missing
+  mandatory attribute, RFC 5065 §5's AS_PATH rules, a NEXT_HOP) is not counted here, and its
+  WARN lines in `daemon/route.rs` are not bounded by this. *Amended 2026-12-23 (#651):* those
+  routes are counted in `ironbgpd_bgp_routes_refused_total{peer, reason}`, and their lines are
+  bounded by ADR-057's limit (the first, then a summary a minute), kept across sessions. The
+  bound of this ADR (`transport/line_budget.rs`) also covers the connections a peer makes beside
+  its session or that the listener refuses, counted in
+  `ironbgp_session_connections_refused_total{peer, reason}`: no timer paces those either.
+- A message that does not decode at all ends the session, so its WARN line is bounded by the
+  `IdleHoldTime` (about one a minute for a peer that keeps at it, by default).
+- `MalformedUpdate` carries the message as received. `BgpMessage` holds it boxed, so that
+  other messages do not grow.
+- Tests: `transport/malformed_log.rs` has a property test of the bound against the full
+  history, and checks every type code's label through the decoder.
+  `transport/tests/malformed_update_log.rs` drives a session on a paused clock: a flood, a
+  summary after a burst, 20 reconnects, a mix of errors, and the longest line.
+
+---
+
+## ADR-098 — A panic is logged as one ERROR line; standard error is the fallback
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #650).
+
+### Context
+
+Rust's default panic hook writes several lines to standard error, with no time,
+no level, and no backtrace unless `RUST_BACKTRACE` is set. Under systemd each
+line becomes its own journal entry. Supervision logs an ERROR for a lost task or
+a panicked handler, with the message but not where it was. And standard error is
+written by the thread that panicked, which blocks if nobody reads it.
+
+### Decision
+
+**A hook that logs one line** (`panic_hook.rs`), installed before the log is
+started: ERROR, target `ironbgpd::panic`, `ironbgpd panicked`, with
+`panic_message`, `thread`, `location` and `backtrace`. The message and the
+backtrace are in their `Debug` form, which has no newline. The line is logged
+with `tracing::error!`, so that it is in the session's span and names the peer.
+
+**Whatever the filter says.** The hook takes the line that the `fmt` layer
+formatted and queues it itself. If the filter let nothing through, it writes the
+same line without `tracing`. One of the two is sent, so the report is there once
+under any `RUST_LOG`.
+
+**While `tracing` is formatting**, a value's `Debug` can panic with a span's lock
+held (`Span::record`), which logging in that span would wait for. The field
+formatter marks its thread, and on a marked thread the hook writes the line
+without `tracing`.
+
+**Standard error where the queue cannot be used**: on the thread that writes the
+log; on one that holds the queue's lock; before there is a queue; when it is
+full; and when its last write failed. The first two are known from a mark that
+the queue's code sets on its thread, so no time-out decides them. The line is
+written by a thread of its own, and the hook waits for it for at most 1 s. That
+thread is started with the hook, so a process that can start no more threads
+still reports. If nobody reads standard error either, 16 lines wait there and
+later ones are lost, though counted.
+
+**The log-writing thread carries on after a panic.** It counts and reports the
+lines it had not written as lost, pauses 500 ms, and takes the next batch.
+Ending the process would end sessions over a log line. Leaving the thread dead
+would end the log until the next start, and make each stop wait the full 2 s.
+Writing from the threads that log would bring back what ADR-094 removed. Until a
+batch has been written again, reports of panics go to standard error.
+
+**At most 16 KiB a line**, newline included: where Docker's log drivers
+(`defaultBufSize` in `daemon/logger/copier.go`) and containerd
+(`max_container_log_line_size`) split one. The journal does at 48 KiB
+(`LineMax=`, journald.conf(5)). The message may take 4 KiB. The backtrace gets
+what is left and is cut after a whole frame, outermost frames first. Both cuts
+are marked `(cut)`. The location is never cut.
+
+**At most ten reports a minute from one place in the code.** A dead session task
+is replaced after a growing delay (ADR-032) and a handler's panic ends the
+process (ADR-087), but nothing bounds a panic in, say, a watch stream that a
+client opens again and again. The rest are counted, and the next report says how
+many (`not_logged`). The bound is for each place, so that one that repeats cannot
+hide another.
+
+**The hook waits up to 100 ms for its line to be written.** A panic while
+unwinding aborts the process, and nothing else writes the log out then.
+
+**`ironbgpd_panics_total`** counts every panic. The heartbeat publishes it, so
+that the hook stays out of the metrics recorder's locks.
+
+**`check` and `sidecar` keep the default hook.** They print their answer on
+standard output and what went wrong on standard error, for the person or script
+that ran them.
+
+### Consequences
+
+- What a panic does to the process is unchanged: what is caught, what is
+  replaced, what exits and with which status. The ERROR lines of supervision
+  stay.
+- The hook runs before the panicking thread lets go of its locks, and naming the
+  functions of a backtrace reads the binary's symbols: some tens of milliseconds
+  in a release build (seen once, not a benchmark). A panic under the state lock
+  holds it for that much longer, and for up to 100 ms more if nobody reads the
+  log. What changes state under it is a required task or a management handler,
+  whose panic ends the process. What only reads (a watch stream) can repeat
+  that, at most ten times a minute for each place.
+- If the log is stalled and the panic ends the process, its report is lost with
+  the rest of the queue after the 2 s of ADR-094. If the log's reader has just
+  gone away and no write has failed yet, the report is lost in that write, and
+  counted in `ironbgpd_log_lines_dropped_total`.
+- The release image has function names and no line numbers: Cargo's release
+  profile strips debug information, not symbols. `location` has the line.
+- Nothing is reported when no hook runs: out of memory (the kernel's SIGKILL, or
+  an allocation that fails, which aborts), a stack overflow, any other signal.
+- A panic that ends the process is seldom scraped: alert on restarts too.
+- Tests: `panic_hook_tests.rs` (child processes), `log_queue_tests.rs`,
+  `daemon/session_task_death_tests.rs` and `daemon/supervision_tests.rs`.
+
+---
+
+## ADR-099 — The limits on originated routes are read as one instant, and a refusal for one carries its numbers
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #656, gate PR-13).
+
+### Context
+
+A controller whose origination is refused at `max_originated_routes_v4`/`_v6` (ADR-093)
+has to choose which routes to give up, and for that it needs the limit. It could read it
+only from a metric on another port, or from the text of the refusal. It can't work it out
+from the routes it holds: a request is refused whole, so 1,000 routes are refused with 500
+places free, and a first batch that is too large is refused with nothing held. Nor could it
+check, when it starts, that its own limit is below the daemon's.
+
+### Decision
+
+1. **`OriginationService.GetOriginationLimits`** gives, for each family: the limit, absent
+   if none is set; the routes originated now; and the places held by accepted requests in
+   progress, which can cause a refusal that would not happen a moment later. With them goes
+   the `daemon_instance_id`, since the limits are read once, at start.
+2. **All the numbers are of one instant**, between two steps of whatever is being applied,
+   and are those a request would be judged by then. A route under way is in the count or in
+   the places, never in both or neither. So a controller can compute the room left:
+   limit − originated − in progress, or 0 if that is negative (ADR-093, "Consequences",
+   says when the sum can pass the limit).
+3. **It takes no state lock.** The count is kept beside the claims, under the mutex that the
+   claims already had, and each step of a request changes both in one go. A reader waits for
+   at most one such step: the bookkeeping of at most 64 entries, not their application. So it is
+   answered while batches run, and while anything else holds the state lock. A request
+   registers without the state lock, so a change may not leave the count to be recorded
+   later on the strength of seeing no request: a withdrawal records it in its own step,
+   always, and so does each step of an origination.
+4. **A refusal carries the same numbers**, and what the request would have added, as the
+   message `OriginationLimitExceeded`: gRPC's usual status detail (a `google.rpc.Status` in
+   the trailer `grpc-status-details-bin`). It is set for each family whose limit would be
+   passed, and only those.
+5. **The detail, not the code, tells this refusal from any other.** The daemon returns
+   `RESOURCE_EXHAUSTED` for nothing else, but client libraries produce it by themselves: for
+   HTTP/2's ENHANCE_YOUR_CALM, and in some languages for a message over the client's limit.
+   Then nothing is known about the request; with the detail, nothing of it was applied. The
+   code and the text are as before.
+6. **`FEATURE_ORIGINATION_LIMITS`** stands for both the RPC and the detail.
+7. **Access and lanes** (ADR-096): a read, among the 48 places for reads. It has no lane of its
+   own: originations, withdrawals and watch streams can't take its places, and it gives its own
+   back at once. Only other reads, held open by clients that don't read the answers, can keep
+   it out, and the refusal is then `ABORTED`.
+
+### Consequences
+
+- The answer can be out of date when it arrives. A request that would have fitted can still be
+  refused, so a controller must handle the refusal whatever it read.
+- Places are held only under a limit, so `in_progress` is 0 for a family without one.
+- With no limit set, a single change, or every 64 entries of a batch, takes one uncontended
+  mutex where ADR-093 made two relaxed atomic stores. `/readyz` takes it too. Not
+  benchmarked.
+- The additions are additive on the wire. An older daemon answers `UNIMPLEMENTED` to the RPC and
+  sends no detail; an older client sees the same code and text as before.
+- `tonic-types` is a new dependency, for the definition of `google.rpc.Status`.
+
+### Options considered
+
+- **The detail without the RPC.** A controller would learn the limit at its first refusal,
+  probably during an attack.
+- **The RPC without the detail.** A second call after each refusal, whose numbers may no longer be
+  those that caused it, and nothing to tell the refusal from a library's own.
+- **`google.rpc.ErrorInfo` or `QuotaFailure`** as the detail. Standard, but the numbers would
+  be text in a map or a sentence.
+- **Fields on `ListOriginatedRoutes`.** It takes the state lock and reads routes.
+- **The state lock for reading, held once.** Exact with no change to the count, but the read
+  would queue behind whatever holds the lock.
+- **The count and the places read one after the other.** Off by up to a hold's routes, either
+  way, while a batch is applied: exactly when it matters.
+
+### Evidence
+
+`grpc_originated_limit_tests.rs`: after every request of ADR-093's two property tests, and
+between the holds of a batch, the RPC's answer is the model's; every refusal's detail is too.
+Batches are also cut off, requests register and end just before a change publishes its count,
+and once all have ended the count is that of the RIB. `daemon/originated_limit.rs`: a reader in
+the middle of a step, and one on another thread while routes are replaced and withdrawn, never
+sees a route twice or not at all; a request that registers while a withdrawal is applied leaves
+the count right. The RPC is answered while a test holds the state lock, and with every place for
+originations taken (`management/tests/limits.rs`). `tests/originated_limit.rs`, against the
+binary: the detail over the wire, and another limit and ID after a restart. Negative controls:
+`OriginatedCountLeftToThePublish`, `OriginatedCountAheadOfPlaces`, `OriginatedLimitForgetsWithdrawals`.
+
+---
+
+## ADR-100 — A write can name the daemon process it is for, and a watch stream names the one that serves it
+
+**Date:** 2026-12-18
+**Status:** Accepted (issue #644, gate PR-7).
+
+### Context
+
+Originated routes do not survive a restart, so a controller must notice one and send its
+whole set again. `daemon_instance_id` tells it which process answered, but only
+`ListOriginatedRoutes`, `GetExportStatus` and `CompleteReplay` used it. A gRPC channel
+reconnects by itself: after a restart the next write reached the new process and
+succeeded, and the controller went on believing that its other routes were in place.
+A controller that follows the watch streams had the same gap: a new stream did not say
+whether the process behind it was new.
+
+### Decision
+
+1. **`expect_daemon_instance_id`**, optional, on `OriginateRoute`, `OriginateRoutes`,
+   `WithdrawOriginatedRoute` and `WithdrawOriginatedRoutes`. If it is set and is not this
+   process's ID, the request is refused whole: nothing is applied and nothing is written
+   to the originated-route store. Left out, the calls are as before.
+2. **It is checked once, first.** The ID is fixed for the life of the process, and a
+   request never moves to another one, so the check holds for a batch applied over any
+   number of holds. A batch that a shutdown cuts short is answered `UNAVAILABLE` with the
+   count applied, as before; the next process refuses the old ID.
+3. **The refusal is `FAILED_PRECONDITION` with the detail `WrongDaemonInstance`**, which
+   carries this process's ID. The code is the one `CompleteReplay` already gave for the
+   same mistake and the one for "fix the state, then call again"; the detail (ADR-099)
+   tells it from the other `FAILED_PRECONDITION` of these calls, a next hop required
+   exactly that some peer would not be sent. No other refusal carries it.
+   `CompleteReplay` now carries it too, so a controller has one test for "restarted".
+4. **Set but empty is `INVALID_ARGUMENT`,** as for `CompleteReplay`: a field that was
+   never filled in must not switch the check off.
+5. **A batch names its process once.** The entries are `OriginateRouteRequest` messages
+   and so have the field; setting it on one is `INVALID_ARGUMENT`, even with the right ID.
+   Ignoring it would apply what the caller asked to have refused.
+6. **`FEATURE_EXPECT_DAEMON_INSTANCE`.** An older daemon ignores the field and reports
+   success, so `ironbgp-client` asks for the feature before each such write and sends
+   nothing to a daemon without it.
+7. **In `ironbgp-client` the expectation is set on the client** (`expect_daemon_instance`)
+   and goes with every write from then on. A parameter on four calls can be left out of
+   one of them.
+8. **Both watch streams name the process on their first event,** in a field of their own,
+   `daemon_instance_id`: a `CURRENT`, or `END_INITIAL` where there is nothing to list.
+   The first event rather than `END_INITIAL`, so that a controller can stop before reading
+   a large table. Once is enough, since a stream never outlives its process. It needs no
+   feature: empty means an older daemon. The client gives it as an event of its own,
+   `Instance`, before the one it came with.
+9. **`ironbgp-client` sends HTTP/2 PINGs while a call is open**, after 30 s without a word
+   from the daemon, and gives the connection up 20 s later. A stream whose other end lost
+   power is silent, and so is one on which nothing changes.
+
+### Consequences
+
+- A restart is noticed by the next write or by the end of a stream, not by the next
+  periodic readback. Neither replaces the readback: a controller still compares the whole
+  inventory now and then.
+- It does not fence a late call to the *same* process. A call the controller gave up on
+  carries the right ID. That needs a sequence number, and is left until reconciling is
+  shown not to be enough.
+- Each write with an expectation costs one more round trip, for the feature. The answer is
+  not cached, because the daemon behind a channel can be replaced by an older one. An older
+  daemon that starts between the question and the write still ignores the field.
+- Additive on the wire: an older client never sets the field and skips the new ones; a newer
+  client reads an older daemon's stream without an `Instance` event. Each entry of a batch
+  takes 24 bytes more while the request is decoded.
+
+### Options considered
+
+- **`ABORTED`.** In this API it says that nothing was applied and the same call should be sent
+  again. That is the one thing not to do here.
+- **`FAILED_PRECONDITION` told apart by its text.** Text is for people, and may change.
+- **gRPC metadata** instead of a field. One place for all calls, but outside the schema, so
+  invisible in the reference and to generated clients.
+- **A new event type on the streams.** An older client fails on an event type it does not know,
+  and the stream ends there.
+- **The ID on every event.** 34 bytes on each of millions of events that say the same.
+
+### Evidence
+
+`grpc_expected_instance_tests.rs`: the four calls, with and without the store, each for another
+process, for this one, for none and for an empty ID; the routes against a model and the store's
+file byte for byte; a batch stopped by a shutdown; both streams with and without routes or peers.
+`tests/expected_instance.rs`, against the binary: a restart under a connected controller and
+under a watching one. `ironbgp-client`'s `feature_negotiation.rs` and `dead_connection.rs`.
+Negative controls: `ExpectedInstanceIgnored` in the daemon; in the client, the feature check
+removed and the PINGs removed.
+
+---
+
+## ADR-101 — Overlapping routes: an address stays covered while one route replaces another
+
+**Date:** 2026-12-19
+**Status:** Accepted (issue #673, found by #607). The promise is the owner's decision of
+2026-12-19, reworded and its two exceptions decided by the owner on 2026-12-21. The rules are
+implemented. The cost that remains, 7–9% of a full-table send's CPU, is measured and accepted (open
+question 3). Amends ADR-064 and ADR-082.
+
+> **What this promises, and what it does not.** Coverage never lapses: a covering route is in
+> place at the peer before a more-specific route that relied on it is withdrawn or replaced.
+> **There is no ordering between changes of the same type beyond what that needs**: two
+> announcements, or two withdrawals, can reach the peer in either order (the owner decided against
+> adding it). So an exemption (a more-specific route that lets an address through a block around
+> it) can arrive after the block, or the block after the exemption is withdrawn. See "Not promised".
+
+### What prompted it
+
+Issue #607 asked for a check that nothing here had: not only what a peer holds at the end,
+but what it holds after *every* UPDATE. The system model compares final tables, so a block
+that lifts for a moment during a change passes it.
+
+The first version of that check applies each UPDATE as a receiver would and asks whether an
+address is still covered by some prefix. It failed at once, on an ordinary change: a
+controller replaces a /24 by its two /25s, and does it safely. It originates the /25s, waits
+for the answer, then withdraws the /24. With a backlog on the session, the peer was sent the
+withdrawal first. Every table the controller asked for covered those addresses, and the
+router had no route for them until the rest arrived.
+
+**Why the order looked free.** Two decisions rest on the same argument:
+
+- ADR-082: the order in which pending prefixes go "decides nothing about what a peer ends up
+  holding", so a single change may go ahead of a batch.
+- ADR-064: "Nothing reads two prefixes together: best-path selection, export and the kernel
+  are per prefix".
+
+Both are right about the final table, and about this daemon. They miss the reader at the other
+end. A router forwards by longest prefix match, at every moment, over all the prefixes it
+holds. RFC 4271 §9.1.4 describes exactly that relation between overlapping routes: "If a more
+specific route is later withdrawn, the set of destinations described by the overlap will still
+be reachable using the less specific route". That is true only if the less specific route is
+there. Every test compared final tables, so every test agreed with the argument.
+
+**The causes.** Changing 1 and 2, alone and together, showed that they and 3 are separate (debug
+build, loopback; tests in Evidence):
+
+| # | What overtakes the replacement | Where | Seen |
+|---|---|---|---|
+| 1 | Withdrawals are packed ahead of announcements in each window | `outbound.rs`, `UpdatePacker` | 12 of 12 replacements, both families, split and merge, single and batch calls |
+| 2 | A single withdrawal goes ahead of the backlog (ADR-082) | `pump.rs`, `put_single_change_ahead` | 5,985 of 6,002 UPDATEs, 1.1 to 1.4 s; 2 UPDATEs without it |
+| 3 | A withdrawal overtakes the initial walk | `outbound_queue.rs`, `mark_change` | 101 (IPv4) and 100 (IPv6) UPDATEs on a 100-route table |
+| 4 | End-of-RIB overtakes later changes | `outbound_queue.rs`, `end_of_rib_status` | both families; found while writing this |
+| 5 | A route too large for an UPDATE becomes a withdrawal inside the packer, ahead of everything | `outbound.rs`, `Grouping::finish` | both families; found in review |
+| 6 | The peer holds nothing, but `advertisement_interval` holds the replacement back | `mrai.rs`, the stamp of a route that was too large | both families, for up to the interval; found in review |
+
+Cause 3 has a second form: the walk after export policy changes from reject to accept (100
+UPDATEs on the same table, both families).
+
+Cause 4 sends no withdrawal at all. After a Graceful Restart the peer holds the old block
+stale. The controller originates the pieces and withdraws the block before this session has
+sent it, so there is nothing to withdraw; then End-of-RIB goes while the pieces are pending,
+and the peer "MUST immediately remove any routes from the peer that are still marked as stale"
+(RFC 4724 §4.2).
+
+**What the specifications and other speakers do.** RFC 4271 §9.2 requires that changes be
+advertised and says nothing of the order between prefixes. The two cannot be joined in one
+message: an UPDATE "MUST NOT contain more than one of" withdrawn routes, NLRI, MP_REACH_NLRI
+and MP_UNREACH_NLRI (RFC 7606 §5.1). So order is the only tool. No other speaker we read
+promises it; each sends withdrawals first on purpose (source read on 2026-12-19): FRR
+("Always try to push out WITHDRAWs first", `bgpd/bgp_packet.c`), BIRD (the withdraw bucket
+before any other, `proto/bgp/packets.c`), and GoBGP ("the packers emit withdrawals before
+announcements", `internal/pkg/table/message.go`).
+
+### The promise
+
+The owner's decision, reworded on 2026-12-21: **coverage never lapses. A covering route is in
+place at the peer before a more-specific route that relied on it is withdrawn or replaced.** An
+address covered by every desired set, from what the peer holds to the latest, is covered after
+every UPDATE. The first wording, that a peer receives the changes to overlapping routes "in the
+order the controller made them", promised more than this: it would also have ordered two
+announcements, or two withdrawals, which the owner decided not to do.
+
+The daemon keeps prefixes, not versions: a prefix changed five times while it waits is sent
+once, as it is then. Some changes are therefore never sent, and "the order of the changes"
+needs a meaning. It is this, for each peer and address family:
+
+> **An UPDATE or an End-of-RIB never leaves an address uncovered at the peer, unless the
+> table itself left it uncovered at some moment since the newest route the peer held for it
+> was made.**
+
+"The table" is what the daemon is to send that peer at that moment: the Loc-RIB as the peer's
+export policy passes it. It is not the Adj-RIB-Out, which is empty when a session starts and
+which a walk fills by and by. "Covered" means that some prefix the peer holds contains the
+address; what that route does with the traffic is not considered. A controller that withdraws
+first makes its own gap, and gets it without delay.
+
+**Not promised:**
+
+- *The order of two announcements, or of two withdrawals.* **Decided by the owner (2026-12-21):
+  not promised**, and no ordering is added for it. This matters to one pattern: a more specific route that **exempts** an address from a block
+  around it. The block can arrive before the exemption, and an exemption can go before the
+  block. An initial dump does so already, since it runs in prefix order. A controller that must
+  never block an address should not cover it, but announce the pieces around it.
+- *New attributes held by `advertisement_interval`.* **Decided by the owner (2026-12-21): a
+  withdrawal does not wait for them.** Where a peer has that setting (none has by default: the
+  default is 0, ADR-091, so default setups are unaffected), a change to a route it holds can wait
+  up to the interval, 600 s at most. A withdrawal of a more-specific route does not wait for it:
+  the peer still holds the older version of the covering route, so the address is covered.
+  Plainly: **if that older version does not block, the address is not blocked for up to the
+  interval**, although the controller made the covering route block first. "Up to the interval"
+  includes the daemon's own delay in acting on its end: a held change goes out at the event
+  loop's next turn, and a withdrawal handled before that turn still goes first (added
+  2026-12-23, found by the system model, #607).
+
+  This rests on withdrawals not being held by the interval at all (ADR-091), which is a
+  **documented deviation from RFC 4271**, not compliance with it. RFC 4271 §9.2.1.1 applies the
+  interval to withdrawals too: "Two UPDATE messages sent by a BGP speaker to a peer that advertise
+  feasible routes and/or withdrawal of unfeasible routes to some common set of destinations MUST
+  be separated by at least MinRouteAdvertisementIntervalTimer." It was RFC 1771 §9.2.3.1 that
+  exempted them: "To avoid long-lived black holes, the procedure does not apply to the explicit
+  withdrawal of unfeasible routes (that is, routes whose destinations (expressed as IP prefixes)
+  are listed in the WITHDRAWN ROUTES field of an UPDATE message)." RFC 4271 dropped that sentence
+  (both texts read 2026-12-22). The deviation is recorded in `crates/ironbgpd/RFC.md` §9.2.1.1.
+- *The attributes in between.* An address may meet the latest version of a route where the
+  controller's order would have given an older one.
+- *A route this peer is not sent*: rejected by export policy, with a next hop that does not
+  resolve, or too large for an UPDATE. It is not in the peer's table, so it replaces nothing.
+  As before, a successful call is not evidence that a peer has the route.
+- *Anything past the UPDATE.* How a router orders its own forwarding updates is its own.
+- *A lost session without Graceful Restart*, which removes everything.
+- *A daemon restart before `CompleteReplay`.* The table is empty at first, so this promise starts
+  there. ADR-062 protects the peer's stale routes meanwhile: End-of-RIB waits for the replay.
+
+**More routes for a moment.** Making before breaking means that the peer holds the old and the
+new routes together, where it used to lose some first. A router near its maximum-prefix limit
+can be pushed over it by that, and may close the session. The count passes the larger of the two
+tables by up to the number of routes being replaced and not yet withdrawn. A controller that
+replaces blocks needs that much headroom: 256 for a /24 split into /32s, the whole table if it
+replaces everything at once. Batches limit it only if the peer has read one before the next is
+made.
+
+### The rule
+
+Every change applied in one step has the same **time**: one single call, one hold of a batch,
+one batch of events. A route is **unsent** while the peer is owed an announcement of it. It is
+unsent *since* the first change the peer has not been sent. A route that a walk has yet to
+reach is unsent since the walk was asked for.
+
+> **Rule 1: a removal waits.** A withdrawal, or an End-of-RIB, goes only when nothing that
+> overlaps it is unsent since the same time or earlier. What it waits for goes ahead of it.
+>
+> **Rule 2: a replacement inherits.** When a route is withdrawn while unsent, the unsent routes
+> that overlap it take its time, if that is earlier: a route inside it as a whole, the nearest
+> route around it for that part only.
+
+A withdrawal's time is the last time the prefix left the table. End-of-RIB is a removal of every
+route still stale, so it overlaps everything. Its time, per family, is the later of two: when the
+family's initial walk began, and `CompleteReplay`. The walk begins with the session, except in a
+family whose route selection is deferred after a restart (RFC 4724 §4.1): that family's table is
+to be sent only once selection has run, so the start of the session would be too early.
+
+Announcements never wait. So no cycle of waits is possible.
+
+**Why rule 2.** A /24 is at the peer. The controller originates the /25s (1), withdraws the /24
+(2), originates the /26s (3), withdraws the /25s (4), all before anything is sent. Nothing made
+by (2) is unsent any more, so by rule 1 alone the /24's withdrawal would go, ahead of the /26s.
+With rule 2 the /26s took the /25s' time, (1), and it waits for them.
+
+**Why only for that part.** A route around the withdrawn one stands in for it at the withdrawn
+one's addresses and nowhere else. Were it to take the time as a whole, then on its own withdrawal
+everything inside it would take that time too. One old route and a covering block that comes and
+goes would then make every later route as old as the first, and End-of-RIB, or a withdrawal
+elsewhere under the block, would wait for all of them. In a model of a peer that reads slowly, such
+churn held End-of-RIB back without end, and a withdrawal for 66 turns in place of one. A route
+keeps one such part. A second is merged with it: the smallest prefix around both, the earlier time.
+
+The other cases, with the /24 at the peer unless said:
+
+| The controller | What the rules do |
+|---|---|
+| Originates the /25s, withdraws the /24, changes a /25 | The /25 keeps its time. It goes once, with its latest attributes, before the withdrawal |
+| Withdraws the /24, originates it again, originates other cover, withdraws it again | The withdrawal's time is the last one, so it waits for the other cover. The first would be too early |
+| Merges /26s into the /24 | Every /26's withdrawal waits for the one announcement, then they share UPDATEs |
+| Withdraws the /24, then originates the /25s | The withdrawal goes at once: the gap is the controller's |
+| Withdraws, during a Graceful Restart, a block this session has not sent | Nothing to withdraw, but what overlaps it inherits the initial walk's time, and End-of-RIB waits for that |
+
+**Why it holds.** Take an address, and the routes for it that the peer holds. While one of them is
+still in the table, removing the others leaves it covered. Otherwise, take the one that left the
+table last, at time T. If the table has covered the address ever since, then at T some route
+covered it that the peer did not hold: unsent since T or earlier. From then on there is always
+one, by rule 2, until one is sent. So by rule 1 the last route does not go before the peer holds
+another that is in the table.
+
+**Errors in one direction are safe.** A route taken to be unsent since *too early*, or a withdrawal
+taken to be *too late*, only adds delay. The implementation may round that way, and does: the
+first change in place of the last origination, a walk's time for a route changed ahead of it,
+several steps marked together as one, two parts merged into one prefix.
+
+### How it is kept
+
+The time lives with the unsent route, not with what waits for it. A waiting withdrawal has no
+list, no cursor and nothing to keep up to date: each time its turn comes, it asks again.
+
+1. **An index of unsent announcements**, for each session and family
+   (`ironbgp_rib::UnsentIndex`): a path-compressed binary trie from prefix to time, and to the one
+   older part if there is one. Each node keeps the lowest time below it, so one walk down the
+   prefix's bits answers "what overlaps this and is unsent since T or earlier?" and finds the
+   first. Rule 2 lowers the time of a whole subtree by a mark on its top node, passed down when
+   a later operation goes that way. So both rules cost at most one path, 32 steps or 128,
+   whatever the number of routes inside the block or pending.
+   A prefix enters when it is marked as owed an announcement, and leaves when that is sent or
+   withdrawn. *Except what a walk marks* (#706): its visit only notes the prefix, with its place
+   in `walked`, and the prefix enters the index only when something reads or changes the index;
+   most are sent before that, and never enter (see "What a walk marks", below). A step's announcements enter before its withdrawals take effect, so that a
+   replacement made in the same step inherits. A withdrawn route hands on its part as well as its
+   own time.
+2. **A withdrawal that must wait** keeps its entry and its place among the pending prefixes, and is
+   offered from a lane of its own, as ADR-082 does for single changes. So what reads the pending
+   set (`ReplayBarrier`, `has_work`, the export readback) counts it as before, and it does not
+   stand in the way of the changes behind it. In turn, each waiting withdrawal is checked: free,
+   it goes, packed with the others that are free; else one UPDATE of what it waits for goes, and
+   the next has its turn. A turn checks a bounded number of them. Where the rotation stands is kept
+   from one hold to the next, and so is whose turn it is. The turns are kept by ticket, one each,
+   so a withdrawal that stops waiting, or goes to the back once its turn is served, costs the
+   same however many wait. The lane alternates between the families
+   by a count of its own: with one shared by all lanes, two lanes that alternate fall into step,
+   and each serves one family only. While both are pending, waiting withdrawals and later changes
+   alternate, one UPDATE each, and a single change that need not wait is still the first of the later
+   changes: at most one such turn goes before it. A walk keeps its share (ADR-022).
+3. **Walks.** The initial walk and a re-evaluation have a time, and what they have yet to reach is
+   unsent since then. A removal does not wait for the walk to come by. When its turn comes, it
+   **visits** those routes itself: the ones that overlap it, that a walk as old as it has yet to
+   reach, and that the peer does not hold. An UPDATE's worth at a time, they enter the index with
+   the walk's time and go as what it waits for. A route the peer already holds keeps its
+   addresses covered, so it is passed over: during a re-evaluation that changes nothing, nobody
+   waits. The removal remembers how far it has looked, so it looks at each route once, unless a
+   walk begins or takes an earlier time meanwhile. This is needed for more than speed: a route
+   too large for an UPDATE leaves the Adj-RIB-Out again, and a removal that went back to it would
+   do so for ever. The walk finds such a route decided when it gets there,
+   and owes only what has changed since: export policy may refuse by then what was sent. The system
+   model found a draft in which the initial walk missed that, so that the peer kept the route.
+   A change ahead of a walk takes the walk's time. A loss lowers the time of a walk only if the
+   walk has yet to reach a route that overlaps it and that the peer does not hold. A visit that
+   finds a route the peer is not to have is a loss too. A withdrawal older than the last policy
+   change is evaluated again, once, before it goes: the change may have put the route back.
+4. **End-of-RIB** asks the same question of the whole trie, whose top node holds the answer. A
+   walk as old as End-of-RIB's time is part of the initial update, and End-of-RIB waits for it.
+   Today prefixes of a later walk are held back until End-of-RIB has gone. That must not apply
+   to a route that End-of-RIB or a withdrawal waits for, or they wait for each other for ever
+   (ADR-062's stall again).
+5. **Too large for an UPDATE.** The packer reports such a route and sends nothing for it (today it
+   turns it into a withdrawal in the same window, past any rule). It leaves the Adj-RIB-Out, which
+   is a withdrawal made now: rule 2 if the peer does not hold it, an ordinary withdrawal if it
+   does.
+6. **MRAI.** A held change is safe to ignore only if the peer has an older version. So the gate
+   holds back only a change to a route in the Adj-RIB-Out (ADR-091's amendment): a route that any
+   path has taken out leaves nothing to wait for, whatever its stamp says. Four paths left one:
+   the too-large route, a lost session, stale routes pruned, and a re-evaluation walk.
+7. **ROUTE-REFRESH.** A route whose withdrawal is pending when the peer asks for a refresh, and
+   which comes back before that is sent, is sent again (RFC 2918 §4). The peer held it, so nothing
+   was owed before, and evaluating an old withdrawal again (3) makes the sequence likely. Found by
+   the outbound model during the implementation.
+
+Packing, the single-change lane, the walk and the flush rule stay as they are.
+
+### Bounds
+
+| | Bound |
+|---|---|
+| Delay of a withdrawal that overlaps nothing unsent | As today: the session's queue and the kernel's unsent data (ADR-082) |
+| Delay of one that does | That, plus the time the peer takes to read what it waits for, sharing the session in turns with the other waiting withdrawals. A /24 split into two: one UPDATE. Not the rest of the backlog |
+| Delay during a walk | The same: what it waits for is the routes overlapping it that the peer does not hold, wherever the walk is. For a block withdrawn early in a dump, around older routes, that is all of them, at most the dump itself for a block that covers the table |
+| Work to decide on a withdrawal | One path of the trie each time it is asked. During a walk also one pass, in paces, over the routes of the Loc-RIB that overlap it, the routes the peer holds included, which are only looked at. Charged to `HoldLimits` |
+| Work for each pending announcement | A later change: one insertion and one removal in the trie, also for tables that never overlap. A walked one: a note and a lookup in `walked`, and the trie's two only if something asks while it is pending (#706) |
+| Memory | At most two trie nodes for each pending announcement, for each session, and one more for a route with an older part: 48 bytes a node for IPv4, 56 for IPv6; none for routes a walk has yet to reach. So at most 288 MB, without parts, if 3M IPv4 changes are pending to one peer that does not read. Each pending entry also grows by 8 bytes, for a withdrawal's time. The storage is dropped outside the lock once nothing is pending. A withdrawal that waits: a prefix, a time and how far it has looked |
+| Starvation of a withdrawal | Routes made after it delay it only where they stand in for a route that was withdrawn unsent and was to take over from it, and only in that route's place. Such churn holds it back while the controller keeps withdrawing the replacement faster than the peer reads one UPDATE, as it must: at each moment the peer would be left without a route the table has. Merging two parts can add the prefix around them, inside the route that has them |
+| Starvation of End-of-RIB | Likewise. Its time is fixed. In the model, with six changes for each UPDATE read, one of the initial routes withdrawn at each step and a block around everything made and withdrawn too, it went after 20 steps (34 with no such churn); before rule 2 was confined to the part, not within 1,500 |
+
+**Waiting for something that never goes** is impossible. What a removal waits for is in the index,
+so it is owed and may be sent at any time, or the removal puts it there itself. A route that
+stops being sendable (policy, next hop, suppression, size) leaves the Adj-RIB-Out, so it leaves
+the index too. A slow peer delays everything alike; a closed session drops it all.
+
+### Where else it applies
+
+- **ROUTE-REFRESH.** A route sent again is already at the peer, but counts as unsent until it
+  goes. At most a few UPDATEs' worth is pending at a time.
+- **A change of export policy or of ROAs** changes the peer's table when the re-evaluation is
+  asked for, and the walk that follows carries it out. ROAs are live a little earlier, as the
+  validator gets them, and a route that happens to be evaluated in between is judged by them
+  already. Such a route can leave a gap until the re-evaluation is asked for: for this promise
+  the table changes then. Where a block becomes Invalid and an overlapping route becomes Valid
+  by the same change (ADR-090), the table always covered the address, so the peer does too.
+- **Peers at different speeds.** Everything is per session.
+- **Received routes** follow the same rules, in the order the daemon applied them. One UPDATE, or
+  one batch of events, is one step, so a replacement inside it leaves no gap.
+
+### What a walk marks (#706)
+
+Measured on a quiet machine at 3M IPv4 routes, the index as first built (one insertion and one
+removal for every walked prefix) took 9–10% of a full-table send's samples, and the advertise and
+reset phases about 26% more CPU than before this record (issue #706). A walk's prefixes are now
+**noted** instead (`overlap::Unsent`): the visit that finds an announcement owed records the prefix
+and its `seq` in `walked`, and the time the walk gave it, one time for all the notes. The index
+proper holds later changes, and walked prefixes that something asked about while they were pending.
+
+- **Every reader asks through one door.** `Unsent::index` first puts in the index every note whose
+  entry in `walked` is still the same (`seq` equal), with its time, and only then hands out the
+  index. Rule 1's question (`may_go`, `blocking`), rule 2 (`inherit`), End-of-RIB's question and
+  every insertion and removal outside a walk's visit go through it. Two do not: a removal for an
+  UPDATE sent, which takes the note with the entry in `walked`; and End-of-RIB's oldest time, which
+  counts the notes' time while there is one. A note of another time puts the earlier notes in
+  first, so each keeps its own.
+- **Why the rules still hold.** The index that any reader sees is the one that putting each walked
+  prefix in at its visit would have made. Between a visit and the moment a note is put in, the
+  only changes made to the index were by readers or changes that would themselves have put the
+  note in first, and a sent prefix, which the index would have lost anyway. A note counts only
+  while its entry is pending, so it never stands for a prefix sent since; and the first note is
+  always one that counts (`Unsent::left` drops those before it), so End-of-RIB's oldest time is
+  exact. The proof under "Why it holds" therefore applies unchanged.
+- **Bound.** At most `NOTED_MOST` notes (twice `HOLD_PREFIXES`); past that they go into the
+  index, which changes no answer, only the cost. In the common case the notes follow `walked`,
+  which holds a few UPDATEs' worth, so the bound is not reached.
+- **Why this is not the rejected "keep the index only when needed".** That would build the index
+  from everything pending, 3M in the worst case, while a withdrawal waits. Here only walked
+  prefixes are noted, and at most `NOTED_MOST` of them are put in at once.
+- **Checks.** `check_unsent`, after every pump of every test, counts the notes with the index and
+  checks that the first note counts. Negative controls: `Mutant::WalkedLeftOut` (a note is dropped
+  when the index is asked) fails
+  `transient_coverage_tests::no_gap_when_the_old_route_is_withdrawn_while_the_walk_has_the_new_one_pending`
+  and the system model (`negative_control_walked_left_out`); `Mutant::WalkedNotBounded` fails
+  `overlap_tests::the_notes_of_a_walk_are_bounded`; `Mutant::WalkedIndexedAtOnce`, the index as
+  before, fails the counted-cost test
+  `transient_coverage_tests::a_walk_that_nothing_overlaps_leaves_the_index_alone` (no insertion
+  while a 5,000-route initial walk is sent; 5,000 or more before).
+
+### What stays as fast
+
+A withdrawal that overlaps nothing unsent takes ADR-082's path, after one look at the trie. What
+is added everywhere is the trie's upkeep. Before this is accepted as done, ADR-082's figures have
+to be measured again, against `main`, on a quiet machine: single changes behind a batch; a bulk
+load and a bulk withdrawal, of one length and of mixed lengths, in prefix order and at random;
+and memory with a large load pending. No figure is claimed here.
+
+### Alternatives
+
+- **The time with the withdrawal, and a cursor over the table** (this record's first version). A
+  waiting withdrawal walked the table inside its block, sending what was unsent and early
+  enough. It needs no index, and its rule is equivalent. A second model, of the mechanism this
+  time, showed what it costs to get right. Each withdrawal has to be told of every unsent route
+  withdrawn inside it, and to keep the ranges owed. The fixed number of those, and starting
+  again beyond it, let churn hold a withdrawal back for ever. The cursor must pass a route only
+  once the session has accepted it. And a block full of routes already sent is visited in full if
+  anything at all is unsent: some 1,500 holds at 3M routes. None of this exists with the index.
+  It is the fallback if the index proves too slow.
+- **A sorted set of unsent prefixes** (`BTreeSet`) in place of the trie. Less code, and perhaps
+  cheaper to keep. But it finds what overlaps, not what overlaps *and is early enough*. A block
+  with many later routes inside is searched past all of them, in several holds, with a cursor;
+  and inheriting means visiting each route.
+- **Keep the index only when a withdrawal really overlaps something.** The decision is already that
+  cheap: one path, or only the top node if nothing is old enough. The upkeep cannot be put off
+  in the same way: to build the index when first needed is a pass over everything pending, 3M in
+  the worst case, while the withdrawal waits.
+- **A withdrawal waits for any overlapping unsent announcement, whenever it was made.** Simplest:
+  no times, no rule 2. But End-of-RIB would wait for an empty queue, which steady churn never
+  allows, and addresses stay blocked longer than the controller asked: withdraw a /8, then
+  load 100,000 routes inside it, and every other address of the /8 stays blocked until the load
+  is out. A withdrawal may be there to free an address that should never have been blocked, so
+  its delay may not depend on what is asked for later.
+- **A withdrawal that overlaps something waits for the whole earlier backlog.** No index of times,
+  and simple to prove. ADR-082 measured 6.6 to 6.9 s at p99 for that wait.
+- **Announcements first in every window.** Fixes cause 1 only, and an unrelated withdrawal would
+  wait behind every announcement.
+- **Strict order, without ADR-082's lane.** The same wait behind the backlog for every change, and
+  does not fix causes 3 and 4.
+- **Keep every version of every prefix,** and send them all in order. Literal, but the backlog
+  is then bounded by the number of changes instead of by the table.
+- **Wait for the walk to pass the block**, as this record's second version did. No second way to
+  visit prefixes, but a withdrawal late in the table waited for the whole walk: 122 turns of the
+  model for a block split during a dump, and 126 in place of one during a re-evaluation that
+  changed nothing.
+- **Inherit for every covering route as a whole**, also the second version: simpler by one field,
+  and without a bound (see "Why only for that part").
+- **Keep every inherited part.** Exact, but their number is bounded only by the changes made.
+- **Leave it to the controller,** which can withdraw once the router holds the new routes. That
+  is today's workaround. It makes every controller solve it, for every peer.
+
+### Open questions
+
+1. **Exemptions** (owner). Should an announcement also wait for an earlier overlapping announcement,
+   and a withdrawal for an earlier overlapping withdrawal? **Decided 2026-12-21: no.** The promise
+   was reworded to the coverage invariant, which does not need it.
+2. **`advertisement_interval`** (owner). May a withdrawal go while the covering route's new
+   attributes are held? **Decided 2026-12-21: yes**, as stated under "Not promised", where the
+   deviation from RFC 4271 §9.2.1.1 it rests on is recorded.
+3. **The cost of the index.** Measured (#706): 9–10% of a full-table send, from the walk's own
+   prefixes. Those are now noted instead (see "What a walk marks").
+
+   Measured again on a quiet machine (2026-12-22, 3M IPv4 routes, one receiver, medians of 3):
+
+   | CPU seconds | Before this record | As first built | Now |
+   |---|---|---|---|
+   | Send the table | 2.06 | 2.68 | 2.21 |
+   | Send it again after a reset | 2.05 | 2.60 | 2.23 |
+
+   About 75% of the cost is gone. 0.15–0.18 s remains (+7–9%), outside the noise. **Decided
+   2026-12-24 (owner): accepted**, to be
+   looked at again only if benchmarks show a severe regression or a bottleneck. It is about 0.06 µs a route, in the queue's look-ups in `walked` and
+   the pending changes, with no single part to remove, and it buys the promise that an address
+   stays covered.
+
+### Evidence
+
+**The rules**, in an abstract model that sends any pending change at any time, so it covers
+packing, lanes and walks alike. The form that was tested keeps the time with the withdrawal:
+
+| Rules | Runs | Runs that broke the promise |
+|---|---|---|
+| none (today) | 500,000 | 38,025 |
+| without rule 2 | 500,000 | 459 |
+| without End-of-RIB's part | 500,000 | 1,224 |
+| all | 500,000 | **0** |
+
+**The mechanism**, in a second model with holds, windows, lanes, walks and their follow-ups,
+policy changes by prefix, ROUTE-REFRESH, Graceful Restart, deferred families, `CompleteReplay`,
+too-large routes and `advertisement_interval`. The judge, which sees only the messages and the
+controller's changes, and both generators of changes were written by two separate reviewers, not
+by the author of the design. Every run must also end, with the right table:
+
+| Variant | Runs | Gaps | Stuck or wrong at the end |
+|---|---|---|---|
+| **all parts** | 4,160,000 | **0** | **0** |
+| a removal does not wait | 100,000 | 46,481 | 0 |
+| no inheriting | 100,000 | 2,993 | 0 |
+| a withdrawn route's part is not handed on | 100,000 | 96 | 0 |
+| End-of-RIB does not ask | 100,000 | 129 | 0 |
+| End-of-RIB's time is the start of the session | 100,000 | 39 | 0 |
+| what a walk has yet to reach is ignored | 100,000 | 1,621 | 0 |
+| a too-large route withdrawn by the packer | 100,000 | 3,271 | 0 |
+| a too-large route keeps its stamp | 100,000 | 798 | 0 |
+| a visit that finds a rejected route is no loss | 480,000 | 12 | 0 |
+| an old withdrawal is not evaluated again | 480,000 | 30 | 0 |
+| a removal goes back to routes it has looked at | 480,000 | 0 | 2 |
+
+The second version was tested in the same way, and these of its parts are unchanged; each was
+removed in turn:
+
+| Variant (second version) | Runs | Gaps | Stuck or wrong at the end |
+|---|---|---|---|
+| a change ahead of a walk keeps its own time | 100,000 | 91 | 0 |
+| a withdrawal's time is its first mark | 100,000 | 908 | 767 |
+| inheriting in the middle of a step | 100,000 | 7 | 0 |
+| what is waited for may be held back by End-of-RIB | 100,000 | 0 | 500 |
+| a walk does not inherit | 600,000 | 42 | 0 |
+
+The rare ones, a few in 100,000 runs or fewer, would be missed by a random test, so each needs a
+test of its own. Drafts of every version failed these models, with gaps or stalls, and were
+corrected: the removal that goes back for ever was found in this way, in 24 of 3,840,000 runs.
+
+The trie was compared with a plain map, searched in full, over 30,000 random sequences of
+operations: no difference. With the subtree mark never passed down, more than half of 2,000
+differ. These models are evidence for the design, not for an implementation, and their turns are
+not times.
+
+**The daemon.** `daemon/transient_coverage_tests.rs`, judged from the UPDATEs alone, in both
+families. Before the implementation these failed:
+
+- `no_gap_behind_a_full_session_queue` (causes 1 and 2);
+- `no_gap_when_the_old_route_is_withdrawn_during_the_initial_walk` (3);
+- `no_gap_when_the_old_route_is_withdrawn_during_a_policy_walk` (3);
+- `no_gap_when_end_of_rib_removes_the_old_route` (4);
+- `no_gap_when_the_old_route_grows_too_large` (5);
+- `no_gap_when_a_route_once_too_large_replaces_the_old_one` (6);
+- `no_gap_when_unsent_changes_change_again`: the sequences of the table above;
+- `outbound_pacing_tests::a_split_behind_a_batch_backlog_leaves_no_gap`, over TCP (2).
+
+These pass and must go on passing: `no_gap_while_the_session_queue_has_room`;
+`the_oracle_sees_a_controller_that_breaks_before_it_makes` (the control for the check itself);
+and `a_withdrawal_does_not_wait_for_routes_originated_after_it`, which the simplest alternative
+would fail.
+
+The same file has a scenario for each part of "How it is kept", and
+`each_scenario_fails_without_the_part_it_is_for` switches that part off and requires the scenario
+to fail. After every pump the index is compared with what the Adj-RIB-Out owes (`check_unsent`).
+`daemon/overlap_tests.rs` has the parts that no scenario shows, among them the limits on how far a
+withdrawal looks. `daemon/system_model_tests.rs` checks the promise after every UPDATE and
+End-of-RIB, over random sequences of everything that changes a route (invariant 9), and
+`ironbgp-rib` compares the trie with a plain map in a property test.
+
+---
+
+## ADR-102 — The container image runs as a non-root user and raises two file capabilities itself
+
+**Date:** 2026-12-22
+**Status:** Accepted (owner decision 2026-12-22; issue #239, gate PR-9).
+
+### Context
+
+The image's `ironbgpd` stage set no `USER`, so the daemon ran as root with every capability
+the container runtime grants. It needs two:
+
+- `CAP_NET_BIND_SERVICE`, to listen on port 179 where low ports are privileged (the host
+  network, or `net.ipv4.ip_unprivileged_port_start` at its default of 1024);
+- `CAP_NET_ADMIN`, to write kernel routes over rtnetlink when `fib_install = true`, the
+  default.
+
+TCP MD5, `IP_MINTTL` and reading routes need neither (checked as a user with none).
+
+Granting them to a non-root process in a container is the hard part. `docker run --cap-add`
+and Kubernetes' `capabilities.add` put a capability in the bounding set only, so a non-root
+process does not hold it; ambient capabilities have no stable Kubernetes setting. A file
+capability with the effective bit (`setcap ...=ep`) is made effective at `execve`, but
+capabilities(7) refuses to start such a binary at all ("execve(2) fails with the error
+EPERM") wherever one of its capabilities is not in the bounding set, so a container without
+`--cap-add=NET_ADMIN`, which `fib_install = false` does not need, could not start.
+
+### Decision
+
+1. **The image runs as `10179:10179`** (`ironbgpd`), which owns `/etc/ironbgpd` (a config
+   file mounted alone there has a writable directory for the state kept beside it) and
+   `/var/lib/ironbgpd`, the working directory.
+2. **The binary carries both capabilities as permitted-only file capabilities**
+   (`setcap cap_net_admin,cap_net_bind_service=p`). At `execve` the process gains each one
+   that the runtime left in its bounding set, permitted but not effective.
+3. **`main` makes them effective before the Tokio runtime starts a thread**
+   (`ironbgp_sys::raise_capabilities`, capget/capset). Capabilities belong to each thread
+   and a new thread copies its creator's, so this must come first; `main` builds the runtime
+   itself instead of `#[tokio::main]`. It logs `effective capabilities` at INFO, and a WARN if
+   the raise fails.
+4. **As root, or with systemd's `AmbientCapabilities=`, the raise changes nothing.** A host
+   install is unaffected.
+5. **The e2e harnesses and labs run the daemon as the image's user too** (since
+   2026-12-29; until then as root, because their scripts address interfaces and their
+   configurations were readable by their owner only). A harness makes its configuration
+   readable and runs `ip` as root with `docker exec --user=0:0`. A lab's entrypoint
+   addresses the interfaces as root and starts the daemon with `setpriv`.
+
+### Options considered
+
+- **A non-root image that documents root for kernel routes.** No new code, but with
+  `fib_install` on by default most containers would run as root anyway.
+- **`setcap ...=ep`.** No raise needed, but the container fails to start without
+  `NET_ADMIN` (above).
+- **The `caps` crate for capget/capset.** Safe API, but a dependency in place of two
+  syscalls in `ironbgp-sys`, the crate that holds this project's `unsafe` code.
+
+### Consequences
+
+- About 70 lines of `unsafe`-using code in `ironbgp-sys` (`capabilities.rs`), with its
+  safety argument at each call and unit tests of the capability arithmetic and of a raise
+  on the running kernel.
+- With `--security-opt no-new-privileges` the file capabilities count only as far as the
+  process that calls `execve` holds them (Linux `security/commoncap.c`: the new permitted
+  set is intersected with the old). runc holds them, so the daemon keeps both as the
+  container's own command, and has neither behind `--init` or a shell. (Settled 2026-12-27
+  with Docker 29.10 and runc 1.5; this record had left it open.)
+- A capability that the configuration needs and the process lacks is a WARN at startup
+  (`privileges.rs`). Before, the default log level showed nothing until the first route
+  failed to install.
+
+### Evidence
+
+`tools/ironbgp-e2e/tests/image_user.rs`: the configured user; every thread's uid, gid and
+capabilities as capabilities(7) predicts under `--cap-add=NET_ADMIN`, the defaults and
+`--cap-drop=ALL`; binding 179 with `ip_unprivileged_port_start=1024`, with a control that
+drops the capability and must fail; a route installed in the kernel by the unprivileged
+daemon. Negative controls, each failing those tests: no `USER`; `=ep`; a daemon that never
+raises; a raise after the runtime starts. Required capabilities for operators:
+[deploy guide, Privileges](docs/src/deploy/index.md#privileges).
+
+---
+
+## ADR-103 — Until End-of-RIB, a peer that may hold our routes stale is sent the withdrawal of a prefix this session never announced
+
+**Date:** 2026-12-22
+**Status:** Accepted (issue #703, option A, the owner's decision of 2026-12-21). The answer for
+an unknown prefix and its bound are this record's conservative choice, for the owner to confirm.
+
+### What prompted it
+
+A lab run with 500,000 IPv4 and 125,000 IPv6 routes at FRR (#703): the router kept the previous
+session's routes stale (RFC 4724), and six withdrawals the controller asked for while the new
+session's first table was being sent took effect only at End-of-RIB, 17 to 19 s later.
+
+**The cause, confirmed in a test** (`a_prefix_withdrawn_before_the_walk_reaches_it_is_withdrawn_before_end_of_rib`,
+run against `main` at 5c71cc0a): the peer holds a prefix stale, the initial walk has sent four
+UPDATEs and has yet to reach it, and the controller withdraws it. No UPDATE was sent for it at
+all; End-of-RIB removed it, as UPDATE 297 of 298, after the whole walk, in both families. The
+new session's Adj-RIB-Out starts empty, so it held nothing for the prefix, and "a withdrawal
+is owed only if the peer was sent the route" (`AdjRibOut`'s "what the peer holds") found
+nothing to withdraw. A prefix the walk had visited but not yet sent was the same: removed from
+the Adj-RIB-Out unsent, it owed nothing.
+
+### What the RFCs say
+
+Fetched 2026-12-22 from rfc-editor.org.
+
+- RFC 4724 §4.2: "When the Receiving Speaker detects termination of the TCP session for a BGP
+  session with a peer that has advertised the Graceful Restart Capability, it MUST retain the
+  routes received from the peer for all the address families that were previously received in
+  the Graceful Restart Capability and MUST mark them as stale routing information." And: "The
+  Receiving Speaker MUST replace the stale routes by the routing updates received from the peer.
+  Once the End-of-RIB marker for an address family is received from the peer, it MUST
+  immediately remove any routes from the peer that are still marked as stale for that address
+  family." And: "if the "Forwarding State" bit for a specific address family is not set in the
+  newly received Graceful Restart Capability, ... or if the Graceful Restart Capability is not
+  received in the re-established session at all, then the Receiving Speaker MUST immediately
+  remove all the stale routes from the peer that it is retaining for that address family."
+- RFC 8538, the only RFC that updates RFC 4724, rewrites §4.2's retention sentence (consecutive
+  restarts delete stale routes only without the "N" bit) and makes the stale timer mandatory. It
+  does not change the replacement or the End-of-RIB sentence.
+- RFC 4271 §3.1: a route is withdrawn by "the IP prefix that expresses the destination for a
+  previously advertised route can be advertised in the WITHDRAWN ROUTES field in the UPDATE
+  message, thus marking the associated route as being no longer available for use". §9: "If the
+  UPDATE message contains a non-empty WITHDRAWN ROUTES field, the previously advertised routes,
+  whose destinations (expressed as IP prefixes) are contained in this field, SHALL be removed
+  from the Adj-RIB-In." §9.2: "All newly installed routes and all newly unfeasible routes for
+  which there is no replacement route SHALL be advertised to its peers by means of an UPDATE
+  message." No RFC that updates RFC 4271 changes these clauses; RFC 7606 changes how a malformed
+  UPDATE is handled, which a withdrawal with no attributes is not.
+
+So a route the peer holds stale is "previously advertised", by the earlier session, and a
+withdrawal removes it at once. Nothing forbids withdrawing a prefix this session has not
+announced; at a peer that holds no route for it, the clause above has nothing to remove.
+End-of-RIB is the clean-up, not the only way out, and it is not a bound: it comes after the whole
+initial update, and after `CompleteReplay` (ADR-062).
+
+### Decision
+
+1. **The window.** For each session and family, from Established until that family's End-of-RIB
+   is handed to the session (`AdjRibOut::open_stale_window`, `close_stale_window`). It opens when
+   our OPENs carry a Graceful Restart capability with a Restart Time (`graceful_restart_time`,
+   which lists both families), the peer sent one (a peer keeps our routes only from a speaker that
+   advertised it, and says by advertising it too that it takes part), and this session's OPEN may
+   have set the Forwarding State bit, without which the peer "MUST immediately remove all the
+   stale routes". That is every session after this process's first with the peer
+   (`LocalRestartBits::RE_ESTABLISHING`), and a first one only where configuration lets the first
+   OPEN set it (ADR-027, ADR-073: `DaemonState::first_open_may_preserve`, either way the replay
+   hold ends). The system model found the version without this last condition: on a first
+   session with F clear it withdrew prefixes the peer had never held.
+2. **What is owed.** In the window, a change made outside a walk that leaves the Loc-RIB with no
+   route for a prefix, whose withdrawal the Adj-RIB-Out does not owe already, owes it
+   (`AdjRibOut::owe_stale_withdrawal`, `daemon::stale_window`): an origination withdrawn, a
+   received route withdrawn, a re-import, a next-hop change, a lost peer's routes, stale routes
+   pruned. Whether the session announced the prefix, or whether this process ever knew it, does
+   not matter.
+3. **How it goes.** As any other withdrawal: pending in the session's set of later changes, a
+   single API change ahead of the backlog (ADR-082), and held by ADR-101's rule 1 behind the
+   overlapping announcements as old as it, so a stale block's replacements go first. It is built
+   from the Adj-RIB-Out when it is sent, so if the prefix is announced again meanwhile, or
+   another route supplies it, the route is sent instead. A route the peer may hold stale never
+   settles a change back (`InsertOutcome::Held`): the table does not know its attributes, and a
+   stale route stops being stale only when an UPDATE replaces it.
+4. **An unknown prefix through the API.** `WithdrawOriginatedRoute` for a prefix this process
+   does not originate answers `OK`, as it did; `WithdrawOriginatedRoutes` counts the request's
+   prefixes, as it did. `OK` says what it said: the daemon originates no route for the prefix.
+   In the window, each such peer is now also owed its withdrawal, within the bound. As before, a
+   successful call is not evidence that a peer has been sent anything. No new error or field: a
+   refusal would fail a controller's replay of removals on exactly the prefixes this is for, for
+   something it cannot act on, and the RIB change is made either way.
+5. **The bound.** At most `STALE_WITHDRAWALS_MOST` (262,144) such withdrawals owed at once, per
+   session and family. Invariant: the Adj-RIB-Out's set of them never holds more, and an entry
+   leaves when its UPDATE is accepted or the session ends. Past it, the withdrawal is not owed,
+   `ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}` counts it, and the peer keeps the
+   stale route until End-of-RIB removes it, as before this record. Each prefix is counted once
+   per window, for the first 4,096 (`DEFERRED_SEEN_MOST`); past that every request is counted, so
+   the count may exceed the prefixes, never fall short. The first deferral of a window logs one
+   WARN naming the peer, the family and the limit, and the window's End-of-RIB logs one with the
+   count; the API answer stays OK (Decision 4).
+
+   **Past the bound this is best-effort acceleration with eventual reconciliation, not a
+   withdrawal deadline.** A deferred route is removed only if one of these holds: this session
+   sends End-of-RIB for the family, or the receiver's stale timer is finite. If the session fails
+   before End-of-RIB, the next session's window starts empty and does not carry the obligation;
+   a receiver that negotiated RFC 8538's N bit and disabled its stale timer can then keep the
+   route indefinitely, until a later session's End-of-RIB. Any value of the bound is correct
+   under that assumption; the value decides how much is reconciled early.
+
+   **Cost at the bound, measured** (2026-12-22, 2^18 entries): the Adj-RIB-Out's set takes
+   2.6 MiB for IPv4 and 7.9 MiB for IPv6 (segments of 5- and 17-byte slots); the session's pending
+   set takes 17.9 and 24.9 MiB for its entries plus 1.3 and 4.3 MiB for its order. About 22 MiB
+   for IPv4 and 37 MiB for IPv6, so **some 60 MiB per peer with both families full**. The
+   deferred-prefix set adds under 0.1 MiB. The bound is reached only by a peer that reads slower
+   than a controller withdraws prefixes it does not have. Management requests are bounded beside
+   it (ADR-096).
+
+   **Load hazard.** Withdrawals sent during the dump take CPU and session capacity that the dump
+   would otherwise use. A dump that only just beat the receiver's stale deadline can be pushed past
+   it, and the routes it had not yet refreshed are then removed at the receiver until they are
+   sent. This is a limitation: load qualification has to cover a restart with the window full.
+
+### Not covered
+
+- **A walk's own visits.** A route the initial walk or a re-evaluation finds rejected by export
+  policy is still left to End-of-RIB, as is a change that only excludes a route still in the
+  Loc-RIB (export policy, next hop, the peer being the route's source). "Withdrawn" here means the
+  table has no route.
+- **Selection deferral, the common restarting-speaker case** (RFC 4724 §4.1, ADR-089). After a
+  restart of this process, nothing is decided for a family until its deferral gate opens, and a
+  prefix withdrawn meanwhile is left to End-of-RIB. That is the usual path for a restarting
+  speaker, so for it this record mostly accelerates removals decided after the gate opens.
+- **A session lost again before its withdrawals go.** They go with it (RFC 4271 §3.1), and the
+  next session's window starts empty. A controller can ask again: the API takes unknown prefixes.
+  (Since ADR-122, decision 9, the last ones asked for as urgent are owed again in each new session.)
+- **ADD-PATH**, not implemented. With it, a prefix alone does not name the path to withdraw; this
+  has to be revisited then (the owner's note on #703).
+- **Withdrawals that change nothing.** A re-import propagates every prefix of the peer's
+  Adj-RIB-In, so in the window a prefix no route supplies, one rejected at import for instance, is
+  withdrawn too. A re-import can so owe up to the bound in useless withdrawals, sent ahead of the
+  rest of the dump (see the load hazard, Decision 5). A peer that holds no such route is
+  unaffected (RFC 4271 §9).
+- **A stale withdrawal still owed after End-of-RIB.** End-of-RIB does not wait for the pending
+  changes, so one may still go after it, to no effect. From End-of-RIB on, the Adj-RIB-Out no
+  longer counts such a prefix as held by the peer (`peer_holds`), so ADR-101's ordering does not
+  wait on it.
+- **A replay that changes a route the dump already sent, toward a peer with an MRAI
+  interval** (#180, ADR-091). The change is held: the peer gets the older version first, End-of-RIB
+  may go before the newer one arrives, and the newer one follows when the interval ends.
+- **Our OPEN without Graceful Restart, or with a Restart Time of 0.** No window opens, whatever
+  the peer advertised: it keeps nothing of ours (RFC 4724 §4.2).
+- **A first OPEN that may set F only once the replay completes.** The window is decided at start
+  (`FirstOpenForwarding::may_preserve`): if the replay hold ends by its timeout, the OPEN sends
+  F = 0 and the peer keeps nothing, yet the window opens. Harmless, within the bound, and pinned
+  by a test.
+
+### What a controller that only replays gets
+
+A removal decided while the daemon was down is unknown to the new process. A controller that
+only replays leaves the router's stale copy until End-of-RIB, or the router's stale timer
+(`a_prefix_removed_while_the_session_was_down_waits_for_end_of_rib_unless_asked`). One that
+withdraws such prefixes again during its replay has them withdrawn before End-of-RIB
+(`a_prefix_removed_while_the_session_was_down_is_withdrawn_when_asked`). A lab's withdrawal
+limit should follow from this, not be raised to pass.
+
+### Options considered
+
+- **Option B: accept the delay** and record its bound. Not chosen by the owner: the delay grows
+  with the table, about 20 s at 625,000 routes, and a removed block stays in force meanwhile.
+- **Keep what the previous process announced** and withdraw from that. The daemon does not keep
+  it across a restart, and the peer's stale table is the peer's: what it retains depends on its
+  own state and timers. The controller knows what it removed.
+- **End-of-RIB waits for the stale withdrawals.** Not needed: End-of-RIB removes those routes
+  anyway, and making it wait would only delay it.
+- **No bound,** as the API's own request limits do bound each call. Not chosen: churn of distinct
+  unknown prefixes toward a peer that does not read would grow without one.
+
+### Consequences
+
+- A withdrawal of a prefix the peer holds stale reaches it within the same delays as any other
+  single change (ADR-082), or behind what replaces it (ADR-101), not after the initial update.
+- Tests (`daemon::transient_coverage_tests`, the receiver applying RFC 4724 §4.2 and RFC 4271
+  §9): before the walk reaches the prefix; while the walk has it pending; a stale block replaced
+  by its halves (no address uncovered after any UPDATE, the block's withdrawal before
+  End-of-RIB, at most 4 UPDATEs of a 200-route backlog first); a prefix removed while the session
+  was down, asked again and not; announced again before the withdrawal goes; another route
+  supplying it; the bound driven past (10 asked, 4 owed, 6 counted, all gone at the end); after
+  End-of-RIB nothing is sent; a peer without Graceful Restart is sent nothing; a new process's
+  first session owes them only if its first OPEN may set F; a lost session drops what it owed.
+  `daemon::system_model_tests::a_withdrawn_announcement_never_sent_sends_no_withdrawal` and the
+  random sequences count every withdrawal of a prefix a mock peer does not hold. Both families each. `ironbgp-rib`:
+  `a_stale_route_is_owed_its_withdrawal_until_announced_or_sent`.
+- Negative controls: `Mutant::StaleWithdrawalSuppressed` (four scenarios: no explicit
+  withdrawal), `Mutant::RemovalsDoNotWait` (the stale block: an address uncovered),
+  `Mutant::StaleWithdrawalsUnbounded` (more owed than the bound), `Mutant::StaleWindowNeverCloses`
+  (an UPDATE after End-of-RIB), and in `ironbgp-rib` `Mutant::StaleShadowsRoute` (a route
+  announced again owes its withdrawal).
+
+---
+
+## ADR-104 — Received routes share one attribute set per distinct value, across UPDATEs and peers
+
+**Date:** 2026-12-22  
+**Status:** Accepted (#506, memory study of 2026-12-22). Settles ADR-025's open question.
+
+### Context
+
+Every route of one UPDATE shares one `RareAttrs` (communities, large and extended
+communities, CLUSTER_LIST, AGGREGATOR, OTC, unknown attributes), and its Adj-RIB-In,
+Loc-RIB and Adj-RIB-Out copies share it. UPDATEs with equal values each made their own.
+With a full table from 8 peers the study counted 958,378 sets (168 bytes each, plus their
+vectors: 153.5 MiB, 8.1% of the heap) holding 224,350 distinct values, 253,214 when counted
+per peer. Communities repeat across UPDATEs and across peers; whole attribute sets and
+AS_PATHs do not (every eBGP peer's paths start with its own AS), so only the rare
+attributes are worth sharing beyond the UPDATE.
+
+### Decision
+
+1. **Where.** `process_update` passes each UPDATE's set through
+   `DaemonState::received_attrs`, a `RareAttrsInterner` (ADR-025) separate from the
+   originated one, before building its routes: one lookup per UPDATE, not per route.
+   Daemon-wide, not per peer: the study found 11% fewer distinct values that way, and a set
+   is attribute values only, nothing about its source.
+2. **What is shared.** The set as received. A route that import policy changes copies it
+   first (`Arc::make_mut`; the interner's own reference guarantees a copy), and that copy
+   is not interned. The Adj-RIB-In always holds the received set, so the policy's copy
+   never reaches another route.
+3. **Counting work.** Every route an UPDATE names counts toward the next sweep, as do the
+   routes deleted at a session's end (`delete_connection_routes`), a family flush and a
+   Graceful Restart sweep (End-of-RIB or Restart Time). The sweep runs after each UPDATE
+   when due, by ADR-025's rule, so the interner keeps its bound: after a batch, fewer than
+   1,024 entries or fewer than twice the sets in use at the last sweep.
+4. **Settling.** A sweep right after an UPDATE can find a set still referenced by a table
+   that lets go of it later: an Adj-RIB-Out updated when its peer is sent the change, or a
+   session's tables, dropped off the lock (`retire_off_lock`). The next sweep due by count
+   may then be far off. So the heartbeat asks `settle_due()` under its read lock: true once
+   there has been interner work since the last settle and none since the previous
+   heartbeat. A settle sweeps one eighth of the table under the write lock (the table is
+   split into 64 shards by hash, and a settle sweeps 8), and a pass over all of it is due on
+   each quiet heartbeat until it is done (`SETTLE_TICKS`, 8): measured in release at
+   224,350 sets, every one in use, 0.23 ms a settle, against 1.6 ms for a whole sweep. Work
+   during a pass restarts it. A table can hold a set longer
+   than that (an Adj-RIB-Out whose peer is not reading), and its letting go is not work
+   the interner sees, so while the interner holds entries it settles again on quiet
+   heartbeats: after 1, then after twice as many each time a retry frees nothing, at most
+   `SETTLE_RETRY_MAX` (64) apart, and after 1 again once one frees something. Once routes
+   stop changing, within 9 heartbeats of the last holder letting go (72 at most), the
+   interner holds only sets in use; under continuous churn it never settles and the count
+   rule applies. A retry is a pass, an eighth of the table a heartbeat.
+5. **Observability.** `ironbgpd_rib_shared_attribute_sets{kind}` (received, originated) each
+   heartbeat. The soak judge requires it not to grow between rest phases.
+6. **Checks.** With the `invariants` feature, every Adj-RIB-In route's set must be the
+   interned allocation for its value (`RareAttrsInterner::holds`); a violation is logged at
+   ERROR and panics. Each heartbeat checks 8,192 routes of one Adj-RIB-In in turn, under the
+   read lock; the whole walk runs one heartbeat in 64 when the tables hold at most 100,000
+   routes (`ironbgp_rib::invariants`).
+
+### Options considered
+
+- **Per-peer interners.** 13% more sets, and a peer's interner could be dropped with it; but
+  the daemon-wide one is freed the same way by its sweep, so nothing gained.
+- **Intern every route after import policy.** Would also share policy-changed sets (an
+  import policy that adds a community to a whole table), at one lookup per route instead of
+  per UPDATE. Not measured; the study's workload has no import policy. Left open.
+- **`Weak` entries.** As in ADR-025: a dead `Weak` pins its allocation, so a sweep is needed
+  anyway.
+- **Sweep only on the heartbeat.** Simpler, but a sweep of 224,000 entries every second of
+  churn, under the write lock; the count rule makes it O(1) per route amortized.
+
+### Consequences
+
+- About 16 bytes per route-peer at 8 full-table peers (the study's counts: 734,000 fewer
+  sets of about 192 bytes each with their vectors, about 134 MiB); measured per route in
+  `crates/ironbgp-rib/tests/memory_received_attrs.rs`, 192 to 0.7 bytes for one-route
+  UPDATEs over 64 distinct values.
+- One hash lookup per UPDATE on the receive path. A peer sending ever-new values grows the
+  interner only with the routes it holds: an unused set is freed by the next sweep or settle.
+- No change in what is selected, stored or sent. A differential test drives a daemon with
+  the interner and one without it through the same random announcements, withdrawals,
+  session losses with and without Graceful Restart, End-of-RIBs and policy re-runs, with
+  import and export policies that rewrite communities, and requires the same Adj-RIBs-In,
+  Loc-RIB candidates and best routes, attribute values included, and the same UPDATEs per
+  prefix to every peer (`daemon/received_interning_tests.rs`).
+
+---
+
+## ADR-105 — Loc-RIB candidates name their peer by a reused 4-byte index, and one candidate is stored inline
+
+**Date:** 2026-12-22  
+**Status:** Accepted (#506, memory study of 2026-12-22). Amends ADR-050's rejection of an
+inline candidate.
+
+### Context
+
+Each Loc-RIB prefix held its candidates in a `Vec<(PeerId, Arc<Route>)>`: a `PeerId` is
+the peer's address, 17 bytes, so a candidate took 32 after padding, and every prefix,
+even one with a single candidate, had a list allocation of its own. ADR-050 rejected
+storing one candidate inline because, with 32-byte candidates, it grew every map bucket
+by 8 bytes. At 8 full-table peers the candidate lists were the largest Loc-RIB structure
+in the study's profile. A second map, `held: AHashMap<PeerId, usize>`, counted each
+peer's candidates.
+
+### Decision
+
+1. **A peer index.** Each Loc-RIB has a `PeerSlots` registry (`ironbgp-rib/src/
+   peer_slots.rs`): slots holding a peer, its candidate count and a generation, a map from
+   peer to slot, and a free list. A candidate is `(PeerIdx, Arc<Route>)`, 16 bytes. The
+   slot's count replaces `held`.
+2. **Reuse without ABA.** A peer is given a slot when it stores its first candidate and
+   gives it back when its last goes, never earlier. A slot is therefore reused only when
+   no candidate names it, so a candidate can never be attributed to a later tenant. The
+   generation is raised at each release, for checks and tests. Debug assertions refuse to
+   read a free slot or to remove from an empty one.
+3. **Selection reads identity, not the index.** `select` passes each candidate's `&PeerId`
+   from its slot to `select_best_among`, so RFC 4271 §9.1.2.2 (f) and (g) and the RFC
+   4456 §9 ORIGINATOR_ID substitution see the same values as before. Index order follows
+   the order peers first stored routes and means nothing.
+4. **One candidate inline.** `SmallVec<[(PeerIdx, Arc<Route>); 1]>` (with `union`) is 24
+   bytes, as the `Vec` was, so the map bucket keeps its size; the winner index uses a
+   `u32::MAX` sentinel instead of `Option<u32>`. A list shrinks back inline when one
+   candidate is left.
+5. **The public API is unchanged.** `best_peer`, `candidates`, `candidate_count`,
+   `best_win_count` and `BestPathChange` still speak `PeerId`; the index stays inside the
+   crate.
+6. **Observability and checks.** `LocRib::peer_slots()` is published as
+   `ironbgpd_rib_peer_slots{afi, state=in_use|allocated}` each heartbeat and judged by
+   the soak (no growth at rest). `LocRib::consistency()` recounts the candidates naming
+   each slot against its count, the mapping and the free list; with the `invariants`
+   feature the daemon runs it one heartbeat in 64 on tables of at most 100,000 prefixes
+   (it is O(table) under the read lock: 0.67 s at 1M prefixes from 4 peers, release build),
+   and on other heartbeats `consistency_slice`, which checks that the candidates of 8,192
+   prefixes name slots in use that map back to them; it logs a violation at ERROR and
+   panics (`ironbgp_rib::invariants`).
+
+### Options considered
+
+- **A generation tag in each candidate.** Would detect a stale index rather than prevent
+  it, at 4 more bytes per candidate. Prevention by releasing only at zero costs nothing.
+- **A daemon-wide peer index.** One registry instead of one per Loc-RIB, but its slots
+  would be released only when both families let go, and the IPv4 and IPv6 tables would
+  share state they do not otherwise share.
+- **`u16` indices.** Would not make the candidate smaller (the `Arc` aligns it to 8).
+
+### Consequences
+
+- At 20,000 prefixes (dhat, requested bytes, `crates/ironbgp-rib/tests/memory_per_prefix.rs`):
+  a Loc-RIB with one candidate a prefix is 81.6 bytes a prefix for IPv4 (113.6 before),
+  129 for the IPv6 mix (161) and 122 for random /128s (154). With 8 peers each sending
+  every route, 26.2 bytes a route-peer (42.2 before). The test's budgets fail the old
+  lists as a negative control.
+- Selection maps an index to its peer through the slot vector, one indexed load per
+  candidate.
+- `ironbgp-rib/src/model.rs` keeps the structure it replaced as a reference model; a
+  property test and the `loc_rib_peer_index` fuzz target compare the two through
+  announcements, withdrawals, session losses, slot reuse, Graceful Restart stale marking
+  and sweeps, and next hops that change.
+
+---
+
+## ADR-106 — Originated routes keep their next-hop watch and their ordered set
+
+**Date:** 2026-12-22  
+**Status:** Accepted (#506 step 3, memory study of 2026-12-22: not taken)
+
+### Context
+
+The memory study proposed two savings for originated routes: not tracking next-hop
+resolution for routes whose next hop is the daemon's own, and dropping the ordered
+`originated_routes` / `originated_routes_v6` sets if the Loc-RIB holds the same facts.
+Either was to be taken only if it was a pure duplicate.
+
+### Decision
+
+Neither is taken.
+
+1. **The next-hop watch stays.** An originated route has no next hop that is the
+   daemon's own. An IPv4 origination always carries the caller's explicit address
+   (`originated_next_hop.rs`: there is no "speaker" form for IPv4), often a helper
+   address for null routing; an IPv6 one carries an explicit address, or none (the
+   "speaker" form, `next_hop = None`), which is already neither watched nor checked.
+   Every address resolves through the kernel's table (`DaemonOracle`), like a peer's,
+   and selection step 1 has no exemption for local routes (RFC 4271 §9.1.2; selection
+   "MUST be performed again" when resolution or IGP cost changes). Not watching would
+   leave an originated route selected after its helper's route is gone.
+   `reresolve_tests.rs::an_originated_route_follows_its_helper_next_hop` shows it, and
+   fails with `Mutant::LocalRoutesNotWatched`, the proposed skip.
+2. **The ordered sets stay.** They hold exactly the prefixes the local-origin peer has
+   a Loc-RIB candidate for: every writer changes both together (`origination.rs`), and
+   `LocRib::insert` never refuses. Their `len` and `contains` readers could read the
+   Loc-RIB instead. But `ListOriginatedRoutes` pages through them in ascending order
+   from a cursor (`grpc.rs`, `originated_page`), and the Loc-RIB has no per-peer
+   ordered index: its only ordered structure holds prefixes with a winner, which leaves
+   out an originated route whose next hop does not resolve and costs O(table) to
+   filter. Keeping the listing resumable and ordered would need an index the size of
+   the set, so the memory would only move.
+3. **The equality is checked.** With the `invariants` feature the daemon checks each
+   heartbeat that each set equals the local-origin candidates, by count (O(1)) and by
+   membership (`check_originated_routes`), and logs at ERROR and panics if not. The
+   membership walk covers a slice of 8,192 entries a heartbeat, and the whole set one
+   heartbeat in 64 when it holds at most 100,000 (`ironbgp_rib::invariants`).
+
+### Consequences
+
+- No memory saved by step 3. The sets cost one masked prefix and B-tree overhead per
+  originated route, small next to the route itself.
+- If a later change inserts or withdraws under `LOCAL_ORIGIN_PEER` other than through
+  `origination.rs`, the invariants check reports the divergence.
+
+---
+
+---
+
+---
+
+## ADR-107 — A peer that refuses the Capabilities parameter gets one OPEN without it, unless that would drop something configured
+
+**Date:** 2026-12-23
+**Status:** Accepted (issue #224; Graceful Restart by the owner's decision of 2026-12-23).
+
+### Context
+
+RFC 5492 §3: when an OPEN with the Capabilities parameter draws a NOTIFICATION with subcode
+Unsupported Optional Parameter, "the speaker SHOULD attempt to re-establish a BGP connection with
+the peer without sending to the peer the Capabilities Optional Parameter." ironbgp never did.
+
+A session without the parameter loses every capability at once and still reports Established. RFC
+4724 erratum 6217 (Held for Document Update) adds that a forged refusal can "downgrade the
+session". Whether to retry is ours to decide: erratum 3882 to RFC 5492, which asked for text saying
+so, was rejected because the clause "is a SHOULD, and thus an implementation decision".
+
+### Decision
+
+1. **One refusal, one OPEN without the parameter.** Only (2, 4) counts, received in `OpenSent` or
+   `OpenConfirm`, for an OPEN that carried the parameter. Every other OPEN carries it. The retry
+   waits the damped `IdleHoldTime`, so a peer that refuses both is offered them in turn, at most
+   once per second and falling to once per 60 s by default. A refusal of our OPEN on a collision
+   candidate counts too, unless the session's own connection is then established.
+2. **The capabilities are kept, and the session stays down, when a session without them would
+   not be the one configured:**
+   - the local or the expected peer AS number needs four octets (RFC 6793 §4.2.1: possible "only
+     if the NEW BGP speaker has a two-octet AS number");
+   - a BGP Role is configured (RFC 9234 §4.1: the speaker "MUST advertise the BGP Role
+     Capability"), strict mode or not;
+   - Graceful Restart lists a family with a non-zero Restart Time (an operator-policy choice;
+     see below);
+   - a capability is required of the peer, or the OPEN offers families without IPv4 unicast;
+   - the peer has established a session with our capabilities since the last `ManualStart`, so the
+     refusal does not show that it lacks support.
+3. **A session without our capabilities uses none of the peer's** (§3: "If either peer has not
+   advertised it, the capability cannot be used"): `SessionInfo::peer_capabilities` is empty.
+4. **It is visible for as long as it lasts**, because it can stay Established for months:
+   `PeerState.opened_without_capabilities`, a line in `ironbgp peer get` and a note in
+   `ironbgp peer list`, and the gauge `ironbgpd_bgp_session_without_capabilities{peer}`. Both
+   outcomes also log a WARN, at most once per attempt. The reason a retry was *declined* is only in
+   that WARN: such a session is not Established, and the session task reports nothing to the daemon
+   about one that is not.
+
+### What such a session loses
+
+Every capability `ironbgpd` offers a peer that qualifies for the retry:
+
+| Capability | Without it |
+|---|---|
+| Multiprotocol, IPv6 unicast (RFC 4760) | No IPv6 route in either direction |
+| Multiprotocol, IPv4 unicast | Nothing: IPv4 unicast is base BGP-4 |
+| Route Refresh (RFC 2918) | Neither side can ask for the table again; a new import policy cannot be applied by asking the peer to resend |
+| Four-octet AS (RFC 6793) | AS numbers are two octets on the wire: one above 65535 shows as AS_TRANS in `AS_PATH`, with the real path in `AS4_PATH` |
+| Extended Message (RFC 8654) | Messages are at most 4,096 octets |
+| Graceful Restart, no families (RFC 4724) | It retained nothing, so nothing is retained either way; the peer is not told we send End-of-RIB |
+
+`ironbgpd` offers IPv6 to every peer and has no setting that says one needs it, so treating it as
+required would switch the retry off altogether. A BGP Role and Graceful Restart with families are
+never lost this way: configuring either rules the retry out.
+
+### Graceful Restart: no retry, by the owner's decision
+
+RFC 4724 does not require staying down. §4.2 only says what the peer does if a session comes back
+without the capability: it "MUST immediately remove" the stale routes it holds from us. Declining
+the retry avoids that, but **not for long**: the same section has the peer delete them once the
+session has not been re-established within our Restart Time, so after `graceful_restart_time`
+seconds staying down protects nothing, and the peer has no session either. The rule also covers a
+peer that holds nothing, which is any peer that never supported capabilities.
+
+**Decided 2026-12-23: no retry.** In the first deployment the router is known to support
+capabilities, so a refusal there is a mistake or a forgery. One that came just after a crash, when
+this process has no memory of an earlier session, would have the router drop every block it is
+keeping. The next attempt with capabilities can still save them. The cost is that a peer that
+really cannot take capabilities stays down while Graceful Restart is configured for it.
+
+Not built: a per-peer choice between Graceful Restart *enabled* (retry, and report that nothing is
+retained) and *required* (no retry), the likely shape for general use. Allowing the retry always,
+after several refusals in a row, or once the Restart Time has passed were the other options.
+
+### When "the peer has accepted capabilities" is forgotten
+
+The evidence is one flag in the session's state machine, in memory only. It is cleared by a
+`ManualStart` from Idle (`StartPeer`, and the automatic restart after a maximum-prefix hold), and
+does not exist in a new state machine:
+
+- **a daemon restart** starts every session without it;
+- **the replacement of a dead session task** (ADR-032) is a new session, without it;
+- **removing and re-adding a peer** likewise.
+
+After any of these, one refusal is enough for one OPEN without capabilities, also from a peer that
+had accepted them. The guard therefore narrows the window for a forged refusal; it does not close
+it. TCP MD5 is what keeps others from sending one.
+
+### An OPEN without capabilities that fails for another reason
+
+It is used up when it is sent. If its connection then fails, or the peer closes it with any
+NOTIFICATION, the next OPEN carries the capabilities again: a peer that does not know them sees
+the full OPEN, refuses it once more, and gets the next one without. That costs one more refused
+connection and the damped wait, not the session. A dial that fails before an OPEN is sent uses
+nothing up.
+
+In a collision (RFC 4271 §6.8) both connections carry the same OPEN, so the one that survives has
+none either and the session goes on over it. If the peer closes the connection as a collision's loser
+and no other takes over here, the session starts again with the full OPEN, as above.
+
+### Options considered
+
+- **Stay without capabilities until an operator restarts the session.** Saves a refused attempt
+  per reconnect, but one forged or mistaken NOTIFICATION would then downgrade the peering for good.
+- **Always retry, as the RFC's text alone suggests.** Brings up sessions that break a MUST (Role)
+  or claim AS_TRANS, and has the peer drop at once what Graceful Restart was to keep a while longer.
+- **Never retry.** The previous behaviour: a plain RFC 4271 peer never comes up.
+
+### Consequences
+
+- A peer without capability support costs one refused connection before each session: about 3 s
+  after a stable one with the default `IdleHoldTime` (1 s, then 2 s).
+- With Graceful Restart configured, such a peer does not come up until it is turned off.
+- A peer that did accept capabilities and then really lost support stays down until its session is
+  started again.
+- TCP MD5, GTSM and the hold time are not capabilities and are unaffected.
+
+---
+
+## ADR-108 — Best-path selection has no age step: RFC 4271's order, and nothing else, breaks a tie
+
+**Date:** 2026-12-23
+**Status:** Accepted (owner decision 2026-12-23; issue #73).
+
+### Context
+
+Between two eBGP routes equal through interior cost, ironbgp preferred the one received earlier,
+before it compared BGP Identifiers. RFC 4271 §9.1.2.2 has no such step: "The criteria MUST be
+applied in the order specified", and (f), the BGP Identifier, follows (e), the interior cost.
+
+RFC 5004 §3 is the standard rule nearby: if neither path is eliminated before step (f), "we propose
+that the existing best path (Path A) be kept as the best path". The age step was taken for that
+rule and is not: it kept the *oldest* path, not the best one.
+
+Running the same events through ironbgpd, BIRD, FRR and GoBGP (#669) showed the difference. A is
+best; B arrives with a shorter path and becomes best; B then announces the prefix again with a path
+as long as A's. RFC 4271 chooses B if it has the lower identifier, and RFC 5004 chooses B in any
+case. ironbgpd chose A, because B's route was now the newer. It was the cause of all three of
+ironbgpd's differences in 51 scenarios.
+
+### Decision
+
+The step is removed. Selection is (a) to (g) of RFC 4271 §9.1.2.2, with what RFC 4456 §9 and RFC
+5065 §5.3 amend, and one local rule: a locally originated route comes first.
+
+The winner is therefore a function of the candidates and their next hops. When routes arrived, and
+in what order, never matters.
+
+### Options considered
+
+- **RFC 5004 §3 instead.** FRR and GoBGP come close to it by default, and it avoids changing path
+  for a new route that is no better. But the result depends on history, so two routers with the same
+  routes can differ, and a test cannot derive the winner from the routes alone. It also needs the
+  incumbent as an input, and two exceptions (confederation peers; peers with one BGP Identifier). It
+  can be added as a setting, off by default, if a deployment needs it.
+- **Keep the age step.** Follows neither RFC.
+
+### Consequences
+
+- **More changes of path in one case:** a new external route that ties with the best through (e) and
+  has the lower identifier now replaces it, and is announced to peers and written to the kernel. A
+  peer that flaps while it holds the lower identifier moves the path each time. Before, it did so
+  only when its route was the older.
+- RFC 5004 §4 describes route oscillations with MED and route reflection that its rule would stop.
+  The age step may have stopped some of them; nothing does now.
+- An upgrade changes the best path of prefixes that were decided by age.
+- `Route::received_at` is no longer read by any decision. It still separates otherwise equal
+  attribute sets (ADR-084), which costs memory for nothing: for #506. (Not since
+  2026-12-23: ADR-113, step 1.)
+
+### Evidence
+
+`crates/ironbgp-rib/tests/decision_process.rs`: a reference model written from the RFC, compared with
+selection over random candidates with random times of receipt; the lower identifier wins whichever
+route came first; the best route announced again as an equal stays best. All of these fail with the
+step in place.
+
+---
+
+## ADR-109 — An originated route is not installed in the kernel, in either family
+
+**Date:** 2026-12-23
+**Status:** Accepted (issue #323; the owner's decision of 2026-12-23)
+
+### Context
+
+IPv6 originated routes were never installed (#305). IPv4 ones were not when originated, but were
+when a later routing change made them best, so whether one was in the kernel depended on an
+unrelated event. And an IPv4 origination did not tell the kernel writer what it displaced: a
+learned route stayed installed, and forwarded, while the Loc-RIB and every peer had the originated
+one.
+
+### What the RFC says
+
+RFC 4271, fetched 2026-12-23 from rfc-editor.org.
+
+- §3.2: "Whether a specific BGP route should be installed in the Routing Table, and whether a BGP
+  route should override a route to the same destination installed by another source, is a local
+  policy decision, and is not specified in this document."
+- §9.1.2 does not decide it: "When the new BGP route is installed in the Routing Table, care must
+  be taken to ensure that existing routes to the same destination that are now considered invalid
+  are removed from the Routing Table." That is about a new route that is installed. An originated
+  one is not, and losing selection does not by itself make the learned path invalid.
+
+### Decision
+
+This is the project's own policy, which §3.2 allows. The kernel holds the selected route where it
+is installable, and otherwise none of ours. An originated route is not installable, in either
+family. When one becomes best, the kernel route this daemon added for the prefix is removed; when
+it stops being best, the learned route that wins is installed. A route from another source is never
+touched.
+
+A displacement of a learned route is logged with the prefix and the peer, at a bounded rate, and
+counted in `ironbgpd_bgp_fib_displacement_removals_requested_total{afi}`.
+
+### Rationale
+
+`OriginateRoute` says what to advertise. Its next hop is chosen for the peers: often this host's
+own address, which RFC 4271 §5.1.3 forbids installing, or a discard address that means something
+only at the router. A host that originates a prefix normally reaches it by a route of its own.
+
+### Options considered
+
+- **Install originated routes in both families.** A controller's call would change the speaker's
+  own forwarding, toward an address chosen for another router.
+- **Leave the displaced learned route in place.** No RFC text forbids it, and it avoids the loop
+  below. But the kernel would then hold a route the decision process did not select, for as long
+  as the origination lasts, and which prefixes do so would depend on what was learned first.
+
+### Consequences
+
+- **A forwarding host needs a route of its own for what it originates.** With `fib_install = true`,
+  a host that originates a prefix it also learns, and has no other route for it, stops forwarding
+  to it by BGP, and a less specific route applies. Example: R learns 203.0.113.0/24 from
+  downstream D and has a default route via upstream U. A controller originates the same /24 on R.
+  R advertises it to U with itself as next hop, and removes the kernel route it had added. Packets
+  for the prefix then go U, R, U, and so on until their TTL ends. Without the default route R drops
+  them as unreachable. Installing the originated route, or keeping the learned one, would avoid
+  this; it is the cost of this decision. The operator guide warns of it.
+- A setting to install originated routes could be added if a deployment needs one.
+- While selection is deferred (ADR-089), an originated IPv4 prefix is pending like an IPv6 one, and
+  is selected in the bounded steps of the release. Only with `fib_install = true`.
+
+---
+
+## ADR-110 — Stale routes of a family the new session did not negotiate are removed at once
+
+**Date:** 2026-12-23
+**Status:** Accepted (owner decision 2026-12-23; issue #315).
+
+### Context
+
+RFC 4724 §4.2 removes a family's stale routes when the session is re-established if the F bit "is
+not set in the newly received Graceful Restart Capability, or if a specific address family is not
+included" there, or if the capability is not received at all. A peer can come back with an OPEN that
+passes all three for a family and still not negotiate it: IPv6 unicast listed in Graceful Restart with
+F set, and no Multiprotocol capability for it. The likely causes are a changed configuration, a
+software change, or an OPEN sent after the peer had refused capabilities.
+
+RFC 4724 does not name the case. Its §3 only says that listing IPv4 unicast "does not imply that the
+IPv4 unicast routing information should be carried by using the BGP multiprotocol extensions". RFC
+8538, which updates it, and the errata of both are silent too.
+
+What §4.2 keeps stale routes *for* is that the peer replaces them ("MUST replace the stale routes by
+the routing updates received from the peer") and then sends the End-of-RIB that removes the rest. In
+a family that was not negotiated, neither can happen: RFC 5492 §3, "If either peer has not advertised
+it, the capability cannot be used", and ironbgpd discards that family's routes, withdrawals and
+End-of-RIB (ADR-057). The routes stayed for `stale_route_time` (180 s by default). With that set to
+`0` nothing bounded it: with the N bit exchanged (RFC 8538), even losing the session again could
+keep them. All that time they forwarded to a peer that could not even withdraw them.
+
+### Decision
+
+A family's stale routes are kept at re-establishment only if the F bit says so **and** the new session
+negotiated the family. Otherwise they are removed at once, before the initial table is sent, as for a
+clear F bit (`gr_rules::stale_routes_on_reestablishment`).
+
+"Negotiated" is ADR-055's definition, for both families: IPv4 unicast also when the OPEN lists no
+Multiprotocol capability at all, IPv6 unicast only when it is listed.
+
+### Options considered
+
+- **Keep them until the stale timer.** What happened before, and what §4.2 says if read by its three
+  conditions alone. The F bit does claim that forwarding was preserved, so traffic may go on working
+  for that time, but nothing can confirm a route or take a wrong one back.
+- **Keep them, but always for a bounded time.** RFC 8538 §4.1 lets an operator disable the timer, so
+  this would be a local rule too, and wrong routes would still stay for up to that time.
+- **Refuse the session.** No RFC asks for it, and the family that was negotiated would suffer.
+
+### Consequences
+
+- A peer that drops a family while it restarts loses that family's routes here when it returns, not
+  up to three minutes later. If it was a mistake that another restart would have corrected within
+  that time, traffic on them now stops where it might have been carried through.
+- By their sources, BIRD, FRR and GoBGP also remove such routes at once (read by a reviewer on
+  2026-12-23, not tested against them).
+- The same holds for IPv4 unicast toward a peer that comes back listing other families only.
+- The log line for the re-establishment gives the verdict per family, as for a clear F bit.
+
+---
+
+## ADR-111 — `AddPeer` saves the peer, adds it, then answers; a failure adds nothing
+
+**Date:** 2026-12-23
+**Status:** Accepted.
+
+Issue #182. `AddPeer` answered `OK` once its command was queued, so a refusal by the command
+processor, or a sidecar that could not be written, reached only the log.
+
+### Decision
+
+1. **The command carries a reply**, and the RPC waits for it. `OK` means the peer is in the routing
+   state and, if the response says `DURABLE`, on disk.
+2. **Save first, then add**, as a policy change does. Every definite failure therefore leaves
+   nothing behind: no session, no routing state, no listener key, no sidecar entry.
+3. **A TCP MD5 key the listener cannot take refuses the peer.** A static peer in the same position
+   is kept, with its inbound connections rejected, because no caller is there to be told.
+4. **An address the config file names is added even if it cannot be saved.** The response says
+   `EPHEMERAL` and the next start uses the file's entry either way. Refusing would keep a static
+   peer that was removed at runtime out until a restart.
+5. **Only `UNAVAILABLE`, or no answer at all, leaves the outcome open.** A caller that gives up does
+   not stop the add. `AddPeer` is idempotent, so calling again settles it.
+
+### Options considered
+
+- **Add first, and fail the call if the save fails.** The error would describe a peer that is
+  running, and the retry, finding the peer configured, would answer `OK` for one still not saved.
+- **Answer `OK` with `EPHEMERAL` when the save fails.** True, but `ironbgp-client` and the CLI do
+  not show that field, so the failure would stay as hidden as before.
+
+### Consequences
+
+- With a directory the daemon cannot write, no dynamic peer can be added.
+- The call takes as long as the peer changes queued before it and one flush of the sidecar. It never
+  waits for a peer.
+- `RemovePeer` still answers before it is applied.
+
+---
+
+## ADR-112 — A listing is whole or it fails, whatever the size of its routes
+
+**Date:** 2026-12-23
+**Status:** Accepted.
+
+Issue #115. `ListRoutes` pages were counted in routes, so 5,000 routes of 256 communities (6.6 MB)
+were one page that a gRPC client, which decodes 4 MiB by default, could not read. Without a page
+size the whole table was built in memory, however large, for a client that would refuse it.
+
+### Decision
+
+1. **A page ends by encoded size too**, before 3 MiB, for `ListRoutes` as for
+   `ListOriginatedRoutes`. A larger route comes alone, so a page is never empty while routes remain.
+2. **`ListRoutes` is in address order**, IPv4 then IPv6, and a page starts at its token instead of
+   sorting every key. The token is still the last prefix returned.
+3. **Without a page size, a table over 4 MiB is refused** with `FAILED_PRECONDITION` and a
+   message that names `page_size`. Not with `OUT_OF_RANGE`, what a default client makes of such a
+   response itself: from the daemon that means a request that was too large (ADR-061), and is
+   counted as one.
+4. **The client reads pages in every call that lists**, fails if any page fails, and fails if a page
+   token comes back. Given `OUT_OF_RANGE` by an older daemon's page, it asks for half as many routes
+   from the same token, down to one.
+
+The sizes decide how many calls a listing takes, never whether it is complete.
+
+### Consequences
+
+- A client that raised its own decode limit to read a large table without a page size must now page.
+- A client that relied on the order of `ListRoutes` pages sees address order. The order without a
+  page size has not changed.
+- A page of a filtered listing reads on until it finds the first route of the next page, so the last
+  page is known to be the last. One call can read the whole table, a chunk per hold.
+
+---
+
+## ADR-113 — The tables hold a prefix and a shared, read-only attribute record, not a route object each
+
+**Date:** 2026-12-23  
+**Status:** Accepted (#506). Steps 1 and 2 are done; the measurements are under "Step 2 as implemented".
+
+### Context
+
+At 2.9M originated routes and one receiver, a heap profile shows 640 MiB live, 231 bytes
+per route. The largest part is one allocated `Route` per route: 88 bytes and a 16-byte
+`Arc` header, 288 MiB, 45% of the heap. In that workload everything in it but the prefix is
+the same for every route.
+
+What is shared today:
+
+- **Adj-RIB-Out** stores a prefix and a pointer to an attribute set, one per distinct value
+  in that table (`adj_rib_out.rs`, `Stored` and `AttrSets`): 16 bytes an IPv4 entry.
+- **Adj-RIB-In and Loc-RIB** store an `Arc<Route>` each, the same one when import policy
+  changed nothing (`share_if_unchanged`).
+- Inside a `Route`, the AS_PATH is shared by the routes of one UPDATE and the rare
+  attributes by every route with an equal value (ADR-025, ADR-104).
+
+BIRD 3.4.1, which used the least memory in the head-to-head measurements, works this way
+throughout: a route holds its per-route fields and a pointer to an attribute list, and the
+table looks the list up in a daemon-wide cache as the route enters it, after the import
+filter (`nest/rt-attr.c`, `nest/rt-table.c`). Only the approach is taken from it, no code.
+
+### Decision
+
+1. **One attribute record.** `RouteAttrs` holds ORIGIN, AS_PATH, NEXT_HOP, LOCAL_PREF, MED,
+   peer type, the peer's BGP Identifier and the rare attributes. It is held as
+   `Arc<RouteAttrs>`.
+2. **No route object in the tables.** An Adj-RIB-In entry is the prefix, the record and
+   whether the route is stale. A Loc-RIB candidate is the peer index, the record and whether
+   the route is stale. Both fit in the 16 bytes an IPv4 entry takes today with a pointer to a
+   `Route`, so the whole `Route` allocation goes, not only the repeated part of it.
+3. **A stored record is never changed.** Tables give out a `RouteRef`: a small `Copy` view
+   with the prefix and read access to the record. There is no `&mut` to a stored record and
+   no `Arc::make_mut` on one. Code that changes a route (import policy, export) builds an
+   owned `Route` from the view, edits that, and stores the result as a new record. `Route`
+   stays as the type for building and editing.
+4. **Staleness is per route, never in the record.** `mark_all_stale` writes it for one
+   peer's routes (RFC 4724 §4.2). In a shared record it would copy a record for each route,
+   or mark routes that are not that peer's. Both tables keep it beside the record: selection
+   ignores it, but a candidate installed from a stale route carries it today.
+5. **The daemon's tables do not store the time of receipt.** Nothing in the daemon reads
+   `received_at` from a table. It is part of the Adj-RIB-Out's set key today, so equal
+   attributes received in different seconds are held as different sets. The BMP library does
+   offer it: its view returns the monitoring message's time through its public `AdjRibIn`
+   tables. So the view must keep those times itself, and a caller must still be able to read
+   them, as `the_per_peer_timestamp_becomes_the_routes_receive_time` checks today. The time
+   leaves the Adj-RIB-In only in the PR that gives the view its own.
+6. **Which records are shared.** Originated routes: one record per distinct value, by lookup,
+   as their rare attributes are now. Received routes: one per distinct set of attributes within
+   an UPDATE, which needs no lookup. That is not always one per UPDATE: IPv4 routes in the
+   NLRI field, IPv4 routes in MP_REACH_NLRI and IPv6 routes each have their own next hop, and
+   import policy can split any of them further. Whether received records are also shared
+   across UPDATEs by a daemon-wide lookup after import policy, as BIRD does, is decided by
+   measurement (Gates, 4).
+
+### What must not change
+
+Selection, what is stored and what is sent. In particular:
+
+- Two routes share a record only when every field of it is equal. The key is built by
+  destructuring, so a new field does not compile until it is placed.
+- Replacing or withdrawing one route leaves every other route of its record as it was.
+- A replaced record is freed when its last route goes; a lookup table's own reference does
+  not keep it beyond the bound ADR-104 sets.
+- The work done under the state lock for one UPDATE does not grow with the size of the table
+  or of the record's sharing.
+
+### Options considered
+
+- **Keep a `Route` allocation, with the shared fields behind a pointer in it.** First
+  proposal on #506. About 40 bytes a route in place of 104, but a route that shares with no
+  other costs about 24 more than today, which a table updated one prefix at a time could
+  drift towards. Without the allocation such a route costs its record alone, about what a
+  `Route` costs now.
+- **Copy-on-write records (`Arc::make_mut`).** Less code to change, and correct while every
+  writer remembers it. A view with no way to write is checked by the compiler.
+- **Leave it.** Most speakers originate far fewer routes than 2.9M. The project owner chose
+  to do it: memory is the figure on which BIRD is ahead at every size measured.
+
+### Steps, one PR each
+
+1. **Reads go through accessors and `RouteRef`.** No storage change and no behaviour change.
+   Also `received_at` out of the Adj-RIB-Out's key. The Adj-RIB-In and the Loc-RIB take and
+   hand on a route to store as a `SharedRoute`, which hides the `Arc` behind it, so that one
+   route can still be stored once for both.
+2. **Loc-RIB and Adj-RIB-In store records.** Originated records by lookup, received ones per
+   distinct set within an UPDATE. The BMP view keeps its own times.
+3. **Received records across UPDATEs**, only if measurement supports it.
+
+### Gates
+
+1. **Old against new.** The current storage is kept as a test-only model. Random announcements,
+   withdrawals, replacements, policy changes, session losses with and without Graceful
+   Restart, and End-of-RIBs run through both, for both families, with UPDATEs that carry
+   IPv4 routes in both encodings and IPv6 routes, under different next hops. The
+   Adj-RIBs-In, candidates, best routes and the UPDATEs sent must be equal.
+2. **Mutants that must fail a test:** each field of the record left out of the key; a record
+   edited in place; staleness kept in the record, and staleness lost from a candidate; one
+   record for a whole UPDATE whatever its next hops; a withdrawal that frees a record still
+   in use; a record kept after its last route has gone.
+3. **Records are freed.** After routes are withdrawn or replaced, pending outbound work is
+   sent, snapshots are dropped and changes stop, only records in use remain, within the sweep
+   and settle bound of ADR-104. The memory comparison alone would not show a leak smaller
+   than the saving.
+4. **Memory, before and after:** 2.9M originated routes; full tables from 1, 4 and 8 peers;
+   the same tables after long churn in one-prefix UPDATEs; and with an import policy that
+   changes attributes. None may use more than before.
+5. **Speed, before and after:** converge time and CPU for the same tables, and lock hold
+   times.
+6. **Against other daemons:** the reference scenarios give the same result as before, with new
+   ones in which routes that share attributes are changed, replaced and withdrawn one at a
+   time.
+7. **A 15-minute soak** with the `invariants` checks, then the owner's lab. Drift from churn
+   shows only with time, so the count of records and of routes is exported as a metric.
+
+### Consequences
+
+- Estimate, from the sizes and not measured: about 288 MiB less at 2.9M originated routes,
+  which would bring resident memory from 745 to about 460 MiB, within #506's 450–550 MiB.
+  Received tables gain according to how many routes an UPDATE carries.
+- Reading an attribute stays one pointer away, as it is now through `Arc<Route>`.
+- Around 800 lines in three crates read these fields. Most change mechanically in step 1.
+- `ironbgp-rib` is a library: its tables return `RouteRef` where they returned `&Route`, a
+  breaking change to its API.
+
+### Step 2 as implemented (2026-12-23)
+
+**Measured** (gates 4 and 5), on a quiet machine, the binaries in rotating order with a second
+copy of the old one to show the noise. Medians; memory is the peak.
+
+| Workload | Rounds | Memory before → after | Time | CPU |
+|---|---|---|---|---|
+| 2.9M originated, two receivers | 12 | 835 → 523 MiB (−37%) | originate −5.5%, send 0% | originate −7% |
+| Full table from 1 peer | 6 | 350 → 254 MiB (−27%) | −4% | 0% |
+| Full tables from 4 peers | 6 | 1,034 → 633 MiB (−39%) | −4% | −4% |
+| Full tables from 8 peers | 6 | 1,928 → 1,144 MiB (−41%) | −3% | −2% |
+| 1M routes, one an UPDATE, then changed twice in random order | 6 | about −3% | | −3% |
+| The same, import changing every route | 4 | 693 → 663 MiB (−4%) | | −3% |
+| The same, 100 routes an UPDATE | 4 | 623 → 244 MiB (−61%) | | −34% |
+
+- The longest lock hold while originating and sending stayed at 3 ms.
+- The fifth row is the least favourable case: a record for each route, nothing shared. The
+  first version took about 5% **more** CPU there, because each UPDATE made a `RecordSet`'s
+  hasher and copied its attributes whether or not it needed to. Both now wait until a second
+  record is needed. The first four rows were measured before that change.
+- **Import that changes attributes** is the last two rows' case: with a `role` set, a route from
+  a provider or peer is given OTC (RFC 9234 §5), so the Loc-RIB cannot use the record received.
+
+- **The stored types.** `RouteAttrs` is a field of `Route` (`Route { nlri, staleness, attrs }`),
+  so a `Route` to edit and a stored route have one definition of the attributes. A
+  `SharedRoute` (an Adj-RIB-In entry) is prefix, staleness and record; a Loc-RIB candidate is
+  peer index, staleness and record. Both are 16 bytes for IPv4, asserted at compile time.
+- **`AttrRecord`, not a bare `Arc<RouteAttrs>`.** The `Arc` is private, and what it points at is
+  not `Clone`, so `Arc::make_mut` on a stored record does not compile anywhere, and no holder
+  gets a `&mut`. The wrapper also counts the records alive, for the metric.
+- **Received routes.** `process_update` makes one record for each run of routes with one next
+  hop: classic NLRI, `MP_REACH_NLRI` for IPv4, and for IPv6. No hash and no lookup. A route that
+  import policy leaves alone keeps its record for the Loc-RIB; what policy changes goes through
+  a `RecordSet`, which gives equal attributes one record within the UPDATE. A pass that runs
+  policy again (a policy or VRP change, stale marking, a step of deferred selection) uses one
+  set for its whole length, so its routes can share more than they did on arrival. The set is
+  dropped with the pass; it is not the daemon-wide lookup of step 3.
+- **Originated routes: `RecordTable`, counted, not swept.** ADR-104's interner frees by sweep
+  because it is not told which set a route leaves. Here the Loc-RIB hands back the record it
+  replaced or removed (`insert_replacing`, `withdraw_removing`), so the table counts the routes
+  of each record, as an Adj-RIB-Out does for its sets (ADR-084), and forgets the record in the
+  call that ends its last route. That is inside ADR-104's bound, with no sweep under the lock.
+  It costs a hash and a search for each route originated, replaced or withdrawn. It is on a
+  `GrowingTable` (ADR-071), so no call moves more than a segment. The rare attributes still go
+  through `originated_attrs`, since distinct records can carry equal ones.
+- **The key** is every field of `RouteAttrs`, by its derived `Eq` and `Hash`, not by
+  destructuring: a new field is in the key without anyone placing it. The tests destructure, so
+  a new field does not compile there until it has a case.
+- **`received_at` is gone from `Route`**, not only from the Adj-RIB-In: nothing else read it. The
+  clocks that stamped an UPDATE and an `OriginateRoutes` batch went with it. `ironbgp-bmp`'s
+  `RibView` keeps the times and gives them through `received_at_v4` and `received_at_v6`.
+- **Gates.** 1: `daemon/shared_attrs_tests.rs`, written and shown to catch seven planted defects
+  before the storage changed. 2: `ironbgp-rib`'s `record_tests.rs`, one named test a mutant, and
+  `the_daemons_own_sharing_defects_are_caught`. 3: `record_tests.rs`,
+  `records_go_with_the_last_route_that_uses_them`, `ironbgp-rib/tests/live_records.rs` and
+  `ironbgpd/tests/rib_gauges.rs`. 6: three `shared attributes` scenarios and a control in
+  `headtohead --mode reference`. 7: the 15-minute soak with `invariants` passed on 227adfbf,
+  every required check, peak 65 MiB (2026-12-24); the lab is still to come.
+- **Metrics.** `ironbgpd_rib_stored_routes{table}` and `ironbgpd_rib_attribute_records`, from
+  counts already kept: no walk at a heartbeat. The records are counted for the whole process as
+  they are made and freed. The soak requires them not to grow between rest phases.
+- **Checks.** With the `invariants` feature, the local-origin candidates must read from the
+  record `RecordTable` holds for their value, and its count must equal theirs.
+
+---
+
+## ADR-114 — The snapshot of the kernel's table is compared with the kernel, one family every five minutes
+
+**Date:** 2026-12-23  
+**Status:** Accepted (#187)
+
+### Context
+
+Next hops resolve in a copy of the kernel's routing table that follows route notifications.
+When a notification is known to be lost the table is read again. The question was whether
+the copy can be wrong with nothing said.
+
+Read in the Linux sources (v6.12, v6.15, v6.16, v6.18, v7.0 to v7.2), every *loss* on our
+socket is reported: a full receive buffer and a failed copy of the message set `ENOBUFS`
+(`netlink_overrun`), and so does a message that could not be allocated (`rtnl_set_sk_err` in
+`rtmsg_fib` and `inet6_rt_notify`). These are not:
+
+- **Order.** From v6.16, IPv6 routes are added and deleted without the RTNL mutex
+  (`RTNL_FLAG_DOIT_UNLOCKED`). `ip6_route_multipath_add` and `__ip6_del_rt_siblings` notify a
+  multipath route after releasing the table's lock, so a deletion and the addition that
+  follows it can be notified the wrong way round. **Observed** on 7.2: with one process
+  deleting a route and another adding it again, 9 to 32 of 20,000 rounds with 2, 8 or 32
+  paths, none of 20,000 with one path, no `ENOBUFS`, and the route present each time. The
+  copy then lacks it, and routes through it are withheld until something else has the table
+  read.
+- **Changes without a notification**, as to the nexthop object behind a route with
+  `net.ipv4.nexthop_compat_mode` off.
+- **Messages dropped in `netlink-proto` 0.12**: one it cannot decode, and one whose sequence
+  number happens to be that of a request of ours still open.
+
+### Decision
+
+**Compare.** While the copy is ready, one family is dumped every 5 minutes, IPv4 and IPv6 in
+turn, and never sooner than 100 times the last check's length, so that checking takes at most
+about 1% of the time whatever the size of the table.
+
+- **What is compared** is what lookups use: tracked routes and this host's addresses, by
+  prefix, metric, type, next hop and preference. BGP routes are not kept from the dump. Not
+  compared, because a dump does not say or changes it: the protocol of an IPv6 multipath
+  route's later paths, and the order of IPv6 routes at one metric.
+- **A match is believed at once.** A difference is reported only if no notification of that
+  family arrived during the dump, and a second dump 1 s later also differs, with no change to
+  the copy in between.
+- **When it is reported**, the cause is `Diverged`, logged as a warning with one prefix and
+  counted; the table is read again as after a loss. `kernel_fib_tracking_unavailable` holds
+  meanwhile.
+- **A dump the kernel refuses** is counted and changes nothing else. A stall, a lost
+  notification or a lost connection during a check is what it is at any other time.
+
+**Cost.** A dump sends every route of the family, BGP ones included. Measured once on a
+shared machine, not as a benchmark: with 1,000,000 IPv4 BGP routes a check took 0.37 s and as
+much CPU time, on its own task, and memory did not grow with the table, since those routes
+are decoded and dropped. The next check came 36 s later with the interval
+set to 10 ms, as the 1% rule says. Routes that lookups use are held twice while a check
+runs, as in a resynchronisation.
+
+### Alternatives
+
+- **Do nothing**, and let the next link event repair it: on a quiet host there may be none.
+- **Check only from Linux 6.16.** The other two causes are older, and a backport would not
+  show in the version.
+- **Have the kernel leave out BGP routes** (`NETLINK_GET_STRICT_CHK`). A strict dump filters
+  by equality on one protocol and one table, so it cannot ask for all but BGP; it would take
+  a dump for each table and still send the BGP routes, which are in the table next hops
+  resolve in by default.
+- **A second socket for the check.** Its dump would have no order relative to the
+  notifications, and a difference could not be judged.
+
+### Limits
+
+- A divergence lasts until the check of its family: up to 10 minutes, or longer with a large
+  table.
+- A table that changes during every dump, or whose non-BGP routes change every second, is
+  never found to differ, only `inconclusive`.
+- A notification delayed by more than a second after its change, on a kernel that sends it
+  without the lock, would be taken for a divergence. That costs one extra read of the table
+  and a warning.
+
+---
+
+## ADR-115 — Published artifacts are attested by GitHub, list their crates, and are scanned; only a fixable finding stops a release
+
+**Date:** 2026-12-24
+**Status:** Accepted (issue #239, gate PR-9). The scanning policy is this record's
+conservative choice, for the owner to confirm.
+
+### Context
+
+Releases and the container image were published with nothing to check them by. Scanning
+the image showed a second problem: of the image published on 2026-12-24, syft listed 104
+Debian packages and no Rust crate, so a scanner said nothing about the daemon's own
+dependencies. The same scan found 80 High or Critical entries in Debian packages, none with
+a fix in Debian 12.
+
+### Decision
+
+1. **Provenance** is GitHub's artifact attestation (`actions/attest`), signed with a
+   key made for the run and bound to the workflow's identity. There is no key to keep or
+   rotate. The image and every release file have one.
+2. **Release builds use `cargo auditable`**, which embeds the crate list in the binary (a
+   few kB). `sbom.sh` fails if the list is missing, because an SBOM without it looks like a
+   clean one. The image's SBOM is attested; an archive's is a release file, covered by the
+   provenance.
+3. **Scanning** (`vuln-scan.sh`, grype): a High or Critical finding **with a fix** stops a
+   release. On `main` it is a warning, and it fails a weekly scan of `:main`, which also
+   runs cargo-deny's advisories. One without a fix is listed and never fails. No scan runs
+   on pull requests.
+4. **The image is pushed by digest, scanned and attested, and only then tagged.** The
+   GitHub Release is created last, by a job that compiles nothing; the jobs that compile
+   can write nothing.
+5. **Base images are pinned by digest, and the actions that publish by commit.** Dependabot
+   proposes updates. The runtime stage also runs `apt-get upgrade`, uncached when
+   publishing, so a published image has Debian's fixes without waiting for a new base.
+
+### Options considered
+
+- **cosign.** The same keyless signing, with another tool to install and pin.
+- **Failing on every High or Critical finding.** With 80 that have no fix, it would never
+  pass, or its ignore list would be the thing to maintain.
+- **Scanning on pull requests.** Fails changes that did not cause the finding. cargo-deny
+  already does this for crates, on purpose (ADR-085).
+- **Attestations stored in the registry too.** GitHub's API serves them, which `gh` asks by
+  default. On GHCR each would add a tag to every push. Add it if a cluster's admission
+  policy needs it.
+
+### Limits
+
+- Builds are not bit-for-bit reproducible: Debian packages are those of the day. The SBOM
+  says which.
+- The SBOM does not name C code compiled into a crate (jemalloc, AWS-LC) apart from the
+  crate.
+- The provenance says which workflow and commit built a file, not that the commit is good.
+
+---
+
+## ADR-116 — Compatibility is promised between one release and the next, both ways; a file that cannot be honoured in full is refused
+
+**Date:** 2026-12-24
+**Status:** Proposed (#238)
+
+### Context
+
+The daemon reads five files it or an operator wrote earlier (configuration, sidecar, FIB journal,
+planned-restart record, restart marker), and serves an API to clients built from another version.
+Nothing said which versions may meet. What each did with another version's file, observed on
+2026-12-24 with the binary from before this change:
+
+| | Later version | Damaged | `check` |
+|---|---|---|---|
+| Configuration | unknown key refused (ADR-056) | refused | agrees |
+| Sidecar | refused as newer (ADR-056) | refused | agrees |
+| FIB journal | version 2 refused as "not a route journal"; **version 10 taken for another boot's, and replaced with an empty one**, because the header was compared as a prefix. The routes it named would have stayed in the kernel with no owner | a bad line refused | **said ok** |
+| Planned-restart record | **believed, and F set, whatever other lines it had** | F = 0 | not concerned |
+| Restart marker | a restart | a restart | not concerned |
+
+RFC 4724 §4.1: "Unless allowed via configuration, the "Forwarding State" bit for an address family in
+the capability can be set only if the forwarding state has indeed been preserved for that address
+family during the restart." RFC 8538 §4 asks both ends to set the bit when a session returns after a
+NOTIFICATION; it does not make a lost state count as preserved. A record this version does not
+fully understand is no evidence of it: a later version might add a line that limits its claim.
+
+Nothing is deployed, and the only release, v0.1.0, is from before the rename. It had other names
+for its files and settings, and it ignores stored policy.
+
+### Decision
+
+1. **The contract covers one release to the next, and back**, from the first release after v0.1.0.
+   Not v0.1.0, not skipped releases, not builds of `main`. Those may work; if a file does not fit,
+   it is refused like any other.
+2. **Refuse rather than read in part.** A start that meets a configuration, sidecar or journal it
+   cannot honour in full exits before binding anything and leaves the file as it was. A record is not
+   believed, which is F = 0, the RFC's default. The marker counts by existing, so its contents never
+   get a meaning.
+3. **`check` answers for every file that can stop a start**, the journal now included. Running the
+   other version's `check` first is the compatibility test an operator can do.
+4. **The journal's version is compared as a number; the record may hold only the line this version
+   writes**, comments aside. The record needs no version number: a line that is not known has the
+   same effect, and an older version then refuses what a newer one adds.
+5. **Kernel routes are never adopted**, by any version: the journal says which to remove.
+6. **The protobuf package only grows.** Rules in
+   [PERSISTENCE.md](crates/ironbgpd/PERSISTENCE.md#changing-the-management-api).
+7. **Files of each format are committed** in `crates/ironbgpd/tests/formats/`. Tests read them and
+   compare what is written now. The API is compared with a text rendering of its descriptor set.
+
+### Alternatives
+
+- **Support skipping releases**, or a fixed period. More combinations than anyone would test, for no
+  known deployment. It can be widened later; a promise cannot be narrowed.
+- **Migrate a newer file on rollback.** An older version cannot know what a newer key means. The
+  backup made before the upgrade is the way back.
+- **Ignore what is not known**, as proto3 does. It drops a setting the operator made, or a limit on a
+  claim, without a word (ADR-056).
+- **`buf breaking`** for the schema. One more tool to install and pin, and it would not cover the
+  list of served features. A test of ours needs only `prost-types`, already a dependency.
+- **Compare with the last tag's schema** instead of a committed file. CI's checkout has no tags, and
+  v0.1.0's schema is in another package.
+
+### Consequences
+
+- A journal in another format stops a start with `fib_install = true` even after a reboot, when its
+  routes are gone. An operator then deletes it.
+- An empty journal, or one cut short inside its header after the version, still counts as holding
+  nothing. No write of ours leaves either (the file is synced, then renamed), and the start warns of
+  BGP routes it has no record of.
+- A field added since the last release is protected only once the snapshot is updated, at the release.
+- **Not shown:** an upgrade or a rollback between two different versions. That needs a second release.
+
+---
+
+## ADR-117 — `AddPeer` takes the config file's peer settings, and answers with its warnings
+
+**Date:** 2026-12-24. **Issue:** #170.
+
+### Context
+
+`AddPeer` carried a part of what a `[[peers]]` entry can say. A peer added over the API had the
+defaults for the rest (hold time, reconnect timers, stale timer, role, TTL, confederation
+membership, blackhole agreement), and what `ironbgpd check` would have warned about was only in
+the daemon's log.
+
+### Decision
+
+- **Every peer key of the file is in the request, except `is_rr_client`.** A test reads the keys
+  from the parser and fails when one is missing. Which peers are route reflection clients, and
+  with it whether this speaker reflects at all, is fixed when the daemon starts.
+- **One meaning, one set of rules.** The request becomes the same `PeerConfig` as a file entry and
+  passes the same validation. Unset is kept apart from 0 wherever 0 means something; a value that
+  does not fit is refused, not cut.
+- **Nothing comes from the file's entry for the address.** A setting left out has its default, as
+  for the prefix limits (#712). A mixture would depend on a file the caller may not see. The file
+  applies again at the next start.
+- **The response has the warnings** of that peer's validation. They do not fail the call. Warnings
+  about `[daemon]` as a whole are not included.
+- **One feature flag**, `FEATURE_PEER_SETTINGS`. An older daemon ignores fields it does not know
+  and would report success, so the client asks first and sends nothing to one without it.
+- **Sidecar version 3**, for `ebgp_multihop`, `ttl_security_hops`, `idle_hold_time`,
+  `max_idle_hold_time` and `automatic_retry_limit`. Before, no caller could set these, and the
+  version 1 key list did not have them: a file holding one would have been refused at the next
+  start by the build that wrote it. A file is written in the oldest version that has its keys.
+
+### Consequences
+
+- A build that reads the sidecar's version but not version 3 refuses to start on a version 3 file.
+  Files without those five keys it loads, and applies.
+- A saved peer is validated against `[daemon]` at each start. Removing `confederation_id` while
+  the sidecar holds a member stops the start, with the sidecar named.
+- In proto3 an empty `blackhole_authorized_prefixes` cannot be told from an unset one. Both mean
+  no agreement.
+- `send_hold_time` is not a setting of the file (#205), so it is not one here.
+
+---
+
+## ADR-118 — One small record per lab run, kept with the release it is about
+
+**Date:** 2026-12-24  
+**Status:** Accepted (#291, #276)
+
+### Context
+
+A claim that a commit is ready rests on runs of the block lab, the route judge and the soak.
+Each wrote its results in a form of its own, none was checked for being whole, and the run
+directories are on whichever machine ran them: a day's soak is 12 GB, and CI's artifacts expire.
+Nothing said which scenarios had not been run on a commit, and a result from before an assertion
+changed looked like one from after.
+
+### Decision
+
+- **One record per run, the same for all three**: `record.json`, schema `ironbgp-lab.record/1`
+  ([fields](lab/README.md#the-record)). It is made from the files each part already writes, which
+  keep their formats, so the record is one more reader of them and not a fourth format to write.
+- **It fails closed.** A field that is missing, unknown or not what it should be, a verdict that
+  contradicts its assertions, or a missing capture or log fails the run. What is needed about the
+  checkout, image, topology and host is found out before anything is deployed.
+- **Assertions and scenarios have versions.** Records of different versions, router versions or
+  workloads are counted apart. A test pins each suite's assertion names, and the soak's agreed
+  limits, to its version; a change in what an assertion means is for the author and reviewer.
+- **Records are attached to the GitHub release they are about**, as one `.jsonl` file. A release
+  is what a promotion is decided on, its assets do not expire, and adding one changes no commit.
+  Until there is a release, they stay in the run directories.
+- **Raw files may be deleted.** The record holds the SHA-256 of each. CI keeps its own for 30 days.
+- **An operator's records stay with the operator.** Runs on a topology outside the repository are
+  not exported, and a record holds no host name, path or private image name.
+- **A record counts for one commit only**: the checkout and the image must be of it, without
+  changes. The image is tied to its commit by the tag the `just` recipes give it.
+
+### Alternatives
+
+- **Records in the repository.** Committing the record of a commit makes a new commit, for which
+  there is no record; and the repository grows with every run.
+- **A branch or repository of records.** One more place to find and look after.
+- **CI artifacts only.** They expire, and the soak and the licensed routers do not run in CI.
+- **A JSON Schema file.** A second definition that can disagree with the types that read and write
+  the record, and it could not say that a verdict agrees with its assertions.
+
+### Limits
+
+- The tag is the recipe's word, not proof of what is in the image.
+- A record is not signed. Whoever can edit the release can replace it.
+- What implementations were observed to do differently (#289's comparisons) has no field: nothing
+  produces it yet. Adding one makes the next schema version.
+
+---
+
+## ADR-119 — The Partial bit is kept as one octet beside the attributes a route shares
+
+**Date:** 2026-12-24  
+**Status:** Accepted (#511)
+
+### Context
+
+RFC 4271 §5: "If a path with a recognized, transitive optional attribute is accepted and
+passed along to other BGP peers and the Partial bit in the Attribute Flags octet is set to 1
+by some previous AS, it MUST NOT be set back to 0 by the current AS." The decoder read
+AGGREGATOR, COMMUNITIES, EXTENDED_COMMUNITIES, LARGE_COMMUNITY and ONLY_TO_CUSTOMER into
+types without flags, and the encoder wrote them all with the bit clear.
+
+No later RFC changes the clause. RFC 7606 §3(c) changes which flags make an attribute
+malformed, to "the Optional or Transitive bits", so a Partial bit is never an error. RFC
+1997, 4360, 5701, 8092, 6793 and 9234 say nothing about the bit of the attributes they
+define.
+
+The same section, of an attribute attached on the way: "If they are not attached by the
+originator, the Partial bit in the Attribute Flags octet is set to 1." And: "All optional
+attributes (both transitive and non-transitive), MAY be updated (if appropriate) by BGP
+speakers in the path", with nothing said of the bit then.
+
+### Decision
+
+| Attribute | Received and passed on | Attached or changed here |
+|---|---|---|
+| AGGREGATOR | the bit received; partial too if it was taken from a partial AS4_AGGREGATOR (RFC 6793 §4.2.3) | never attached to a received route |
+| COMMUNITIES, EXTENDED_COMMUNITIES, LARGE_COMMUNITY | the bit received | attached by policy to a received route that has none: 1. Values added, removed or replaced: the bit stays. Attribute removed: the bit goes with it |
+| ONLY_TO_CUSTOMER | the bit received | attached to a received route (RFC 9234 §5): 1 |
+| AS4_PATH, AS4_AGGREGATOR | constructed for each two-octet peer (RFC 6793 §4.2.2), so always attached here | received route: 1. Originated route: 0 |
+| Any of these on a route originated here | — | 0: we are the originator |
+| Not recognised (IPv6 extended communities, RFC 5701, among them) | always 1, as before | — |
+
+- **Where it is kept.** `PartialBits`, one octet with a bit for each attribute, is a field of
+  `RareAttrs`. That record exists for every route with one of these attributes, and the octet
+  fits in its padding: `RareAttrs` is 152 bytes with and without it, `RouteAttrs` 72, and a
+  stored IPv4 route 16. A route with none of them stores nothing.
+- **On the message.** `PathAttribute::PartialBits` stands beside the attributes in an UPDATE's
+  list, only when a bit is set. It is not an attribute, and is never written.
+- **A change of a bit alone is advertised.** `Route::advertises_same` compares the bits of the
+  attributes the peer is sent, and UPDATEs group by them.
+
+### Alternatives
+
+- **A flags field in each attribute's variant**, or one on `UpdateMessage`: the type would
+  force every reader to see it, but several hundred constructions would change for a bit that
+  is almost always clear.
+- **Always 1 for what a policy attaches, originated or not**, or always 0 as the encoder did:
+  each contradicts §5 for one of the two kinds. BIRD follows it (`bgp_export_attr`, "Set
+  partial bit if new opt-trans attribute is attached to non-local route", read 2026-12-24);
+  FRR keeps a received bit and leaves an attached attribute's clear.
+- **Storing the bits of a received AS4_PATH and AS4_AGGREGATOR.** The attributes themselves
+  are merged away, and the rule for constructed ones already gives a value that never clears
+  a bit.
+
+### Limits
+
+- A prefix whose best route changes between an originated and a received one, equal in all a
+  peer is sent, is not sent again. For a two-octet peer that leaves the Partial bit of
+  AS4_PATH and AS4_AGGREGATOR as it was first sent.
+- Two routes that differ only in a Partial bit no longer share a `RareAttrs`.
+- The bit is not shown by the management API.
+
+---
+
+## ADR-120 — After the loss of a required task the sessions are closed as for a restart, never withdrawn, unless the task may have left the state half-changed
+
+**Date:** 2026-12-24
+**Status:** Accepted (issue #343). That `withdraw` does not apply (decision 2) is a policy choice
+that the owner may want to revisit.
+
+### Context
+
+A stop on a signal runs a sequence (ADR-017): refuse changes, close the sessions, finish the
+kernel routes. An exit because a required task was lost ran none of it. The lost task may be
+what the sequence needs, so running it could hang the exit or hide the failure.
+
+What a peer does when the connection just dies is already right for a daemon that will be
+restarted. RFC 4724 §4.2: a helper "MUST retain the routes received from the peer". A
+NOTIFICATION can take that away. RFC 4724 §4: "the normal BGP procedures MUST be followed when
+the TCP session terminates due to the sending or receiving of a BGP NOTIFICATION message". Only
+with "N" exchanged does one other than a Hard Reset leave the routes retained (RFC 8538 §4). For
+a speaker that originates blocking routes, having them dropped is worse than an abrupt end.
+
+### Decision
+
+1. **Each task has its last acts** (`Task::last_acts`).
+
+   | Lost | Last acts | Why |
+   |---|---|---|
+   | Management server, health listener, last BGP listener, RPKI client, kernel route tracking | close the sessions | They accept, serve or read. None changes routes, peers or the kernel |
+   | Event loop, command processor, management handler, RPKI re-evaluation | none | They change routes or peers under a lock that a panic releases rather than poisons (ADR-087). What is half-changed must not be finished in the kernel |
+   | FIB writer | none | Only it can finish the kernel routes |
+
+   The table goes by task, not by whether the task panicked or returned: neither proves that
+   the state is whole.
+2. **It is never a withdrawal, in either `shutdown_mode`.** Sessions get `StopForRestart`
+   (ADR-026) and the kernel routes stay (`Ending::TaskLost`). Which routes every peer and the
+   kernel hold afterwards is what it was before this decision.
+3. **The Cease has subcode 0 and no message.** RFC 4271 §4.5: "If no appropriate Error Subcode
+   is defined, then a zero (Unspecific) value is used". "Administrative Shutdown" would be
+   untrue, and RFC 4486 §4 recommends that a peer damp its retries after it. `shutdown_message`
+   explains a stop that somebody asked for.
+4. **At most 2 s**, or `shutdown_deadline` if that is shorter. It is time in which nothing can
+   restart the daemon. Correctness holds at any value (decision 6).
+5. **Nothing in it can keep the process from exiting with the failure**, status 1, logged last:
+   - a peer, a task or a lock that does not answer: the deadline;
+   - a second loss: the supervisor goes on watching. The tasks that the sequence has return
+     may return; if one panics, or another from the "none" rows is lost, the sequence ends.
+     Both losses are logged, counted and in `/readyz`, and the exit names the first;
+   - a panic, such as on a poisoned lock: caught. Unwinding `main` would exit with 101;
+   - a blocked thread: a thread of its own ends the process 1 s after the deadline, since a
+     runtime whose workers are all blocked fires no timer. On a starved machine it can come
+     before a panic's report, whose backtrace is slow to write; the exit is the same.
+6. **Cut short at any point, it leaves what no sequence leaves.** The connections end. The kernel
+   step is the writer's ordinary batch, with each change in the journal before it is made, so the
+   next start removes what is left, as after a SIGKILL.
+7. **No planned restart is recorded** (ADR-027): the next start clears the Forwarding State bit
+   unless `forwarding_state_after_crash` provides for it.
+
+### Options considered
+
+- **Follow `shutdown_mode`.** In `withdraw`, the default, peers would drop every route on an
+  internal failure from which a restart recovers in seconds.
+- **In `withdraw`, remove the kernel routes but let peers retain ours.** Peers would go on
+  sending traffic to a router that no longer has the routes for it, which is what the order
+  of a stop avoids.
+- **Close the sessions after every loss.** It needs neither the event loop nor the state, so it
+  could be done. A peer would gain a Cease that changes nothing about our routes, and a daemon
+  known to be inconsistent would run for up to 2 s longer.
+
+### Consequences
+
+- What is gained is small and safe: peers with "N" and peers without Graceful Restart are told
+  that the speaker closed the session, connections end cleanly, and kernel changes that were
+  waiting are made. No peer drops a route that it would have kept.
+- With `withdraw` and no restart, kernel routes outlive the daemon, as before.
+- The exit can come up to 2 s later than before, when a peer does not end its side.
+- If the state lock is held throughout, the event loop cannot hand over, no session is closed
+  and the deadline ends the process. A requested stop has the same weakness.
+- Tests: `daemon/lost_task_tests.rs`. Each task is lost in a child process with real sessions,
+  and judged on what the peer read, the exit status and the log.
+
+---
+
+## ADR-121 — ironbgpd sends BMP from its tables, by prefix owed, and no BGP path waits for a station
+
+**Date:** 2026-12-26  
+**Status:** Accepted (#335, #796). Steps 1 and 2 of the order of work are implemented
+
+### Context
+
+`ironbgp-bmp` receives BMP; nothing sends it. Operators with a collector cannot see what
+`ironbgpd` holds or announces, or when and why a session ended. For a speaker that mostly
+originates routes, the view that matters is what each peer was sent.
+
+The clauses that decide the design, read on 2026-12-26 (RFC 7854 is updated by 8671, 9069, 9515
+and 9736):
+
+- RFC 7854 §3.3: the router "MUST begin by sending an Initiation message", then a Peer Up for each
+  Established peer, then the routes, then "an End-of-RIB message for that peer".
+- RFC 7854 §5: if a prefix changes before it is sent, "it is acceptable that the router generate
+  the final state of that prefix". RFC 9069 §5.4.2: "State compression and throttling SHOULD be
+  used".
+- RFC 8671 §5.1: "Post-policy Adj-RIB-Out MUST convey to the BMP receiver what is actually
+  transmitted to the peer."
+- RFC 7854 §4.9: "A Peer Down message implicitly withdraws all routes that were associated with the
+  peer in question."
+- RFC 9069 §4.2: locally sourced routes "MUST be conveyed using the Loc-RIB Instance Peer Type".
+- RFC 7854 §3.2: "Retries MUST be subject to some variety of backoff"; 30 s at first and 720 s at
+  most is suggested.
+
+### Decision
+
+1. **A station is owed prefixes, not messages**, as a `WatchRoutes` client is (ADR-083). For each
+   station, peer, view and family the daemon keeps the prefixes the station holds and those pending,
+   once each, in the order first marked. A change marks its prefix under the state lock; the message
+   is built later, a chunk per read hold, from the state as it then is. The first dump is a walk with
+   a cursor (decision 6), not a copy.
+2. **No BGP path waits for a station.** Each station has its own task and connection, and no lock is
+   held while one is written to. What a station does cost BGP is bounded work: a mark for each change
+   and station inside the write hold, chunks of at most `LIST_CHUNK` prefixes in read holds, and the
+   turns of decision 4. That cost grows with the number of stations, and is measured (below).
+3. **The Loc-RIB view** is marked where `WatchRoutes` is. Its peer has type 3, zero addresses,
+   a fabricated OPEN and the table name "global" (RFC 9069 §5.1, §5.2). It is up for as long as the
+   station's connection, so it has no Peer Down: the end of the connection ends it. (An earlier version
+   of this record gave it one, with reason 6, §5.3.) Its OPEN has the Extended Message capability, since
+   a route received in a long message may need one: UPDATEs are packed to 4,096 octets, and a route
+   that needs more gets one of its own. A route originated without a next hop shows the unspecified
+   address.
+4. **The Adj-RIB-Out view is post-policy, and is what has been transmitted in the session.**
+   - *The boundary.* A route counts as transmitted when the session's writer has written the whole
+     UPDATE that carries it to the connection. The session's queue accepting it (`AdjRibOut::sent`)
+     is too early: what is queued when the session ends is never written. `AdjRibOut::sent` stays as
+     it is, for outbound scheduling.
+   - *The watermark.* The writer already reports complete messages, oldest first
+     (`MessagesWritten`). The session counts the UPDATEs among them, End-of-RIB included, and
+     publishes one number for its generation: how many have been written. It only grows, so a later
+     value replaces an earlier one and nothing queues. It wakes the daemon at most once until the
+     daemon has read it.
+   - *What is in flight.* The number alone does not say what was sent, and by then the table may hold
+     something newer. So for each UPDATE the queue accepts, the daemon keeps its ordinal, its prefixes
+     and the attribute set each was sent with (shared, not copied), and for each prefix in flight the
+     version transmitted before it. When the watermark passes an UPDATE, that record is
+     *applied*: its versions become the transmitted ones, its prefixes are marked for the stations, and
+     it is freed. The table's owner does this, within a hold's budget.
+   - *Its bound is enforced, not assumed.* The session's own limits (16 queued UPDATEs, and a write
+     batch of 8 KiB plus one message) bound what is not yet written. They do not bound what is written
+     and not yet applied: a daemon that refilled the queue faster than it applied records would collect
+     them without end. So what is limited is UPDATEs accepted less records applied. Whatever hands
+     UPDATEs to the session first applies every record the watermark has passed, in the same hold, and
+     then hands over only while the outstanding records are within a budget, counted in UPDATEs and in
+     prefixes. At the budget the rest stays owed, as when the queue is full, and the next watermark
+     wakes it. One UPDATE is always allowed when none is outstanding.
+     The budget is no smaller than what the session can hold, so it is reached only by records that
+     could be applied, or by a peer that is not reading. It can't block for good: once everything
+     outstanding is written, everything can be applied. No station takes part in it.
+   - *Which route is reported*, for one prefix: the transmitted version if it is in flight; else the
+     route set aside (`Aside`); else the stored route if it is marked sent; else none. `sent == false`
+     alone does not mean that the peer has nothing: a ROUTE-REFRESH clears it and sets the route aside.
+   - *Attributes* come from the function that builds the peer's UPDATE, so that those set on sending,
+     such as the next hop, agree. Sharing the function is not enough: whatever it reads besides the
+     stored route must be fixed for the session or be kept with the version. Step 3 does not merge
+     until each input is listed with which of the two it is, and a test changes each one that can
+     change while the session is up.
+   - *Failures.* An UPDATE that can't be encoded ends the session, as today, and one written in part
+     does not count. Neither is reported as transmitted. A Peer Down follows.
+   - *What it does not show.* Written to the connection is not received, accepted or installed by the
+     peer, and bytes in the kernel's buffer are lost if the connection is reset. The documentation
+     says so.
+   - With the view off, none of this is kept.
+5. **Everything about a peer belongs to one session generation.** Walks, marks, versions in flight,
+   watermarks and lifecycle events carry it. A station's stream for a peer is: Peer Up, that
+   generation's routes, Peer Down. When the session ends, what is pending for its generation is
+   dropped, since Peer Down withdraws its routes (§4.9), and a late watermark for it is ignored.
+   Routes that a Graceful Restart helper keeps from an earlier session are not in the view until this
+   session has sent them.
+6. **The walk uses an ordered index of the transmitted prefixes**, one for each peer and family,
+   shared by the stations. The Loc-RIB's index does not do: it lacks prefixes whose withdrawal the peer
+   has not been sent.
+   - The table's owner keeps it where versions become transmitted: an announcement inserts the
+     prefix, and a withdrawal removes it. It holds prefixes only. It exists from the session's start
+     if a station is configured for the view.
+   - One hold subscribes the station, fixes the generation and sets each walk's end at the last
+     prefix. Later insertions beyond the end are marked, not walked, so they can't prolong the walk.
+   - The walk skips prefixes that are pending. A change behind the cursor is pending like any other.
+   - **End-of-RIB is a barrier.** It is sent for a view and family once the walk is over and every
+     prefix first marked before the walk ended has been sent. So each route transmitted when the
+     station subscribed has by then been reported, in that state or a later one, or is gone.
+     `WatchRoutes` does not promise this: its `END_INITIAL` comes before what changed meanwhile.
+     Marks made after the walk ended don't delay it.
+7. **Memory is bounded, by the sum of the following.** For one station, peer, view and family let T be
+   the table the view shows (for the Adj-RIB-Out, the transmitted routes, not the desired ones), H the
+   prefixes the station holds and P those pending.
+   - P ⊆ T ∪ H: a prefix in neither is dropped when it is marked.
+   - H is at most the largest T has been since the subscription, by ADR-083's argument. That needs
+     three things, which are kept: prefixes are sent in the order first marked; the walk sends only
+     prefixes that are not pending; and T changes and marks its prefix in the same hold.
+   - So P is at most twice the largest T, and an empty desired table may still owe a whole table of
+     withdrawals.
+   - The total is that for every station, peer, view and family enabled, plus for each peer and family
+     the index and what is in flight (decision 4's budget), plus for each station one chunk being
+     written and the lifecycle queue. Hash tables can take up to twice their contents while they grow.
+   ADR-083 measured about 80 B for each prefix held and pending. The real figure is measured in steps
+   2 and 3, before a bound is documented.
+8. **Lifecycle events have their own bound.** Peer Up and Peer Down are not state that can be
+   coalesced: leaving one out would hide a session that failed. Each station has one ordered queue of
+   them, up to 1 MiB with their OPENs and NOTIFICATIONs. An event that would pass the bound closes the
+   station's connection, is counted and logged, and the station reconnects with backoff to a full
+   dump of the state as it then is. Nothing is dropped silently. The Peer Ups of a new connection are
+   built from the state, not from this queue, so a reconnect does not replay an old backlog.
+   - *When a station converges:* once it can read a full dump, and what changed during it, before the
+     lifecycle bound is passed again. Prefix changes alone never prevent that: they are
+     coalesced, and End-of-RIB waits only for those marked before the walk ended. Sessions that keep
+     failing faster than the station reads can prevent it: it reconnects again and again.
+   - *That is visible.* Each station has metrics for the connections this bound ended, and for how long
+     it has been without a complete dump. The documentation gives an alert on the second.
+9. **When a station's connection ends.** Being slow to read routes never ends it. Three things do: the
+   lifecycle bound, taking no octet for a set time, and an error. A new connection starts from a full
+   dump, as BMP requires.
+10. **The Adj-RIB-In views**, pre- and post-policy, come last and are off by default.
+11. **Peer Up carries the OPENs as they were on the wire** (RFC 7854 §4.10: "The full OPEN message").
+    The session hands both over with `Established`; they are not rebuilt from the configuration.
+    Peer Down carries the reason, and the NOTIFICATION if there was one.
+12. **Timestamps.** A change carries the time the prefix was last marked, which is that of the state
+    reported. It takes no memory: a pending entry had a time that this use of it left unused. A route in a dump carries 0,
+    "unavailable": a time for every stored route would cost memory in every deployment.
+13. **Statistics Reports**, at an interval, 0 for none: routes per family in the Loc-RIB (types 8,
+    10), the Adj-RIB-In (7, 9) and the post-policy Adj-RIB-Out (15, 17). Only counts the daemon keeps
+    are sent. Types 11 and 12 need counters that do not exist yet.
+14. **Configuration** is one `[[bmp_station]]` for each station: address, port, views, statistics
+    interval, and the name to report. The daemon connects; it does not listen. Changing it takes a
+    restart, since the daemon has no reload.
+15. **Security.** BMP has neither authentication nor encryption. Stations belong on a trusted network,
+    and each is sent only the views configured for it.
+
+### Differences from #335
+
+#335's criteria are changed to these when this record is accepted:
+
+- **Pre-policy Adj-RIB-Out (RFC 8671 §5.2) is deferred.** It is not redundant: it shows the routes that
+  were candidates for one peer, and next to the post-policy view it shows what the export policy
+  filtered or changed. The first deployment's need, what each peer was sent, is met without it.
+- **Configuration changes apply on restart**, not on reload.
+
+### Order of work
+
+One PR each. pmacct (`pmbmpd`) and the `ironbgp-bmp` station read the output from the first on.
+
+1. Encoder, configuration, connection, Initiation, Peer Up, Peer Down, Termination.
+   The metric for how long a station has been without a complete dump (decision 8) comes with
+   step 2, which has the End-of-RIB that completes one.
+2. Loc-RIB, with the queue of decisions 1 and 2.
+3. Adj-RIB-Out: the watermark, what is in flight, the index, and then the view.
+4. Statistics Reports, and metrics per station: connected, prefixes pending, messages, reconnects.
+5. Adj-RIB-In.
+
+### Options considered
+
+- **Copy each UPDATE to the station as it is sent.** Simple, and exactly what went out. But a station
+  that falls behind needs a buffer without a bound, or loses updates, and one that connects later
+  still needs the dump.
+- **A bounded queue of events, closing the station when it is full.** Under a large load every
+  station would overflow, reconnect and ask for another dump.
+- **A separate program fed by `WatchRoutes`.** It would keep BMP out of the daemon, but the stream
+  has only the Loc-RIB, and no OPENs, NOTIFICATIONs or Adj-RIB-Out.
+- **Mark the Adj-RIB-Out when the session's queue accepts the UPDATE.** The first version of this
+  record. It needs no feedback from the session, but reports up to 16 UPDATEs that may never be
+  written.
+- **Mark it when the peer's TCP has acknowledged the UPDATE.** The session can tell on Linux
+  (ADR-067). It is nearer to "received", but what is in flight would then grow with the connection's
+  window, and other systems can't tell.
+- **Copy the transmitted table for each peer.** Simple to read from, at the price of a second table.
+
+### How it will be judged
+
+Expected messages are written from the RFC text. What was transmitted is never taken from the daemon.
+There are two oracles, because decision 4's boundary is the local write and not the peer's receipt:
+
+- **At the boundary and for failures: a controlled transport**, which stands in for the connection,
+  stops or fails at an exact octet, and keeps its own record of the octets it took. A real peer can't
+  decide these: when it stops reading, the kernel may still have taken the whole UPDATE.
+- **For interoperability and convergence: a real peer's record** of the messages it received.
+
+Both what a station shows at the boundary and what it converges to are checked: convergence alone would
+miss a false route that a later Peer Down erases. Each of these has a negative control:
+
+| Scenario | What must hold | Control |
+|---|---|---|
+| The transport takes all but the last octet of a replacement, and then the last | the station is told only after the last | mark on the queue's acceptance; count a message at its first octet |
+| The same, but the transport fails before the last octet; an UPDATE can't be encoded | the station is never told of the replacement, and Peer Down follows | the same two |
+| Applying records is held back while the transport goes on taking UPDATEs | the outstanding records stay within the budget after every hold, and all is sent once applying resumes | accept without applying first; no budget |
+| An input of the function that builds UPDATEs changes while the session is up | the station's attributes are those the transport took | rebuild from the input as it is now |
+| A ROUTE-REFRESH while a replacement or a withdrawal is pending, also one that changes back | the station shows what the peer holds throughout | take `sent == false` for absence |
+| Several versions of a prefix in flight | each becomes the reported one only once written | report the newest |
+| A station connects while withdrawals are pending | it is told of those routes, and then of their withdrawal | walk the Loc-RIB's index |
+| A session ends and another starts during a slow dump | nothing of the old generation follows its Peer Down | remove the generation check |
+| Prefixes and sessions churn while a station takes a few octets at a time | the bounds of decisions 4, 7 and 8 hold after every hold; past the lifecycle bound the station reconnects, the metrics say so, and it converges once the churn stops | keep every event; keep every version |
+| The table changes during a dump | End-of-RIB comes after every route the peer held at the subscription, and does come under endless churn | send End-of-RIB when the walk ends; wait for the queue to be empty |
+| A station stops reading | a block reaches the peer no later than without a station, within the runs' spread | write to the station in the state lock's hold |
+| Any churn and any slowness | the station's table ends equal to the test peer's | drop on overflow |
+| Each view | its flags and peer type | each one wrong |
+
+**Scale**, before a bound is documented: 2.9M routes, with one and several stations and with each view
+on. Recorded with it: the release build, the machine, the workload, memory, the dump's time, the time
+the state lock is held, and a block's latency to the peer. The qualification that production needs
+stays in `PRODUCTION_READINESS.md`.
+
+### Open questions
+
+- **Memory of several views and stations.** Each has its own set of prefixes for each family. If step 2
+  or 3 finds that too much, stations with the same view can share one change log.
+- **How long a station may take no octet** before its connection is closed. Step 1 uses 5 minutes:
+  longer than a collector's restart or a long pause, and short enough that a hung one is reported
+  while someone can still look. A closed connection costs the station a new dump and nothing else.
+- **Whether 1 MiB is enough lifecycle** for a deployment with many peers. It affects how often a very
+  slow station reconnects, never what it ends up with.
+
+## ADR-122 — Urgent changes are a class the caller asks for, with three quarters of a session while they last
+
+**Date:** 2026-12-27  
+**Status:** Accepted (#789)
+
+### Context
+
+A route that has to reach peers soon must not wait behind work that is large and not urgent.
+At a peer that reads slowly it could, in two ways: later changes get one UPDATE in four while a table is
+sent (ADR-022), and all later changes share that one UPDATE, so a route made in a batch waits behind a
+long list applied before it. A single change goes ahead of other later changes (ADR-082), but only one
+at a time, and the newest first.
+
+The daemon can't tell which routes are urgent, and should not guess. The caller can say so.
+
+### Decision
+
+1. **The caller says so, with calls of their own:** `OriginateUrgentRoutes` and `WithdrawUrgentRoutes`.
+   They take the requests of the batch calls and change the same routes, with the same checks, limits
+   and answers. Calls, not a field: an older daemon would skip a field it doesn't know and report
+   success, and refuses a call it doesn't know.
+2. **At most 1,024 entries.** More is refused whole with `OUT_OF_RANGE`, never cut short or taken as
+   ordinary. The limit catches a whole table sent as urgent by mistake. It doesn't promise how long
+   1,024 take, and is provisional until measured.
+3. **Contents and class are separate.** The last change applied under the state lock decides what is
+   announced, whoever made it. The class says only when: for each peer, a prefix owed as urgent stays
+   urgent until it is sent or nothing is owed. An ordinary change to it meanwhile replaces the contents
+   and keeps the class, since the urgent request has not been met. MRAI delays an urgent change like any
+   other, and it is urgent when released.
+4. **The class is set in the hold that applies the change,** before anything is sent. A call cancelled
+   between two holds leaves changes that are applied and urgent.
+5. **3 UPDATEs of urgent changes, then 1 of everything else,** while both are pending. The rest shares
+   its part as before. Counted in UPDATEs handed to the session and kept from one hold to the next, so
+   the shares hold for a peer that takes one UPDATE at a time. The urgent share has a rotation of its own
+   between the two families.
+6. **RFC rules and coverage come first.** End-of-RIB, once ready, is the next UPDATE (RFC 4724 §4), also
+   if an urgent change completed the initial update. An urgent withdrawal that must wait for
+   overlapping routes (ADR-101) brings them along in the urgent share.
+7. **Places of their own** among the requests in progress (ADR-096), so that ordinary batches at their
+   limit don't keep urgent ones out.
+8. **A new session is sent the prefixes last originated as urgent first,** in the urgent share of its
+   initial update, oldest first.
+   - The daemon remembers up to 10,000 for each family, one list for all peers. An urgent origination
+     adds its prefix, any withdrawal takes it out, and past the limit the oldest are forgotten: those go
+     in their place in the table. The limit is provisional until measured. It decides when a prefix is
+     sent, never whether.
+   - Each is evaluated as the walk would, a few UPDATEs' worth ahead. The walk doesn't move, and doesn't
+     send it again. End-of-RIB still follows the whole table.
+   - Changes made urgent since the session began go before what is left of the list, 3 UPDATEs to 1 while
+     both are pending. Always before would let changes made without a pause keep the
+     list from the peer, and End-of-RIB, which waits for what was visited, for good.
+9. **A new session is then sent the withdrawals last asked for as urgent,** if the peer may hold our routes
+   stale (ADR-103's window). RFC 4724 §4.2 has it keep them until End-of-RIB, the whole table later.
+   - The daemon remembers the last 10,000 prefixes of `WithdrawUrgentRoutes` for each family, in a list of
+     their own, so that removals don't push out routes. One list for all peers.
+   - **Nothing is taken out because it was sent.** What a peer still holds isn't known here: a withdrawal
+     queued may never have been delivered, and a session may end before it sends any. Each session goes over
+     the whole list. A withdrawal of what the peer doesn't hold has nothing to remove (RFC 4271 §9), and
+     10,000 are some 13 UPDATEs of IPv4 /32s, or 42 of IPv6 /128s.
+   - A prefix the table has a route for when the session comes to it is skipped. The others are owed as if
+     withdrawn at that moment, so ADR-103's bound and ADR-101's order hold: routes that replace a block go
+     before its withdrawal.
+   - Past the limit the oldest are forgotten, and End-of-RIB removes them, as before this decision. The list
+     decides when a stale route goes, and never lets End-of-RIB go early.
+
+### What it doesn't do
+
+- **An older list still being applied can overwrite a newer urgent change** to the same prefix. The
+  caller must not send both at once.
+- **Bytes already on a gRPC connection are ahead** of an urgent call sent on it. The caller should keep a
+  second connection.
+- **The list is not kept over a restart of the daemon.** The caller's replay fills it again, if it
+  replays those routes with the urgent call.
+- **Early withdrawals are for the urgent call only.** A route withdrawn with an ordinary one while the
+  session was down is dropped at End-of-RIB, as is one that export policy came to reject. If the session is
+  lost before End-of-RIB, the next one starts over; ADR-103's note on a peer without a stale timer holds.
+- What is already in the session's own queue and the kernel is ahead, as for any change (ADR-022).
+
+### Options considered
+
+- **3 to 1 within the later changes only.** Urgent changes would then get 3 UPDATEs in 32 while a table
+  is sent, too few in the case this is for.
+- **Urgent changes before everything.** Nothing bounds how many a caller sends, and a table that never
+  finishes never gets its End-of-RIB.
+- **Put them at the front, as ADR-082 does.** The newest would go first, an ordinary change to the
+  prefix would lose its place, and they would still share one UPDATE in four with the walk.
+- **For early withdrawals, a record for each peer of what it may still hold.** It could leave out what a peer
+  is known not to hold, and has to be right about delivery, repeated losses and overflow for each peer. The
+  shared list needs none of that, for a few UPDATEs a session.
+- **Infer urgency from the size of the batch or from a community.** Either would be wrong without anyone
+  noticing.
+
+### How it is tested
+
+Expected orders are written from decision 5, and the tables from the calls. The random models of a session
+and of the whole daemon make urgent calls among all their other steps. Each rule has a mutant that must
+fail its test: ordinary changes demote; MRAI's release forgets; the walk takes the class; the class is set
+after the pump; urgent changes share the rest's rotation of families; an urgent withdrawal waits with the
+rest; the count starts again at every wake-up; the rest gets nothing; an urgent UPDATE overtakes End-of-RIB;
+the list is put ahead without being evaluated, moves the walk, keeps a withdrawn prefix, goes before a new
+urgent change, or gets no turn while there are new ones.
+The last was a defect in the first version, found by the model.
+
+For early withdrawals the receiver keeps routes as RFC 4724 §4.2 says. The mutants: they are not remembered;
+they are forgotten once a session has gone over them; one that is in the table again is withdrawn; those left
+when the walk ends are dropped, though End-of-RIB awaits the replay (ADR-062); a pump doesn't go on for
+them alone; they go with the ordinary
+changes; a block's withdrawal doesn't wait for its halves.
+
+---
+
+## ADR-123 — A peer can have a limit on how many prefixes a second it is sent, and changes that cannot wait pass it
+
+**Date:** 2026-12-28  
+**Status:** Accepted (#789). Implemented; the runs at the lab's routers with the limit in place are still to be made.
+
+### Context
+
+A router can take routes from a BGP session faster than it puts them in its forwarding table. Sent a large
+table at full speed, it builds up a backlog of its own, and a change sent meanwhile takes effect only after
+what is ahead of it there. ironbgpd's order (ADR-022, ADR-082, ADR-122) decides what goes first on the
+session. It has no say once the router has read it, and TCP says nothing of it: the router has read everything
+and its window is open.
+
+In lab runs with two other vendors' routers, a table sent a little slower than the router installs it left no
+such backlog. Changes made during the load took effect several times sooner, and the table was complete about
+as soon as before. The rate at which this happens differed between the routers. These were virtual routers, so
+the runs show the effect, not the rate for a physical one.
+
+RFC 4271 §9.2.1 has the general aim: BGP "constrains the amount of routing traffic (that is, UPDATE messages),
+in order to limit both the link bandwidth needed to advertise UPDATE messages and the processing power needed
+by the Decision Process to digest the information". Its MinRouteAdvertisementIntervalTimer (§9.2.1.1) is for
+each destination, so it does nothing for a table in which each prefix is sent once.
+
+### Decision
+
+1. **One optional number for each peer:** `send_rate_limit`, in prefixes a second, both families together.
+   Announced and withdrawn prefixes count alike. Unset is no limit, as today. 0 is refused.
+
+   ```toml
+   [[peers]]
+   address = "192.0.2.1"
+   send_rate_limit = 10000   # an example, not a recommendation
+   ```
+
+   There is no default and no suggested value: it depends on the router and has to be measured there.
+2. **What it holds back:** walked prefixes (the initial update, a ROUTE-REFRESH, a new export policy) and
+   later changes, which include batches and what other peers' routes cause. This is *bulk* below.
+3. **What passes it:** a single change (ADR-082), an urgent change (ADR-122) with the prefixes a new session
+   is sent early, whatever an overlapping withdrawal among them has to wait for (ADR-101), and End-of-RIB.
+   They never wait for the limit.
+4. **What passes it still counts.** Its prefixes are taken from what bulk may send, but never more than three
+   quarters of it. So bulk always has a quarter of the rate, however many urgent changes there are, and an
+   initial update always gets to its End-of-RIB (RFC 4724 §4: it "MUST be sent"). The total can then be above
+   the limit: it is a limit on bulk, not a hard ceiling for the session.
+5. **Unused rate is not saved up.** Bulk may send while its allowance is above zero, and an UPDATE is charged
+   whole, so the allowance can go below zero by one UPDATE. It never holds more than 20 ms' worth, or one
+   prefix if that is more. A session that was idle does not start with a burst. The 20 ms is provisional
+   until measured.
+6. **The order does not change.** The limit says when the next bulk UPDATE may go, not which. What is held
+   back stays pending in the daemon, one entry for each prefix, and is built when it is sent (ADR-022), so a
+   prefix that changes while it waits is sent once, as it then is. Bulk goes oldest first within each share as
+   before. A walk is stepped only for what may be sent.
+7. **The wait is the event loop's.** A pump that stops for the limit asks to be woken when the next UPDATE may
+   go. It holds no lock and does not wake for a session with nothing else to do. The wait ends with the session.
+8. **It is a peer setting like the others** (ADR-117): the file, `AddPeer`, its feature flag, and a new sidecar
+   version for a file that has it.
+9. **It can be seen:** the setting in the peer's status, a counter of the time bulk was held back by it, and at
+   the start of an initial update one log line with the number of prefixes and the least time they take.
+
+### As built
+
+- **A single change to a limited peer is put with the urgent ones** (ADR-122), not at the head of the later
+  changes. There it would have to pass everything that waits for the limit. So it has the urgent share, 3
+  UPDATEs of 4 while bulk may go, and keeps its class until it is sent. A peer without a limit is unchanged.
+- **The wait for the limit and the wait for room in the session's queue are two.** With one, an urgent change
+  that found the queue full would have waited for the limit's timer.
+- **While bulk is held back the walks are still stepped,** as far as their next UPDATE. So if the rest of a
+  table needs no sending, End-of-RIB goes at once.
+- The counter is `ironbgpd_bgp_send_rate_limited_milliseconds_total`, and counts only while nothing else holds
+  the session back: not while the router leaves the queue full.
+
+### What an operator has to know
+
+- **A full table takes at least its size divided by the limit.** 100,000 prefixes at 10,000 a second take 10 s,
+  and 3 million take 5 minutes.
+- **That time must fit in the router's stale timer.** After a restart the router keeps our earlier routes until
+  End-of-RIB, or until its own timer for stale routes ends (RFC 4724 §4.2). If that comes first, it drops the
+  routes it has not been sent again. A router does not tell its peers how long that timer is: the capability's
+  Restart Time is the time to re-establish the session. So ironbgpd can log how long the table takes, and
+  cannot warn that it is too long.
+- **A limit above what the router installs does little; one far below only makes loads longer.** The guide will
+  say how to find it: load a table at several rates, and at each time a change made during the load by its
+  effect on the router, not by when it was sent.
+
+### Side effects
+
+- **Ordinary changes from other peers wait too.** At a router that passes on routes it received, a withdrawal
+  can wait behind a full table, and traffic goes on to a path that is gone. The limit suits a peer that is
+  mostly sent originated routes. The guide has to say so for a transit peer.
+- **A session that is lost during the load starts the table again.** If it keeps being lost sooner than the
+  limited load takes, the table and its End-of-RIB never complete. At full speed they might have.
+- **Without Graceful Restart the router has no routes until they are sent again,** so a limit well below what it
+  installs directly lengthens the time without them.
+- **Peers with different limits differ for longer** in what they hold during a load.
+- **More waits in the daemon and less at the router.** Memory stays bounded by one entry for each prefix, but
+  the entries stay longer. What `ironbgpd_bgp_outbound_pending_prefixes` and the export status report as not
+  sent is then nearer to what the router still lacks.
+- **The documented alert on `ironbgpd_bgp_outbound_oldest_pending_seconds` above 5 fires during any limited load
+  whose changes wait longer.** Its rule and the health guide change with this setting, so that waiting for the
+  limit can be told from a peer that does not read.
+- **The right number changes** with the router's software, hardware, table size and other work. It needs a
+  margin, and to be measured again after an upgrade.
+
+### What it doesn't do
+
+- It does not find the rate itself, or notice that a router has fallen behind.
+- It does not help when the router's own backlog comes from another peer's routes.
+- A batch call still returns before its routes are sent, and with a limit they take longer to go. A caller for
+  whom some of them cannot wait says so with the urgent calls.
+- It does not limit how fast an urgent caller sends, and thousands of urgent changes can build a backlog too.
+
+### What other implementations have
+
+Read 2026-12-28, from their documentation and, for ExaBGP and GoBGP, their source.
+
+- **ExaBGP** has the closest: `rate-limit` on a neighbor, in messages a second. It counts what is sent and what
+  is read alike, and has no class of changes that pass it.
+- **Junos** shares the sending work between prioritized output queues, by tokens. That sets the order and the
+  shares, as ADR-122 does here, and is not a rate.
+- **FRR** sets how many messages one write carries (`write-quanta`), and can wait until its own forwarding table
+  has a route before it announces it (`bgp suppress-fib-pending`). Neither is a rate for a peer.
+- **GoBGP:** no such setting found.
+- **MinRouteAdvertisementIntervalTimer** (RFC 4271 §9.2.1.1), as in most routers, is for each destination.
+
+So a limit for each neighbor has a precedent, and one in prefixes that lets urgent changes pass was not found.
+
+### Options considered
+
+- **A built-in rate, or a default.** Routers differ, and a wrong one is either useless or makes every load
+  longer without the operator having asked.
+- **Find the rate from the session.** BGP has no message that says a route is installed, and the TCP window
+  stays open while the backlog grows. It would need the router's telemetry, different for each vendor. It can be
+  added later: this setting would then be its upper bound.
+- **Octets or UPDATEs a second.** The router's work is for each route. One UPDATE carries from one to thousands.
+- **A hard limit that includes urgent changes.** They would then wait in the daemon instead of the router, for
+  no gain.
+- **Leave it to the caller,** who can send its batches slowly. That covers a load, and not the initial update,
+  a ROUTE-REFRESH or a new export policy, which no caller controls. It is also one speed for all peers.
+- **Less in the session's queue and the kernel.** Tried, with no benefit at the router: the backlog that matters
+  is behind the point where BGP has read the route.
+
+### How it will be tested
+
+Expected times and shares come from the decisions above, with a clock the test controls:
+
+- bulk is never sent faster than the limit plus the allowance of decision 5, over any interval, both families
+  together;
+- a single and an urgent change go in the next UPDATE while bulk is held back;
+- with urgent changes that never pause, bulk still has its quarter, and End-of-RIB arrives;
+- End-of-RIB goes as soon as its last prefix has, and not before;
+- a prefix changed while held back is sent once, in its last state, and a withdrawal keeps ADR-101's order;
+- a session that ends while held back leaves no wake-up, and the next starts anew; one peer's limit does not
+  slow another;
+- without the setting, what is sent is the same as before.
+
+The random models of a session and of the whole daemon get the limit as one more setting. Each rule has a mutant
+that must fail its test: single changes wait; urgent ones are not counted; they take all of the rate; unused
+rate is saved up; the wake-up is lost; one allowance is shared by all peers.
+
+Then the soak at the lab's routers, with the limit and without: changes made during a load take effect sooner,
+the table is complete, and End-of-RIB arrives within the router's stale timer.
+
+### Confirmed by the owner, 2026-12-28
+
+The name; a quarter always kept for bulk, so that the limit is not a hard ceiling (decision 4); and that
+ordinary batches, withdrawals included, are held back (decision 2). The side effects were added after that.
+
+## ADR-124 — What is wrong with a peer is a condition with a start time, reported as a degradation
+
+**Date:** 2026-12-29  
+**Status:** Accepted for the first two conditions (#806). The others are planned
+
+### Context
+
+`ironbgpd` knows when a peer has no session, and `/readyz` did not say so: a daemon none of whose routes
+reach a router could answer "ok". An alert on `ironbgpd_bgp_session_up == 0` fires at each reconnect, or each
+operator has to choose a time for it.
+
+### Decision
+
+1. **A condition is something wrong with one peer that has lasted.** The daemon records facts and when they
+   began, and decides at the moment it is asked. No timer has to fire for a condition to be raised, so an event
+   loop that is stuck can't hide one from `/readyz`.
+2. **Two to begin with:**
+   - `peer_down`: a configured peer has had no Established session for `[daemon] peer_down_after`, 60 seconds
+     unless set. One that has never been up counts, since a wrong password looks like that. So does one held
+     down after a maximum-prefix limit: nothing reaches it either. It clears when a session is Established.
+   - `peer_flapping`: three of its sessions have ended within 15 minutes, whoever ended them. It clears when
+     fewer than three are that recent. A connection that fails before Established ends no session. These two
+     numbers are provisional and not settings; the runs of #286 judge them.
+3. **Sessions held for a controller's replay (ADR-062) are not down.** The time runs from their release.
+4. **Degraded, never not ready.** A restart cures neither, and drops the sessions that are up. "Ready" still
+   says nothing about peers.
+5. **The same names everywhere:** the reason in `/readyz`, `ironbgpd_peer_condition{peer, condition}`, and one
+   log line when a condition is raised and one when it clears. The metric exists for every configured peer from
+   the start, so a missing series means "unknown" and not "fine".
+6. **The record has a lock of its own,** held for a few steps for each peer, so that a report never waits for the
+   routing state. The metric and the log come from the event loop's heartbeat, once a second.
+
+### Consequences
+
+- A configured peer that is off on purpose keeps the daemon degraded until it is removed. Something that
+  restarts a *degraded* daemon was wrong before, and is now more likely to do harm.
+- After a flapping peer has settled, the daemon stays degraded for up to 15 minutes.
+- Up to a second passes between `/readyz` and the metric.
+
+### Planned
+
+Long waits for the state lock; alert rules to ship; and a stream on the management API, which gets a record of its own (#806).
+
+## ADR-125 — A peer that acknowledges nothing for 10 seconds is reported, and the session looks every 2 seconds
+
+**Date:** 2026-12-29  
+**Status:** Accepted (#806)
+
+### Context
+
+A peer that stops reading was acted on only when the `SendHoldTimer` ended its session, 480 to 540 seconds after
+its last message (RFC 9687, ADR-067). Until then the session counted as up. What had left the daemon's queues and was
+stuck in the connection was in no metric.
+
+### Decision
+
+1. **`peer_not_taking_updates`** (ADR-124) holds while a peer's session is Established, something written to it is
+   unacknowledged, and no message has been acknowledged for 10 seconds. Provisional, as the numbers of ADR-124.
+2. **The session keeps the time,** in `SendProgress`, handed over with `Established`. The daemon reads it without
+   asking the session. Each connection has its own.
+3. **The session asks the kernel every 2 seconds while anything is unacknowledged,** instead of every eighth of the
+   `SendHoldTime`, which was 60 seconds. It also asks after each write, as before. The timed look is what notices the
+   acknowledgement of the last message before a quiet spell; at 60 seconds each such message would raise the
+   condition. An idle session costs nothing.
+4. **One more timer may follow the look before the next input** (`Turns`), never two. It is not an event of the FSM. After a stall it is often
+   overdue together with the `HoldTimer`, and a turn of its own would let one more input go first.
+
+### Consequences
+
+- **A peer that stops reading is now closed 480 to 482 seconds after its last message,** no longer up to 540. A peer
+  that takes one message in every `SendHoldTime` is still never closed.
+- The time runs from when the peer's *kernel* stops acknowledging. That is once its receive buffer is full, which can
+  be long after its BGP process has stopped, and never if little is sent to it. A router that has read a route and
+  not acted on it is not seen at all (#704).
+- It also reports a peer that has gone without a word, before the `HoldTimer` does.
+- A load that is slow and moves is not reported.
+- Linux only, since other systems do not tell what was acknowledged.
+
+## ADR-126 — A single or urgent change that its session has not taken for 5 seconds is reported
+
+**Date:** 2026-12-29  
+**Status:** Accepted (#806)
+
+### Context
+
+The age of the oldest pending change says little: the last routes of a full table wait for as long as the load
+takes, which is tens of seconds at some routers and longer with a `send_rate_limit` (ADR-123). Single and urgent changes
+are different. They go ahead of a load and do not wait for the limit (ADR-082, ADR-122).
+
+### Decision
+
+1. **`peer_urgent_changes_waiting`** (ADR-124) holds while a peer's oldest single or urgent change has been pending for
+   5 seconds. Provisional, as the numbers of ADR-124.
+2. **Only those changes are timed,** in a list of their own beside the queue, so that no other pending prefix costs more
+   memory. The time runs from when the change was first asked for as such, through any later change to the prefix, until
+   its UPDATE is handed to the session or nothing is owed.
+3. **Not timed:** a change that MRAI holds back, until it is released, and then from its release; and a prefix that a new session is only sent
+   early because it was once urgent.
+4. **The pump writes the time to the peer's record** after each turn. `/readyz` reads it there, so it can be told while
+   the state lock is held.
+
+### Consequences
+
+- More urgent changes than a peer can take raise it. That is meant: they are late.
+- Handed to the session is not received. What is stuck after that is `peer_not_taking_updates` (ADR-125). With a peer
+  that has stopped reading, both are raised once a single or urgent change is made.
+- With a peer that takes nothing at all, the pump next runs at the heartbeat, so the report can come that much later.

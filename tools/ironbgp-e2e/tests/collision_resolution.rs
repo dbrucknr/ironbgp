@@ -97,6 +97,8 @@ async fn collision_peer_id_higher_ironbgpd_adopts_incoming() {
 #[tokio::test]
 async fn gr_established_collision_adopts_new_connection_silently() {
     let mut h = CollisionHarness::new("gr-established-override").await;
+    // The first connection was established before this.
+    let established = tokio::time::Instant::now();
     let peer_addr = std::net::IpAddr::from(h.mock_peer);
 
     // The mock announces this before ever abandoning connection #1 — confirm
@@ -104,18 +106,18 @@ async fn gr_established_collision_adopts_new_connection_silently() {
     wait_for_route(&mut h.client, GR_TEST_PREFIX, Duration::from_secs(5))
         .await
         .expect("route from connection #1 did not appear in Loc-RIB");
+    h.abandon_first_connection();
 
-    // Established was already reached once (over the mock's first
-    // connection) by the time `CollisionHarness::new` returned. Poll for
-    // well past the mock's abandon-then-redial delay (~2s) and confirm two
-    // things: session_state never reports anything but Established, and
-    // uptime_seconds is observed dropping back to a small value partway
-    // through — proving the old connection was replaced by a genuinely new
-    // one, not merely left in place untouched.
+    // Poll for well past the mock's redial, 2 s after it abandons the first
+    // connection, and confirm two things: session_state never reports
+    // anything but Established, and uptime_seconds falls behind the time
+    // since the first connection was established, proving the old connection
+    // was replaced by a genuinely new one, not merely left in place
+    // untouched.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut saw_uptime_reset = false;
-    let mut ticks = 0;
     while tokio::time::Instant::now() < deadline {
+        let first_connection_age = established.elapsed().as_secs();
         let state = h
             .client
             .get_peer(peer_addr)
@@ -128,21 +130,16 @@ async fn gr_established_collision_adopts_new_connection_silently() {
              new connection replaces the old one (hold_time=0 rules out any \
              other explanation)"
         );
-        // Only start checking for the reset after giving the *original*
-        // connection's own fresh uptime (necessarily small right after
-        // CollisionHarness::new returns) time to climb past the mock's
-        // abandon-then-redial window — otherwise "uptime is small" would be
-        // trivially true from the very first sample for the wrong reason.
-        if ticks > 15 && state.uptime_seconds < 3 {
-            saw_uptime_reset = true;
-        }
-        ticks += 1;
+        // The first connection's uptime is never less than the time since it
+        // was seen; a connection made 2 s later is always behind by more
+        // than the second lost to rounding.
+        saw_uptime_reset |= state.uptime_seconds + 1 < first_connection_age;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
     assert!(
         saw_uptime_reset,
-        "expected uptime_seconds to reset to a small value after the mock's \
+        "expected uptime_seconds to fall behind the first connection's age after the mock's \
          second connection replaced the first — proving a genuinely new \
          session, not the original one left untouched"
     );

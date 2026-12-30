@@ -242,6 +242,14 @@ MUST NOT include this attribute in UPDATE messages it sends to external peers,
 except in the case of BGP Confederations", and one received from an external
 peer "MUST be ignored" (same exception).
 
+**MULTI_EXIT_DISC (§5.1.4).** "The MULTI_EXIT_DISC attribute received from a
+neighboring AS MUST NOT be propagated to other neighboring ASes"; received over
+eBGP, it "MAY be propagated over IBGP". ironbgpd sends an eBGP peer the MED of
+a route it originates itself, as given to `OriginateRoute`, and no other: a MED
+on any learned route is removed, iBGP-learned ones included, since another
+router in this AS may have received it from a neighbour. iBGP and confederation
+peers are sent the MED unchanged (RFC 5065 §5.2).
+
 **NEXT_HOP (§5.1.3).** To an external peer one hop away, by default "the BGP
 speaker SHOULD use the IP address of the interface that the speaker uses to
 establish the BGP connection to peer X". Also: "A route originated by a BGP
@@ -259,6 +267,9 @@ ignore" it if present (§3). The next hop inside MP_REACH_NLRI follows the same
 rules as NEXT_HOP (RFC 4271 §5.1.3). RFC 7606 §5.1 adds that MP_REACH_NLRI or
 MP_UNREACH_NLRI "SHALL be encoded as the very first path attribute", while a
 receiver "MUST still be prepared to receive these fields in any position".
+The other attributes follow "in ascending order of attribute type", a SHOULD for
+the sender (RFC 4271 §5). ironbgpd's encoder does both, whatever order the
+attributes were received in.
 
 ### UPDATE errors: RFC 4271 §6.3 as amended by RFC 7606
 

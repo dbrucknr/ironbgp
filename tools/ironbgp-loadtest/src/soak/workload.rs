@@ -191,13 +191,9 @@ pub fn expected(
                     Vec::new()
                 },
                 next_hop: if external { DAEMON_ADDR } else { spec.next_hop },
-                // Our own MED toward an external peer is permitted either
-                // way (§5.1.4 forbids only propagating a neighbor's).
-                med: match spec.med {
-                    Some(m) if external => Rule::AbsentOr(m),
-                    Some(m) => Rule::Exactly(m),
-                    None => Rule::Absent,
-                },
+                // Our own MED goes to every peer: §5.1.4 forbids only
+                // propagating a neighbor's (#530).
+                med: spec.med.map_or(Rule::Absent, Rule::Exactly),
                 local_pref: if external {
                     LocalPrefRule::Absent
                 } else {
@@ -330,6 +326,7 @@ mod tests {
         let e = &expected(ObserverKind::External, &originated, &World::default())[&p];
         assert_eq!(e.as_path, [64500]);
         assert_eq!(e.local_pref, LocalPrefRule::Absent);
+        assert_eq!(e.med, Rule::Exactly(50));
         let i = &expected(ObserverKind::Internal, &originated, &World::default())[&p];
         assert!(i.as_path.is_empty());
         assert_eq!(i.local_pref, LocalPrefRule::Exactly(200));

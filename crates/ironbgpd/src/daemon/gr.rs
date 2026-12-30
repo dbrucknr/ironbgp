@@ -14,7 +14,9 @@ pub(crate) struct GracefulRestartState {
     ///
     /// Present while ironbgpd holds stale routes from an uncleanly-terminated
     /// GR-capable peer.  Removed on re-establishment or deadline expiry.
-    pub(crate) deadlines: HashMap<IpAddr, Instant>,
+    ///
+    /// On tokio's clock, as the timer that waits for it is.
+    pub(crate) deadlines: HashMap<IpAddr, tokio::time::Instant>,
     /// The IPv4 routes held stale when the peer's session came back: what its
     /// End-of-RIB is awaited for. Taken from the Adj-RIB-In at
     /// re-establishment; cleared on End-of-RIB, deadline expiry, or peer
@@ -101,7 +103,7 @@ impl GracefulRestartState {
     }
 
     /// Earliest deadline across all active GR windows, or `None` when empty.
-    pub(crate) fn earliest_deadline(&self) -> Option<Instant> {
+    pub(crate) fn earliest_deadline(&self) -> Option<tokio::time::Instant> {
         self.deadlines.values().copied().min()
     }
 
@@ -113,7 +115,7 @@ impl GracefulRestartState {
     }
 
     /// Drain all peers whose deadline has passed.  Returns their addresses.
-    pub(crate) fn drain_expired(&mut self, now: Instant) -> Vec<IpAddr> {
+    pub(crate) fn drain_expired(&mut self, now: tokio::time::Instant) -> Vec<IpAddr> {
         let mut expired = Vec::new();
         self.deadlines.retain(|ip, &mut d| {
             if d <= now {
@@ -204,7 +206,7 @@ pub(super) fn still_stale_among<A: ironbgp_types::IpAddress>(
         return awaited;
     }
     match adj_rib_in {
-        Some(adj) => awaited.retain(|nlri| adj.get(nlri).is_some_and(|r| r.staleness.is_stale())),
+        Some(adj) => awaited.retain(|nlri| adj.get(nlri).is_some_and(|r| r.staleness().is_stale())),
         None => awaited.clear(),
     }
     awaited
@@ -234,7 +236,7 @@ pub(super) fn count_stale_removed(
 fn still_stale<A: ironbgp_types::IpAddress>(adj_rib_in: &AdjRibIn<A>) -> HashSet<Nlri<A>> {
     adj_rib_in
         .routes()
-        .filter(|(_, route)| route.staleness.is_stale())
+        .filter(|(_, route)| route.staleness().is_stale())
         .map(|(nlri, _)| *nlri)
         .collect()
 }
@@ -320,6 +322,7 @@ impl DaemonState {
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
     }
 
@@ -462,6 +465,7 @@ impl DaemonState {
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let v4_deferred = self.selection_deferral.v4_deferred();
+        let release_before = self.next_mrai_release();
         for other_ip in other_peers {
             // RFC 4760 §8, ADR-055.
             if !self.ipv4_capable_peers.contains(&other_ip) {
@@ -484,28 +488,49 @@ impl DaemonState {
             }
             let local_next_hop = self.rib.own_next_hop_v4(&other_ip);
             let other_next_hop_treatment = self.rib.next_hop_treatment_v4(&other_ip);
+            // RFC 4271 §9.2.1.1: the peer's interval, none unless it sets one (ADR-091).
+            let interval =
+                mrai::effective_interval(self.advertisement_intervals.get(&other_ip).copied());
+            let now = MraiInstant::now();
+            let held_before = self.mrai.held();
             let decisions: Vec<PrefixDecision> = affected
                 .iter()
                 .map(|&nlri| {
-                    propagate_prefix(
-                        nlri,
-                        &self.rib.loc_rib,
-                        adj_rib_out,
-                        &self.rib.rr_clients,
-                        export_policy,
-                        other_type,
-                        local_as,
-                        public_as,
-                        &self.rib.confederation_members,
-                        local_next_hop,
-                        other_next_hop_treatment,
-                        v4_deferred,
-                    )
+                    let propagate = |adj: &mut AdjRibOut<Ipv4Addr>| {
+                        let (decision, replaced) = propagate_prefix_replacing(
+                            nlri,
+                            &self.rib.loc_rib,
+                            adj,
+                            &self.rib.rr_clients,
+                            export_policy,
+                            other_type,
+                            local_as,
+                            public_as,
+                            &self.rib.confederation_members,
+                            local_next_hop,
+                            other_next_hop_treatment,
+                            v4_deferred,
+                        );
+                        // #703: the peer may hold it stale.
+                        let decision = stale_window::withdraw_if_stale(
+                            other_ip,
+                            adj,
+                            decision,
+                            self.rib.loc_rib.best(&nlri).is_some(),
+                            v4_deferred,
+                        );
+                        (decision, replaced)
+                    };
+                    // RFC 4271 §9.2.1.1, as for any change (#180).
+                    self.mrai
+                        .decide(other_ip, interval, nlri, now, adj_rib_out, propagate)
                 })
                 .collect();
+            crate::metrics::on_mrai_held(other_ip, self.mrai.held() - held_before);
             self.send_decisions(other_ip, decisions);
             self.sync_advertised(other_ip);
         }
+        self.wake_for_earlier_release(release_before);
     }
 
     /// IPv6 counterpart of [`repropagate_peer_prefixes_v4`](Self::repropagate_peer_prefixes_v4).
@@ -524,6 +549,7 @@ impl DaemonState {
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let v6_deferred = self.selection_deferral.v6_deferred();
+        let release_before = self.next_mrai_release();
         for other_ip in other_peers {
             if !self.ipv6_capable_peers.contains(&other_ip) {
                 continue;
@@ -545,28 +571,49 @@ impl DaemonState {
             }
             let other_next_hop_treatment = self.rib.next_hop_treatment_v6(&other_ip);
             let local_ipv6 = self.rib.own_next_hop_v6(&other_ip);
+            // RFC 4271 §9.2.1.1: the peer's interval, none unless it sets one (ADR-091).
+            let interval =
+                mrai::effective_interval(self.advertisement_intervals.get(&other_ip).copied());
+            let now = MraiInstant::now();
+            let held_before = self.mrai_v6.held();
             let decisions_v6: Vec<PrefixDecisionV6> = affected
                 .iter()
                 .map(|&nlri| {
-                    propagate_prefix_v6(
-                        nlri,
-                        &self.rib.loc_rib_v6,
-                        adj_rib_out_v6,
-                        &self.rib.rr_clients,
-                        export_policy_v6,
-                        other_type,
-                        local_as,
-                        public_as,
-                        &self.rib.confederation_members,
-                        local_ipv6,
-                        other_next_hop_treatment,
-                        v6_deferred,
-                    )
+                    let propagate = |adj: &mut AdjRibOut<Ipv6Addr>| {
+                        let (decision, replaced) = propagate_prefix_v6_replacing(
+                            nlri,
+                            &self.rib.loc_rib_v6,
+                            adj,
+                            &self.rib.rr_clients,
+                            export_policy_v6,
+                            other_type,
+                            local_as,
+                            public_as,
+                            &self.rib.confederation_members,
+                            local_ipv6,
+                            other_next_hop_treatment,
+                            v6_deferred,
+                        );
+                        // #703: the peer may hold it stale.
+                        let decision = stale_window::withdraw_if_stale(
+                            other_ip,
+                            adj,
+                            decision,
+                            self.rib.loc_rib_v6.best(&nlri).is_some(),
+                            v6_deferred,
+                        );
+                        (decision, replaced)
+                    };
+                    // RFC 4271 §9.2.1.1, as for any change (#180).
+                    self.mrai_v6
+                        .decide(other_ip, interval, nlri, now, adj_rib_out_v6, propagate)
                 })
                 .collect();
+            crate::metrics::on_mrai_held(other_ip, self.mrai_v6.held() - held_before);
             self.send_decisions_v6(other_ip, decisions_v6);
             self.sync_advertised(other_ip);
         }
+        self.wake_for_earlier_release(release_before);
     }
 
     /// Deletes `peer_ip`'s routes that are still marked stale in the given
@@ -606,6 +653,7 @@ impl DaemonState {
         // and — for an authorized BLACKHOLE request, which has no Loc-RIB
         // entry — the null-route book, so no kernel null route outlives the
         // route that justified it.
+        self.received_attrs.released(stale.len());
         let oracle = Arc::clone(&self.oracle_v4);
         let effects = retire_routes(
             stale_peer,
@@ -624,6 +672,7 @@ impl DaemonState {
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let v4_deferred = self.selection_deferral.v4_deferred();
+        let release_before = self.next_mrai_release();
         for other_ip in established {
             let other_type = self
                 .rib
@@ -646,28 +695,49 @@ impl DaemonState {
             }
             let local_next_hop = self.rib.own_next_hop_v4(&other_ip);
             let other_next_hop_treatment = self.rib.next_hop_treatment_v4(&other_ip);
+            // RFC 4271 §9.2.1.1: the peer's interval, none unless it sets one (ADR-091).
+            let interval =
+                mrai::effective_interval(self.advertisement_intervals.get(&other_ip).copied());
+            let now = MraiInstant::now();
+            let held_before = self.mrai.held();
             let decisions: Vec<PrefixDecision> = stale
                 .iter()
                 .map(|&nlri| {
-                    propagate_prefix(
-                        nlri,
-                        &self.rib.loc_rib,
-                        adj_rib_out,
-                        &self.rib.rr_clients,
-                        export_policy,
-                        other_type,
-                        local_as,
-                        public_as,
-                        &self.rib.confederation_members,
-                        local_next_hop,
-                        other_next_hop_treatment,
-                        v4_deferred,
-                    )
+                    let propagate = |adj: &mut AdjRibOut<Ipv4Addr>| {
+                        let (decision, replaced) = propagate_prefix_replacing(
+                            nlri,
+                            &self.rib.loc_rib,
+                            adj,
+                            &self.rib.rr_clients,
+                            export_policy,
+                            other_type,
+                            local_as,
+                            public_as,
+                            &self.rib.confederation_members,
+                            local_next_hop,
+                            other_next_hop_treatment,
+                            v4_deferred,
+                        );
+                        // #703: the peer may hold it stale.
+                        let decision = stale_window::withdraw_if_stale(
+                            other_ip,
+                            adj,
+                            decision,
+                            self.rib.loc_rib.best(&nlri).is_some(),
+                            v4_deferred,
+                        );
+                        (decision, replaced)
+                    };
+                    // RFC 4271 §9.2.1.1, as for any change (#180).
+                    self.mrai
+                        .decide(other_ip, interval, nlri, now, adj_rib_out, propagate)
                 })
                 .collect();
+            crate::metrics::on_mrai_held(other_ip, self.mrai.held() - held_before);
             self.send_decisions(other_ip, decisions);
             self.sync_advertised(other_ip);
         }
+        self.wake_for_earlier_release(release_before);
         self.emit_route_events(&prev_prefixes);
     }
 
@@ -676,6 +746,7 @@ impl DaemonState {
         let stale_peer = PeerId::from(peer_ip);
 
         // Same sweep as `prune_stale_nlri` (RFC 4724 §4.2).
+        self.received_attrs.released(stale.len());
         let oracle = Arc::clone(&self.oracle_v6);
         let effects = retire_routes(
             stale_peer,
@@ -693,6 +764,7 @@ impl DaemonState {
         let local_as = self.rib.local_as;
         let public_as = self.rib.confederation_id.unwrap_or(local_as);
         let v6_deferred = self.selection_deferral.v6_deferred();
+        let release_before = self.next_mrai_release();
         for other_ip in established {
             let other_type = self
                 .rib
@@ -714,29 +786,50 @@ impl DaemonState {
             }
             let other_next_hop_treatment = self.rib.next_hop_treatment_v6(&other_ip);
             let local_ipv6 = self.rib.own_next_hop_v6(&other_ip);
+            // RFC 4271 §9.2.1.1: the peer's interval, none unless it sets one (ADR-091).
+            let interval =
+                mrai::effective_interval(self.advertisement_intervals.get(&other_ip).copied());
+            let now = MraiInstant::now();
+            let held_before = self.mrai_v6.held();
             let decisions_v6: Vec<PrefixDecisionV6> = stale
                 .iter()
                 .map(|&nlri| {
-                    propagate_prefix_v6(
-                        nlri,
-                        &self.rib.loc_rib_v6,
-                        adj_rib_out_v6,
-                        &self.rib.rr_clients,
-                        export_policy_v6,
-                        other_type,
-                        local_as,
-                        public_as,
-                        &self.rib.confederation_members,
-                        local_ipv6,
-                        other_next_hop_treatment,
-                        v6_deferred,
-                    )
+                    let propagate = |adj: &mut AdjRibOut<Ipv6Addr>| {
+                        let (decision, replaced) = propagate_prefix_v6_replacing(
+                            nlri,
+                            &self.rib.loc_rib_v6,
+                            adj,
+                            &self.rib.rr_clients,
+                            export_policy_v6,
+                            other_type,
+                            local_as,
+                            public_as,
+                            &self.rib.confederation_members,
+                            local_ipv6,
+                            other_next_hop_treatment,
+                            v6_deferred,
+                        );
+                        // #703: the peer may hold it stale.
+                        let decision = stale_window::withdraw_if_stale(
+                            other_ip,
+                            adj,
+                            decision,
+                            self.rib.loc_rib_v6.best(&nlri).is_some(),
+                            v6_deferred,
+                        );
+                        (decision, replaced)
+                    };
+                    // RFC 4271 §9.2.1.1, as for any change (#180).
+                    self.mrai_v6
+                        .decide(other_ip, interval, nlri, now, adj_rib_out_v6, propagate)
                 })
                 .collect();
+            crate::metrics::on_mrai_held(other_ip, self.mrai_v6.held() - held_before);
             self.send_decisions_v6(other_ip, decisions_v6);
             self.sync_advertised(other_ip);
         }
         let affected: Vec<Nlri<Ipv6Addr>> = stale.iter().copied().collect();
+        self.wake_for_earlier_release(release_before);
         self.emit_route_events_v6(&affected);
     }
 
@@ -755,8 +848,11 @@ impl DaemonState {
     /// and told `WatchRoutes` subscribers about every route (#107).
     pub(crate) fn on_gr_deadline_expired(&mut self, peer_ip: IpAddr) {
         let expired_peer = PeerId::from(peer_ip);
+        // What the Loc-RIB still holds from the peer as the flush begins.
         tracing::warn!(
             peer = %peer_ip,
+            routes_ipv4 = self.rib.loc_rib.candidate_count(&expired_peer),
+            routes_ipv6 = self.rib.loc_rib_v6.candidate_count(&expired_peer),
             "GR restart window expired — flushing stale routes"
         );
         // Remove any stale tracking (re-establishment was not attempted).
@@ -828,6 +924,7 @@ impl DaemonState {
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
     }
 }

@@ -45,7 +45,8 @@ connecting sockets. `ironbgp-sys` provides `install_tcp_md5_key` and
 
 This crate is **Linux-only in production**. On non-Linux platforms:
 
-- All FIB operations compile to no-ops
+- `FibWriter::new` returns `ErrorKind::Unsupported`, so nothing can be reported as
+  installed; `KernelFib::spawn` reads nothing and returns
 - `install_tcp_md5_key` / `remove_tcp_md5_key` return
   `Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))`: no key is installed,
   and the crate says so instead of returning success
@@ -86,7 +87,7 @@ adapter, so callers can test their policy with a fake.
 | Empty key | `TcpMd5Key` construction fails (`TcpMd5KeyError::Empty`) | Linux `tcp_v4_parse_md5_keys`: zero `tcpm_keylen` → `tcp_md5_do_del` (delete) |
 | Key over 80 bytes | `TcpMd5KeyError::TooLong` | `TCP_MD5SIG_MAXKEYLEN 80`; kernel returns `EINVAL` |
 | Non-Linux build | `Err(Unsupported(Platform))` | no adapter |
-| IPv6 peer | `Err(Unsupported(Ipv6Peer))` | not implemented yet |
+| Peer of another family than the socket | `Err(Os(e))`, `EINVAL` | `tcp_v4_parse_md5_keys`, `tcp_v6_parse_md5_keys` |
 | `ENOPROTOOPT` / `EOPNOTSUPP` | `Err(Unsupported(Kernel { errno }))` | `do_tcp_setsockopt`: `TCP_MD5SIG` only handled under `CONFIG_TCP_MD5SIG`, else `-ENOPROTOOPT` |
 | `remove` with no key installed | `Err(Os(e))`, `e.kind() == NotFound` | `tcp_md5_do_del` returns `-ENOENT` |
 | Other OS error | `Err(Os(e))` | |
@@ -99,13 +100,22 @@ segments".
 Docker Desktop's `LinuxKit` kernel is built with `# CONFIG_TCP_MD5SIG is not set`, so
 there every install reports `Unsupported(Kernel { errno: ENOPROTOOPT })`.
 
-### Why a local `TcpMd5Sig` struct instead of `libc::tcp_md5sig`
+### IPv6 peers
 
-`libc::tcp_md5sig` is not exposed on all Linux target architectures in all `libc`
-versions (notably absent on `aarch64` in `libc 0.2.x`), so `src/tcp/linux.rs` defines
-it locally. Its middle bytes use an older padding layout that only encodes the same
-`tcpm_keylen` as `<linux/tcp.h>` on little-endian targets; issue #60 tracks mirroring the
-UAPI exactly.
+The kernel takes the same option with a `sockaddr_in6`, on an IPv6 socket. A key is for an
+address, without a scope:
+
+- For a **link-local** peer it applies on every link. `tcp_v6_parse_md5_keys` ignores
+  `sin6_scope_id`, and `TCP_MD5SIG_EXT` ties a key only to a VRF. Another host with that
+  address on another link needs the key too.
+- For an **IPv4-mapped** peer the kernel stores it under the IPv4 address and checks the
+  IPv4 segments of that socket. An IPv4 listener needs its own key.
+
+### The struct
+
+`struct tcp_md5sig` comes from `linux-raw-sys`, generated from the UAPI headers, since `libc`
+does not have it on every target. Compile-time assertions hold its size and offsets to
+`<linux/tcp.h>`.
 
 ### Linux permissions
 
@@ -242,6 +252,10 @@ table, the oracle does not follow them.
 `FibWriter`'s own RFC 7999 blackholes carry `RTPROT_BGP` and stay untracked, like every
 BGP route (see "BGP route exclusion" in the `fib` module docs).
 
+**Cached exceptions.** A path MTU or a redirect the kernel learned for one destination is
+not a route, although a dump lists it as a host route (flag `RTM_F_CLONED`, Linux 5.3+).
+The snapshot leaves it out: no notification says when it expires or goes with its route.
+
 Known limits ([#186](https://github.com/dbrucknr/ironbgp/issues/186) tracks the reachability modelling ones):
 
 - **Mixed-protocol IPv6 ECMP sets learned from a dump (or a multipath `NLM_F_APPEND`)**
@@ -309,6 +323,15 @@ take its result, an `ImmediateNextHop`:
 One lookup is enough because the kernel already requires every gateway to be on its
 interface. BGP routes are never used to resolve.
 
+**This host.** "A BGP speaker SHALL NOT install a route with itself as the next hop"
+(§5.1.3). `next_hop_v4` / `next_hop_v6` are the same lookup for a route about to be
+installed: they refuse (`NoNextHop::ThisHost`) a `NEXT_HOP`, or a resolving gateway, that
+is one of the host's own addresses. Those are the destinations of the kernel's `local`
+routes, in table `local` and in the tracked table (a VRF keeps its own there); the
+snapshot follows them, and an address added or removed is signalled like a route. IPv6
+link-local addresses and `::1` are not counted, because another host may have the same
+one. An address in a VRF whose table is not tracked is not seen.
+
 **Limits.** A route through a nexthop object (`RTA_NH_ID`, which some routing daemons use)
 is not resolved: a `NEXT_HOP` behind it is not installed, and the kernel's refusal is
 logged ([#186](https://github.com/dbrucknr/ironbgp/issues/186)). Only one leg of a multipath route is used ([#247](https://github.com/dbrucknr/ironbgp/issues/247)). A link-local
@@ -327,7 +350,7 @@ even with the writer's own prefix, table and metric. An install over one fails w
 what it added (prefix, table, metric, type, gateway, interface) and deletes only a route
 matching all of it. A `RouteLedger` keeps that record beyond the process;
 `remove_left_behind` removes a recorded route. `bgp_routes` lists every `RTPROT_BGP` route,
-for reporting only.
+for reporting only: all of them or an error, also when the reply is cut short.
 
 **No write is made that the ledger has not recorded.** `RouteLedger::record` must be durable
 when it returns; if it fails, the write fails with an error `is_unrecorded` recognises and the
@@ -335,6 +358,9 @@ kernel is left as it was. Both sides of a change are recorded before either kern
 so a process that stops anywhere leaves a record naming every route it may hold.
 `FibWrite::prepare` records a batch in one step, and `recover` rewrites a failed ledger from
 what the writer holds.
+
+`FibWrite::held_count` is how many routes the writer holds, by family, counted as it adds and
+removes them; a route whose delete failed counts until `cleanup` removes it.
 
 **Operations.** `NLM_F_REPLACE` is never used. A new route is added with `NLM_F_EXCL`,
 which checks and writes in one step. The writer's own route is changed by appending the new
@@ -363,17 +389,20 @@ Subscribing before the first dump only closes the startup race; it does nothing 
 later losses.
 
 `KernelFib::spawn` therefore runs a supervisor over one `NETLINK_ROUTE` socket that is
-subscribed to IPv4 and IPv6 route notifications and also carries the dumps:
+subscribed to IPv4 and IPv6 route notifications and also carries the dumps. A second
+socket hears of the flushes the kernel does not notify (below):
 
 | Detected | How it surfaces | Cause reported |
 |---|---|---|
 | Notifications dropped | `recvmsg` fails with `ENOBUFS`; `netlink-proto` 0.12 turns it into an `NLMSG_OVERRUN` message | `NotificationsLost` |
-| Connection ended | any other socket error or an undecodable datagram ends `netlink-proto`'s connection task and the notification stream | `ConnectionLost` |
+| IPv4 routes flushed without `RTM_DELROUTE` | a link went down, an IPv4 address was removed, or a nexthop object was deleted | `RoutesFlushed` |
+| Connection ended | any other socket error ends `netlink-proto`'s connection task and the notification stream | `ConnectionLost` |
 | Dump cut short | the reply stream ends without `NLMSG_DONE` (`NLMSG_DONE` forwarding is switched on for this) | `ConnectionLost` |
 | Dump failed | `NLMSG_ERROR`, or a negative error in `NLMSG_DONE` | `DumpFailed(errno)` |
 | Dump may have missed routes | `NLM_F_DUMP_INTR`, or a notification for the same family arriving during that family's dump | `DumpInconsistent` |
 | Dump stopped | an overrun while the dump runs, or no `NLMSG_DONE` within `DumpTimeout` (60 s by default) | `NotificationsLost` / `DumpStalled` |
 | New socket refused | `socket` / `bind` / `setsockopt` failed | `ConnectFailed(errno)` |
+| Nothing was reported, yet the table differs | the periodic check (below) | `Diverged` |
 
 The last detection rule matters because the kernel's route dumpers never set
 `NLM_F_DUMP_INTR` (only dumpers that call `nl_dump_check_consistent` do), yet
@@ -390,6 +419,26 @@ it abandons a running dump (a new dump on that socket would get `EBUSY` from
 and the deadline are checked before every notification, and the supervisor yields to the
 runtime as it works through a long queue.
 
+**Unnotified flushes** (#184). When a link goes down, an interface loses its last IPv4
+address or a nexthop object is deleted, `fib_table_flush` removes the IPv4 routes concerned
+and sends `RTM_DELROUTE` only for those whose preferred source address went. IPv6 notifies
+every one. The messages that imply a flush (`RTM_NEWLINK` without `IFF_UP`, `RTM_DELADDR`,
+`RTM_DELNEXTHOP`) do not say which routes went, or whether any did, so each starts a
+resynchronization. The kernel sends them *before* it flushes, but holds the RTNL mutex until
+it has finished; so each IPv4 dump first asks for one link, which the kernel answers only
+with that mutex (`src/fib/flush.rs`). `ResyncBackoff` spaces the dumps, however fast links
+or addresses come and go.
+
+**Periodic check** (#187, ADR-114). The kernel can also mislead a listener without any
+error: from Linux 6.16, an IPv6 multipath route deleted by one process and added again by
+another can be notified in the wrong order, and the snapshot then lacks a route the kernel
+has. So while the snapshot is ready the supervisor dumps one family every `CheckInterval`
+(5 minutes by default, the families in turn, and at least 100 times as long as the last
+check took) and compares the routes lookups use. A difference counts only if no notification
+of that family arrived during the dump and a second dump 1 s later also differs, with no
+change in between. Then the cause is `Diverged`, which names one prefix, and the snapshot is
+resynchronized. `FibStatus::checks()` counts the results.
+
 After a detection the snapshot becomes `Degraded`, the supervisor waits (`ResyncBackoff`:
 100 ms doubling to 10 s by default, applying the notifications it still receives), dumps
 IPv4 then IPv6 into a fresh snapshot, and swaps it in with one move under the write lock.
@@ -400,36 +449,47 @@ same delays; an overrun keeps the socket.
 
 `KernelFib::status()` / `KernelOracle::status()` publish a `FibStatus`: the
 `SnapshotHealth` (`Starting`, `Ready { since }`, `Degraded { since, cause, attempts }`)
-plus counters of losses and completed resyncs. **Lookups never refuse:** while degraded
+plus counters of losses, completed resyncs and checks. **Lookups never refuse:** while degraded
 they answer from the last snapshot (stale but flagged), because declaring every next hop
 unreachable would make BGP withdraw everything on a transient overrun. `spawn` returns
 only if the very first socket cannot be opened. `KernelFib::builder` sets the backoff,
-the per-dump deadline (`dump_timeout`) and the socket's `SO_RCVBUF` (`receive_buffer`).
+the per-dump deadline (`dump_timeout`), the check's interval (`check_interval`) and the
+socket's `SO_RCVBUF` (`receive_buffer`).
 `ironbgpd` logs the status it finds when its logger starts, every change of cause,
 recovery, and a reminder when a single-cause outage reaches 4, 8, 16, … retries.
 
 Known limits:
 
-- Changes the kernel never notifies are not detected. In particular, when a link goes
-  down `fib_table_flush` removes the IPv4 routes through it and sends `RTM_DELROUTE` only
-  if their preferred source address was removed.
-- There is no periodic verification dump, so a divergence that is never signalled lasts
-  until the next detected loss.
-- `FibWriter::bgp_routes` still uses `rtnetlink`'s dump, which cannot tell a
-  complete dump from one cut short by a closed connection.
+- **A link that loses its carrier but is not set down** keeps its routes in the kernel, in
+  both families, marked `linkdown`. The snapshot does not read that mark, so next hops
+  through the link still count as reachable.
+- A flush is noticed, but not what it did to this writer's own routes. If the link is back
+  before the dump, the snapshot looks as it did, and an IPv4 route `FibWriter` installed
+  through it is gone while its caller believes it is there.
+- A multipath IPv4 route with one leg on a link that is down stays in the kernel, and
+  resolves to its first leg even if that is the dead one.
+- A message `netlink-proto` 0.12 cannot decode is logged and skipped (`NetlinkCodec`), so a
+  route notification with one is missed until the periodic check, whose dump misses it too
+  if the route itself cannot be decoded.
+- A divergence nothing reports lasts until the check of its family finds it: up to 10
+  minutes by default, or longer where a dump takes over 3 s. In a table that changes during
+  every dump, or whose non-BGP routes change every second, none is ever confirmed, and only
+  the `inconclusive` count shows it.
+- The check compares what lookups use. It does not see a BGP route that is missing, nor the
+  protocol an IPv6 multipath route's later paths were added with, which a dump does not say.
 
 ---
 
 ## Unsafe code audit
 
-All `unsafe` for TCP MD5 lives in `crates/ironbgp-sys/src/tcp/linux.rs`, in
-`set_md5sig_v4` (approximately 60 lines). The socket is passed as a `BorrowedFd`, so it
+All `unsafe` for TCP MD5 lives in `crates/ironbgp-sys/src/tcp/linux.rs`. The socket is passed as a `BorrowedFd`, so it
 is guaranteed open for the duration of the call. The unsafe surface is:
 
-1. Constructing a `TcpMd5Sig` struct by zero-initialising and filling fields — safe
-   because `MaybeUninit::zeroed()` is valid for `#[repr(C)]` structs with no padding
-   invariants, and every field is set before use.
-2. Calling `setsockopt` via `libc::setsockopt` with a pointer to that struct — safe
+1. Zero-initialising a `tcp_md5sig` (`md5sig`) — safe because it is a C struct of integers
+   and byte arrays, for which zero is a valid value.
+2. Copying a `sockaddr_in` or `sockaddr_in6` into its address field (`put_address`) — safe
+   because neither has padding and both fit, which is asserted at compile time.
+3. Calling `setsockopt` via `libc::setsockopt` with a pointer to that struct — safe
    because the pointer is valid for the struct's lifetime and the size is correct.
 
 The FIB code uses `rtnetlink`, which handles its own kernel communication; no `unsafe`
@@ -445,17 +505,21 @@ cargo test -p ironbgp-sys
 
 # Live TCP MD5 enforcement over loopback (Linux, no privileges needed)
 cargo test -p ironbgp-sys --test tcp_md5_loopback
+
+# The same for one link-local address on two links (needs a network namespace)
+cargo test -p ironbgp-sys --test tcp_md5_link_local_netns --no-run
+sudo unshare --net -- <test binary> --ignored
 ```
 
-`tests/tcp_md5_loopback.rs` opens real connections and checks that matching keys connect
+`tests/tcp_md5_loopback.rs` opens real connections over IPv4 and IPv6 and checks that matching keys connect
 while unsigned, wrongly signed and unexpectedly signed SYNs are dropped, that a second
 install replaces the key, and that `remove_tcp_md5_key` really stops enforcement. On a
 kernel without `CONFIG_TCP_MD5SIG` (Docker Desktop) these tests check that `Unsupported`
 was reported and skip the rest; with `CI` set (GitHub Actions) an unsupported kernel fails
 them instead.
 
-See [TESTING.md](../../TESTING.md#tcp-md5-authentication-safety-ironbgp-sys) for the
-full validation layer description.
+See [TESTING.md](../../TESTING.md#tcp-md5-authentication-safety-ironbgp-sys) for how
+each layer is checked.
 
 ---
 

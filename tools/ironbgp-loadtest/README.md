@@ -6,8 +6,10 @@ Four harnesses against a real `ironbgpd`:
 - `equivalence`: one multi-peer workload replayed into two builds, requiring
   identical state, for changes meant to leave behaviour alone. See
   [`equivalence`](#equivalence-does-a-change-alter-behaviour).
-- `soak`: seeded, synthetic churn judged by what the peers receive (**PR-6**).
-  See [Churn and soak harness](#churn-and-soak-harness-soak).
+- `soak`: seeded, synthetic multi-peer churn judged by what the peers receive
+  (**PR-6**'s multi-peer criteria; the 24-hour release-gate run is
+  [`lab/soak`](../../lab/soak/README.md)'s). See
+  [Churn and soak harness](#churn-and-soak-harness-soak).
 - `headtohead`: the same full-table workload against `ironbgpd`, BIRD, FRR
   and GoBGP. See [`HEADTOHEAD.md`](HEADTOHEAD.md).
 
@@ -49,7 +51,7 @@ meanwhile: it stops reading that peer but keeps running timers and writes.
 
 | Name | What it does |
 |---|---|
-| `idle` | No load. Validates the measurement itself: the control peer must see keepalives at exactly the negotiated cadence. |
+| `idle` | No load. Validates the measurement itself: the control peer must see keepalives at the negotiated cadence, a third of the hold time, or up to a quarter sooner (RFC 4271 §10 jitter). |
 | `converge` | Every loader sends the full table simultaneously. |
 | `cow` | Loader 0 churns a small prefix set (withdraw + re-announce) twice: alone, then while a client continuously streams `watch_routes` snapshots. Compare the two reports — it tests whether a management client holding a RIB snapshot makes the next mutation clone the whole RIB under the write lock. |
 | `teardown` | Loader 0 vanishes abruptly (TCP close, no NOTIFICATION) while holding a full table. |
@@ -150,25 +152,55 @@ and a candidate build and requires identical state after every phase:
    prefixes; 5. loader 2 re-announces with another collector peer's routes.
 
 Compared after each phase: every Loc-RIB best route with its attributes, and
-every peer's received / accepted / advertised counters. With `--observer`, a
-peer with an accepting export policy also records every UPDATE it is sent, and
-its byte-exact final view is compared (it must also hold exactly the
-Loc-RIB's prefixes). The observer was limited to a small `--limit` (a few
-hundred prefixes) because a flush larger than the outbound queue reset its
-session. Since #379 a full queue waits for room instead, but `equivalence`
-has not been re-run with a full-table observer; if the observer's session
-ends, the harness still says to lower `--limit`.
+every peer's received / accepted / advertised counters.
 
-Each phase ends when the daemon reports it done (a sentinel route sent after
-the phase's UPDATEs reaches the Loc-RIB; a session reported down), never on a
-timer. The workload is deterministic: run a build against itself
-(`--candidate-bin` equal to `--baseline-bin`) to confirm on your machine.
+### What a peer is sent (`--observer`, `--churn`, `just wire-diff`)
+
+With `--observer`, a further peer with an accepting export policy records
+every UPDATE it is sent, and the two builds must have sent it the same
+thing: per prefix, the ordered list of announcements (exact path-attribute
+bytes) and withdrawals, each tagged with the step it arrived in, the steps
+of its End-of-RIB markers, and its byte-exact final view (which must also
+hold exactly the Loc-RIB's exportable prefixes). How prefixes are packed into
+UPDATEs, their order within a message, and the order between prefixes are
+not compared: two correct runs may differ in them. The order of attributes
+within an UPDATE, an unchanged route sent again, and a needless withdrawal
+are compared. Each step ends at a barrier: the observer holds exactly the
+exportable Loc-RIB prefixes, including a sentinel route the daemon queued
+after everything the step changed (the reasoning is in the module
+documentation of `src/bin/equivalence.rs`). No timer is involved, and the
+observer has no MRAI (the daemon's default), so nothing waits for one.
+
+`--churn` (implies `--observer`) adds five phases: 6. the observer's export
+policy rejects everything, 7. then accepts again; 8. loader 0, which has
+advertised Graceful Restart since phase 3, drops, and the daemon keeps its
+routes as stale (RFC 4724 §4.2); 9. it returns with the Restart State bit and
+re-sends three quarters of its view; 10. its End-of-RIB removes the rest. The
+only export-policy change the management API offers is the default action,
+so phases 6 and 7 toggle it; no API or configuration reaches a policy term
+that rewrites communities.
+
+`just wire-diff` is `just equivalence … --churn`. `just wire-diff-control`
+is its negative control: it builds a throwaway worktree of `HEAD` with one
+line added to the daemon's outbound encoding, so that 198.18.0.1/32 (a
+sentinel route) is announced with one extra community, 64512:1, and passes
+only if the comparison reports `DIFFERENT`. The route is withdrawn when
+loader 0 drops in phase 2 and never sent again, so only `observer-stream`
+and `observer-attrs` catch it; the Loc-RIB and the final view are
+identical.
 
 ```bash
 # This tree against main, full table (about 2 minutes):
 just equivalence ./latest-bview.gz
-# Against the previous commit, also comparing what a peer is sent:
-just equivalence ./latest-bview.gz HEAD~1 --limit 300 --observer
+# Everything a peer is sent, through the churn phases, against main
+# (200k prefixes: about 2 minutes; full table, 4 loaders: about 8 minutes
+# and 5 GB in the harness, plus the builds):
+just wire-diff ./latest-bview.gz main --limit 200000
+# The negative control, which must report DIFFERENT:
+just wire-diff-control ./latest-bview.gz HEAD --limit 2000
+# A build against itself: the workload and its barriers are deterministic.
+./target/release/equivalence --mrt ./latest-bview.gz --churn \
+    --baseline-bin target/release/ironbgpd --candidate-bin target/release/ironbgpd
 ```
 
 A deliberately broken build (ORIGIN preference reversed) is reported as
@@ -188,7 +220,7 @@ separate, and the issue and the gate stay open until the last two are done:
 |---|---|---|
 | Harness implemented | seeded workload, tested assertions | yes |
 | Smoke and bounded runs pass | today's required checks, with known failures reported as expected | passes against today's `main`; says nothing about readiness |
-| Combined candidate verified | the open fixes merged, their hooks required, runs passing | outstanding: #164, #237 and, since PR #379, the four #281 hooks are required; see [the release gate](#c-release-gate-the-uninterrupted-soak) |
+| Combined candidate verified | the open fixes merged, their hooks required, runs passing | partly: the #164 and #237 hooks (both issues closed) and the four #281 hooks are required; no run with the revised #281 checks yet; see [the release gate](#c-release-gate-the-uninterrupted-soak) |
 | [Release gate](#c-release-gate-the-uninterrupted-soak) | an uninterrupted soak of at least 24 hours, and a longer one, by hand on a dedicated machine | outstanding |
 
 No MRT file is needed: the workload is synthetic
@@ -377,9 +409,7 @@ does not for its gRPC port.
 it gets promoted to a required check. `SIGINT`/`SIGTERM` still write the
 evidence, marked aborted.
 
-No CI workflow runs the harness yet. One is proposed in [`ci/`](ci/README.md),
-not active: a bounded smoke run on pull requests and runs started by hand, with
-no schedule.
+No CI workflow runs the harness.
 
 ### Evidence
 
@@ -542,15 +572,16 @@ port (both `38363` in that run's configuration). See "Ports" under "Running".
 
 These were expected failures until #292, #295, #297, #304 and #379 merged. Each
 is now a check like any other: anything but `PASS` fails the run, so a daemon
-from before those changes fails.
+from before those changes fails. `NOT MET` fails it too, but says that the run
+never reached the state the hook is for, not that the daemon is wrong.
 
 | Hook | Issue | What passing shows |
 |---|---|---|
 | `recovery-after-rejected-open` | [#164](https://github.com/dbrucknr/ironbgp/issues/164) | after a NOTIFICATION for a wrong AS, a corrected OPEN from the same peer establishes within 15 s |
 | `recovery-after-fsm-error` | #164 | the same after a second OPEN in Established. Inbound connections only: what the daemon dials is not watched |
 | `overflow-from-management-changes-acted-on` | [#281](https://github.com/dbrucknr/ironbgp/issues/281) (PR #379); first #297 | a peer stops reading while only the management API changes routes, for far less than its `SendHoldTime`, then reads again. Its session stays up with no NOTIFICATION, its queue backs up, and it reaches the exact current table, withdrawals included, on the same session; the daemon then reports nothing pending for it. Until #379 this hook required the opposite, that the session end |
-| `batch-larger-than-update-channel` | #281 (PR #379) | one originate batch of 1000 routes with distinct attributes, more UPDATEs than a session's queue holds, reaches every reading observer on the session it already had; some queue is full meanwhile, which shows the batch exceeded it |
-| `table-dump-larger-than-update-channel` | #281 (PR #379) | with 1000 distinct attribute sets in the table, each of 3 new sessions receives the whole table and stays up; its queue is full meanwhile |
+| `batch-larger-than-update-channel` | #281 (PR #379) | one observer stops reading, and its queue is filled until nothing leaves it any more. One originate batch of 1000 routes with distinct attributes, more UPDATEs than a session's queue holds, then reaches the reading observers, and that one once it reads again, each on the session it already had. If its queue could not be filled the hook is `NOT MET`: nothing was shown |
+| `table-dump-larger-than-update-channel` | #281 (PR #379) | with 1000 distinct attribute sets in the table, each of 3 new sessions receives the whole table and stays up; its queue is full meanwhile (`NOT MET` if it never was) |
 | `stalled-peer-closed-by-send-hold-timer` | #281 (PR #379), RFC 9687 | a peer that stops reading for good stays Established until its `SendHoldTime` (480 s here) runs out, then is closed, as the peer itself sees once it reads again (end-of-file or a reset on its socket, recorded within 10 s of the first recorded sign of the end; a NOTIFICATION on a connection left open fails): NOTIFICATION 8/0 if one is read, never Cease / Out of Resources; an error naming Send Hold Timer Expired is logged and the reason reported. The others receive every change meanwhile, and the peer, reconnected, the current table. It adds about 8.5 minutes to every full run |
 | `restart-keeps-acknowledged-restriction` | [#237](https://github.com/dbrucknr/ironbgp/issues/237) | an acknowledged import rejection still holds after the daemon is killed and started again. Failed writes and a changed config file are not covered |
 | `empty-fib-table-advertises-nothing` (`--reproduce` only) | [#300](https://github.com/dbrucknr/ironbgp/issues/300) | with routes installed into a table of their own and next hops resolved with `next_hop_table`, observers receive every route and `ListOriginatedRoutes` lists every origination. Installation into that table is not checked |
@@ -605,6 +636,14 @@ stopped and 510 s after the queue was first seen full. Each verdict is
 also a pure function (`src/soak/runner/outbound.rs`), with unit tests that
 reject each of these failures and a close too early or too late.
 
+**The batch hook makes its own full queue** (#609, 2026-12-23). It used to send
+the batch to peers that were all reading and to fail if no queue happened to
+fill, which depended on how fast they read: 3 of 12 `--reproduce` runs failed on
+a correct daemon. Now one peer stops reading first. On the same daemon (release
+build, x86_64 Linux, shared host) 15 of 15 runs passed; a copy that drops what is
+pending when a queue is full failed 2 of 2 (1036 and 1038 routes missing); and with
+`burst_max_rounds = 0`, so that nothing fills the queue, the run ended `NOT MET`.
+
 Full `smoke` runs, seed 236, same host (functional, not a baseline):
 
 | Daemon | Verdict | Elapsed | What failed |
@@ -622,7 +661,8 @@ existed.
 ### Not yet required
 
 None of these passes silently: each is reported as `XFAIL` (failed as expected),
-`SKIPPED` (not exercised, with the reason), `XPASS` or `FAIL`.
+`SKIPPED` (not exercised, with the reason), `NOT MET` (exercised, but the state
+it is for was never reached), `XPASS` or `FAIL`.
 
 | Hook | Waits on | Today | To promote |
 |---|---|---|---|
@@ -661,8 +701,8 @@ installed and the harness says nothing about the installed routes (#302, #240).
 ### Promoting an expected failure
 
 Hooks live in one table, [`src/soak/hooks.rs`](src/soak/hooks.rs). A required
-hook passes only if the behaviour works; `XFAIL` and `SKIPPED` then fail the
-run. When the fix for an issue is in the daemon under test:
+hook passes only if the behaviour works; `XFAIL`, `SKIPPED` and `NOT MET` then
+fail the run. When the fix for an issue is in the daemon under test:
 
 1. Run its fixture: `soak --reproduce fixtures/<hook>.toml --daemon-bin <daemon>`.
    Exit 3, `NO LONGER FAILS`, is the signal.
@@ -700,8 +740,10 @@ sent to external peers, change `workload::expected`.
 
 ### (c) Release gate: the uninterrupted soak
 
-**Not run.** This is its own gate: smoke runs, bounded runs and the CI workflow
-do not satisfy it. It is run **by hand on a dedicated machine** (a GitHub-hosted
+**Not run.** This is its own gate: smoke runs and bounded runs do not satisfy
+it. It covers PR-6's multi-peer criteria; the origination soak against a router,
+[`lab/soak`](../../lab/soak/README.md), is the 24-hour run for the deployment
+profile. It is run **by hand on a dedicated machine** (a GitHub-hosted
 job ends after [6 hours](https://docs.github.com/en/actions/reference/limits)).
 
 First, what the combined candidate still needs: #281 fixed (its hooks are

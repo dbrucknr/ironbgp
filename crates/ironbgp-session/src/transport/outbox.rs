@@ -161,7 +161,7 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(4);
         let mut outbox = Outbox::new(tx, PEER);
-        outbox.push(event(TerminationReason::OperatorStop));
+        outbox.push(event(TerminationReason::OperatorStop(None)));
 
         assert!(!outbox.is_blocked());
         assert!(matches!(rx.recv().await, Some(SessionEvent::Terminated(_))));
@@ -179,7 +179,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let mut outbox = Outbox::new(tx, PEER);
         outbox.push(event(TerminationReason::Unclean));
-        outbox.push(event(TerminationReason::OperatorStop));
+        outbox.push(event(TerminationReason::OperatorStop(None)));
         outbox.push(event(TerminationReason::Unclean));
         assert_eq!(outbox.held(), 2);
 
@@ -194,7 +194,7 @@ mod tests {
             seen,
             [
                 TerminationReason::Unclean,
-                TerminationReason::OperatorStop,
+                TerminationReason::OperatorStop(None),
                 TerminationReason::Unclean
             ]
         );
@@ -216,7 +216,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         let mut outbox = Outbox::new(tx, PEER);
-        outbox.push(event(TerminationReason::OperatorStop));
+        outbox.push(event(TerminationReason::OperatorStop(None)));
 
         assert!(!outbox.is_blocked());
         assert!(histograms(&snapshotter).is_empty());

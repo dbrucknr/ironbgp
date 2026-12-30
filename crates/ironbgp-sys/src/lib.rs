@@ -14,6 +14,9 @@
 //!   A minimum that cannot be enforced is [`MinTtlError::Unsupported`].
 //! - [`send_queue`] — the bytes written to a TCP socket that the peer has not
 //!   acknowledged yet (`SIOCOUTQ`), on Linux.
+//! - [`capabilities`] — make the capabilities the process is permitted
+//!   effective ([`raise_capabilities`]), for a binary given them as file
+//!   capabilities in the permitted set only.
 //! - [`fib`] — kernel FIB integration via Linux netlink (`RTM_NEWROUTE` / `RTM_DELROUTE`)
 //!
 //! # Unsafe code
@@ -25,11 +28,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod capabilities;
 pub mod fib;
 pub mod min_ttl;
 pub mod send_queue;
 pub mod tcp;
 
+pub use capabilities::{Capability, CapabilitySets, raise as raise_capabilities};
 pub use fib::{
     FibSnapshot, FibStatus, FibWrite, FibWriter, Forwarding, KernelFib, KernelOracle, OwnedRoute,
     RT_TABLE_MAIN, RouteLedger, SnapshotHealth,

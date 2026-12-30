@@ -2,6 +2,7 @@
 //! configuration in the repository must still load, and a misspelt key in any
 //! table must be refused, naming the key, its table and its line.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -35,6 +36,11 @@ const TABLES: &[(&str, &str, &str)] = &[
         "[[peers]]",
         "[[peers]]\naddress = \"10.0.0.1\"\nremote_as = 65001\n",
         "max_prefixes_v4",
+    ),
+    (
+        "[[bmp_station]]",
+        "[[bmp_station]]\naddress = \"192.0.2.10\"\n",
+        "port",
     ),
 ];
 
@@ -321,7 +327,7 @@ fn toml_blocks(text: &str, rust: bool) -> Vec<(usize, String)> {
 /// `config.toml`, the e2e and soak fixtures, and every TOML example in the
 /// documentation and in `config.rs`'s own doc comments. Only files that
 /// describe the current format are read: `CHANGELOG.md` records what was,
-/// `TODO.md` what may be, and the sidecar's documents (`PERSISTENCE.md`,
+/// and the sidecar's documents (`PERSISTENCE.md`,
 /// `persistence/format.rs`) describe another file.
 #[test]
 fn every_example_configuration_in_the_repository_loads() {
@@ -386,14 +392,15 @@ fn every_example_configuration_in_the_repository_loads() {
 
     for path in [
         "README.md",
-        "PILOT_RUNBOOK.md",
-        "ROUTE_ORIGINATION_PROFILE.md",
         "ARCHITECTURE.md",
         "crates/ironbgpd/README.md",
         "crates/ironbgpd/tests/fib_table_next_hop/README.md",
         "crates/ironbgpd/src/config.rs",
         "docs/src/operator-guide.md",
         "docs/src/deploy/configuration.md",
+        "docs/src/deploy/graceful-restart.md",
+        "docs/src/deploy/send-rate-limit.md",
+        "docs/src/deploy/pilot.md",
     ] {
         let blocks = toml_blocks(
             &read(path),
@@ -410,6 +417,114 @@ fn every_example_configuration_in_the_repository_loads() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     // config.rs alone has dozens; a parser that found none would pass empty.
     assert!(checked > 50, "only {checked} examples found");
+}
+
+/// The Ansible playbook installs the service the operator's guide shows.
+#[test]
+fn the_playbooks_service_is_the_guides() {
+    let read = |path: &str| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let guide = read("docs/src/operator-guide.md");
+    let shown = guide
+        .split("```ini\n")
+        .filter_map(|block| block.split("```").next())
+        .find(|block| block.starts_with("# /etc/systemd/system/ironbgpd.service\n"))
+        .expect("the guide shows the service");
+    assert_eq!(
+        read("deploy/ansible/roles/ironbgp/files/ironbgpd.service"),
+        shown
+    );
+    // The playbook checks a configuration under the service's restrictions.
+    let vars = read("deploy/ansible/roles/ironbgp/vars/main.yml");
+    let of_the_check: BTreeSet<_> = vars
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- --property="))
+        .map(str::to_owned)
+        .collect();
+    let of_the_service: BTreeSet<_> = shown
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| {
+            ["User", "Group", "NoNewPrivileges", "ReadWritePaths"].contains(key)
+                || key.starts_with("Protect")
+                || key.starts_with("Private")
+        })
+        .flat_map(|(key, values)| values.split(' ').map(move |v| format!("{key}={v}")))
+        .collect();
+    assert_eq!(of_the_check, of_the_service);
+}
+
+/// The settings the Graceful Restart warnings of a whole configuration name.
+fn graceful_restart_warnings(text: &str) -> Vec<String> {
+    let config: Config = toml::from_str(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let report = config.validate();
+    assert!(report.is_valid(), "{report}");
+    report
+        .warnings()
+        .filter(|w| w.message.contains("docs/src/deploy/graceful-restart.md"))
+        .map(|w| w.subject.to_string())
+        .collect()
+}
+
+/// The set-up page and the operator's guide say that `ironbgpd check` has
+/// nothing to report about their configurations.
+#[test]
+fn the_recommended_graceful_restart_configurations_give_no_warning() {
+    for path in [
+        "docs/src/deploy/graceful-restart.md",
+        "docs/src/operator-guide.md",
+    ] {
+        let text = std::fs::read_to_string(repository().join(path)).unwrap();
+        let whole: Vec<_> = toml_blocks(&text, false)
+            .into_iter()
+            .filter(|(_, b)| b.contains("[daemon]") && b.contains("[[peers]]"))
+            .collect();
+        assert_eq!(whole.len(), 1, "{path}");
+        let config: Config = toml::from_str(&whole[0].1).unwrap();
+        assert!(config.daemon.graceful_restart_time > 0, "{path}");
+        let report = config.validate();
+        assert_eq!(report.issues().count(), 0, "{path}: {report}");
+    }
+}
+
+/// What `check` says of Graceful Restart for every lab's speaker, so that a
+/// new warning on one is a decision. The labs without Graceful Restart
+/// originate only, and the router drops their routes at a stop: the warning is
+/// right, and measuring that is what they are for. `ironbgpd-gr.toml` is the
+/// tutorials' starting point, before `retain`.
+#[test]
+fn the_lab_configurations_give_the_graceful_restart_warnings_they_should() {
+    const OFF: &[&str] = &["[daemon] graceful_restart_time"];
+    let root = repository().join("lab");
+    let mut seen = 0;
+    for lab in std::fs::read_dir(&root).unwrap() {
+        let Ok(files) = std::fs::read_dir(lab.unwrap().path().join("speaker")) else {
+            continue;
+        };
+        for path in files.map(|f| f.unwrap().path()) {
+            if path.extension().is_none_or(|x| x != "toml") {
+                continue;
+            }
+            let name = path.strip_prefix(&root).unwrap().to_str().unwrap();
+            let expected = match name {
+                "soak/speaker/ironbgpd.toml" => &[][..],
+                "common/speaker/ironbgpd-gr.toml" => &[
+                    "[daemon] shutdown_mode",
+                    "[daemon] forwarding_state_after_crash",
+                ],
+                _ => OFF,
+            };
+            // The soak's runner fills the limit in.
+            let text = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("@MAX_ROUTES_V4@", "1000");
+            assert_eq!(graceful_restart_warnings(&text), expected, "{name}");
+            seen += 1;
+        }
+    }
+    assert!(seen >= 10, "only {seen} lab configurations found");
 }
 
 /// The block reader finds a fenced example and the line it starts on, and

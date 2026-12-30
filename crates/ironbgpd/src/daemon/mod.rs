@@ -5,7 +5,7 @@
 //! | Layer | Modules |
 //! |---|---|
 //! | Domain rules (no I/O) | `peering`, `ingress`, `blackhole`, `closing`, `gr_rules`, `stale_timer` |
-//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `gr`, `deferral`, `startup_gate`, `replay`, `outbound_queue`, `pump`, `export_status` |
+//! | State and use cases | `state`, `rib_snapshot`, `peer_stats`, `peer`, `route`, `import`, `fib`, `policy`, `policy_store`, `origination`, `originated_limit`, `peer_conditions`, `recent_urgent`, `gr`, `deferral`, `startup_gate`, `replay`, `outbound_queue`, `pump`, `export_status` |
 //! | Driving adapters | `event_loop` (sessions and timers), `command` (management port), `rpki_feed` |
 //! | Composition root | `bootstrap` |
 //!
@@ -35,8 +35,11 @@ use std::{
 };
 
 use ironbgp_policy::{Decision, Policy};
+#[cfg(test)]
+use ironbgp_rib::RouteBuilder;
 use ironbgp_rib::{
-    AdjRibIn, AdjRibOut, BestPathChange, LocRib, PeerId, Route, RouteBuilder, oracle::NextHopOracle,
+    AdjRibIn, AdjRibOut, AttrRecord, BestPathChange, LocRib, PeerId, RecordSet, Route, RouteAttrs,
+    RouteRef, SharedRoute, oracle::NextHopOracle,
 };
 use ironbgp_session::{
     message::{
@@ -45,23 +48,23 @@ use ironbgp_session::{
         UpdateMessage, UpdateMsgError,
     },
     transport::{
-        CloseDrains, DEFAULT_CONNECT_RETRY_TIME, SendHoldTime, SessionCommand, SessionConfig,
-        SessionEvent, SessionHandle, TerminationReason,
+        CloseDrains, SendHoldTime, SessionCommand, SessionConfig, SessionEvent, SessionHandle,
+        TerminationReason,
         listener::{BgpListener, Inbound, ListenerKeys, ListenerProtection},
         tcp_md5::{KernelTcpMd5, Md5Enforcement, TcpMd5Auth, TcpMd5Port},
         ttl::{GtsmHops, SessionTtl},
     },
 };
 use ironbgp_types::{
-    AfiSafi, AsPath, Asn, LocalPref, Med, NextHop, Nlri, Origin, PeerType, Role, UnknownAttribute,
+    AfiSafi, AsPath, Asn, LocalPref, Med, NextHop, Nlri, Origin, PartialBits, PeerType, Role,
+    UnknownAttribute,
 };
 use tokio::sync::{RwLock, mpsc};
 
 use crate::outbound::{
-    PrefixDecision, PrefixDecisionV6, propagate_prefix, propagate_prefix_replacing,
-    propagate_prefix_v6, propagate_prefix_v6_replacing,
+    PrefixDecision, PrefixDecisionV6, propagate_prefix_replacing, propagate_prefix_v6_replacing,
 };
-use crate::persistence::{DynamicPeerStore, report_unsaved_change};
+use crate::persistence::{DynamicPeerStore, Persistence, report_unsaved_change};
 use crate::{config, proto};
 
 // Production modules. The layer each belongs to is in the table above.
@@ -73,22 +76,29 @@ mod closing;
 mod command;
 mod connection_routes;
 mod deferral;
+mod displaced;
 pub(in crate::daemon) mod event_loop;
 pub(crate) mod export_status;
-mod family_gate;
+pub(crate) mod family_gate;
 mod fib;
 mod gr;
 mod gr_local;
 mod gr_rules;
 mod import;
 mod ingress;
+mod last_acts;
+mod listener_outage;
 mod max_prefix_cease;
 mod mrai;
 #[cfg(test)]
 pub(crate) mod mutants;
+pub(crate) mod originated_limit;
 mod origination;
 pub(crate) mod outbound_queue;
+pub(crate) mod overlap;
+mod own_addresses;
 mod peer;
+pub(crate) mod peer_conditions;
 mod peer_stats;
 mod peering;
 mod policy;
@@ -97,22 +107,29 @@ mod policy_store;
 mod prefix_restart_tests;
 mod prefix_restarts;
 mod pump;
+pub(crate) mod recent_urgent;
+mod refused_routes;
+mod repeated_messages;
 mod replay;
 mod rib_snapshot;
 mod route;
 mod route_refresh;
 pub(crate) mod route_watch;
 mod rpki_feed;
+mod send_limit;
 mod session_log;
+mod session_queue;
 mod session_restarts;
 mod shutdown;
 mod stale_timer;
+mod stale_window;
 mod start_peer;
 mod startup_gate;
 mod state;
 mod unqueued_stops;
 mod walk;
 
+pub(crate) use origination::Class;
 pub(crate) use outbound_queue::{HoldBudget, HoldLimits, TIME_CHECK};
 pub(crate) use start_peer::StartPeerError;
 pub(crate) use startup_gate::ReplayOutcome;
@@ -133,14 +150,26 @@ mod as_content_tests;
 #[cfg(test)]
 mod fib_change_tests;
 #[cfg(test)]
+mod ignored_nlri_tests;
+#[cfg(test)]
 mod ingress_drop_tests;
+// Issue #651: announcements refused for a fault are counted, and their log
+// lines are bounded.
 #[cfg(test)]
 mod ipv4_afi_gate_tests;
+#[cfg(test)]
+mod refused_routes_tests;
+#[cfg(test)]
+mod repeated_messages_tests;
 // ADR-057: routes of a family the session did not negotiate are discarded.
 #[cfg(test)]
 mod last_feasible_tests;
 #[cfg(test)]
 mod listener_md5_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod listener_outage_tests;
+#[cfg(test)]
+mod mrai_all_paths_tests;
 #[cfg(test)]
 mod mrai_flush_tests;
 #[cfg(test)]
@@ -149,22 +178,43 @@ mod mrai_gate_cost_tests;
 mod mrai_timing_tests;
 #[cfg(test)]
 mod originate_next_hop_v6_tests;
+// Issue #323: an originated route is not installed, and what it displaces is
+// removed.
+#[cfg(test)]
+pub(crate) mod originated_fib_tests;
+// Issue #530: the MED of an originated route is sent to external peers.
+#[cfg(test)]
+mod changes_first_tests;
+#[cfg(test)]
+mod originated_med_tests;
 #[cfg(test)]
 mod originated_next_hop_setting_tests;
 #[cfg(test)]
 mod originated_peer_next_hop_tests;
 #[cfg(test)]
+mod send_limit_tests;
+#[cfg(test)]
 mod session_next_hop_tests;
 #[cfg(test)]
 mod unnegotiated_family_tests;
+#[cfg(test)]
+mod urgent_tests;
 // ADR-025: originated routes share equal attribute sets; the wire is unchanged.
 #[cfg(test)]
 mod origination_interning_tests;
+#[cfg(test)]
+mod peer_slot_tests;
+#[cfg(test)]
+mod received_interning_tests;
+#[cfg(test)]
+mod shared_attrs_tests;
 // Issue #160: session loss must withdraw or replace routes in both families.
 #[cfg(test)]
 mod session_log_tests;
 #[cfg(test)]
 mod session_loss_tests;
+#[cfg(test)]
+mod watch_families_tests;
 // Issue #178: UPDATEs stay within the negotiated maximum message size.
 #[cfg(test)]
 mod update_size_tests;
@@ -212,6 +262,9 @@ mod route_refresh_tests;
 // Issue #203: which session losses retain routes, by RFC 8538 "N" bit.
 #[cfg(test)]
 mod gr_notification_tests;
+// Issue #173: a reset decided on late does not end the session after.
+#[cfg(test)]
+mod late_reset_tests;
 // Issue #181: still-stale routes on a consecutive restart.
 #[cfg(test)]
 mod gr_consecutive_restart_tests;
@@ -221,18 +274,39 @@ mod deferred_selection_tests;
 // Every feature at once, both families, against an independent model.
 #[cfg(test)]
 mod system_model_tests;
+// Issue #673: the parts of ADR-101's mechanism, one at a time.
+#[cfg(test)]
+mod overlap_tests;
+#[cfg(test)]
+mod own_addresses_tests;
+// Issue #607: no gap in coverage while one block replaces another.
+#[cfg(test)]
+mod transient_coverage_tests;
 // Issue #171: nothing from a session the daemon is ending changes state.
 #[cfg(test)]
 mod closing_session_tests;
 // A peer whose queue is full gets the change once there is room, unreset (#281).
 #[cfg(test)]
 mod stalled_peer_tests;
+// Issue #532: a session that takes no commands holds up no other peer.
+#[cfg(test)]
+mod stuck_session_tests;
 // A session over its prefix limit leaves nothing behind.
 #[cfg(test)]
 mod max_prefix_teardown_tests;
 // And with the RFC 8538 "N" bit, says so with a Hard Reset.
 #[cfg(test)]
 mod max_prefix_hard_reset_tests;
+// Issue #170: a peer added through AddPeer is held to the limits it gives.
+#[cfg(test)]
+mod addpeer_max_prefix_tests;
+// And has every other setting it gives, also after a restart.
+#[cfg(test)]
+mod addpeer_settings_tests;
+// Issue #182: AddPeer answers once the peer is saved and added, or says why
+// not.
+#[cfg(test)]
+mod addpeer_reply_tests;
 // Issue #216: the RFC 8538 stale timer.
 #[cfg(test)]
 mod gr_stale_timer_tests;
@@ -248,10 +322,6 @@ mod replay_tests;
 // Issue #569: F = 1 after a crash by configuration, given at the replay.
 #[cfg(test)]
 mod replay_forwarding_tests;
-// Issue #501: a store this start did not believe is confirmed once every
-// peer has been told F = 0.
-#[cfg(test)]
-mod store_confirmation_tests;
 // Issue #282: End-of-RIB waits for CompleteReplay, not the replay timeout.
 #[cfg(test)]
 mod export_status_tests;
@@ -295,7 +365,9 @@ mod outbound_packing_tests;
 
 pub(crate) use advertised_next_hop::{Unmet, UnmetNextHop};
 pub(crate) use bootstrap::{Exit, run};
-pub(crate) use command::DaemonCommand;
+#[cfg(test)]
+pub(crate) use command::accepting_processor;
+pub(crate) use command::{AddPeerError, DaemonCommand};
 pub(crate) use peering::policy_defaults;
 pub(crate) use policy_store::{
     PolicyChange, PolicyChangeError, change_policy, list_stored_policies,
@@ -314,13 +386,16 @@ use import::{
     ImportPipeline, ImportTally, RibEffects, import_announcement, import_ineligible,
     reapply_import_policy_except, retire_routes, withdraw_route,
 };
-use ingress::{Disposition, IngressDrop, IngressGate, ReflectionLoop, treat_as_withdraw};
+use ingress::{
+    Disposition, IgnoredNlri, IngressDrop, IngressGate, ReflectionLoop, treat_as_withdraw,
+};
 use max_prefix_cease::max_prefix_cease;
 use peering::{
     config_peer_type, effective_confederation_member, effective_role, effective_session_as,
     make_adj_ribs_out_pair, peer_blackhole,
 };
 use policy_store::forget_removed_peer;
+use refused_routes::{Cause, Refused};
 
 // Used only by the test suites.
 #[cfg(test)]

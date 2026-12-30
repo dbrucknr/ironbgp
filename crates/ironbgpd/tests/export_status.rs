@@ -54,7 +54,6 @@ async fn originate_all(daemon: &mut Daemon) {
     let all: Vec<_> = (0..ROUTES)
         .map(|i| {
             let mut r = route(&prefix(i));
-            r.med = Some(i);
             r.communities = (0..300).map(|k| (64_496 << 16) | k).collect();
             r
         })

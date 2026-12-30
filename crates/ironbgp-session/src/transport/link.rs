@@ -8,14 +8,17 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 
+use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio_util::codec::FramedRead;
+use tokio_util::codec::{Decoder, FramedRead};
 
 use super::sink::MessageSink;
 use crate::framing::{BgpCodec, FramingError};
+use crate::fsm::{ConnectionRecord, SendProgress, UpdatesWritten};
 use crate::message::{AsnWidth, BgpMessage, MessageSizeLimit, RouteRefreshMessage};
 use ironbgp_types::PeerType;
 
@@ -31,6 +34,14 @@ pub trait BgpTransport: Send + 'static {
 
     /// Split into the two directions.
     fn into_split(self) -> (Self::Reader, Self::Writer);
+
+    /// This end's address on the connection, reported as
+    /// `SessionInfo::local_addr` for a transport injected with `spawn_with`
+    /// (a TCP session reports its socket's). The daemon sends it to the peer
+    /// as its own next hop (RFC 4271 §5.1.3). Default: `None`, no address.
+    fn local_addr(&self) -> Option<std::net::IpAddr> {
+        None
+    }
 }
 
 /// The receiving direction of a [`BgpTransport`].
@@ -44,6 +55,17 @@ pub trait BgpReader: Send + 'static {
         &mut self,
     ) -> impl Future<Output = Option<Result<BgpMessage, FramingError>>> + Send + '_;
 
+    /// Read the next message that has already arrived, without waiting. For a
+    /// connection about to be dropped: nothing calls [`Self::recv`] again.
+    /// `None` when nothing whole has arrived; otherwise as [`Self::recv`].
+    ///
+    /// Default implementation polls [`Self::recv`] once. A reader that learns
+    /// of new data from an event loop must not rely on that: what has arrived
+    /// may not have been reported to it yet.
+    fn recv_arrived(&mut self) -> Option<Option<Result<BgpMessage, FramingError>>> {
+        ready_now(self.recv())
+    }
+
     /// Set how long a received message may be, from the capabilities this side
     /// advertised (RFC 8654 §3). Default implementation is a no-op.
     fn set_receive_limit(&mut self, _limit: MessageSizeLimit) {}
@@ -56,6 +78,13 @@ pub trait BgpReader: Send + 'static {
     /// and §7.10 handling of received UPDATEs. Default implementation is a
     /// no-op.
     fn set_peer_type(&mut self, _peer_type: PeerType) {}
+
+    /// The two ends of the connection, this one first, and the peer's OPEN on
+    /// it as it was on the wire, once [`Self::recv`] has returned it. Default:
+    /// `None`, not kept.
+    fn opened(&self) -> Option<(SocketAddr, SocketAddr, Bytes)> {
+        None
+    }
 
     /// Read and discard whatever the peer still sends, until it ends the
     /// connection or it fails.
@@ -133,6 +162,12 @@ pub trait BgpWriter: Send + 'static {
     /// advertised (RFC 8654 §4). [`Self::queue`] refuses a longer one.
     /// Default implementation is a no-op.
     fn set_send_limit(&mut self, _limit: MessageSizeLimit) {}
+
+    /// This side's OPEN on this connection, as it was queued, once one was.
+    /// Default: `None`, not kept.
+    fn sent_open(&self) -> Option<Bytes> {
+        None
+    }
 
     /// The connection is about to be dropped with data still unwritten:
     /// discard it rather than leave the kernel trying to deliver it to a peer
@@ -247,6 +282,28 @@ impl BgpReader for SocketReader {
         self.0.next().await
     }
 
+    fn recv_arrived(&mut self) -> Option<Option<Result<BgpMessage, FramingError>>> {
+        // Past tokio, which reads only once the reactor has reported the
+        // data. The socket is non-blocking.
+        let mut scratch = [0_u8; 4096];
+        loop {
+            let mut buffered = std::mem::take(self.0.read_buffer_mut());
+            let decoded = self.0.decoder_mut().decode(&mut buffered);
+            *self.0.read_buffer_mut() = buffered;
+            if let Some(result) = decoded.transpose() {
+                return Some(Some(result));
+            }
+            let stream: &TcpStream = self.0.get_ref().as_ref();
+            match io::Read::read(&mut &*socket2::SockRef::from(stream), &mut scratch) {
+                Ok(0) => return Some(None),
+                Ok(n) => self.0.read_buffer_mut().extend_from_slice(&scratch[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
+                Err(e) => return Some(Some(Err(FramingError::Io(e)))),
+            }
+        }
+    }
+
     fn set_receive_limit(&mut self, limit: MessageSizeLimit) {
         self.0.decoder_mut().set_receive_limit(limit);
     }
@@ -257,6 +314,12 @@ impl BgpReader for SocketReader {
 
     fn set_peer_type(&mut self, peer_type: PeerType) {
         self.0.decoder_mut().set_peer_type(peer_type);
+    }
+
+    fn opened(&self) -> Option<(SocketAddr, SocketAddr, Bytes)> {
+        let stream: &TcpStream = self.0.get_ref().as_ref();
+        let open = self.0.decoder().received_open()?;
+        Some((stream.local_addr().ok()?, stream.peer_addr().ok()?, open))
     }
 
     async fn discard_until_closed(&mut self) {
@@ -304,6 +367,10 @@ impl BgpWriter for SocketWriter {
         self.0.set_asn_width(width);
     }
 
+    fn sent_open(&self) -> Option<Bytes> {
+        self.0.sent_open()
+    }
+
     fn set_send_limit(&mut self, limit: MessageSizeLimit) {
         self.0.set_send_limit(limit);
     }
@@ -340,6 +407,7 @@ pub(super) fn ready_now<F: Future>(future: F) -> Option<F::Output> {
 enum Queued {
     Keepalive,
     RouteRefresh(RouteRefreshMessage),
+    Update,
     Other,
 }
 
@@ -350,6 +418,10 @@ pub(super) struct Outbound<W> {
     waiting: VecDeque<Queued>,
     // Set when a message has been written.
     sent: bool,
+    // How many UPDATEs have been. A connection carries one session, so this
+    // is that session's count.
+    updates_written: UpdatesWritten,
+    progress: SendProgress,
 }
 
 impl<W: BgpWriter> Outbound<W> {
@@ -358,7 +430,24 @@ impl<W: BgpWriter> Outbound<W> {
             writer,
             waiting: VecDeque::new(),
             sent: false,
+            updates_written: UpdatesWritten::default(),
+            progress: SendProgress::default(),
         }
+    }
+
+    /// See [`BgpWriter::sent_open`].
+    fn sent_open(&self) -> Option<Bytes> {
+        self.writer.sent_open()
+    }
+
+    /// How many UPDATEs this connection has taken in full.
+    pub(super) fn updates_written(&self) -> &UpdatesWritten {
+        &self.updates_written
+    }
+
+    /// Whether the peer still acknowledges what this connection carries.
+    pub(super) fn progress(&self) -> &SendProgress {
+        &self.progress
     }
 
     /// Whether queued messages are still waiting to be written.
@@ -368,14 +457,18 @@ impl<W: BgpWriter> Outbound<W> {
 
     /// Buffer `msg`, returning the bytes added. A KEEPALIVE or ROUTE-REFRESH
     /// identical to one still waiting to be written adds nothing: queuing it
-    /// would grow the buffer without telling the peer anything.
+    /// would grow the buffer without telling the peer anything. An UPDATE
+    /// always is one message more: its place among the UPDATEs is how the
+    /// caller knows which have been written ([`UpdatesWritten`]).
     pub(super) fn queue(&mut self, msg: BgpMessage) -> io::Result<usize> {
         let queued = match &msg {
             BgpMessage::Keepalive => Queued::Keepalive,
             BgpMessage::RouteRefresh(rr) => Queued::RouteRefresh(rr.clone()),
+            BgpMessage::Update(_) => Queued::Update,
             _ => Queued::Other,
         };
-        if queued != Queued::Other && self.waiting.contains(&queued) {
+        let repeats = matches!(queued, Queued::Keepalive | Queued::RouteRefresh(_));
+        if repeats && self.waiting.contains(&queued) {
             return Ok(0);
         }
         let added = self.writer.queue(msg)?;
@@ -390,8 +483,14 @@ impl<W: BgpWriter> Outbound<W> {
             // The writer holds nothing, so nothing is waiting.
             self.waiting.clear();
         } else {
-            self.waiting.drain(..written.min(self.waiting.len()));
+            let mut updates = 0;
+            for message in self.waiting.drain(..written.min(self.waiting.len())) {
+                updates += u64::from(message == Queued::Update);
+            }
             self.sent = true;
+            if updates > 0 {
+                self.updates_written.add(updates);
+            }
         }
         Ok(())
     }
@@ -449,6 +548,19 @@ impl<T: BgpTransport> Link<T> {
             reader,
             out: Outbound::new(writer),
         }
+    }
+
+    /// What identifies this connection to an observer, once both OPENs have
+    /// been exchanged on it. `None` if the transport does not keep them.
+    pub(super) fn record(&self) -> Option<ConnectionRecord> {
+        let sent_open = self.out.sent_open();
+        let (local, remote, received_open) = self.reader.opened()?;
+        Some(ConnectionRecord {
+            local,
+            remote,
+            sent_open: sent_open?,
+            received_open,
+        })
     }
 
     /// Take a closing connection one step: write what is still queued, then

@@ -38,7 +38,10 @@
 //! | `withdraw` | Hard Reset carrying the Cease | Cease | Cease |
 //! | `retain` | Cease (peer retains) | no NOTIFICATION (peer retains) | Cease |
 //!
-//! "GR peer" means Graceful Restart negotiated on the last established
+//! | a required task lost, either mode | Cease (peer retains) | no NOTIFICATION (peer retains) | Cease |
+//!
+//! The last row is [`Ending::TaskLost`] (ADR-120), whose Cease has subcode 0 and
+//! no message: nobody asked for this end. "GR peer" means Graceful Restart negotiated on the last established
 //! session with families listed in ours: `graceful_restart_time` is not 0.
 
 use std::{fmt, time::Duration};
@@ -100,7 +103,21 @@ impl Default for ShutdownDeadline {
     }
 }
 
+/// The most that closing the sessions may take after a required task was lost
+/// (ADR-120), out of the time the process is not there to be restarted.
+///
+/// Correctness does not depend on the value: whatever is cut off is left as an
+/// exit without the sequence leaves it.
+const AFTER_A_LOSS: Duration = Duration::from_secs(2);
+
 impl ShutdownDeadline {
+    /// The deadline of the sequence run after a required task was lost: short,
+    /// and never longer than what is configured for a requested stop.
+    #[must_use]
+    pub fn after_a_loss(self) -> Self {
+        Self(self.0.min(AFTER_A_LOSS))
+    }
+
     /// The whole deadline.
     #[must_use]
     pub fn total(self) -> Duration {
@@ -136,6 +153,32 @@ impl fmt::Display for ShutdownMode {
             Self::Withdraw => "withdraw",
             Self::Retain => "retain",
         })
+    }
+}
+
+/// Why the daemon is ending, and so what its peers and the kernel are left with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending<'a> {
+    /// It was asked to stop.
+    Stop {
+        mode: ShutdownMode,
+        /// The reason for a peer that has none of its own.
+        message: Option<&'a ShutdownMessage>,
+    },
+    /// A required task was lost (ADR-120). Nobody chose this end, and a
+    /// service manager is expected to start the daemon again, so it is
+    /// never a withdrawal, whatever `shutdown_mode` says.
+    TaskLost,
+}
+
+impl Ending<'_> {
+    /// What becomes of the routes.
+    #[must_use]
+    pub fn mode(self) -> ShutdownMode {
+        match self {
+            Self::Stop { mode, .. } => mode,
+            Self::TaskLost => ShutdownMode::Retain,
+        }
     }
 }
 
@@ -240,9 +283,31 @@ pub fn closing_commands(mode: ShutdownMode, reason: Option<&str>) -> [SessionCom
     [first, SessionCommand::Retire]
 }
 
+/// What to tell a session when a required task was lost (ADR-120): the stop for
+/// a restart, so that a Graceful Restart peer keeps our routes as it would if
+/// the connection just died.
+///
+/// The Cease has subcode 0. RFC 4271 §4.5: "If no appropriate Error Subcode is
+/// defined, then a zero (Unspecific) value is used", and none of RFC 4486's
+/// says that the speaker failed. "Administrative Shutdown" would be untrue, and
+/// is one of those after which RFC 4486 §4 recommends that the peer damp its
+/// retries. The operator's `shutdown_message` explains a stop the operator
+/// asked for, so it is not sent.
+#[must_use]
+pub fn commands_after_a_loss() -> [SessionCommand; 2] {
+    let cease = NotificationMessage {
+        error: NotificationError::Cease(CeaseError::Unknown(0)),
+        data: vec![],
+    };
+    [
+        SessionCommand::StopForRestart(cease),
+        SessionCommand::Retire,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
-    use ironbgp_session::message::decode_shutdown_message;
+    use ironbgp_session::message::{BgpMessage, decode_shutdown_message};
 
     use super::*;
 
@@ -353,6 +418,34 @@ mod tests {
         let [retain, _] = closing_commands(ShutdownMode::Retain, None);
         assert!(matches!(withdraw, SessionCommand::HardStop(_)));
         assert!(matches!(retain, SessionCommand::StopForRestart(_)));
+    }
+
+    /// ADR-120: RFC 4271 §4.5's Unspecific subcode, and never a Hard Reset, which
+    /// has a peer drop our routes (RFC 8538 §3.2).
+    #[test]
+    fn after_a_loss_the_session_stops_for_a_restart_with_an_unspecific_cease() {
+        let [first, second] = commands_after_a_loss();
+        let SessionCommand::StopForRestart(cease) = first else {
+            panic!("{first:?}");
+        };
+        // RFC 4271 §4.1 and §4.5: the marker and length (18 octets), type 3,
+        // then the code, the subcode and the data.
+        let encoded = BgpMessage::Notification(cease).encode();
+        assert_eq!(encoded[18..], [3, 6, 0]);
+        assert!(matches!(second, SessionCommand::Retire));
+        assert_eq!(Ending::TaskLost.mode(), ShutdownMode::Retain);
+    }
+
+    #[test]
+    fn after_a_loss_the_deadline_is_short_and_no_longer_than_a_stops() {
+        let after = |secs| {
+            ShutdownDeadline::try_from(secs)
+                .unwrap()
+                .after_a_loss()
+                .total()
+        };
+        assert_eq!(after(1), Duration::from_secs(1));
+        assert_eq!(after(300), Duration::from_secs(2));
     }
 
     #[test]

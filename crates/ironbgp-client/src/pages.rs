@@ -1,10 +1,12 @@
-//! [`OriginatedPages`]: read the originated routes a page at a time.
+//! [`OriginatedPages`]: read the originated routes a page at a time, and the
+//! same for the best routes, which `list_all_routes` gathers.
 
-use std::num::NonZeroU32;
+use std::{collections::HashSet, num::NonZeroU32};
 
 use crate::{
-    DaemonClient,
-    error::ClientError,
+    DaemonClient, IronbgpClient,
+    error::{ClientError, ConvertError},
+    proto,
     types::{DaemonInstanceId, Route},
 };
 
@@ -47,15 +49,113 @@ pub struct OriginatedPages<'a, C> {
     client: &'a mut C,
     page_size: NonZeroU32,
     /// Where the next page starts.
-    next: Next,
+    cursor: Cursor,
     /// The process the first page came from, once it is read.
     instance: Option<DaemonInstanceId>,
 }
 
+#[derive(Default)]
 enum Next {
+    #[default]
     First,
     At(String),
     Done,
+}
+
+/// Where a listing goes on, and every place it has been.
+///
+/// A daemon that answers with a token it gave before would have the listing go
+/// round for ever, gathering the same routes again. The tokens are opaque, so
+/// a repeat is the only sign.
+#[derive(Default)]
+struct Cursor {
+    next: Next,
+    seen: HashSet<String>,
+}
+
+impl Cursor {
+    /// The token to ask with, empty for the first page; `None` when every page
+    /// has been read.
+    fn token(&self) -> Option<&str> {
+        match &self.next {
+            Next::First => Some(""),
+            Next::At(token) => Some(token),
+            Next::Done => None,
+        }
+    }
+
+    /// Moves to the page after the one just read. On a repeated token it stays
+    /// where it is, so the listing can never be taken for complete.
+    fn advance(&mut self, token: Option<String>) -> Result<(), ConvertError> {
+        self.next = match token {
+            None => Next::Done,
+            Some(token) if self.seen.contains(&token) => {
+                return Err(ConvertError::RepeatedPageToken(token));
+            }
+            Some(token) => {
+                self.seen.insert(token.clone());
+                Next::At(token)
+            }
+        };
+        Ok(())
+    }
+}
+
+/// Reads every best route a page at a time, whatever their size.
+///
+/// A daemon since #115 ends a page before it passes 3 MiB. An older one counts
+/// routes only, so a page of large ones can be more than this client decodes:
+/// the same page is then asked for with half as many routes, down to one.
+pub(crate) struct RoutePages<'a> {
+    client: &'a mut IronbgpClient,
+    peer_address: String,
+    page_size: u32,
+    cursor: Cursor,
+}
+
+impl<'a> RoutePages<'a> {
+    pub(crate) fn new(
+        client: &'a mut IronbgpClient,
+        peer_address: String,
+        page_size: NonZeroU32,
+    ) -> Self {
+        Self {
+            client,
+            peer_address,
+            page_size: page_size.get(),
+            cursor: Cursor::default(),
+        }
+    }
+
+    /// The next page's routes, or `None` once every page has been read. After
+    /// an error the reader is where it was.
+    pub(crate) async fn next_page(&mut self) -> Result<Option<Vec<Route>>, ClientError> {
+        let Some(token) = self.cursor.token() else {
+            return Ok(None);
+        };
+        let page = loop {
+            let request = proto::ListRoutesRequest {
+                peer_address: self.peer_address.clone(),
+                page_size: self.page_size,
+                page_token: token.to_owned(),
+            };
+            match self.client.rib.list_routes(request).await {
+                Ok(page) => break page.into_inner(),
+                Err(e) if e.code() == tonic::Code::OutOfRange && self.page_size > 1 => {
+                    self.page_size /= 2;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let routes = page
+            .routes
+            .into_iter()
+            .map(Route::try_from)
+            .collect::<Result<_, _>>()?;
+        self.cursor
+            .advance(Some(page.next_page_token).filter(|t| !t.is_empty()))?;
+        Ok(Some(routes))
+    }
 }
 
 /// What one request found.
@@ -71,7 +171,7 @@ impl<C> std::fmt::Debug for OriginatedPages<'_, C> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OriginatedPages")
             .field("page_size", &self.page_size)
-            .field("done", &matches!(self.next, Next::Done))
+            .field("done", &self.cursor.token().is_none())
             .field("instance", &self.instance)
             .finish_non_exhaustive()
     }
@@ -83,7 +183,7 @@ impl<'a, C: DaemonClient> OriginatedPages<'a, C> {
         Self {
             client,
             page_size,
-            next: Next::First,
+            cursor: Cursor::default(),
             instance: None,
         }
     }
@@ -99,6 +199,8 @@ impl<'a, C: DaemonClient> OriginatedPages<'a, C> {
     /// As [`DaemonClient::originated_routes_page`], and [`ClientError::Rpc`]
     /// with `ABORTED` if this page came from another daemon process than the
     /// first: the daemon restarted, and the reader has ended.
+    /// [`ConvertError::RepeatedPageToken`] if the daemon names a next page it
+    /// named before: the listing cannot be completed.
     pub async fn next_page(&mut self) -> Result<Option<Vec<Route>>, ClientError> {
         match self.step().await? {
             Step::Page(routes) => Ok(Some(routes)),
@@ -117,21 +219,19 @@ impl<'a, C: DaemonClient> OriginatedPages<'a, C> {
     }
 
     pub(crate) async fn step(&mut self) -> Result<Step, ClientError> {
-        let (first, token) = match &self.next {
-            Next::Done => return Ok(Step::Done),
-            Next::First => (true, None),
-            Next::At(token) => (false, Some(token.as_str())),
+        let Some(token) = self.cursor.token() else {
+            return Ok(Step::Done);
         };
         let page = self
             .client
-            .originated_routes_page(self.page_size, token)
+            .originated_routes_page(self.page_size, Some(token).filter(|t| !t.is_empty()))
             .await?;
-        if !first && self.instance != page.daemon_instance_id {
-            self.next = Next::Done;
+        if !matches!(self.cursor.next, Next::First) && self.instance != page.daemon_instance_id {
+            self.cursor.next = Next::Done;
             return Ok(Step::Restarted);
         }
+        self.cursor.advance(page.next_page_token)?;
         self.instance = page.daemon_instance_id;
-        self.next = page.next_page_token.map_or(Next::Done, Next::At);
         Ok(Step::Page(page.routes))
     }
 }

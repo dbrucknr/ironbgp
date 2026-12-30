@@ -16,24 +16,9 @@ ironbgp-rpki    = { path = "../../crates/ironbgp-rpki", features = ["test-util"]
 ironbgp-bmp     = { path = "../../crates/ironbgp-bmp" }
 ironbgp-client  = { path = "../../crates/ironbgp-client" }
 ironbgp-sys     = { path = "../../crates/ironbgp-sys" }
+ironbgp-rib     = { path = "../../crates/ironbgp-rib", features = ["model"] }
 bytes              = "1"
 tokio-util         = { version = "0.7", features = ["codec"] }
-
-# Daemon modules compiled by path (`originated_store`, `fib_journal`): what
-# they and the generated management types use. ironbgpd is a binary crate, so
-# it cannot be a dependency; see build.rs.
-crc32fast          = "1"
-libc               = "0.2"
-metrics            = "0.24"
-prost              = "0.14"
-prost-types        = "0.14"
-tokio              = { version = "1", features = ["sync", "rt"] }
-tonic              = "0.14"
-tonic-prost        = "0.14"
-tracing            = "0.1"
-
-[build-dependencies]
-tonic-prost-build  = "0.14"
 
 # session codec targets
 [[bin]]
@@ -83,13 +68,6 @@ path = "fuzz_targets/open_negotiation.rs"
 test = false
 doc = false
 
-# The originated-route store as a start reads it (ADR-073, #501)
-[[bin]]
-name = "originated_store"
-path = "fuzz_targets/originated_store.rs"
-test = false
-doc = false
-
 # The kernel route journal as a start reads it (issue #61)
 [[bin]]
 name = "fib_journal"
@@ -104,5 +82,21 @@ path = "fuzz_targets/prefix_text.rs"
 test = false
 doc = false
 
+# The received-attribute interner against routes keeping their own sets
+# (ADR-104): values, aliasing under in-place rewrites, and release
+[[bin]]
+name = "rib_interner"
+path = "fuzz_targets/rib_interner.rs"
+test = false
+doc = false
+
 # Fuzz crates must not be part of the workspace.
 [workspace]
+
+# The Loc-RIB's peer index and inline candidate against the structure they
+# replaced (ADR-105): crates/ironbgp-rib/src/model.rs.
+[[bin]]
+name = "loc_rib_peer_index"
+path = "fuzz_targets/loc_rib_peer_index.rs"
+test = false
+doc = false

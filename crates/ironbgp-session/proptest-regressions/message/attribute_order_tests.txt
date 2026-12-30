@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3ced4be66ca6bac1778df2e69961125f5252cf01077c7e4fe25dadaf3f86a680 # shrinks to chosen = [LargeCommunities(LargeCommunities([LargeCommunity { global_administrator: 1, local_data_1: 2, local_data_2: 3 }])), Unknown { flags: 192, type_code: 19, value: [9] }], two_octet = false

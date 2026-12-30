@@ -76,8 +76,8 @@ fn assert_bad_peer_as(config: FsmConfig, peer: OpenMessage) {
     assert_eq!(fsm.state(), State::Idle, "{what}");
 }
 
-fn assert_accepted(peer: OpenMessage) {
-    let mut fsm = fsm_in_open_sent(config());
+fn assert_accepted(config: FsmConfig, peer: OpenMessage) {
+    let mut fsm = fsm_in_open_sent(config);
     let what = format!("{peer:?}");
     fsm.process(FsmInput::MessageReceived(BgpMessage::Open(peer)));
     assert_eq!(fsm.state(), State::OpenConfirm, "{what}");
@@ -102,6 +102,20 @@ fn any_zero_among_repeated_capabilities_is_bad_peer_as() {
     assert_bad_peer_as(config(), open(65002, &[0, 65002]));
 }
 
+/// The rule documented on [`Capability::FourByteAsn`], which no RFC sets: of
+/// several non-zero values the first is the peer AS. A differing repeat ends
+/// no session, and does not stand in for the AS expected.
+#[test]
+fn the_first_of_differing_repeated_capabilities_is_the_peer_as() {
+    let expecting = FsmConfig {
+        peer_as: Some(65002),
+        ..config()
+    };
+    assert_bad_peer_as(expecting.clone(), open(23456, &[65003, 65002]));
+    assert_accepted(expecting, open(23456, &[65002, 65003]));
+    assert_accepted(config(), open(23456, &[65002, 65003]));
+}
+
 /// A configuration expecting AS 0 does not make AS 0 acceptable.
 #[test]
 fn expecting_as_zero_does_not_admit_it() {
@@ -117,7 +131,7 @@ fn expecting_as_zero_does_not_admit_it() {
 /// not the peer AS.
 #[test]
 fn capability_value_supersedes_a_zero_my_as() {
-    assert_accepted(open(0, &[65002]));
+    assert_accepted(config(), open(0, &[65002]));
 }
 
 proptest! {

@@ -44,18 +44,6 @@ per hold of the lock, so a single change made meanwhile waits for one hold,
 not the whole batch; other readers can see part of a batch until it is done
 ([ADR-064](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-064--a-management-batch-is-applied-in-bounded-holds-in-request-order-and-is-not-atomic)).
 
-**With `forwarding_state_after_crash = "store"`**, one more step comes first: the
-change is appended to the originated-route store and flushed to disk
-(`fdatasync`) before the route is applied (`journal.persist` in
-`grpc.rs`; `crates/ironbgpd/src/originated_store.rs`). A withdrawal is
-written after it is applied. Either way the store never holds less than the
-Loc-RIB, so it can serve as evidence, after a crash, of what peers could have
-been sent. A failed write does not refuse the change: the store is
-invalidated and the next start does not claim preserved forwarding state
-([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store);
-[Restart and persistence](restart.md)). Without the setting there is no
-store and no disk write.
-
 ### 2. Into the Loc-RIB
 
 `DaemonState::originate_routes` (`crates/ironbgpd/src/daemon/origination.rs`)
@@ -122,10 +110,7 @@ Originated routes live in memory: the API answers `persistence: EPHEMERAL`,
 and a daemon restart starts with an empty table. A controller replays them
 after a restart, and `replay_timeout` can hold sessions until it has
 ([crates/ironbgpd/PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#reconciling-originated-routes)).
-The originated-route store above does not change this: a start reads it only
-as evidence for the Graceful Restart Forwarding State bit, and never puts its
-routes back in the table or sends them to a peer
-([Restart and persistence](restart.md)).
+What the peers keep meanwhile: [Restart and persistence](restart.md).
 
 ## The precise rules
 

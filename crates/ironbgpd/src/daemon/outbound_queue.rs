@@ -37,8 +37,24 @@
 //!   (`ironbgp_session::transport::UpdateSender`): it is made when the
 //!   session is Established and dropped when it ends. Nothing marked for one
 //!   session, no walk, no End-of-RIB state and no wake-up, outlives it.
+//! - **A withdrawal waits for what takes over from it** (ADR-101, `overlap.rs`).
+//!   [`FamilyQueue::unsent`] lists every announcement owed, with the step of
+//!   [`FamilyQueue::clock`] since which it has been: exactly what
+//!   `AdjRibOut::owes` says, whenever the coalescing buffers are applied. A
+//!   withdrawal that overlaps one as old as itself is set aside in its set
+//!   ([`DirtySet::set_aside`]), still pending, and waits its turn in
+//!   [`FamilyQueue::waiting`].
+//! - **An urgent change keeps its class until it is sent** (#789, ADR-122). A
+//!   pending prefix can be urgent ([`FamilyQueue::make_urgent`]), in whichever
+//!   set it is. It leaves the order of its set for one of its own, by the time
+//!   it became urgent, and stays urgent through any later change to it, an
+//!   ordinary one too, until its UPDATE is accepted or nothing is owed. A
+//!   change that MRAI holds is not pending yet: that it is urgent is kept
+//!   beside the queue until the hold ends. The class says when a prefix goes,
+//!   never what is sent for it.
 //! - **Both families get their turns.** Each kind of work (walked prefixes,
-//!   later changes) keeps its own rotation between the families
+//!   later changes, urgent changes, and the withdrawals that wait in each of
+//!   the last two) keeps its own rotation between the families
 //!   ([`PeerQueue::next_first`]): a turn starts with the family that was not
 //!   served last in a turn of that kind. A later turn sends one UPDATE, so
 //!   while both families have later changes pending they get every other
@@ -76,7 +92,7 @@
 //!   ..., based on its outbound route filtering policy"). Re-evaluate: what
 //!   re-evaluation changed, announcement or withdrawal.
 //! - **Changes during an initial walk.** Every change is marked, ahead of
-//!   the cursor or behind it, so it does not wait for the walk: a block made
+//!   the cursor or behind it, so it does not wait for the walk: a route made
 //!   during a dump sorts anywhere in the table, and would otherwise wait for
 //!   the walk to reach it, most of a dump (measured: 2.6 s at 1M routes).
 //!   A change ahead of the cursor is also recorded (`changed_ahead`), so the
@@ -118,7 +134,8 @@
 //! owed once per session and family ([`EndOfRib::Due`]), when the initial walk
 //! finishes, after what the walk marked; and then it goes at once: it is the
 //! family's next UPDATE, ahead of any later change still pending, or the
-//! session's next once there is room. A follow-up pass does not delay it.
+//! session's next once there is room. A follow-up pass delays it only if it has a
+//! route to send that took over from one of the initial update (below).
 //!
 //! The originated part of the table is complete only when the controller says
 //! so (`CompleteReplay`, ADR-062). Until then a session's End-of-RIB is
@@ -136,6 +153,14 @@
 //! follows "the initial routing update"); a steady stream of changes would
 //! otherwise put End-of-RIB off for good.
 //!
+//! End-of-RIB also removes: the peer drops what it still holds from before the
+//! session. So it follows ADR-101's rule for a removal as well (`overlap.rs`): it
+//! waits for every announcement unsent since the initial walk began or
+//! `CompleteReplay`, whichever was later. That includes a route made since that
+//! took over from one of that age which was withdrawn before it was sent, and a
+//! later pass that has such a route to visit. They go as walked prefixes do, in
+//! the walk's share of the session.
+//!
 //! # Walks and later changes share the session
 //!
 //! A later change does not wait for a whole walk (some 11 s for 3M routes):
@@ -151,6 +176,13 @@
 //! prefix the walk marked and changed before it is sent is sent once, as the
 //! Adj-RIB-Out then holds it; one changed after it is sent is a later change.
 //! No prefix is sent twice for one change, or out of order.
+//!
+//! The later changes' turns are shared in turn with the withdrawals that wait
+//! ([`Work::Waiting`]): while both are pending they alternate, one UPDATE each
+//! ([`PeerQueue::waiting_next`]). A turn of the latter sends the withdrawals that
+//! are free to go, packed together, or else what the first one waits for. Whose
+//! turn it is, the families' rotation and the place among the withdrawals that
+//! wait are all kept from one hold to the next.
 //!
 //! # Bounded holds
 //!
@@ -202,24 +234,49 @@
 //! initial walk starts, while it is still empty (`deferral.rs`); a
 //! re-evaluation that grows a non-empty one still pays for that once.
 //!
+//! Nor may the bookkeeping of what is pending have a cost that is cheap on
+//! average but not per call. A [`DirtySet`] keeps exactly one record for each
+//! pending prefix, in B-trees keyed by its place (the mark order in blocks of
+//! 16 `seq`s with a bitmap each, [`SeqOrder`]), so every mark, move and
+//! removal acts on that record alone, and the age of the set is the first
+//! record of two of them (review of #286). Before, the order lists kept a
+//! stale record for every prefix sent out of order, and were rebuilt from all
+//! of their records once stale ones outnumbered live ones two to one: in one
+//! call, a pass over up to millions of records when a full-table set drained,
+//! outside the budget. The entries table of a set that empties is sized to
+//! the most that was pending, and freeing it takes time in proportion, so the
+//! pump drops it off the lock ([`PeerQueue::take_pending_spare`]), as it does
+//! the waiting withdrawals' (ADR-101). The counted-cost test is
+//! `a_pending_set_drains_at_the_same_cost_however_many_are_pending`.
+//!
 //! # Bounded memory
 //!
 //! `walked` holds at most what one hold marks plus a few UPDATEs' worth (it
 //! is refilled only below [`WALK_RUN`] UPDATEs at the last packing density),
 //! not the table;
 //! `changes` at most one entry per prefix of the table and of the Adj-RIB-Out.
-//! Each order list is at most a constant factor more ([`DirtySet::compact`]),
-//! and a set that empties gives back what a burst made it take.
+//! The index has at most two nodes for each announcement owed, and one more for
+//! one that has a part ([`ironbgp_rib::UnsentIndex`]); a withdrawal that waits has
+//! one more entry. A walk's own announcements are noted instead, until something
+//! asks, at most [`NOTED_MOST`](super::overlap::NOTED_MOST) of them (#706).
+//! Each set's lists hold one record for each prefix it offers, and give their
+//! nodes back as prefixes leave; a set that empties gives back what a burst
+//! made its entries table take, freed off the lock.
 //! A walk is a few words. The Loc-RIB's sorted index is shared by every
 //! session (one entry per prefix with a best route).
 //!
 //! The pump that sends this work is in `pump.rs`; walk steps are in `walk.rs`.
 
-use std::collections::VecDeque;
+use std::collections::btree_map::OccupiedEntry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
+use ironbgp_rib::{AdjRibOut, Owes, UnsentIndex};
 use ironbgp_types::{IpAddress, Nlri};
+
+use super::overlap::{Fault, Unsent, UnsentView, Waiting, fault};
+use super::send_limit::SendLimit;
 
 /// T: the longest a pump, walk steps included, keeps the state lock. See the
 /// module documentation.
@@ -228,6 +285,14 @@ pub(crate) const HOLD_TIME: Duration = Duration::from_millis(2);
 /// K: the most prefixes a pump visits (walk steps) and puts in UPDATEs, in
 /// all, in one hold. See the module documentation.
 pub(crate) const HOLD_PREFIXES: usize = 4_096;
+
+/// The first ticket of the prefixes that a new session is sent early because
+/// they were last originated as urgent (#789): after any ticket of a change made
+/// urgent during the session. While both are pending, one urgent UPDATE in
+/// [`URGENT_RUN`] + 1 is theirs ([`FamilyQueue::recent_run`]).
+const RECENT: u64 = 1 << 63;
+const NEW_TICKETS: std::ops::Range<u64> = 0..RECENT;
+const RECENT_TICKETS: std::ops::Range<u64> = RECENT..u64::MAX;
 
 /// How many units of work (prefixes visited by a walk, decisions built and
 /// grouped, prefixes put in UPDATEs) pass between readings of the clock.
@@ -314,7 +379,7 @@ pub(crate) fn hold_work(unit: HoldUnit, n: usize) {
 }
 
 /// The clock a hold reads.
-fn hold_now() -> Instant {
+pub(crate) fn hold_now() -> Instant {
     #[cfg(test)]
     return hold_trace::now();
     #[cfg(not(test))]
@@ -333,6 +398,7 @@ pub(crate) mod hold_trace {
     thread_local! {
         static SINCE_READ: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
         static MOST: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+        static TOTAL: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
         static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
         static FROZEN: Cell<Option<Instant>> = const { Cell::new(None) };
         static HELD_BACK: Cell<usize> = const { Cell::new(0) };
@@ -356,6 +422,15 @@ pub(crate) mod hold_trace {
         let mut most = MOST.get();
         most[unit as usize] = most[unit as usize].max(since[unit as usize]);
         MOST.set(most);
+        let mut total = TOTAL.get();
+        total[unit as usize] += n;
+        TOTAL.set(total);
+    }
+
+    /// All units of each kind ([`HoldUnit`] as index) done since the last
+    /// call; starts counting again.
+    pub(crate) fn take_total() -> [usize; 4] {
+        TOTAL.replace([0; 4])
     }
 
     /// The clock, plus however far [`advance`] has moved it; while
@@ -467,17 +542,21 @@ impl HoldBudget {
 
     /// Half of what is left of this hold, prefixes and time, for a walk step
     /// that must leave the rest for sending: a step can visit nothing it need
-    /// send and would otherwise spend the whole hold. Hand it back with
-    /// [`absorb`](Self::absorb).
-    pub(crate) fn half(&self) -> Self {
+    /// send and would otherwise spend the whole hold. One prefix cannot be
+    /// halved: the step gets it if `odd`, and nothing if not. Hand it back
+    /// with [`absorb`](Self::absorb).
+    pub(crate) fn half(&self, odd: bool) -> Self {
         let now = hold_now();
-        let left = self.left();
+        let left = match self.left() {
+            1 => usize::from(odd),
+            left => left / 2,
+        };
         let deadline = now + self.deadline.saturating_duration_since(now) / 2;
         Self {
             deadline,
-            left: left / 2,
+            left,
             since_check: 0,
-            spent: left / 2 == 0 || now + self.stretch >= deadline,
+            spent: left == 0 || now + self.stretch >= deadline,
             read_at: now,
             stretch: self.stretch,
         }
@@ -513,6 +592,8 @@ impl HoldBudget {
 
 /// One pending prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Each flag is independent of the others.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Entry {
     /// Its place in the order of first marks.
     seq: u64,
@@ -528,29 +609,309 @@ pub(crate) struct Entry {
     /// leaves a stale route.
     pub(crate) was_advertised: bool,
     /// Put ahead of the rest ([`DirtySet::put_ahead`]): it is offered from
-    /// `ahead`, and skipped in `order`.
+    /// `ahead`, under `ticket`, and is not in `order`.
     ahead: bool,
+    /// Taken out of `order` ([`DirtySet::set_aside`]): a withdrawal that
+    /// waits (ADR-101), offered from nowhere here; or, if also `ahead`, a
+    /// prefix that waited and is offered again.
+    aside: bool,
+    /// Its change was asked for as urgent ([`DirtySet::make_urgent`]): it is
+    /// offered from `urgent`, under `ticket`, or waits (ADR-101), until it is
+    /// taken out of the set. Apart from `ahead`, which also holds withdrawals
+    /// that have stopped waiting, urgent or not.
+    urgent: bool,
+    /// Its place in `ahead` or `urgent`, if it is there or, urgent, waits.
+    ticket: u64,
+    /// A time its owner gives it ([`DirtySet::set_time`]). For a session, if what
+    /// is owed is a withdrawal, that of the step that last took
+    /// the prefix out of the Adj-RIB-Out ([`FamilyQueue::clock`]).
+    pub(crate) time: u64,
+}
+
+impl Entry {
+    /// Whether the prefix waits ([`DirtySet::set_aside`]).
+    fn is_waiting(&self) -> bool {
+        self.aside && !self.ahead
+    }
+
+    /// Whether its change was asked for as urgent.
+    pub(crate) fn is_urgent(&self) -> bool {
+        self.urgent
+    }
+
+    /// Whether it is in `order`: neither put ahead, nor set aside, nor urgent.
+    fn in_order(&self) -> bool {
+        !self.ahead && !self.aside && !self.urgent
+    }
+}
+
+/// When pending prefixes were last asked for as a single or an urgent change,
+/// by the `seq` of their entries: for how long the oldest has waited (ADR-126).
+/// Apart from [`Entry`], which every prefix of a table has while it is pending.
+#[derive(Debug, Default)]
+struct Hurried {
+    since: BTreeMap<u64, Instant>,
+    oldest_first: BTreeSet<(Instant, u64)>,
+}
+
+impl Hurried {
+    /// The entry `seq` waits since `at`, unless it does already.
+    fn add(&mut self, seq: u64, at: Instant) {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.since.entry(seq) {
+            e.insert(at);
+            self.oldest_first.insert((at, seq));
+        }
+    }
+
+    fn remove(&mut self, seq: u64) -> Option<Instant> {
+        let at = self.since.remove(&seq)?;
+        self.oldest_first.remove(&(at, seq));
+        Some(at)
+    }
+}
+
+/// Notes `n` records of a [`DirtySet`] looked at, or `n` entries' room freed,
+/// under the state lock. Nothing outside test builds, where `pending_trace`
+/// counts them.
+#[inline]
+fn examined(n: usize) {
+    #[cfg(test)]
+    pending_trace::examined(n);
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+/// Test builds' count of the work a [`DirtySet`] does that could grow with
+/// what is pending, on this thread: records of its lists looked at, and the
+/// room of an entries table freed in place.
+#[cfg(test)]
+pub(crate) mod pending_trace {
+    use std::cell::Cell;
+
+    thread_local! {
+        static EXAMINED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn examined(n: usize) {
+        EXAMINED.set(EXAMINED.get() + n);
+    }
+
+    /// The work counted since the last call; starts counting again.
+    pub(crate) fn take() -> usize {
+        EXAMINED.replace(0)
+    }
+}
+
+/// The storage of pending sets that emptied: entries tables sized to the most
+/// that was pending at once, so that freeing them takes time in proportion
+/// (`GrowingMap::remove` keeps its segments). Nothing reads them.
+#[derive(Debug)]
+pub(crate) struct PendingStorage<A: IpAddress>(
+    Vec<ironbgp_rib::growing::GrowingMap<Nlri<A>, Entry>>,
+);
+
+impl<A: IpAddress> Default for PendingStorage<A> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<A: IpAddress> PendingStorage<A> {
+    /// How many segments the storage has: each holds at most
+    /// `SEGMENT_ENTRIES` entries.
+    #[cfg(test)]
+    pub(crate) fn segments(&self) -> usize {
+        self.0
+            .iter()
+            .map(ironbgp_rib::growing::GrowingMap::segments)
+            .sum()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn append(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+}
+
+/// See [`PeerQueue::take_pending_spare`].
+pub(crate) type PendingSpare = (PendingStorage<Ipv4Addr>, PendingStorage<Ipv6Addr>);
+
+/// How many consecutive `seq`s one block of a [`SeqOrder`] covers.
+const BLOCK: u64 = 16;
+/// [`BLOCK`], as a length.
+const BLOCK_LEN: usize = 16;
+const _: () = assert!(BLOCK_LEN as u64 == BLOCK);
+
+/// Consecutive `seq`s and their prefixes, and which of them are present.
+#[derive(Debug, Clone)]
+struct Block<A: IpAddress> {
+    /// Bit `i` is set if `seq` `key * BLOCK + i` is present.
+    live: u16,
+    /// The prefix of each present `seq`; the others hold any prefix.
+    nlris: [Nlri<A>; BLOCK_LEN],
+}
+
+/// A set of `(seq, prefix)` records in `seq` order, exactly one for each,
+/// for [`DirtySet::order`]: a B-tree of blocks of [`BLOCK`] consecutive
+/// `seq`s, each with a bitmap of those present. Marks take ascending `seq`s,
+/// so a mark fills the last block, and the B-tree changes once a block; the
+/// pump removes from the front, which is found without a search. Each insert,
+/// removal or first look touches one block, whatever the number present, and
+/// a block is freed as soon as it empties. A scan skips absent `seq`s a word
+/// at a time. A block holds at least one record, so the storage is at most
+/// [`BLOCK`] slots a record, and close to one when the records are dense, as
+/// in a dump.
+#[derive(Debug)]
+struct SeqOrder<A: IpAddress> {
+    blocks: BTreeMap<u64, Block<A>>,
+    len: usize,
+}
+
+impl<A: IpAddress> Default for SeqOrder<A> {
+    fn default() -> Self {
+        Self {
+            blocks: BTreeMap::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<A: IpAddress> SeqOrder<A> {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[allow(clippy::cast_possible_truncation)] // below `BLOCK`
+    fn split(seq: u64) -> (u64, u32) {
+        (seq / BLOCK, (seq % BLOCK) as u32)
+    }
+
+    /// Adds `seq`, which is not present and higher than any present so far
+    /// (or in a block still present).
+    fn insert(&mut self, seq: u64, nlri: Nlri<A>) {
+        let (key, bit) = Self::split(seq);
+        self.len += 1;
+        if let Some(mut last) = self.blocks.last_entry()
+            && *last.key() == key
+        {
+            let block = last.get_mut();
+            block.live |= 1 << bit;
+            block.nlris[bit as usize] = nlri;
+            return;
+        }
+        let mut block = Block {
+            live: 1 << bit,
+            nlris: [nlri; BLOCK_LEN],
+        };
+        block.nlris[bit as usize] = nlri;
+        self.blocks.insert(key, block);
+    }
+
+    /// Removes `seq`, which is present.
+    fn remove(&mut self, seq: u64) {
+        let (key, bit) = Self::split(seq);
+        // The pump sends from the front: found without comparing keys.
+        let front = self
+            .blocks
+            .first_key_value()
+            .is_some_and(|(&k, _)| k == key);
+        let block = if front {
+            self.blocks.first_entry().map(OccupiedEntry::into_mut)
+        } else {
+            self.blocks.get_mut(&key)
+        };
+        let Some(block) = block else {
+            debug_assert!(false, "seq {seq} is not present");
+            return;
+        };
+        block.live &= !(1 << bit);
+        if block.live == 0 {
+            if front {
+                self.blocks.pop_first();
+            } else {
+                self.blocks.remove(&key);
+            }
+        }
+        self.len -= 1;
+    }
+
+    /// The lowest `seq` present.
+    fn first(&self) -> Option<u64> {
+        let (key, block) = self.blocks.first_key_value()?;
+        Some(key * BLOCK + u64::from(block.live.trailing_zeros()))
+    }
+
+    /// The records, in `seq` order, of `seq`s below `before` if it is given.
+    fn iter_before(&self, before: Option<u64>) -> impl Iterator<Item = (u64, Nlri<A>)> + '_ {
+        self.blocks
+            .iter()
+            .flat_map(|(&key, block)| {
+                let mut live = block.live;
+                std::iter::from_fn(move || {
+                    if live == 0 {
+                        return None;
+                    }
+                    let bit = live.trailing_zeros();
+                    live &= live - 1;
+                    Some((key * BLOCK + u64::from(bit), block.nlris[bit as usize]))
+                })
+            })
+            .take_while(move |&(seq, _)| before.is_none_or(|b| seq < b))
+    }
 }
 
 /// The prefixes of one family whose state at the peer may differ from the
 /// Adj-RIB-Out. See the module documentation.
+///
+/// Each pending prefix has exactly one record in one of the three lists below,
+/// by what it is, and every change moves or removes that record by its key: so
+/// no list holds stale records, none needs compacting, and no call looks at
+/// more than a few records, however many are pending. The lists are B-trees
+/// (`order` of blocks of records), which free their nodes as records leave;
+/// only the entries table is sized to
+/// the most that was pending, and is handed to the pump to free off the lock
+/// once the set empties ([`take_spare`](Self::take_spare)).
 #[derive(Debug)]
 pub(crate) struct DirtySet<A: IpAddress> {
-    /// Prefixes in the order first marked. An item whose entry is gone, or has
-    /// another `seq`, is stale and skipped.
-    order: VecDeque<(u64, Nlri<A>)>,
-    /// Prefixes put ahead of the order ([`put_ahead`](Self::put_ahead)), in
-    /// the order they were put there: offered before anything in `order`.
-    /// An item whose entry is gone, has another `seq` or is not `ahead` is
-    /// stale and skipped. Each keeps its `seq`, and its item in `order`, so
-    /// what reads the age of the set (`oldest_seq`, the replay barrier) sees
-    /// it where it was first marked.
-    ahead: VecDeque<(u64, Nlri<A>)>,
+    /// Since when the single and urgent changes among the entries have been
+    /// pending as such ([`hurry`](Self::hurry)).
+    hurried: Hurried,
+    /// The prefixes offered in the order first marked, by `seq`: every entry
+    /// neither put ahead nor set aside.
+    order: SeqOrder<A>,
+    /// The prefixes put ahead of the order ([`put_ahead`](Self::put_ahead),
+    /// [`offer_again`](Self::offer_again)), by their `ticket`: in the order
+    /// they were put there, offered before anything in `order`. Each keeps
+    /// its `seq`, which `apart` lists, so what reads the age of the set
+    /// (`oldest_seq`, the replay barrier) sees it where it was first marked.
+    ahead: BTreeMap<u64, Nlri<A>>,
+    next_ticket: u64,
+    /// The urgent prefixes ([`make_urgent`](Self::make_urgent)) that do not
+    /// wait, by their `ticket`, which [`FamilyQueue::next_urgent`] gives, so
+    /// that the order holds across the family's two sets. Offered by
+    /// [`urgent_before`](Self::urgent_before) only.
+    urgent: BTreeMap<u64, Nlri<A>>,
     entries: ironbgp_rib::growing::GrowingMap<Nlri<A>, Entry>,
+    /// The `seq` of every entry not in `order` (put ahead or set aside): so
+    /// that a search of `order` never passes many that wait, but they are
+    /// still part of the age of the set.
+    apart: BTreeSet<u64>,
+    /// How many entries wait.
+    waiting: usize,
     next_seq: u64,
     /// When marks were made: the first `seq` of each batch, and its time. For
     /// the age of the oldest pending prefix without a time per prefix.
     marked_at: VecDeque<(u64, Instant)>,
+    /// What emptied sets left, for the pump to drop off the state lock.
+    spare: PendingStorage<A>,
     /// The longest the order list has been: what one window search may have
     /// to look through (tests' measure of the work per pump).
     #[cfg(test)]
@@ -560,11 +921,17 @@ pub(crate) struct DirtySet<A: IpAddress> {
 impl<A: IpAddress> Default for DirtySet<A> {
     fn default() -> Self {
         Self {
-            order: VecDeque::new(),
-            ahead: VecDeque::new(),
+            hurried: Hurried::default(),
+            order: SeqOrder::default(),
+            ahead: BTreeMap::new(),
+            next_ticket: 0,
+            urgent: BTreeMap::new(),
             entries: ironbgp_rib::growing::GrowingMap::new(),
+            apart: BTreeSet::new(),
+            waiting: 0,
             next_seq: 0,
             marked_at: VecDeque::new(),
+            spare: PendingStorage::default(),
             #[cfg(test)]
             peak_order: 0,
         }
@@ -601,14 +968,39 @@ impl<A: IpAddress> DirtySet<A> {
                 seq,
                 was_advertised,
                 ahead: false,
+                aside: false,
+                urgent: false,
+                ticket: 0,
+                time: 0,
             },
         );
-        self.order.push_back((seq, nlri));
-        self.compact();
+        self.order.insert(seq, nlri);
+        examined(1);
         #[cfg(test)]
         {
             self.peak_order = self.peak_order.max(self.order.len());
         }
+    }
+
+    /// `nlri`, if it is pending, was asked for at `at` as a change that is not to
+    /// wait. Until it is taken out it counts for
+    /// [`hurried_since`](Self::hurried_since), from the first such call.
+    pub(crate) fn hurry(&mut self, nlri: &Nlri<A>, at: Instant) {
+        if let Some(entry) = self.entries.get(nlri) {
+            self.hurried.add(entry.seq, at);
+        }
+    }
+
+    /// `nlri` is not timed any more, if it was.
+    fn unhurry(&mut self, nlri: &Nlri<A>) {
+        if let Some(entry) = self.entries.get(nlri) {
+            self.hurried.remove(entry.seq);
+        }
+    }
+
+    /// Since when the oldest prefix that is not to wait has been pending.
+    pub(crate) fn hurried_since(&self) -> Option<Instant> {
+        self.hurried.oldest_first.first().map(|&(at, _)| at)
     }
 
     /// Moves `nlri`, if it is pending, ahead of every prefix not put ahead:
@@ -629,43 +1021,214 @@ impl<A: IpAddress> DirtySet<A> {
         let Some(entry) = self.entries.get_mut(nlri) else {
             return;
         };
-        if entry.ahead {
+        if !entry.in_order() {
             return;
         }
+        self.order.remove(entry.seq);
+        self.apart.insert(entry.seq);
         entry.ahead = true;
-        self.ahead.push_back((entry.seq, *nlri));
+        entry.ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.ahead.insert(entry.ticket, *nlri);
+        examined(1);
+    }
+
+    /// `nlri`, if it is pending, is urgent from now until it is taken out: it
+    /// is offered with the urgent prefixes, in the order of their tickets, and
+    /// not with the rest. A prefix urgent already keeps its ticket, unless
+    /// `ticket` is an earlier one ([`RECENT`]). Its `seq` does not change, as
+    /// in [`put_ahead`](Self::put_ahead).
+    pub(crate) fn make_urgent(&mut self, nlri: &Nlri<A>, ticket: u64) {
+        let Some(entry) = self.entries.get_mut(nlri) else {
+            return;
+        };
+        if entry.urgent {
+            if ticket < entry.ticket {
+                if !entry.is_waiting() {
+                    self.urgent.remove(&entry.ticket);
+                    self.urgent.insert(ticket, *nlri);
+                }
+                entry.ticket = ticket;
+            }
+            return;
+        }
+        if entry.in_order() {
+            self.order.remove(entry.seq);
+            self.apart.insert(entry.seq);
+        } else if entry.ahead {
+            self.ahead.remove(&entry.ticket);
+        }
+        examined(1);
+        let waits = entry.is_waiting();
+        entry.ahead = false;
+        entry.aside = waits;
+        entry.urgent = true;
+        entry.ticket = ticket;
+        if !waits {
+            self.urgent.insert(ticket, *nlri);
+        }
+    }
+
+    /// `Mutant::UrgentDemotedByOrdinary`: `nlri` is ordinary from now on.
+    #[cfg(test)]
+    fn demote(&mut self, nlri: &Nlri<A>) {
+        if let Some(entry) = self.entries.get_mut(nlri)
+            && entry.urgent
+            && !entry.is_waiting()
+        {
+            entry.urgent = false;
+            self.urgent.remove(&entry.ticket);
+            self.apart.remove(&entry.seq);
+            self.order.insert(entry.seq, *nlri);
+        }
+    }
+
+    /// `nlri`, if it is pending, is a withdrawal that waits (ADR-101): it is
+    /// not offered any more, but keeps its entry and its `seq`.
+    pub(crate) fn set_aside(&mut self, nlri: &Nlri<A>) {
+        let Some(entry) = self.entries.get_mut(nlri) else {
+            return;
+        };
+        if entry.is_waiting() {
+            return;
+        }
+        if entry.urgent {
+            self.urgent.remove(&entry.ticket);
+        } else if entry.ahead {
+            self.ahead.remove(&entry.ticket);
+        } else {
+            self.order.remove(entry.seq);
+            self.apart.insert(entry.seq);
+        }
+        examined(1);
+        entry.ahead = false;
+        entry.aside = true;
+        self.waiting += 1;
+    }
+
+    /// `nlri`, if it waits, does not any more. It is offered ahead of the
+    /// rest: it had its place among them long ago. An urgent one is offered
+    /// at its old place among the urgent.
+    pub(crate) fn offer_again(&mut self, nlri: &Nlri<A>) {
+        if let Some(entry) = self.entries.get_mut(nlri)
+            && entry.is_waiting()
+        {
+            if entry.urgent {
+                entry.aside = false;
+                self.urgent.insert(entry.ticket, *nlri);
+                examined(1);
+                self.waiting -= 1;
+                return;
+            }
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::LaneItemTwice) {
+                // As before #700: a second item for the entry, as when the
+                // one it had before it waited turned live again.
+                self.ahead.insert(self.next_ticket, *nlri);
+                self.next_ticket += 1;
+            }
+            entry.ahead = true;
+            entry.ticket = self.next_ticket;
+            self.next_ticket += 1;
+            self.ahead.insert(entry.ticket, *nlri);
+            examined(1);
+            self.waiting -= 1;
+        }
     }
 
     /// Takes `nlri` out: its UPDATE was accepted, or none is owed.
     pub(crate) fn remove(&mut self, nlri: &Nlri<A>) -> Option<Entry> {
-        let removed = self.entries.remove(nlri);
-        if removed.is_some() && self.entries.is_empty() {
-            self.release();
+        let entry = self.entries.remove(nlri)?;
+        examined(1);
+        self.hurried.remove(entry.seq);
+        if entry.in_order() {
+            self.order.remove(entry.seq);
         } else {
-            self.compact();
+            self.apart.remove(&entry.seq);
+            if entry.is_waiting() {
+                self.waiting -= 1;
+            } else if entry.urgent {
+                self.urgent.remove(&entry.ticket);
+            } else {
+                self.ahead.remove(&entry.ticket);
+            }
         }
-        removed
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::PendingRebuiltOnDrain)
+            && self.entries.len().is_power_of_two()
+        {
+            // As before: the order rebuilt from every record once it had
+            // drained enough.
+            let order = std::mem::take(&mut self.order);
+            examined(order.len());
+            for (seq, nlri) in order.iter_before(None) {
+                self.order.insert(seq, nlri);
+            }
+        }
+        if self.entries.is_empty() {
+            self.release();
+        }
+        Some(entry)
     }
 
-    /// Nothing is pending: every item of the order is stale. Drops them, and
-    /// gives back the memory a large burst left behind (a hash map keeps its
-    /// capacity when emptied: 61 B per prefix of a 3M-route table, kept for
-    /// the session's life, before the walk).
+    /// Nothing is pending: the lists are empty, their nodes freed one by one
+    /// as their records left. Gives back the entries table a large burst left
+    /// behind (a hash table keeps its room when emptied: 61 B per prefix of a
+    /// 3M-route table, kept for the session's life, before the walk), but not
+    /// here, under the state lock, where freeing it takes time in proportion
+    /// to its size: a table of one segment is kept for reuse, a larger one
+    /// goes to the pump, which drops it off the lock
+    /// ([`PeerQueue::take_pending_spare`]).
     fn release(&mut self) {
         const KEEP: usize = 1024;
-        self.order.clear();
-        self.ahead.clear();
+        debug_assert!(self.order.is_empty() && self.ahead.is_empty());
+        debug_assert!(self.urgent.is_empty() && self.apart.is_empty());
+        debug_assert!(self.hurried.since.is_empty() && self.hurried.oldest_first.is_empty());
         self.marked_at.clear();
-        if self.entries.capacity() > KEEP {
-            self.entries = ironbgp_rib::growing::GrowingMap::new();
+        if self.marked_at.capacity() > KEEP {
+            self.marked_at = VecDeque::new();
         }
-        if self.order.capacity() > KEEP {
-            self.order = VecDeque::new();
+        // Not `capacity`, which counts only the room deleted slots left.
+        if self.entries.segments() > 1 {
+            let entries = std::mem::take(&mut self.entries);
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::PendingDroppedInPlace) {
+                examined(entries.segments() * ironbgp_rib::growing::SEGMENT_ENTRIES);
+                drop(entries);
+                return;
+            }
+            self.spare.0.push(entries);
         }
+    }
+
+    /// What emptied sets left, to be dropped outside any lock.
+    pub(crate) fn take_spare(&mut self) -> PendingStorage<A> {
+        std::mem::take(&mut self.spare)
     }
 
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// How many prefixes are offered: those pending that neither wait nor are
+    /// urgent.
+    pub(crate) fn offered(&self) -> usize {
+        self.entries.len() - self.waiting - self.urgent.len()
+    }
+
+    /// The urgent prefixes that do not wait, by their tickets, with their
+    /// entries: those whose ticket is in `tickets`, and that were marked before
+    /// `before` if it is given.
+    pub(crate) fn urgent_before(
+        &self,
+        tickets: std::ops::Range<u64>,
+        before: Option<u64>,
+    ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
+        self.urgent
+            .range(tickets)
+            .map(|(_, nlri)| nlri)
+            .filter_map(|nlri| self.entries.get(nlri).map(|e| (*nlri, *e)))
+            .filter(move |(_, e)| before.is_none_or(|b| e.seq < b))
     }
 
     pub(crate) fn contains(&self, nlri: &Nlri<A>) -> bool {
@@ -677,6 +1240,7 @@ impl<A: IpAddress> DirtySet<A> {
         self.entries.get(nlri).map(|e| e.seq)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -687,39 +1251,18 @@ impl<A: IpAddress> DirtySet<A> {
         self.next_seq
     }
 
-    fn is_live(&self, seq: u64, nlri: &Nlri<A>) -> bool {
-        self.entries.get(nlri).is_some_and(|e| e.seq == seq)
-    }
-
-    /// Whether `(seq, nlri)` is a live item of `ahead`.
-    fn is_ahead(&self, seq: u64, nlri: &Nlri<A>) -> bool {
-        self.entries
-            .get(nlri)
-            .is_some_and(|e| e.seq == seq && e.ahead)
-    }
-
-    /// Drops stale items from the front of the order.
-    fn trim_front(&mut self) {
-        while let Some(&(seq, nlri)) = self.ahead.front() {
-            if self.is_ahead(seq, &nlri) {
-                break;
-            }
-            self.ahead.pop_front();
-        }
-        while let Some(&(seq, nlri)) = self.order.front() {
-            if self.is_live(seq, &nlri) {
-                break;
-            }
-            self.order.pop_front();
-        }
-        let front = self.order.front().map_or(self.next_seq, |&(seq, _)| seq);
-        // Keep the checkpoint that covers `front`.
-        while self.marked_at.len() > 1 && self.marked_at[1].0 <= front {
-            self.marked_at.pop_front();
-        }
-        if self.entries.is_empty() {
+    /// Drops the batch checkpoints before the one that covers the oldest
+    /// pending prefix: found by a binary search, and dropped at once, however
+    /// many batches went since the last call.
+    pub(crate) fn trim_front(&mut self) {
+        let Some(front) = self.peek_oldest_seq() else {
             self.marked_at.clear();
-        }
+            return;
+        };
+        // Keep the checkpoint that covers `front`: the last at or before it.
+        let after = self.marked_at.partition_point(|&(seq, _)| seq <= front);
+        examined(1);
+        self.marked_at.drain(..after.saturating_sub(1));
     }
 
     /// The lowest `seq` still pending.
@@ -728,17 +1271,19 @@ impl<A: IpAddress> DirtySet<A> {
         self.peek_oldest_seq()
     }
 
-    /// [`oldest_seq`](Self::oldest_seq) without dropping stale items, for a
-    /// reader that holds the state lock shared. The stale items it passes are
-    /// those removed since the last trim: every pump trims (each window and
-    /// End-of-RIB check does), and a pump removes at most one hold's
-    /// prefixes ([`HoldLimits::prefixes`]), so it passes at most that many
-    /// once a pump has run.
+    /// [`oldest_seq`](Self::oldest_seq) without changing anything, for a
+    /// reader that holds the state lock shared. The first record of two
+    /// lists.
     pub(crate) fn peek_oldest_seq(&self) -> Option<u64> {
-        self.order
-            .iter()
-            .find(|&&(seq, nlri)| self.is_live(seq, &nlri))
-            .map(|&(seq, _)| seq)
+        let offered = self.order.first();
+        offered.into_iter().chain(self.apart.first().copied()).min()
+    }
+
+    /// Gives `nlri`, if it is pending, a time ([`Entry::time`]).
+    pub(crate) fn set_time(&mut self, nlri: &Nlri<A>, time: u64) {
+        if let Some(entry) = self.entries.get_mut(nlri) {
+            entry.time = time;
+        }
     }
 
     /// `nlri`'s entry, if it is pending.
@@ -771,28 +1316,30 @@ impl<A: IpAddress> DirtySet<A> {
         before: Option<u64>,
     ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         self.trim_front();
+        self.offered_before(before)
+    }
+
+    /// [`pending_before`](Self::pending_before) without dropping the batch
+    /// times first ([`trim_front`](Self::trim_front)).
+    pub(crate) fn offered_before(
+        &self,
+        before: Option<u64>,
+    ) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
         let entries = &self.entries;
-        let before_horizon = move |&&(seq, _): &&(u64, Nlri<A>)| before.is_none_or(|b| seq < b);
+        let lookup = move |nlri: &Nlri<A>| {
+            let entry = entries.get(nlri).copied();
+            debug_assert!(entry.is_some(), "a record without an entry");
+            entry.map(|e| (*nlri, e))
+        };
         let ahead = self
             .ahead
-            .iter()
-            .filter(before_horizon)
-            .filter_map(move |&(seq, nlri)| {
-                entries
-                    .get(&nlri)
-                    .filter(|e| e.seq == seq && e.ahead)
-                    .map(|&e| (nlri, e))
-            });
+            .values()
+            .filter_map(lookup)
+            .filter(move |(_, e)| before.is_none_or(|b| e.seq < b));
         let rest = self
             .order
-            .iter()
-            .take_while(before_horizon)
-            .filter_map(move |&(seq, nlri)| {
-                entries
-                    .get(&nlri)
-                    .filter(|e| e.seq == seq && !e.ahead)
-                    .map(|&e| (nlri, e))
-            });
+            .iter_before(before)
+            .filter_map(move |(_, nlri)| lookup(&nlri));
         ahead.chain(rest)
     }
 
@@ -803,25 +1350,10 @@ impl<A: IpAddress> DirtySet<A> {
         self.pending_before(before).take(n).collect()
     }
 
-    /// Rebuilds the order without stale items once they outnumber live ones, so
-    /// it stays within a constant factor of the number pending.
-    fn compact(&mut self) {
-        if self.order.len() > 2 * self.entries.len() + 64 {
-            let entries = &self.entries;
-            self.order
-                .retain(|&(seq, nlri)| entries.get(&nlri).is_some_and(|e| e.seq == seq));
-        }
-        if self.ahead.len() > 2 * self.entries.len() + 64 {
-            let entries = &self.entries;
-            self.ahead
-                .retain(|&(seq, nlri)| entries.get(&nlri).is_some_and(|e| e.seq == seq && e.ahead));
-        }
-    }
-
-    /// The length of the order list, stale items included.
+    /// How many records the lists hold: exactly one for each prefix offered.
     #[cfg(test)]
     pub(crate) fn order_len(&self) -> usize {
-        self.order.len()
+        self.order.len() + self.ahead.len() + self.urgent.len()
     }
 }
 
@@ -852,7 +1384,8 @@ pub(crate) enum EndOfRibStatus {
     /// `CompleteReplay` was called; End-of-RIB waits for what was owed
     /// before it ([`ReplayBarrier`]).
     ReplayBarrier,
-    /// What the initial walk marked is not all sent yet.
+    /// What the initial walk marked is not all sent yet, or a route that takes
+    /// over from one of the initial update is not (ADR-101).
     InitialUpdate,
     /// It goes with the next pump.
     Ready,
@@ -880,6 +1413,26 @@ pub(crate) enum Work {
     Walk,
     /// Changes made outside a walk ([`FamilyQueue::changes`]).
     Later,
+    /// Withdrawals that wait, and what they wait for
+    /// ([`FamilyQueue::waiting`], ADR-101).
+    Waiting,
+    /// Changes asked for as urgent, of either set
+    /// ([`FamilyQueue::make_urgent`]).
+    Urgent,
+    /// Urgent withdrawals that wait, and what they wait for, urgent or not
+    /// ([`FamilyQueue::urgent_waiting`]).
+    UrgentWaiting,
+}
+
+impl Work {
+    /// How many kinds there are.
+    const KINDS: usize = 5;
+
+    /// Whether it is served in the turns of the withdrawals that wait
+    /// ([`FamilyQueue::waiting_turn`]).
+    pub(crate) fn is_waiting(self) -> bool {
+        matches!(self, Self::Waiting | Self::UrgentWaiting)
+    }
 }
 
 /// What a pass over the table is for. A follow-up pass is the larger of
@@ -914,16 +1467,21 @@ pub(crate) struct TableWalk<A: IpAddress> {
     pub(crate) end: Option<Nlri<A>>,
     /// Prefixes visited so far, for the progress metrics.
     pub(crate) walked: usize,
+    /// When the walk was asked for ([`FamilyQueue::clock`]): what it has yet
+    /// to reach is unsent since then (ADR-101).
+    pub(crate) since: u64,
 }
 
 impl<A: IpAddress> TableWalk<A> {
-    /// A walk over the table whose last prefix is now `end`.
-    pub(crate) fn new(mode: WalkMode, end: Option<Nlri<A>>) -> Self {
+    /// A walk over the table whose last prefix is now `end`, asked for at
+    /// `since`.
+    pub(crate) fn new(mode: WalkMode, end: Option<Nlri<A>>, since: u64) -> Self {
         Self {
             mode,
             cursor: None,
             end: end.map(Nlri::masked),
             walked: 0,
+            since,
         }
     }
 
@@ -997,6 +1555,53 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// The pass to start once this one ends: a ROUTE-REFRESH or an export
     /// policy change that came during it.
     pub(crate) follow_up: Option<WalkMode>,
+    /// When the follow-up was first asked for ([`clock`](Self::clock)).
+    /// Meaningless while there is none.
+    pub(crate) follow_up_since: u64,
+    /// The time, for the order of changes to overlapping routes (ADR-101): a
+    /// count of steps. Everything marked from one set of buffers is one step
+    /// ([`apply`](Self::apply)), and so is each walk asked for.
+    pub(crate) clock: u64,
+    /// The time of End-of-RIB as a removal (ADR-101): the later of when the
+    /// initial walk began and `CompleteReplay` ([`clock`](Self::clock)).
+    pub(crate) end_of_rib_at: u64,
+    /// When the export policy last changed, which began a re-evaluation
+    /// ([`clock`](Self::clock)).
+    pub(crate) policy_at: u64,
+    /// The announcements owed, each with since when, for [`super::overlap`].
+    /// Exactly the prefixes for which `AdjRibOut::owes` says so, whenever the
+    /// coalescing buffers have been applied: in the index, or noted by a walk
+    /// and taken in when anything asks ([`Unsent`]).
+    pub(crate) unsent: Unsent<A>,
+    /// The withdrawals that wait for overlapping announcements, taking turns.
+    pub(crate) waiting: Waiting<A>,
+    /// Those of them that are urgent, which take turns of their own. A
+    /// withdrawal is in one of the two.
+    pub(crate) urgent_waiting: Waiting<A>,
+    /// The ticket of the next prefix made urgent.
+    next_urgent: u64,
+    /// Prefixes whose urgent change MRAI holds back (RFC 4271 §9.2.1.1): not
+    /// pending, as nothing may be sent yet, and urgent again once the change
+    /// is released ([`make_urgent`](Self::make_urgent)). And those whose single
+    /// change it holds back (`false`), which is timed from its release.
+    urgent_held: ironbgp_rib::growing::GrowingMap<Nlri<A>, bool>,
+    /// What the initial walk has yet to visit of the prefixes last originated
+    /// as urgent ([`recent_urgent`](super::recent_urgent)), which it visits
+    /// before their place in the table. Empty once the walk has ended.
+    pub(crate) recent: super::recent_urgent::Unvisited,
+    /// What the session has yet to visit of the prefixes last withdrawn as
+    /// urgent, which the peer may hold stale. Empty for a peer that holds none,
+    /// and once End-of-RIB is sent. Not when the walk ends: End-of-RIB may await
+    /// the replay long after (ADR-062).
+    pub(crate) recent_withdrawn: super::recent_urgent::Unvisited,
+    /// UPDATEs of changes made urgent in this session, since the last with one
+    /// of the prefixes sent early: after [`URGENT_RUN`], one of these is next.
+    /// Without that, changes made urgent without a pause would keep them from
+    /// the peer, and End-of-RIB, which waits for them.
+    recent_run: usize,
+    /// Changes whenever a pass begins or takes an earlier time: what there is
+    /// to visit for a withdrawal that waits is then to be looked at afresh.
+    pub(crate) passes_seen: u64,
     /// Prefixes changed, and so marked as changes, while the initial walk had
     /// yet to reach them. When it does, it does not send them again: one
     /// still pending moves to `walked`, so it goes before End-of-RIB; one
@@ -1020,6 +1625,17 @@ pub(crate) struct FamilyQueue<A: IpAddress> {
     /// only: a window that is too large leaves an open UPDATE to hold back,
     /// one too small sends fewer prefixes per hold.
     pub(crate) prefixes_per_update: usize,
+    /// The same guess for later changes. Lowered by a pump that built more of
+    /// them than it could send, doubled by one that sent all it built with more
+    /// waiting. While it was the walk's, changes that each had their own
+    /// attributes were built by the hundred for each one sent (#286).
+    pub(crate) changes_per_update: usize,
+    /// And for the withdrawals that wait and what they wait for, whose turns
+    /// alternate with the later changes' and may pack quite differently.
+    pub(crate) waiting_per_update: usize,
+    /// And for each of the two kinds of urgent work.
+    pub(crate) urgent_per_update: usize,
+    pub(crate) urgent_waiting_per_update: usize,
     /// An UPDATE other than End-of-RIB went while End-of-RIB was ready
     /// (tests' oracle for RFC 4724 §4's "once it completes").
     #[cfg(test)]
@@ -1033,11 +1649,28 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
             changes: DirtySet::default(),
             walk: None,
             follow_up: None,
+            follow_up_since: 0,
+            clock: 0,
+            end_of_rib_at: 0,
+            policy_at: 0,
+            unsent: Unsent::default(),
+            waiting: Waiting::default(),
+            urgent_waiting: Waiting::default(),
+            next_urgent: 0,
+            urgent_held: ironbgp_rib::growing::GrowingMap::new(),
+            recent: 0..0,
+            recent_withdrawn: 0..0,
+            recent_run: 0,
+            passes_seen: 0,
             changed_ahead: ironbgp_rib::growing::GrowingMap::new(),
             end_of_rib: EndOfRib::NotDue,
             awaiting_replay: false,
             replay_barrier: None,
             prefixes_per_update: 0,
+            changes_per_update: 0,
+            waiting_per_update: 0,
+            urgent_per_update: 0,
+            urgent_waiting_per_update: 0,
             #[cfg(test)]
             end_of_rib_overtaken: false,
         }
@@ -1045,19 +1678,76 @@ impl<A: IpAddress> Default for FamilyQueue<A> {
 }
 
 impl<A: IpAddress> FamilyQueue<A> {
+    /// How many prefixes of `work` an UPDATE is guessed to carry.
+    pub(crate) fn per_update(&mut self, work: Work) -> &mut usize {
+        match work {
+            Work::Walk => &mut self.prefixes_per_update,
+            Work::Later => &mut self.changes_per_update,
+            Work::Waiting => &mut self.waiting_per_update,
+            Work::Urgent => &mut self.urgent_per_update,
+            Work::UrgentWaiting => &mut self.urgent_waiting_per_update,
+        }
+    }
+
+    /// Corrects the guess for `work` by a pump that sent `prefixes` in
+    /// `updates` UPDATEs, `most_full` being the most in a full one (0: none
+    /// was) and `left_unsent` whether it had built more than it sent.
+    pub(crate) fn learn_packing(
+        &mut self,
+        work: Work,
+        most_full: usize,
+        prefixes: usize,
+        updates: usize,
+        left_unsent: bool,
+    ) {
+        #[cfg(test)]
+        let left_unsent = (left_unsent
+            || super::mutants::active(super::mutants::Mutant::ChangeEstimateFollowsAll))
+            && !super::mutants::active(super::mutants::Mutant::ChangeEstimateKept);
+        // Nothing sent, for want of room or time, says nothing.
+        let Some(density) = prefixes.checked_div(updates) else {
+            return;
+        };
+        let more = self.has(work);
+        #[cfg(test)]
+        let more =
+            more && !super::mutants::active(super::mutants::Mutant::ChangeEstimateNeverRaised);
+        let guess = self.per_update(work);
+        if most_full > 0 {
+            *guess = most_full;
+        } else if work == Work::Walk || left_unsent {
+            // No full UPDATE (every route its own attributes): what was sent
+            // is the best guess there is.
+            *guess = density.max(1);
+        } else if more {
+            // All that was built went, so the guess may be too low, never too
+            // high. It rises while more waits, or a peer with room for one
+            // UPDATE at a time would be sent as few in each for good. With
+            // nothing left, a few changes went alone, and say nothing of how
+            // many fit.
+            *guess = guess.saturating_mul(2).min(HOLD_PREFIXES);
+        }
+    }
+
     /// Starts the initial walk over a table whose last prefix is `end`, if
-    /// this session has had none. Only the first call per session counts.
-    pub(crate) fn start_initial_walk(&mut self, end: Option<Nlri<A>>) {
+    /// this session has had none. Only the first call per session counts:
+    /// `false` for any other.
+    pub(crate) fn start_initial_walk(&mut self, end: Option<Nlri<A>>) -> bool {
         if self.end_of_rib == EndOfRib::NotDue
             && self.walk.is_none_or(|w| w.mode != WalkMode::Initial)
         {
             // A pass already under way (none can be, before the initial
             // update, but if so) is redone after it.
+            let now = self.tick();
+            self.passes_seen += 1;
             if let Some(walk) = self.walk.take() {
-                self.queue_follow_up(walk.mode);
+                self.queue_follow_up(walk.mode, walk.since);
             }
-            self.walk = Some(TableWalk::new(WalkMode::Initial, end));
+            self.walk = Some(TableWalk::new(WalkMode::Initial, end, now));
+            self.end_of_rib_at = now;
+            return true;
         }
+        false
     }
 
     /// Asks for a pass over the whole table: at once if none is under way,
@@ -1067,8 +1757,13 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// `end` is the last prefix of the table now.
     pub(crate) fn request_walk(&mut self, mode: WalkMode, end: Option<Nlri<A>>) {
         debug_assert_ne!(mode, WalkMode::Initial, "use start_initial_walk");
+        let now = self.tick();
+        self.passes_seen += 1;
+        if mode == WalkMode::Reevaluate {
+            self.policy_at = now;
+        }
         match self.walk.as_mut() {
-            None => self.walk = Some(TableWalk::new(mode, end)),
+            None => self.walk = Some(TableWalk::new(mode, end, now)),
             #[cfg(test)]
             // The defect: the rest of the current pass answers the refresh.
             Some(walk)
@@ -1079,22 +1774,31 @@ impl<A: IpAddress> FamilyQueue<A> {
                     walk.mode = WalkMode::Refresh;
                 }
             }
-            Some(_) => self.queue_follow_up(mode),
+            Some(_) => self.queue_follow_up(mode, now),
         }
     }
 
-    fn queue_follow_up(&mut self, mode: WalkMode) {
+    fn queue_follow_up(&mut self, mode: WalkMode, since: u64) {
         let mode = mode.max(WalkMode::Reevaluate);
+        // One pass serves every request, so it is as old as the first.
+        if self.follow_up.is_none() {
+            self.follow_up_since = since;
+        }
         self.follow_up = Some(self.follow_up.map_or(mode, |f| f.max(mode)));
     }
 
     /// Marks `nlri`, changed outside a walk, as owed, unless a walk already
     /// has it pending. A change ahead of the initial walk's cursor is marked
-    /// too, so that it does not wait for the walk (a block made during a
+    /// too, so that it does not wait for the walk (a route made during a
     /// dump), and recorded in `changed_ahead`, so that the walk does not
     /// send it a second time.
     pub(crate) fn mark_change(&mut self, nlri: Nlri<A>) {
         let nlri = nlri.masked();
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::UrgentDemotedByOrdinary) {
+            self.walked.demote(&nlri);
+            self.changes.demote(&nlri);
+        }
         if self.walked.contains(&nlri) {
             return;
         }
@@ -1126,13 +1830,131 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// later changes ([`DirtySet::put_ahead`]): a single change made through
     /// the management API, which should not wait behind a batch's backlog
     /// (ADR-082). One a walk has pending stays there: walked prefixes are
-    /// served in their own turns.
-    pub(crate) fn put_change_ahead(&mut self, nlri: Nlri<A>) {
+    /// served in their own turns. `held` says whether MRAI holds the change back.
+    pub(crate) fn put_change_ahead(&mut self, nlri: Nlri<A>, held: bool) {
         #[cfg(test)]
         if super::mutants::active(super::mutants::Mutant::SingleChangesNotAhead) {
             return;
         }
-        self.changes.put_ahead(&nlri.masked());
+        let nlri = nlri.masked();
+        if held && self.urgent_held.get(&nlri).is_none() {
+            self.urgent_held.insert(nlri, false);
+        }
+        self.changes.put_ahead(&nlri);
+        self.hurry(nlri);
+    }
+
+    /// The last change to `nlri` was asked for as urgent: it goes in the
+    /// urgent changes' turns. `held` says whether MRAI holds that change back.
+    ///
+    /// The class belongs to what is owed, not to one version of it: the prefix
+    /// stays urgent until its UPDATE has gone or nothing is owed, whatever
+    /// changes it meanwhile, and while MRAI holds a change to it back. It
+    /// lasts no longer than the session: what the next one is sent early is
+    /// decided by [`recent_urgent`](super::recent_urgent). Nor does a prefix
+    /// that nothing is owed for now become urgent later.
+    pub(crate) fn make_urgent(&mut self, nlri: Nlri<A>, held: bool) {
+        let nlri = nlri.masked();
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::UrgentIsOrdinary) {
+            return;
+        }
+        if held {
+            self.urgent_held.insert(nlri, true);
+        }
+        let ticket = self.next_urgent;
+        self.next_urgent += 1;
+        self.put_urgent(nlri, ticket);
+        self.hurry(nlri);
+    }
+
+    /// Stops timing `nlri` if the peer is owed nothing for it: a change took it
+    /// back to what the peer holds. It can stay pending until there is room.
+    pub(crate) fn unhurry_if_settled(&mut self, adj: &AdjRibOut<A>, nlri: &Nlri<A>) {
+        if self.hurried_since().is_none() {
+            return;
+        }
+        let nlri = nlri.masked();
+        if adj.owes(&nlri) == Owes::Nothing {
+            self.walked.unhurry(&nlri);
+            self.changes.unhurry(&nlri);
+        }
+    }
+
+    /// Times `nlri` from now, wherever it is pending, if it is not timed yet.
+    fn hurry(&mut self, nlri: Nlri<A>) {
+        let now = Instant::now();
+        self.walked.hurry(&nlri, now);
+        self.changes.hurry(&nlri, now);
+    }
+
+    /// Since when the oldest single or urgent change has been pending, whether
+    /// or not it waits for another route (ADR-101). Not one that MRAI holds
+    /// back, nor a prefix that a new session is only sent early
+    /// ([`make_recent_urgent`](Self::make_recent_urgent)).
+    pub(crate) fn hurried_since(&self) -> Option<Instant> {
+        let (walked, changes) = (self.walked.hurried_since(), self.changes.hurried_since());
+        walked.into_iter().chain(changes).min()
+    }
+
+    /// `nlri`, which a new session is sent early because it was last originated
+    /// as urgent, takes its place among the urgent changes: behind those made
+    /// urgent in this session, now or later, but for a turn of its own
+    /// ([`recent_run`](Self::recent_run)).
+    pub(crate) fn make_recent_urgent(&mut self, nlri: Nlri<A>) {
+        #[cfg(test)]
+        let first = if super::mutants::active(super::mutants::Mutant::RecentBeforeNew) {
+            0
+        } else {
+            RECENT
+        };
+        #[cfg(not(test))]
+        let first = RECENT;
+        let ticket = first + self.next_urgent;
+        self.next_urgent += 1;
+        self.put_urgent(nlri.masked(), ticket);
+    }
+
+    fn put_urgent(&mut self, nlri: Nlri<A>, ticket: u64) {
+        self.walked.make_urgent(&nlri, ticket);
+        self.changes.make_urgent(&nlri, ticket);
+        if self.waiting.contains(&nlri) {
+            self.waiting.remove(&nlri);
+            self.urgent_waiting.push(nlri);
+        }
+    }
+
+    /// The change to `nlri` that MRAI held back, if one was, has been released
+    /// or replaced, and is pending now: urgent if it was held as urgent, and
+    /// timed in any case.
+    pub(crate) fn released(&mut self, nlri: Nlri<A>) {
+        if self.urgent_held.is_empty() || urgent_forgotten() {
+            return;
+        }
+        match self.urgent_held.remove(&nlri.masked()) {
+            Some(true) => self.make_urgent(nlri, false),
+            Some(false) => self.hurry(nlri.masked()),
+            None => {}
+        }
+    }
+
+    /// The change to `nlri` that MRAI held back, if one was, came to nothing:
+    /// the peer has the route already.
+    pub(crate) fn hold_came_to_nothing(&mut self, nlri: Nlri<A>) {
+        self.urgent_held.remove(&nlri.masked());
+    }
+
+    /// Whether at least `n` of the prefixes sent early are pending and do not
+    /// wait (ADR-101). Looks at `n` at the most.
+    pub(crate) fn recent_offers(&self, n: usize) -> bool {
+        let walked = self.walked.urgent.range(RECENT_TICKETS);
+        let changes = self.changes.urgent.range(RECENT_TICKETS);
+        walked.chain(changes).take(n).count() >= n
+    }
+
+    /// Whether MRAI may hold a single or urgent change back.
+    pub(crate) fn holds_hurried(&self) -> bool {
+        !self.urgent_held.is_empty()
     }
 
     /// The initial walk has reached `nlri`, which was changed while it was
@@ -1144,10 +1966,35 @@ impl<A: IpAddress> FamilyQueue<A> {
         if self.changed_ahead.remove(&nlri).is_none() {
             return false;
         }
+        self.move_to_walked(nlri);
+        true
+    }
+
+    /// Moves `nlri`, if it is pending as a change, to `walked`.
+    fn move_to_walked(&mut self, nlri: Nlri<A>) {
+        let since = self
+            .changes
+            .seq_of(&nlri)
+            .and_then(|seq| self.changes.hurried.since.get(&seq).copied());
         if let Some(entry) = self.changes.remove(&nlri) {
             self.walked.mark(nlri, entry.was_advertised);
+            self.walked.set_time(&nlri, entry.time);
+            if let Some(since) = since {
+                self.walked.hurry(&nlri, since);
+            }
+            #[cfg(test)]
+            let entry = Entry {
+                urgent: entry.urgent
+                    && !super::mutants::active(super::mutants::Mutant::UrgentLostToTheWalk),
+                ..entry
+            };
+            if entry.urgent {
+                self.walked.make_urgent(&nlri, entry.ticket);
+            }
+            if entry.is_waiting() {
+                self.walked.set_aside(&nlri);
+            }
         }
-        true
     }
 
     /// Marks `nlri`, visited by the walk, as owed; `held` says whether the
@@ -1164,9 +2011,8 @@ impl<A: IpAddress> FamilyQueue<A> {
                 .changes
                 .seq_of(&nlri)
                 .is_some_and(|seq| seq >= barrier.changes)
-            && let Some(entry) = self.changes.remove(&nlri)
         {
-            self.walked.mark(nlri, entry.was_advertised);
+            self.move_to_walked(nlri);
             return;
         }
         if !self.changes.contains(&nlri) {
@@ -1183,6 +2029,12 @@ impl<A: IpAddress> FamilyQueue<A> {
             && walk.mode == WalkMode::Initial
             && self.end_of_rib == EndOfRib::NotDue
         {
+            // The walk has been everywhere.
+            self.recent = 0..0;
+            #[cfg(test)]
+            if super::mutants::active(super::mutants::Mutant::WithdrawnDroppedWithTheWalk) {
+                self.recent_withdrawn = 0..0;
+            }
             // Withdrawn from the Loc-RIB before the walk reached them.
             self.changed_ahead.clear();
             self.end_of_rib = EndOfRib::Due {
@@ -1196,14 +2048,17 @@ impl<A: IpAddress> FamilyQueue<A> {
             barrier.walks -= 1;
             barrier.walked = self.walked.next_seq();
         }
-        self.walk = self.follow_up.take().map(|mode| TableWalk::new(mode, end));
+        self.passes_seen += 1;
+        self.walk = self
+            .follow_up
+            .take()
+            .map(|mode| TableWalk::new(mode, end, self.follow_up_since));
     }
 
     /// Whether End-of-RIB may go now: it is owed, nothing the initial walk
     /// marked is still pending, and the replay is not awaited.
     pub(crate) fn end_of_rib_ready(&mut self) -> bool {
-        // Drop stale items first, so that the check below finds the oldest
-        // pending prefix of each set at once.
+        // Drop the batch times before the oldest pending prefix of each set.
         self.walked.oldest_seq();
         self.changes.oldest_seq();
         self.end_of_rib_status() == EndOfRibStatus::Ready
@@ -1221,7 +2076,9 @@ impl<A: IpAddress> FamilyQueue<A> {
                 EndOfRibStatus::ReplayBarrier
             }
             EndOfRib::Due { after } => {
-                if self.walked.peek_oldest_seq().is_none_or(|seq| seq >= after) {
+                if self.walked.peek_oldest_seq().is_none_or(|seq| seq >= after)
+                    && !self.end_of_rib_waits()
+                {
                     EndOfRibStatus::Ready
                 } else {
                     EndOfRibStatus::InitialUpdate
@@ -1267,6 +2124,10 @@ impl<A: IpAddress> FamilyQueue<A> {
                 walked: self.walked.next_seq(),
                 changes: self.changes.next_seq(),
             });
+            let now = self.tick();
+            if !barrier_ignored() && !fault(Fault::EndOfRibTimeNotMoved) {
+                self.end_of_rib_at = now;
+            }
         }
         self.awaiting_replay = false;
     }
@@ -1298,7 +2159,12 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// While End-of-RIB is owed, the `seq` before which walked prefixes go
     /// ahead of it: what the initial walk marked, and what the passes asked
     /// for before `CompleteReplay` mark (all of `walked`, while they run).
+    /// All of `walked` too while a pass is part of the initial update
+    /// ([`initial_pass`](Self::initial_pass)).
     fn end_of_rib_horizon(&self, after: u64) -> Option<u64> {
+        if self.initial_pass() && !fault(Fault::NeededHeldByEndOfRib) {
+            return None;
+        }
         match self.replay_barrier {
             Some(barrier) if barrier.walks > 0 => None,
             Some(barrier) => Some(after.max(barrier.walked)),
@@ -1320,37 +2186,131 @@ impl<A: IpAddress> FamilyQueue<A> {
     }
 
     /// The pending prefixes of `work` that can be sent now, oldest first, as an
-    /// iterator: what the pump reads, one paced step at a time.
+    /// iterator.
     pub(crate) fn pending_of(&mut self, work: Work) -> impl Iterator<Item = (Nlri<A>, Entry)> + '_ {
-        match (work, self.end_of_rib) {
-            (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
-                let horizon = self.end_of_rib_horizon(after);
-                self.walked.pending_before(horizon)
-            }
-            (Work::Walk, _) => self.walked.pending_before(None),
-            (Work::Later, _) => self.changes.pending_before(None),
+        let (set, horizon, _) = self.source(work);
+        set.offered_before(horizon)
+    }
+
+    /// The set that the prefixes of `work` are read from, oldest first, and the
+    /// `seq` before which they may be sent now (see
+    /// [`can_send`](Self::can_send)); and the index, which its reader asks
+    /// about each withdrawal meanwhile.
+    pub(crate) fn source(&mut self, work: Work) -> (&DirtySet<A>, Option<u64>, UnsentView<'_, A>) {
+        let horizon = if work == Work::Walk {
+            self.walked_horizon()
+        } else {
+            None
+        };
+        let set = if work == Work::Walk {
+            self.walked.trim_front();
+            &self.walked
+        } else {
+            self.changes.trim_front();
+            &self.changes
+        };
+        let view = UnsentView {
+            walked: &self.walked,
+            unsent: &mut self.unsent,
+        };
+        (set, horizon, view)
+    }
+
+    /// The `seq` before which walked prefixes may be sent now, urgent or not:
+    /// while End-of-RIB is owed, and does not await the replay, those of the
+    /// initial update.
+    fn walked_horizon(&self) -> Option<u64> {
+        match self.end_of_rib {
+            EndOfRib::Due { after } if !self.awaiting_replay => self.end_of_rib_horizon(after),
+            _ => None,
         }
     }
 
-    /// Whether [`pending_of`](Self::pending_of) would offer anything of `work` now:
+    /// The urgent prefixes that can be sent now: those made urgent in this
+    /// session, then those sent early because they were before it; or the other
+    /// way round if it is their turn ([`recent_run`](Self::recent_run)).
+    pub(crate) fn urgent_now(&self) -> impl Iterator<Item = Nlri<A>> + '_ {
+        #[cfg(test)]
+        let starved = super::mutants::active(super::mutants::Mutant::RecentStarved);
+        #[cfg(not(test))]
+        let starved = false;
+        let (first, then) = if self.recent_run >= URGENT_RUN && !starved {
+            (RECENT_TICKETS, NEW_TICKETS)
+        } else {
+            (NEW_TICKETS, RECENT_TICKETS)
+        };
+        self.urgent_in(first).chain(self.urgent_in(then))
+    }
+
+    /// Whether prefixes of both kinds ([`urgent_now`](Self::urgent_now)) are
+    /// pending: they then take turns, an UPDATE at a time.
+    pub(crate) fn recent_takes_turns(&self) -> bool {
+        let any = |tickets: std::ops::Range<u64>| {
+            [&self.walked, &self.changes]
+                .iter()
+                .any(|set| set.urgent.range(tickets.clone()).next().is_some())
+        };
+        any(NEW_TICKETS) && any(RECENT_TICKETS)
+    }
+
+    /// An UPDATE of urgent prefixes with `carried` is about to be taken out:
+    /// counts it for [`recent_run`](Self::recent_run).
+    pub(crate) fn urgent_sent(&mut self, carried: &[Nlri<A>]) {
+        if !self.recent_takes_turns() {
+            self.recent_run = 0;
+            return;
+        }
+        let recent = carried.iter().any(|nlri| {
+            self.pending_entry(nlri)
+                .is_some_and(|(_, entry)| entry.urgent && entry.ticket >= RECENT)
+        });
+        self.recent_run = if recent { 0 } else { self.recent_run + 1 };
+    }
+
+    /// The urgent prefixes with a ticket in `tickets` that can be sent now, in
+    /// that order, whichever set they are in.
+    fn urgent_in(&self, tickets: std::ops::Range<u64>) -> impl Iterator<Item = Nlri<A>> + '_ {
+        let horizon = self.walked_horizon();
+        let mut walked = self
+            .walked
+            .urgent_before(tickets.clone(), horizon)
+            .peekable();
+        let mut changes = self.changes.urgent_before(tickets, None).peekable();
+        std::iter::from_fn(move || {
+            let from_walked = match (walked.peek(), changes.peek()) {
+                (Some((_, w)), Some((_, c))) => w.ticket < c.ticket,
+                (w, _) => w.is_some(),
+            };
+            let next = if from_walked {
+                walked.next()
+            } else {
+                changes.next()
+            };
+            next.map(|(nlri, _)| nlri)
+        })
+    }
+
+    /// Whether [`source`](Self::source) would offer anything of `work` now:
     /// [`has`](Self::has), less walked prefixes that must wait for
     /// End-of-RIB. What the pump chooses to send by, so that it never
     /// chooses work it cannot send.
     pub(crate) fn can_send(&mut self, work: Work) -> bool {
         match (work, self.end_of_rib) {
             (Work::Walk, EndOfRib::Due { after }) if !self.awaiting_replay => {
-                match self.end_of_rib_horizon(after) {
-                    Some(horizon) => self.walked.oldest_seq().is_some_and(|seq| seq < horizon),
-                    None => !self.walked.is_empty(),
-                }
+                // Walked prefixes first: what End-of-RIB needs is asked of
+                // the index, which takes in what the walk noted (`Unsent`).
+                let horizon = self.end_of_rib_horizon(after);
+                self.walked.pending_before(horizon).next().is_some()
+                    || self.end_of_rib_needs().next().is_some()
             }
+            (Work::Urgent, _) => self.urgent_now().next().is_some(),
             _ => self.has(work),
         }
     }
 
     /// Whether what the walk marks next can join a window of walked prefixes:
     /// a walk is under way, and End-of-RIB holds none of `walked` back
-    /// ([`pending_of`](Self::pending_of)'s horizon). The pump's flush rule holds an
+    /// ([`source`](Self::source)'s horizon). The pump's flush rule holds an
     /// open UPDATE of walked prefixes back only then: otherwise nothing more
     /// can join it, and it goes (`pump.rs`).
     pub(crate) fn walk_feeds_window(&self) -> bool {
@@ -1366,16 +2326,25 @@ impl<A: IpAddress> FamilyQueue<A> {
     /// Takes `nlri` out of whichever set has it: its UPDATE was accepted, or
     /// none is owed.
     pub(crate) fn remove(&mut self, nlri: &Nlri<A>) {
-        if self.walked.remove(nlri).is_none() {
+        self.waiting.remove(nlri);
+        self.urgent_waiting.remove(nlri);
+        if self.walked.remove(nlri).is_some() {
+            self.unsent.left(&self.walked);
+        } else {
             self.changes.remove(nlri);
         }
     }
 
-    /// Whether any prefix of `work` is pending.
+    /// Whether any prefix of `work` is pending. A withdrawal that waits counts
+    /// as [`Work::Waiting`] or [`Work::UrgentWaiting`] only, and an urgent
+    /// prefix as one of the urgent kinds only.
     pub(crate) fn has(&self, work: Work) -> bool {
         match work {
-            Work::Walk => !self.walked.is_empty(),
-            Work::Later => !self.changes.is_empty(),
+            Work::Walk => self.walked.offered() > 0,
+            Work::Later => self.changes.offered() > 0,
+            Work::Waiting => !self.waiting.is_empty(),
+            Work::Urgent => !self.walked.urgent.is_empty() || !self.changes.urgent.is_empty(),
+            Work::UrgentWaiting => !self.urgent_waiting.is_empty(),
         }
     }
 
@@ -1384,11 +2353,20 @@ impl<A: IpAddress> FamilyQueue<A> {
         self.walked.len() + self.changes.len()
     }
 
-    /// Whether anything can be sent: a prefix, a walk, or an End-of-RIB that
-    /// does not await the replay.
+    fn withdrawn_to_visit(&self) -> bool {
+        #[cfg(test)]
+        if super::mutants::active(super::mutants::Mutant::WithdrawnNotWork) {
+            return false;
+        }
+        !self.recent_withdrawn.is_empty()
+    }
+
+    /// Whether anything can be sent: a prefix, a walk, what was last withdrawn
+    /// as urgent, or an End-of-RIB that does not await the replay.
     pub(crate) fn has_work(&self) -> bool {
         self.pending() > 0
             || self.walk.is_some()
+            || self.withdrawn_to_visit()
             || (matches!(self.end_of_rib, EndOfRib::Due { .. }) && !self.awaiting_replay)
     }
 
@@ -1406,9 +2384,28 @@ impl<A: IpAddress> FamilyQueue<A> {
 /// sent for each UPDATE of later changes. See [`PeerQueue::walk_run`].
 pub(crate) const WALK_RUN: usize = 3;
 
+/// While urgent changes and anything else are both pending, how many UPDATEs
+/// of urgent changes a session is sent for each UPDATE of all the rest. See
+/// [`PeerQueue::urgent_run`].
+pub(crate) const URGENT_RUN: usize = 3;
+
+/// `Mutant::UrgentForgottenAtMrai` (test builds only): an urgent change that
+/// MRAI held back is released as an ordinary one.
+fn urgent_forgotten() -> bool {
+    #[cfg(test)]
+    return super::mutants::active(super::mutants::Mutant::UrgentForgottenAtMrai);
+    #[cfg(not(test))]
+    false
+}
+
+/// See [`PeerQueue::take_spare`].
+pub(crate) type Spare = (Option<UnsentIndex<Ipv4Addr>>, Option<UnsentIndex<Ipv6Addr>>);
+
 /// What one Established session still owes its peer. See the module
 /// documentation.
 #[derive(Debug)]
+// Each flag is independent of the others.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct PeerQueue {
     /// Which session this is: a number no earlier session of any peer had.
     pub(crate) generation: u64,
@@ -1420,15 +2417,46 @@ pub(crate) struct PeerQueue {
     /// hold's budget ran out, is registered with the event loop and has not
     /// fired yet.
     pub(crate) waiting: bool,
+    /// How fast the session may be sent bulk (`send_rate_limit`, ADR-123);
+    /// `None` is no limit.
+    pub(crate) limit: Option<SendLimit>,
+    /// A wait for the limit is registered with the event loop and has not fired
+    /// yet. Apart from `waiting`: an urgent change that waits for room must not
+    /// wait for the limit as well.
+    pub(crate) paced: bool,
+    /// Since when bulk is held back by the limit, less what was counted.
+    held_since: Option<Instant>,
+    /// The part of a millisecond of that not yet counted.
+    held_rest: Duration,
     /// Per [`Work`] kind, whether its next turn serves IPv6 first: the
     /// family that was not served last in a turn of that kind. See
     /// [`PeerQueue::next_first`].
-    v6_first: [bool; 2],
+    v6_first: [bool; Work::KINDS],
+    /// Whether, while both are pending, the next UPDATE that is not the
+    /// walks' is for a withdrawal that waits ([`Work::Waiting`]) and not of
+    /// [`Work::Later`]: they alternate.
+    pub(crate) waiting_next: bool,
+    /// As `waiting_next`, between the two kinds of urgent work.
+    pub(crate) urgent_waiting_next: bool,
+    /// UPDATEs of urgent changes sent, across both families, since the last
+    /// UPDATE of anything else, up to [`URGENT_RUN`]: then the rest, if any is
+    /// pending, gets the next one. Kept from one hold and wake-up to the next,
+    /// so that a peer with room for one UPDATE at a time is sent both kinds.
+    pub(crate) urgent_run: usize,
+    /// The rest was owed an UPDATE and could not send one (what a walk visited
+    /// owed nothing, say): an urgent one goes before it is tried again, so
+    /// that urgent changes never wait for more than one such attempt.
+    pub(crate) rest_tried: bool,
     /// UPDATEs of walked prefixes sent, across both families, since the last
     /// UPDATE of later changes. While both are pending, later changes get the
     /// next UPDATE once this reaches [`WALK_RUN`]; while none are pending it
     /// stays there, so the first change after a quiet spell goes next.
     pub(crate) walk_run: usize,
+    /// Whether a walk step gets the next hold that has one prefix left while
+    /// something is pending to send. They take turns, sending first: if sending
+    /// always got it, the walk and End-of-RIB would wait for as long as changes
+    /// come, and if the walk did, the changes would wait for the walk.
+    pub(crate) walk_has_last: bool,
     /// The session's queue was found closed: the session is over, and what it
     /// was owed has been dropped.
     pub(crate) closed: bool,
@@ -1437,6 +2465,28 @@ pub(crate) struct PeerQueue {
 }
 
 impl PeerQueue {
+    /// Since when the oldest single or urgent change of either family has been
+    /// pending.
+    pub(crate) fn hurried_since(&self) -> Option<Instant> {
+        let (v4, v6) = (self.v4.hurried_since(), self.v6.hurried_since());
+        v4.into_iter().chain(v6).min()
+    }
+
+    /// Whether the walk step about to be made gets the last prefix of its hold
+    /// ([`walk_has_last`](Self::walk_has_last)), and passes the turn on.
+    pub(crate) fn take_last(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            use super::mutants::{Mutant, active};
+            if active(Mutant::LastNeverWalks) || active(Mutant::LastAlwaysWalks) {
+                return active(Mutant::LastAlwaysWalks);
+            }
+        }
+        let had = self.walk_has_last;
+        self.walk_has_last = !had;
+        had
+    }
+
     pub(crate) fn new(generation: u64, established_at: Instant, peer: IpAddr) -> Self {
         Self {
             gauges: crate::metrics::OutboundGauges::new(peer),
@@ -1445,15 +2495,82 @@ impl PeerQueue {
             v4: FamilyQueue::default(),
             v6: FamilyQueue::default(),
             waiting: false,
-            v6_first: [false; 2],
+            limit: None,
+            paced: false,
+            held_since: None,
+            held_rest: Duration::ZERO,
+            v6_first: [false; Work::KINDS],
+            waiting_next: false,
+            urgent_waiting_next: false,
+            urgent_run: 0,
+            rest_tried: false,
             walk_run: WALK_RUN,
+            walk_has_last: false,
             closed: false,
+        }
+    }
+
+    /// Whether bulk (everything but urgent changes and End-of-RIB) may be sent
+    /// now: always, without a limit.
+    pub(crate) fn bulk_may_go(&mut self) -> bool {
+        self.limit
+            .as_mut()
+            .is_none_or(|limit| limit.allows(hold_now()))
+    }
+
+    /// The whole milliseconds bulk was held back by the limit until `now` and
+    /// that no earlier call gave, if any. It is held back from now on if `held`.
+    pub(crate) fn held_back(&mut self, held: bool, now: Instant) -> Option<u64> {
+        #[cfg(test)]
+        let held = held
+            || (self.held_since.is_some()
+                && super::mutants::active(super::mutants::Mutant::IdleCountedAsHeld));
+        if let Some(since) = self.held_since.take() {
+            self.held_rest += now.saturating_duration_since(since);
+        }
+        self.held_since = held.then_some(now);
+        let ms = u64::try_from(self.held_rest.as_millis()).unwrap_or(u64::MAX);
+        self.held_rest = self.held_rest.saturating_sub(Duration::from_millis(ms));
+        (ms > 0).then_some(ms)
+    }
+
+    /// Whether any urgent change can be sent now.
+    pub(crate) fn urgent_can_go(&mut self) -> bool {
+        [Work::Urgent, Work::UrgentWaiting]
+            .iter()
+            .any(|&work| self.v4.can_send(work) || self.v6.can_send(work))
+    }
+
+    /// Counts `prefixes` of `work`, just sent, against the limit.
+    pub(crate) fn count_sent(&mut self, work: Work, prefixes: usize) {
+        if let Some(limit) = &mut self.limit {
+            match work {
+                Work::Urgent | Work::UrgentWaiting => limit.passed(prefixes),
+                Work::Walk | Work::Later | Work::Waiting => limit.sent(prefixes),
+            }
         }
     }
 
     /// Whether a turn of `work` serves IPv6 first.
     pub(crate) fn v6_first(&self, work: Work) -> bool {
-        self.v6_first[work as usize]
+        self.v6_first[Self::rotation(work)]
+    }
+
+    /// Which of `v6_first` is `work`'s.
+    fn rotation(work: Work) -> usize {
+        #[cfg(test)]
+        if work == Work::Waiting
+            && super::mutants::active(super::mutants::Mutant::WaitingSharesRotation)
+        {
+            return Work::Later as usize;
+        }
+        #[cfg(test)]
+        if work == Work::Urgent
+            && super::mutants::active(super::mutants::Mutant::UrgentSharesRotation)
+        {
+            return Work::Later as usize;
+        }
+        work as usize
     }
 
     /// A turn of `work` ended; `last_v6` is the family it sent an UPDATE of
@@ -1465,7 +2582,7 @@ impl PeerQueue {
     /// take every later slot.
     pub(crate) fn next_first(&mut self, work: Work, last_v6: Option<bool>) {
         if let Some(last_v6) = last_v6 {
-            self.v6_first[work as usize] = !last_v6;
+            self.v6_first[Self::rotation(work)] = !last_v6;
         }
     }
 
@@ -1473,11 +2590,42 @@ impl PeerQueue {
         !self.closed && (self.v4.has_work() || self.v6.has_work())
     }
 
-    /// The session is over: drop what it was owed, walks included.
-    pub(crate) fn close(&mut self) {
+    /// The session is over: nothing is owed any more, walks included. Returns
+    /// what was, for the caller to drop off the lock: it can hold an entry for
+    /// every prefix of the table.
+    #[must_use]
+    pub(crate) fn close(&mut self) -> (FamilyQueue<Ipv4Addr>, FamilyQueue<Ipv6Addr>) {
         self.closed = true;
-        self.v4 = FamilyQueue::default();
-        self.v6 = FamilyQueue::default();
+        (std::mem::take(&mut self.v4), std::mem::take(&mut self.v6))
+    }
+
+    /// What the indexes of unsent announcements keep from a large load that has
+    /// been sent, if they do, for the caller to drop off the lock.
+    #[must_use]
+    pub(crate) fn take_spare(&mut self) -> Option<Spare> {
+        let spare = (self.v4.unsent.take_spare(), self.v6.unsent.take_spare());
+        (spare.0.is_some() || spare.1.is_some()).then_some(spare)
+    }
+
+    /// What the pending sets of a burst that has been sent took, if anything
+    /// is kept, for the caller to drop off the lock ([`DirtySet::release`]).
+    #[must_use]
+    pub(crate) fn take_pending_spare(&mut self) -> Option<PendingSpare> {
+        let mut v4 = self.v4.walked.take_spare();
+        v4.append(self.v4.changes.take_spare());
+        let mut v6 = self.v6.walked.take_spare();
+        v6.append(self.v6.changes.take_spare());
+        (!v4.is_empty() || !v6.is_empty()).then_some((v4, v6))
+    }
+
+    /// What the waiting withdrawals of a burst that is over took, if anything
+    /// is kept, for the caller to drop off the lock (ADR-101).
+    #[must_use]
+    pub(crate) fn take_waiting_spare(&mut self) -> Option<super::overlap::WaitingSpare> {
+        let mut spare = (self.v4.waiting.take_spare(), self.v6.waiting.take_spare());
+        spare.0.append(self.v4.urgent_waiting.take_spare());
+        spare.1.append(self.v6.urgent_waiting.take_spare());
+        (!spare.0.is_empty() || !spare.1.is_empty()).then_some(spare)
     }
 }
 
@@ -1543,6 +2691,85 @@ mod tests {
         window.into_iter().map(|(n, _)| n).collect()
     }
 
+    /// ADR-126: only single and urgent changes are timed, each from when it was
+    /// first asked for, until it has gone, wherever it is pending meanwhile.
+    #[test]
+    fn single_and_urgent_changes_are_timed_until_they_have_gone() {
+        let mut q = FamilyQueue::default();
+        for i in 1..=5 {
+            q.changes.mark(p(i), true);
+        }
+        assert_eq!(q.hurried_since(), None, "bulk is not timed");
+        q.make_recent_urgent(p(5));
+        assert_eq!(
+            q.hurried_since(),
+            None,
+            "nor what a new session is sent early"
+        );
+
+        let start = Instant::now();
+        q.put_change_ahead(p(1), false);
+        let first = q.hurried_since().expect("a single change is");
+        assert!(first >= start);
+        std::thread::sleep(Duration::from_millis(2));
+        q.make_urgent(p(2), false);
+        q.make_urgent(p(1), false);
+        assert_eq!(
+            q.hurried_since(),
+            Some(first),
+            "from when it was first asked for"
+        );
+
+        q.changes.set_aside(&p(1));
+        assert_eq!(q.hurried_since(), Some(first), "waiting for another route");
+        q.move_to_walked(p(1));
+        assert_eq!(q.hurried_since(), Some(first), "taken over by the walk");
+        q.walked.remove(&p(1));
+        let second = q.hurried_since().expect("the other has not gone");
+        assert!(second > first);
+        q.changes.remove(&p(2));
+        assert_eq!(q.hurried_since(), None);
+
+        q.make_urgent(p(9), true);
+        assert_eq!(q.hurried_since(), None, "held back by MRAI: not pending");
+    }
+
+    /// ADR-126: a single change is timed too where a walk has the prefix pending
+    /// already, and from its release if MRAI held it back.
+    #[test]
+    fn a_single_change_is_timed_in_a_walk_and_after_mrai() {
+        let mut q = FamilyQueue::default();
+        q.walked.mark(p(1), true);
+        q.put_change_ahead(p(1), false);
+        assert!(q.hurried_since().is_some(), "pending in the walk");
+        q.walked.remove(&p(1));
+
+        q.put_change_ahead(p(2), true);
+        assert_eq!(q.hurried_since(), None, "held back: not pending");
+        q.changes.mark(p(2), true);
+        q.released(p(2));
+        assert!(q.hurried_since().is_some(), "released");
+        assert!(q.changes.urgent.is_empty(), "and still not urgent");
+        q.changes.remove(&p(2));
+
+        q.put_change_ahead(p(3), true);
+        q.hold_came_to_nothing(p(3));
+        q.changes.mark(p(3), true);
+        q.released(p(3));
+        assert_eq!(
+            q.hurried_since(),
+            None,
+            "a later change is not the single one"
+        );
+
+        // Held as urgent, a single change to it does not make it less.
+        q.make_urgent(p(4), true);
+        q.put_change_ahead(p(4), true);
+        q.changes.mark(p(4), true);
+        q.released(p(4));
+        assert!(!q.changes.urgent.is_empty());
+    }
+
     /// ADR-082: a prefix put ahead is offered before every prefix not put
     /// ahead, in the order the prefixes were put ahead, each once; its `seq`
     /// and `was_advertised` stay as they were, so the age of the set
@@ -1606,8 +2833,8 @@ mod tests {
         assert_eq!(names(set.window(10)), vec![p(2), p(1)]);
     }
 
-    /// Many puts ahead of prefixes then sent leave the lane within a constant
-    /// factor of what is pending.
+    /// Many puts ahead of prefixes then sent leave one record in the lists
+    /// for each prefix offered, none stale.
     #[test]
     fn the_ahead_lane_stays_bounded_by_what_is_pending() {
         let mut set = DirtySet::default();
@@ -1618,8 +2845,243 @@ mod tests {
             set.put_ahead(&n);
             set.remove(&n);
         }
-        assert!(set.ahead.len() <= 2 * set.len() + 64, "{}", set.ahead.len());
+        assert!(set.ahead.is_empty(), "{}", set.ahead.len());
+        assert_eq!(set.order_len(), set.offered());
         assert_eq!(names(set.window(10)), vec![p(0)]);
+    }
+
+    /// #700: a prefix is offered at most once in a pass over the set, also
+    /// after it waited (ADR-101) and was offered again. In the lane before
+    /// #286, `set_aside` left the prefix's item there, stale, and
+    /// `offer_again` added a second one with the same `seq`, which made the
+    /// first live again: the window held the prefix twice, and the pump packed
+    /// it twice into one UPDATE. The lane now takes the item out in
+    /// `set_aside`. Both ways in: put ahead (ADR-082) and then waited, and
+    /// offered again twice. The set is the same for both families; both are
+    /// checked.
+    #[test]
+    fn a_prefix_that_waited_is_offered_once() {
+        offered_once(p);
+        offered_once(|i| {
+            Nlri::new(
+                std::net::Ipv6Addr::new(0x2001, 0xdb8, u16::from(i), 0, 0, 0, 0, 0),
+                48,
+            )
+            .unwrap()
+        });
+    }
+
+    fn offered_once<A: IpAddress>(p: impl Fn(u8) -> Nlri<A>) {
+        // Put ahead by a single change, then a withdrawal that waits, then
+        // not owed any more.
+        let mut set = DirtySet::default();
+        for i in 1..=3 {
+            set.mark(p(i), true);
+        }
+        set.put_ahead(&p(2));
+        set.set_aside(&p(2));
+        // No window between (each trims the lane's stale front items, which
+        // would hide the defect).
+        assert_eq!(set.offered(), 2);
+        set.offer_again(&p(2));
+        assert_eq!(names(set.window(10)), vec![p(2), p(1), p(3)]);
+        assert_eq!(set.offered(), 3);
+        // Waited, offered again, waited and offered again.
+        let mut set = DirtySet::default();
+        for i in 1..=3 {
+            set.mark(p(i), true);
+        }
+        for _ in 0..3 {
+            set.set_aside(&p(3));
+            set.offer_again(&p(3));
+        }
+        assert_eq!(names(set.window(10)), vec![p(3), p(1), p(2)]);
+        assert_eq!(set.offered(), 3);
+        // The lane holds one item for it, and none once it is sent.
+        assert_eq!(set.ahead.len(), 1, "{:?}", set.ahead);
+        set.remove(&p(3));
+        assert_eq!(names(set.window(10)), vec![p(1), p(2)]);
+    }
+
+    /// One operation on a [`DirtySet`], on prefix `.0` where there is one.
+    #[derive(Clone, Debug)]
+    enum SetOp {
+        Mark(u8),
+        PutAhead(u8),
+        MakeUrgent(u8),
+        SetAside(u8),
+        OfferAgain(u8),
+        Remove(u8),
+        /// Reads a window, and checks it. Only here and at the end: each read
+        /// trims the lane's stale front items, which may hide a defect.
+        Window,
+    }
+
+    fn set_op() -> impl proptest::strategy::Strategy<Value = SetOp> {
+        use proptest::prelude::*;
+        prop_oneof![
+            3 => (0..3u8).prop_map(SetOp::Mark),
+            2 => (0..3u8).prop_map(SetOp::PutAhead),
+            2 => (0..3u8).prop_map(SetOp::MakeUrgent),
+            2 => (0..3u8).prop_map(SetOp::SetAside),
+            2 => (0..3u8).prop_map(SetOp::OfferAgain),
+            2 => (0..3u8).prop_map(SetOp::Remove),
+            2 => Just(SetOp::Window),
+        ]
+    }
+
+    /// The contract of a pass over the set (#700), against a plain model of
+    /// which prefixes are pending and which wait: after any sequence of
+    /// operations, a window offers each pending prefix that does not wait
+    /// exactly once, those put ahead (or offered again) before the rest, and
+    /// nothing else. `Err` names the first operation after which it did not.
+    fn offers_each_once(ops: &[SetOp]) -> Result<(), String> {
+        // Per prefix: (ahead, aside), the flags' meaning as documented on
+        // `Entry`; it waits if aside and not ahead. Those made urgent, with
+        // the number of the operation that made them so, are offered apart, in
+        // that order, unless they wait.
+        let mut model: std::collections::BTreeMap<u8, (bool, bool)> = Default::default();
+        let mut urgent: std::collections::BTreeMap<u8, u64> = Default::default();
+        let mut set = DirtySet::default();
+        let check = |set: &mut DirtySet<Ipv4Addr>,
+                     model: &std::collections::BTreeMap<u8, (bool, bool)>,
+                     urgent: &std::collections::BTreeMap<u8, u64>,
+                     after: &str| {
+            let mut apart: Vec<(u64, Nlri<Ipv4Addr>)> = urgent
+                .iter()
+                .filter(|(i, _)| !model[i].1)
+                .map(|(&i, &at)| (at, p(i)))
+                .collect();
+            apart.sort_unstable();
+            let apart: Vec<_> = apart.into_iter().map(|(_, n)| n).collect();
+            let offered_apart: Vec<_> = set
+                .urgent_before(0..u64::MAX, None)
+                .map(|(n, _)| n)
+                .collect();
+            if offered_apart != apart {
+                return Err(format!(
+                    "after {after}: urgent {offered_apart:?}, expected {apart:?}"
+                ));
+            }
+            let offered = names(set.window_before(usize::MAX, None));
+            let unique: BTreeSet<_> = offered.iter().copied().collect();
+            let expected: BTreeSet<_> = model
+                .iter()
+                .filter(|(i, (ahead, aside))| (*ahead || !*aside) && !urgent.contains_key(i))
+                .map(|(&i, _)| p(i))
+                .collect();
+            let ahead_first = offered
+                .iter()
+                .map(|n| model[&(n.prefix().ip().octets()[1])].0)
+                .collect::<Vec<_>>()
+                .windows(2)
+                .all(|w| w[0] || !w[1]);
+            if offered.len() == unique.len()
+                && unique == expected
+                && ahead_first
+                && set.offered() == expected.len()
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "after {after}: offered {offered:?}, expected each of {expected:?} once"
+                ))
+            }
+        };
+        for (k, op) in ops.iter().enumerate() {
+            match *op {
+                SetOp::Mark(i) => {
+                    set.mark(p(i), true);
+                    model.entry(i).or_insert((false, false));
+                }
+                SetOp::PutAhead(i) => {
+                    set.put_ahead(&p(i));
+                    if let Some(e) = model.get_mut(&i).filter(|e| !e.0 && !e.1)
+                        && !urgent.contains_key(&i)
+                    {
+                        e.0 = true;
+                    }
+                }
+                SetOp::MakeUrgent(i) => {
+                    set.make_urgent(&p(i), k as u64);
+                    if let Some((ahead, aside)) = model.get_mut(&i)
+                        && !urgent.contains_key(&i)
+                    {
+                        // Offered again after it waited: it waits no more.
+                        *aside = *aside && !*ahead;
+                        *ahead = false;
+                        urgent.insert(i, k as u64);
+                    }
+                }
+                SetOp::SetAside(i) => {
+                    set.set_aside(&p(i));
+                    if let Some(e) = model.get_mut(&i) {
+                        *e = (false, true);
+                    }
+                }
+                SetOp::OfferAgain(i) => {
+                    set.offer_again(&p(i));
+                    if let Some(e) = model.get_mut(&i).filter(|e| e.1 && !e.0) {
+                        if urgent.contains_key(&i) {
+                            e.1 = false;
+                        } else {
+                            e.0 = true;
+                        }
+                    }
+                }
+                SetOp::Remove(i) => {
+                    set.remove(&p(i));
+                    model.remove(&i);
+                    urgent.remove(&i);
+                }
+                SetOp::Window => check(&mut set, &model, &urgent, &format!("{k} ({op:?})"))?,
+            }
+        }
+        check(&mut set, &model, &urgent, "the end")
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn a_window_offers_each_prefix_that_does_not_wait_once(
+            ops in proptest::collection::vec(set_op(), 1..40)
+        ) {
+            if let Err(e) = offers_each_once(&ops) {
+                proptest::prop_assert!(false, "{}", e);
+            }
+        }
+    }
+
+    /// Negative control: with a second lane item for a prefix that goes
+    /// ahead again, as before #700, the property fails, at a fixed seed, in
+    /// the cases the property test runs.
+    #[test]
+    fn the_offered_once_property_fails_with_two_lane_items() {
+        let _on = super::super::mutants::activate(super::super::mutants::Mutant::LaneItemTwice);
+        let mut runner = proptest::test_runner::TestRunner::new_with_rng(
+            proptest::prelude::ProptestConfig {
+                cases: 512,
+                failure_persistence: None,
+                ..proptest::prelude::ProptestConfig::default()
+            },
+            proptest::test_runner::TestRng::deterministic_rng(
+                proptest::test_runner::RngAlgorithm::ChaCha,
+            ),
+        );
+        let found = runner.run(&proptest::collection::vec(set_op(), 1..40), |ops| {
+            offers_each_once(&ops).map_err(proptest::test_runner::TestCaseError::fail)
+        });
+        assert!(found.is_err(), "the property passed with two lane items");
+    }
+
+    /// Negative control: with a second lane item for a prefix that goes
+    /// ahead again, as before #700, the check fails.
+    #[test]
+    fn the_offered_once_check_fails_with_two_lane_items() {
+        let _on = super::super::mutants::activate(super::super::mutants::Mutant::LaneItemTwice);
+        let failed = std::panic::catch_unwind(a_prefix_that_waited_is_offered_once).is_err();
+        assert!(failed, "the check passed with two lane items");
     }
 
     #[test]
@@ -1660,6 +3122,175 @@ mod tests {
         }
         assert!(set.is_empty());
         assert!(set.window(10).is_empty());
+    }
+
+    /// How many records of a pending set's lists one call may look at, entries
+    /// table room freed in place counted too, whatever the number pending:
+    /// one record to add, move or remove, and one binary search of the batch
+    /// times when the age is read, each counted once.
+    const MOST_PER_CALL: usize = 4;
+
+    /// Enough pending prefixes that a pass over them, or freeing their room,
+    /// stands out from any constant: some ten times `HOLD_PREFIXES`.
+    const MANY: u32 = 50_000;
+
+    fn host(i: u32) -> Nlri<Ipv4Addr> {
+        Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap()
+    }
+
+    /// Review of #286 (the pauses after #674): once stale records outnumbered
+    /// live ones two to one, the next mark or removal rebuilt the order, or
+    /// the lane of those put ahead, from all of its records; and when the set
+    /// emptied, its entries table, sized to the most that was ever pending,
+    /// was freed there. Both under the state lock, outside `HoldBudget`, in
+    /// one call whose cost grew with the backlog. Each call now looks at its
+    /// own record, and the age at one search.
+    ///
+    /// The set drains in the order that left the most stale records before:
+    /// the newest first, the oldest kept until last but one, with some put
+    /// ahead and some set aside, each in a batch of its own. After every
+    /// removal the age read is the time of the oldest pending prefix's batch,
+    /// derived here from the marks, not from the set.
+    #[test]
+    fn a_pending_set_drains_at_the_same_cost_however_many_are_pending() {
+        let mut set = DirtySet::default();
+        let t0 = Instant::now();
+        let at = |i: u32| t0 + Duration::from_micros(u64::from(i));
+        for i in 0..MANY {
+            set.begin_batch(at(i));
+            set.mark(host(i), false);
+            match i % 10 {
+                3 => set.put_ahead(&host(i)),
+                7 => set.set_aside(&host(i)),
+                9 if i % 20 == 9 => {
+                    set.set_aside(&host(i));
+                    set.offer_again(&host(i));
+                }
+                _ => {}
+            }
+        }
+        let last = MANY - 1;
+        let order = (1..last).rev().chain([0, last]);
+        pending_trace::take();
+        let mut most = 0;
+        for (left, i) in order.enumerate() {
+            set.remove(&host(i));
+            let oldest = match MANY - 1 - u32::try_from(left).unwrap() {
+                0 => None,
+                1 => Some(at(last)),
+                _ => Some(t0),
+            };
+            assert_eq!(set.oldest_marked_at(), oldest, "after {i} went");
+            most = most.max(pending_trace::take());
+        }
+        assert!(set.is_empty());
+        assert!(
+            most <= MOST_PER_CALL,
+            "one call did {most} units of work with up to {MANY} pending"
+        );
+    }
+
+    /// `SeqOrder` against a plain ordered map, the oracle: inserts in rising
+    /// `seq` with gaps, removals from the front, the back and the middle,
+    /// emptied blocks, horizons inside a block and between blocks. After
+    /// every step the records, the first and the length agree, and every
+    /// record left is in a block that has one.
+    #[test]
+    fn the_mark_order_agrees_with_an_ordered_map() {
+        let mut order = SeqOrder::<Ipv4Addr>::default();
+        let mut oracle = BTreeMap::new();
+        let mut state = 0x2545_f491_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut seq = 0;
+        for step in 0..20_000_u32 {
+            let roll = next() % 10;
+            if roll < 5 || oracle.is_empty() {
+                seq += 1 + next() % 3;
+                order.insert(seq, host(step));
+                oracle.insert(seq, host(step));
+            } else {
+                let keys: Vec<u64> = oracle.keys().copied().collect();
+                let at = match roll {
+                    5 | 6 => 0,
+                    7 => keys.len() - 1,
+                    _ => usize::try_from(next()).unwrap() % keys.len(),
+                };
+                order.remove(keys[at]);
+                oracle.remove(&keys[at]);
+            }
+            assert_eq!(order.len(), oracle.len());
+            assert_eq!(order.first(), oracle.keys().next().copied());
+            assert!(
+                order.blocks.values().all(|b| b.live != 0),
+                "an empty block kept"
+            );
+            if step % 97 == 0 {
+                let before = seq.saturating_sub(next() % 40);
+                let got: Vec<_> = order.iter_before(Some(before)).collect();
+                let want: Vec<_> = oracle.range(..before).map(|(&s, &n)| (s, n)).collect();
+                assert_eq!(got, want, "step {step}");
+                let all: Vec<_> = order.iter_before(None).collect();
+                assert_eq!(
+                    all,
+                    oracle.iter().map(|(&s, &n)| (s, n)).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    /// Review of #286: the entries table of a large set that empties is kept
+    /// for the pump to free off the state lock (`PeerQueue::take_pending_spare`),
+    /// once, not freed in place; a table of one segment is kept for reuse.
+    #[test]
+    fn an_emptied_set_keeps_its_storage_for_the_pump() {
+        let mut set = DirtySet::<Ipv4Addr>::default();
+        for i in 0..MANY {
+            set.mark(host(i), false);
+        }
+        for i in 0..MANY {
+            set.remove(&host(i));
+        }
+        assert!(set.is_empty());
+        let spare = set.take_spare();
+        let least = (MANY as usize).div_ceil(ironbgp_rib::growing::SEGMENT_ENTRIES);
+        assert!(
+            spare.segments() >= least,
+            "the storage of {MANY} entries, at least {least} segments, was freed in place"
+        );
+        assert!(set.take_spare().is_empty(), "kept once");
+        set.mark(host(1), false);
+        set.remove(&host(1));
+        assert!(set.take_spare().is_empty(), "one segment is kept for reuse");
+    }
+
+    /// Negative controls: with the order rebuilt as the set drains, or the
+    /// storage of an emptied set freed in place, the checks above fail.
+    #[test]
+    fn the_pending_cost_checks_fail_with_a_rebuild_or_a_free_in_place() {
+        use super::super::mutants::{self, Mutant};
+        for (mutant, check) in [
+            (
+                Mutant::PendingRebuiltOnDrain,
+                a_pending_set_drains_at_the_same_cost_however_many_are_pending as fn(),
+            ),
+            (
+                Mutant::PendingDroppedInPlace,
+                a_pending_set_drains_at_the_same_cost_however_many_are_pending,
+            ),
+            (
+                Mutant::PendingDroppedInPlace,
+                an_emptied_set_keeps_its_storage_for_the_pump,
+            ),
+        ] {
+            let _on = mutants::activate(mutant);
+            let failed = std::panic::catch_unwind(check).is_err();
+            assert!(failed, "the check passed with {mutant:?}");
+        }
     }
 
     /// RFC 4724 §2: after the initial update, not before, and once.
@@ -1928,7 +3559,7 @@ mod tests {
     }
 
     /// A change the initial walk has yet to reach is a change like any
-    /// other: marked at once, so a block made during a dump does not wait
+    /// other: marked at once, so a route made during a dump does not wait
     /// for the walk. When the walk reaches it, it does not send it again: if
     /// the change's UPDATE is still pending it moves to the walk's set, to go
     /// before End-of-RIB; if it has gone, the walk skips it. A change the
@@ -2037,11 +3668,11 @@ mod tests {
         }
         assert!(set.is_empty());
         assert!(
-            set.entries.capacity() <= 1024 && set.order.capacity() <= 1024,
-            "kept {} entries' and {} order items' room",
+            set.entries.capacity() <= 1024,
+            "kept {} entries' room",
             set.entries.capacity(),
-            set.order.capacity()
         );
+        assert!(set.take_spare().segments() > 1, "handed to the pump");
         // And it still works, in order, after.
         set.mark(burst[1], false);
         set.mark(burst[0], false);

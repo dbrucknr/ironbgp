@@ -94,8 +94,8 @@ behind the figures above, so you can check them or rerun them:
 - **Kernel FIB programming**, which is disabled for these runs.
 - **Other hardware.** The figures come from one machine, and nobody else has
   reproduced them yet. Reports from other hardware are welcome.
-- **Other daemons.** See the [head-to-head](index.md#inbound-against-bird-frr-and-gobgp)
-  below for BIRD, FRR and GoBGP on the same kind of workload.
+- **Other daemons.** See the [head-to-head](index.md#compared-with-other-open-source-daemons-2026-12-24)
+  for other daemons on the same kind of workload.
 
 ## Reproducing
 

@@ -36,6 +36,8 @@ Already verified against the RFC text, to be expanded:
   ignore a route received with its BGP Identifier as the ORIGINATOR_ID".
   CLUSTER_LIST (type 10): a reflector "MUST prepend the local CLUSTER_ID"; if its
   own CLUSTER_ID is in the list "the advertisement received SHOULD be ignored".
+  ironbgpd makes the first check on every internal session and the second only
+  when it is a reflector.
 - RFC 4456 §9: amends the RFC 4271 §9.1.2.2 tie-breakers (ORIGINATOR_ID as the
   identifier in step f; prefer the shorter CLUSTER_LIST between f and g).
 - RFC 4456 §10: a reflector "SHOULD NOT modify the following path attributes:

@@ -57,7 +57,7 @@ use super::mrai::MraiTracker;
 use super::outbound_queue::{
     EndOfRibStatus, FamilyQueue, HOLD_TIME, HoldBudget, HoldLimits, Revisit, WalkMode, Work,
 };
-use super::walk::visit_owes;
+use super::walk::{held_before, visit_owes};
 use crate::outbound::{
     NotSent, OutboundDecision, Verdict, WithheldBy, export_verdict_v4, export_verdict_v6,
     verdict_kind,
@@ -125,8 +125,19 @@ pub(crate) fn next_hop_text(next_hop: NextHop) -> String {
 }
 
 fn opt_next_hop_text(next_hop: Option<NextHop>) -> String {
-    next_hop.map(next_hop_text).unwrap_or_default()
+    match next_hop {
+        // `UNKNOWN_OWN_V4`: our session address, not known before the session.
+        Some(NextHop::V4(address)) if address == UNKNOWN_OWN_V4 => String::new(),
+        next_hop => next_hop.map(next_hop_text).unwrap_or_default(),
+    }
 }
+
+/// Stands in for this daemon's IPv4 next hop toward an IPv4 peer that has no
+/// session: the session will run over IPv4 and be sent its own local address
+/// (ADR-076), which is not known until then. Never a real next hop, since
+/// 0.0.0.0 is not "a valid IP host address" (RFC 4271 §6.3) and nothing
+/// sends it; shown as "".
+const UNKNOWN_OWN_V4: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 
 /// The send path's export verdict for one family (`outbound::export_verdict_v4`/`_v6`).
 type VerdictFn<'a, A> = dyn Fn(Nlri<A>, &AdjRibOut<A>, bool) -> Verdict<A> + 'a;
@@ -233,8 +244,12 @@ impl DaemonState {
             .or_else(|| self.peer_config_types.get(&peer))
             .copied()
             .unwrap_or(PeerType::External);
-        // As `propagate_to_all_peers` and the walk take it.
-        let local_next_hop = rib.own_next_hop_v4(&peer);
+        // As `propagate_to_all_peers` and the walk take it. A peer with no
+        // session at an IPv4 address will have one over IPv4, and so an
+        // address of ours: it is judged as such, with the address unknown.
+        let local_next_hop = rib
+            .own_next_hop_v4(&peer)
+            .or_else(|| (session.is_none() && peer.is_ipv4()).then_some(UNKNOWN_OWN_V4));
         let local_ipv6 = rib.own_next_hop_v6(&peer);
         let treatment_v4 = rib.next_hop_treatment_v4(&peer);
         let treatment_v6 = rib.next_hop_treatment_v6(&peer);
@@ -349,7 +364,7 @@ fn status<A: IpAddress>(
     // Selection: the same for every peer.
     let local = PeerId::from(crate::LOCAL_ORIGIN_PEER);
     if let Some(best) = view.loc_rib.best(&nlri) {
-        out.selected_next_hop = opt_next_hop_text(best.next_hop);
+        out.selected_next_hop = opt_next_hop_text(best.next_hop());
         match view.loc_rib.best_peer(&nlri) {
             Some(source) if source == local => {
                 out.selected_source = proto::RouteSource::Originated as i32;
@@ -363,7 +378,7 @@ fn status<A: IpAddress>(
     }
     if let Some(originated) = view.loc_rib.candidate_of(&nlri, local) {
         out.originated = true;
-        out.requested_next_hop = opt_next_hop_text(originated.next_hop);
+        out.requested_next_hop = opt_next_hop_text(originated.next_hop());
         out.next_hop_requirement = if originated.next_hop_required() {
             proto::NextHopRequirement::Exact
         } else {
@@ -389,7 +404,11 @@ fn status<A: IpAddress>(
     #[cfg(test)]
     let verdict = match verdict {
         Verdict::Withheld(_) if mutant(Mutant::ReadbackIgnoresSuppression) => {
-            match adj.get(&nlri).or_else(|| view.loc_rib.best(&nlri).cloned()) {
+            match adj.get(&nlri).or_else(|| {
+                view.loc_rib
+                    .best(&nlri)
+                    .map(ironbgp_rib::RouteRef::to_route)
+            }) {
                 Some(route) => Verdict::Send(route),
                 None => verdict,
             }
@@ -411,7 +430,7 @@ fn status<A: IpAddress>(
                 if let WithheldBy::Export(NotSent::NextHopRequired { instead }) = why {
                     out.export_next_hop = opt_next_hop_text(*instead);
                 }
-                Some(suppression_to_proto(*why))
+                Some(suppression_to_proto(why))
             }
         },
     };
@@ -480,7 +499,7 @@ fn status<A: IpAddress>(
     // announced then (found by the model test: MRAI keeps the destination
     // when a later decision changes nothing).
     if view.mrai.is_pending(peer, &nlri)
-        && verdict_kind(&verdict, held) == crate::outbound::DecisionKind::Announce
+        && verdict_kind(&verdict, held, adj.peer_type()) == crate::outbound::DecisionKind::Announce
     {
         queued(&mut out, proto::ExportQueue::Mrai, true);
         return out;
@@ -505,8 +524,13 @@ fn status<A: IpAddress>(
     let send = matches!(verdict, Verdict::Send(_));
     let revisit = queue.revisits(&nlri).find(|&r| {
         let (Revisit::Walk(mode) | Revisit::FollowUp(mode)) = r;
-        let was_held = mode != WalkMode::Initial && held.is_some();
-        visit_owes(mode, was_held, verdict_kind(&verdict, held), send)
+        let was_held = held_before(mode, adj, &nlri);
+        visit_owes(
+            mode,
+            was_held,
+            verdict_kind(&verdict, held, adj.peer_type()),
+            send,
+        )
     });
     match (queue.pending_entry(&nlri), revisit) {
         // The pump builds the UPDATE from the Adj-RIB-Out when it sends: the
@@ -515,9 +539,12 @@ fn status<A: IpAddress>(
         // `AdjRibOut::owed`). A pass that will visit the prefix after makes
         // it what the verdict says: that is what the peer ends with.
         (Some((work, _)), _) if owes || revisit.is_some() => {
-            let stage = match work {
-                Work::Walk => proto::ExportQueue::Walked,
-                Work::Later => proto::ExportQueue::Changes,
+            // The set it is in, whichever turns it goes in: a withdrawal that
+            // waits, or an urgent change, is still listed with its set.
+            let stage = if work == Work::Walk {
+                proto::ExportQueue::Walked
+            } else {
+                proto::ExportQueue::Changes
             };
             let announce = if revisit.is_some() {
                 send
@@ -549,7 +576,7 @@ fn status<A: IpAddress>(
     out
 }
 
-fn suppression_to_proto(why: WithheldBy) -> proto::ExportSuppression {
+fn suppression_to_proto(why: &WithheldBy) -> proto::ExportSuppression {
     use proto::ExportSuppression as S;
     match why {
         // Not asked for: eligibility is judged as if the gate were open.
@@ -557,10 +584,13 @@ fn suppression_to_proto(why: WithheldBy) -> proto::ExportSuppression {
         WithheldBy::SourcePeer => S::SourcePeer,
         WithheldBy::Reflection => S::Reflection,
         WithheldBy::NoLocalIpv6 => S::NoLocalIpv6,
-        WithheldBy::Export(NotSent::Policy | NotSent::OtcMemberAs { .. }) => S::ExportPolicy,
+        WithheldBy::Export(
+            NotSent::Policy | NotSent::AsPath { .. } | NotSent::OtcMemberAs { .. },
+        ) => S::ExportPolicy,
         WithheldBy::Export(NotSent::PeersOwnAddress) => S::PeersOwnAddress,
         WithheldBy::Export(NotSent::NextHopRequired { .. }) => S::NextHopRequired,
         WithheldBy::Export(NotSent::NoNextHop) => S::NoNextHop,
+        WithheldBy::Export(NotSent::NoLocalIpv4) => S::NoLocalIpv4,
         WithheldBy::OriginatorUnknown => S::OriginatorUnknown,
         WithheldBy::IbgpSplitHorizon => S::IbgpSplitHorizon,
     }

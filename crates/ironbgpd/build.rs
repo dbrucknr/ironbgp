@@ -14,6 +14,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("ironbgpd crate must live at crates/ironbgpd in the workspace")
         .join("proto");
 
+    // The schema is outside this crate, and Cargo watches only the crate unless
+    // told: without this a changed schema is built, and tested, as the old one.
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed={}", proto_root.display());
+
     tonic_prost_build::configure()
         .build_client(false)
         // AddPeerRequest carries a TCP MD5 password; `src/proto.rs` writes

@@ -1,0 +1,30 @@
+# One router, sent the routes we originate and nothing accepted from it.
+# Graceful Restart is on: the router has to have it on too, or it drops the
+# routes at every restart (docs/src/deploy/graceful-restart.md).
+#
+# `ironbgp_daemon` and `ironbgp_peers` are the tables of the configuration file,
+# key for key: crates/ironbgpd/README.md, "Configuration", has them all.
+ironbgp_daemon:
+  local_as: 64496
+  bgp_id: 198.51.100.2
+  fib_install: false
+  graceful_restart_time: 120
+  restart_marker: /var/lib/ironbgpd/restart-marker
+  replay_timeout: 60
+  forwarding_state_after_crash: replay
+  health_port: 9180
+  metrics_port: 9179
+  max_originated_routes_v4: 1000000
+  max_originated_routes_v6: 200000
+  shutdown_mode: retain
+  shutdown_deadline: 20
+
+ironbgp_peers:
+  - address: 198.51.100.1
+    remote_as: 64497
+    export_default: accept
+    import_default: reject
+    max_prefixes_v4: 100
+    max_prefixes_v6: 100
+    connect_retry_time: 5
+    automatic_retry_limit: 0

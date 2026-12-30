@@ -1,10 +1,11 @@
 //! Applying the BGP UPDATE of a Route Monitoring message to a RIB view.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use ironbgp_rib::{AdjRibIn, Route, RouteBuilder};
+use ironbgp_rib::{AdjRibIn, RecordSet, Route, RouteBuilder, SharedRoute};
 use ironbgp_session::message::{BgpMessage, PathAttribute, Prefix, UpdateMessage};
 use ironbgp_types::{
     Afi, AfiSafi, AsPath, IpAddress, LocalPref, Med, NextHop, Nlri, Origin, PeerType, Safi,
@@ -12,6 +13,7 @@ use ironbgp_types::{
 };
 
 use crate::message::PerPeerHeader;
+use crate::unknown_attrs::UnknownAttributes;
 
 /// What one UPDATE did to a view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,7 +139,7 @@ struct Nlris {
     withdrawn_v4: Vec<Nlri<Ipv4Addr>>,
     withdrawn_v6: Vec<Nlri<Ipv6Addr>>,
     announced_v4: Vec<(Nlri<Ipv4Addr>, Option<NextHop>)>,
-    announced_v6: Vec<(Nlri<Ipv6Addr>, NextHop)>,
+    announced_v6: Vec<(Nlri<Ipv6Addr>, Option<NextHop>)>,
     other_families: usize,
 }
 
@@ -166,13 +168,19 @@ struct Nlris {
 /// reset ([`UpdateError::SessionResetError`]) cannot reset anything here:
 /// the prefixes the decoder found are withdrawn, and the error reports that
 /// the view may no longer match the router ([`UpdateError::loses_sync`]).
+///
+/// `pre_policy_out` is `Some` for the pre-policy Adj-RIB-Out, with the
+/// mandatory attributes that were empty in the UPDATE and that `msg` was
+/// decoded without (RFC 8671 §5.2). They are not missing, and a route they
+/// belong to is self-originated: its `peer_type` is [`PeerType::Local`].
 pub(crate) fn apply_update(
     pdu: &[u8],
     msg: BgpMessage,
     header: &PerPeerHeader,
     peer_type: PeerType,
-    v4: &mut AdjRibIn<Ipv4Addr>,
-    v6: &mut AdjRibIn<Ipv6Addr>,
+    pre_policy_out: Option<UnknownAttributes>,
+    v4: &mut TimedRoutes<'_, Ipv4Addr>,
+    v6: &mut TimedRoutes<'_, Ipv6Addr>,
 ) -> UpdateResult {
     let mut result = UpdateResult::default();
     let (msg, mut failure) = match msg {
@@ -210,10 +218,11 @@ pub(crate) fn apply_update(
         return result;
     }
 
-    let mut nlris = collect_nlris(&msg);
+    let unknown = pre_policy_out.unwrap_or_default();
+    let mut nlris = collect_nlris(&msg, unknown);
     let has_announcements = !nlris.announced_v4.is_empty() || !nlris.announced_v6.is_empty();
     if failure.is_none() && has_announcements {
-        failure = missing_mandatory(&msg).map(|code| UpdateError::TreatedAsWithdraw {
+        failure = missing_mandatory(&msg, unknown).map(|code| UpdateError::TreatedAsWithdraw {
             reason: format!("well-known mandatory attribute {code} is missing (RFC 7606 §3(d))"),
         });
     }
@@ -239,24 +248,72 @@ pub(crate) fn apply_update(
     }
 
     let attrs = Attributes::from_update(&msg);
+    let source = |next_hop| match pre_policy_out {
+        Some(unknown) if unknown.self_originated(&attrs.as_path, next_hop) => PeerType::Local,
+        _ => peer_type,
+    };
+    let received_at = received_at(header);
+    let mut records = RecordSet::new();
     for (nlri, next_hop) in nlris.announced_v4 {
-        v4.insert(attrs.route(nlri, next_hop, header, peer_type));
+        let route = attrs.route(nlri, next_hop, header, source(next_hop));
+        v4.insert(route, received_at, &mut records);
         a.announced += 1;
     }
     for (nlri, next_hop) in nlris.announced_v6 {
-        v6.insert(attrs.route(nlri, Some(next_hop), header, peer_type));
+        let route = attrs.route(nlri, next_hop, header, source(next_hop));
+        v6.insert(route, received_at, &mut records);
         a.announced += 1;
     }
     result
 }
 
+/// One family of a view: its routes, and when each was received.
+pub(crate) struct TimedRoutes<'a, A: IpAddress> {
+    pub(crate) routes: &'a mut AdjRibIn<A>,
+    pub(crate) times: &'a mut ReceiveTimes<A>,
+}
+
+/// When each route of a table was received, in Unix seconds, by canonical
+/// prefix: the routes themselves do not carry it.
+pub(crate) type ReceiveTimes<A> = HashMap<Nlri<A>, u32>;
+
+impl<A: IpAddress> TimedRoutes<'_, A> {
+    /// Stores `route`; the routes of one UPDATE share what `records` gives
+    /// them.
+    fn insert(&mut self, route: Route<A>, received_at: u32, records: &mut RecordSet) {
+        self.times.insert(route.nlri.masked(), received_at);
+        self.routes
+            .insert(SharedRoute::new(route.nlri, records.share(route.attrs)));
+    }
+
+    /// Whether there was a route to withdraw.
+    fn withdraw(&mut self, nlri: &Nlri<A>) -> bool {
+        self.times.remove(&nlri.masked());
+        self.routes.withdraw(nlri).is_some()
+    }
+}
+
+/// When the routes of a message were received, in Unix seconds. RFC 7854
+/// §4.2: the timestamp is "the time when the encapsulated routes were
+/// received ... If zero, the time is unavailable", in which case it is the
+/// time the station received them: now.
+fn received_at(header: &PerPeerHeader) -> u32 {
+    if header.timestamp_secs != 0 {
+        return header.timestamp_secs;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u32::try_from(now.as_secs()).unwrap_or(u32::MAX)
+}
+
 fn withdraw_all<A: IpAddress>(
-    rib: &mut AdjRibIn<A>,
+    rib: &mut TimedRoutes<'_, A>,
     nlris: impl IntoIterator<Item = Nlri<A>>,
     applied: &mut AppliedUpdate,
 ) {
     for nlri in nlris {
-        if rib.withdraw(&nlri).is_some() {
+        if rib.withdraw(&nlri) {
             applied.withdrawn += 1;
         } else {
             applied.withdrawn_unknown += 1;
@@ -264,7 +321,7 @@ fn withdraw_all<A: IpAddress>(
     }
 }
 
-fn collect_nlris(msg: &UpdateMessage) -> Nlris {
+fn collect_nlris(msg: &UpdateMessage, unknown: UnknownAttributes) -> Nlris {
     let mut n = Nlris {
         withdrawn_v4: msg.withdrawn.clone(),
         ..Nlris::default()
@@ -277,13 +334,14 @@ fn collect_nlris(msg: &UpdateMessage) -> Nlris {
     for attr in &msg.attributes {
         match attr {
             PathAttribute::MpReachNlri(mp) => {
+                let next_hop = (!unknown.mp_next_hop).then_some(mp.next_hop);
                 for prefix in &mp.prefixes {
                     match prefix {
                         Prefix::V4(p) if mp.afi_safi == AfiSafi::IPV4_UNICAST => {
-                            n.announced_v4.push((*p, Some(mp.next_hop)));
+                            n.announced_v4.push((*p, next_hop));
                         }
                         Prefix::V6(p) if mp.afi_safi == AfiSafi::IPV6_UNICAST => {
-                            n.announced_v6.push((*p, mp.next_hop));
+                            n.announced_v6.push((*p, next_hop));
                         }
                         _ => n.other_families += 1,
                     }
@@ -311,14 +369,18 @@ fn collect_nlris(msg: &UpdateMessage) -> Nlris {
 /// The type code of the first well-known mandatory attribute an UPDATE that
 /// announces routes lacks (RFC 4271 §5: `ORIGIN`, `AS_PATH`, and `NEXT_HOP`
 /// when IPv4 prefixes are announced in the NLRI field; RFC 4760 §3 moves the
-/// next hop of `MP_REACH_NLRI` prefixes into that attribute).
-fn missing_mandatory(msg: &UpdateMessage) -> Option<u8> {
+/// next hop of `MP_REACH_NLRI` prefixes into that attribute). One that was
+/// there but empty (`unknown`) is not lacking.
+fn missing_mandatory(msg: &UpdateMessage, unknown: UnknownAttributes) -> Option<u8> {
     let has = |f: fn(&PathAttribute) -> bool| msg.attributes.iter().any(f);
-    if !has(|a| matches!(a, PathAttribute::Origin(_))) {
+    if !unknown.origin && !has(|a| matches!(a, PathAttribute::Origin(_))) {
         Some(1)
     } else if !has(|a| matches!(a, PathAttribute::AsPath(_))) {
         Some(2)
-    } else if !msg.announced.is_empty() && !has(|a| matches!(a, PathAttribute::NextHop(_))) {
+    } else if !msg.announced.is_empty()
+        && !unknown.next_hop
+        && !has(|a| matches!(a, PathAttribute::NextHop(_)))
+    {
         Some(3)
     } else {
         None
@@ -396,6 +458,7 @@ impl<'a> Attributes<'a> {
                 PathAttribute::OriginatorId(id) => b.originator_id(*id),
                 PathAttribute::ClusterList(list) => b.cluster_list(list.clone()),
                 PathAttribute::OnlyToCustomer(asn) => b.otc(*asn),
+                PathAttribute::PartialBits(bits) => b.partial(*bits),
                 // Every other attribute, whatever its flags: it was in the
                 // RIB the router reported.
                 PathAttribute::Unknown {
@@ -416,13 +479,6 @@ impl<'a> Attributes<'a> {
                 | PathAttribute::As4Aggregator { .. } => b,
             };
         }
-        let mut route = b.build();
-        // RFC 7854 §4.2: the timestamp is "the time when the encapsulated
-        // routes were received ... If zero, the time is unavailable", in
-        // which case the route keeps the time the station received it.
-        if header.timestamp_secs != 0 {
-            route.received_at = header.timestamp_secs;
-        }
-        route
+        b.build()
     }
 }

@@ -68,8 +68,11 @@
 
 - [Deploying ironbgp](deploy/index.md)
   - [Configuration](deploy/configuration.md)
+  - [Set up Graceful Restart](deploy/graceful-restart.md)
+  - [Limit how fast a peer is sent routes](deploy/send-rate-limit.md)
   - [Health and monitoring](deploy/health.md)
   - [Logging](deploy/logging.md)
+  - [Pilot](deploy/pilot.md)
   - [Troubleshooting](deploy/troubleshooting.md)
 
 # Reference
@@ -94,10 +97,13 @@
   - [ironbgpd](gen/rfc/ironbgpd.md)
   - [RFC audit log](gen/rfc/audit.md)
 - [Performance and comparisons](performance/index.md)
+  - [How we test ironbgp under load](performance/load-tests.md)
   - [Inbound: a real internet table](performance/inbound.md)
+  - [Where the time goes: originating and sending 2.9M routes](performance/origination.md)
   - [Synthetic stress test and allocator](performance/stress.md)
   - [Capacity data](gen/capacity.md)
   - [Recorded results](gen/results/index.md)
+    - [2026-12-22: re-measurement and comparison with other daemons](gen/results/2026-12-22-remeasure.md)
     - [2026-12-15: quiet-window measurements](gen/results/2026-12-15-quiet-window.md)
     - [2026-12-11: re-measurement on current main](gen/results/2026-12-11-remeasure.md)
     - [2026-12-04: IPv4 and IPv6, 1M and 3M](gen/results/2026-12-04-capacity-ipv4-ipv6.md)
@@ -105,7 +111,7 @@
     - [2026-12-03: interned originated attributes](gen/results/2026-12-03-intern-originated-attrs.md)
     - [2026-12-03: shared AS_PATH, pre-sized Adj-RIB-Out](gen/results/2026-12-03-adj-rib-out-aspath.md)
     - [2026-12-02: 3M origination against GoBGP](gen/results/2026-12-02-capacity-3m.md)
-    - [Head-to-head: BIRD, FRR, GoBGP](gen/results/headtohead.md)
+    - [Head-to-head: speed and behaviour against other daemons](gen/results/headtohead.md)
 
 ---
 

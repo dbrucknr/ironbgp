@@ -13,6 +13,11 @@
 // 00000064`, RFC 4271 §5.1.5), with its lengths 7 octets longer. Every other
 // octet is unchanged, checked by removing LOCAL_PREF from both versions and
 // comparing.
+//
+// Edited by hand for #530, from RFC 4271 §4.3: 198.51.108.0/24 is originated
+// with a MED of 50, which the external peers 10.0.0.2 and 10.0.0.5 are now
+// sent (`80 04 04 00000032`). It leaves the UPDATE it shared with the routes
+// that have no MED, which is 4 octets shorter, for one of its own.
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -20,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironbgp_rib::oracle::NextHopOracle;
-use ironbgp_rib::{RareAttrs, Route};
+use ironbgp_rib::{RareAttrs, RouteRef};
 use ironbgp_session::message::{AsnWidth, BgpMessage, Capability, UpdateMessage};
 use ironbgp_types::{AfiSafi, NextHop, Nlri, PeerType};
 use tokio::sync::{RwLock, mpsc};
@@ -167,6 +172,7 @@ impl Req {
             } else {
                 NextHopRequirement::ExportPolicy
             } as i32,
+            expect_daemon_instance_id: None,
         }
     }
 }
@@ -274,6 +280,7 @@ async fn run_script() -> (Arc<RwLock<DaemonState>>, String) {
     service
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: batch().into_iter().map(Req::into_proto).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -294,6 +301,7 @@ async fn run_script() -> (Arc<RwLock<DaemonState>>, String) {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: vec!["198.51.100.0/24".into(), "2001:db8:1::/48".into()],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -303,7 +311,10 @@ async fn run_script() -> (Arc<RwLock<DaemonState>>, String) {
 }
 
 /// The UPDATE bytes for a fixed set of originations are those the code sent
-/// before originated attributes were interned.
+/// before originated attributes were interned, apart from the order of the path
+/// attributes. Issue #687 changed that to RFC 4271 §5's: the recorded bytes were
+/// put in that order by a script of their own, not recorded again, so this also
+/// shows that the same routes still share the same UPDATEs.
 #[tokio::test]
 async fn originated_updates_are_byte_identical_to_before_interning() {
     let (_, sent) = run_script().await;
@@ -316,8 +327,8 @@ async fn originated_updates_are_byte_identical_to_before_interning() {
 
 fn rare_v4(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
     let nlri: Nlri<Ipv4Addr> = prefix.parse().unwrap();
-    let route: &Route<Ipv4Addr> = state.rib.loc_rib.best(&nlri).expect("originated");
-    route.rare.clone()
+    let route = state.rib.loc_rib.best(&nlri).expect("originated");
+    route.rare().cloned()
 }
 
 fn rare_v6(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
@@ -327,8 +338,8 @@ fn rare_v6(state: &DaemonState, prefix: &str) -> Option<Arc<RareAttrs>> {
         .loc_rib_v6
         .best(&nlri)
         .expect("originated")
-        .rare
-        .clone()
+        .rare()
+        .cloned()
 }
 
 /// Routes whose rare attributes are equal share one allocation, whatever
@@ -340,6 +351,7 @@ async fn equal_originated_attribute_sets_share_one_allocation() {
     origination_service(Arc::clone(&state))
         .originate_routes(Request::new(OriginateRoutesRequest {
             routes: batch().into_iter().map(Req::into_proto).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -412,6 +424,7 @@ async fn sets_no_route_uses_are_freed() {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: vec!["198.51.100.0/24".into()],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -419,6 +432,7 @@ async fn sets_no_route_uses_are_freed() {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: vec!["198.51.101.0/24".into()],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -456,6 +470,7 @@ async fn sets_replaced_by_routes_without_rare_attributes_are_freed() {
         service
             .originate_routes(Request::new(OriginateRoutesRequest {
                 routes: routes(true),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();
@@ -463,6 +478,7 @@ async fn sets_replaced_by_routes_without_rare_attributes_are_freed() {
         service
             .originate_routes(Request::new(OriginateRoutesRequest {
                 routes: routes(false),
+                expect_daemon_instance_id: None,
             }))
             .await
             .unwrap();
@@ -501,7 +517,10 @@ async fn churn_through_distinct_sets_does_not_grow_the_interner() {
                 })
                 .collect();
             service
-                .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+                .originate_routes(Request::new(OriginateRoutesRequest {
+                    routes,
+                    expect_daemon_instance_id: None,
+                }))
                 .await
                 .unwrap();
             let _ = wire(&state, &mut receivers, "originate").await;
@@ -511,6 +530,7 @@ async fn churn_through_distinct_sets_does_not_grow_the_interner() {
             service
                 .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
                     prefixes: (start..start + BATCH).map(prefix).collect(),
+                    expect_daemon_instance_id: None,
                 }))
                 .await
                 .unwrap();
@@ -528,6 +548,7 @@ async fn churn_through_distinct_sets_does_not_grow_the_interner() {
     service
         .withdraw_originated_routes(Request::new(WithdrawOriginatedRoutesRequest {
             prefixes: (0..LIVE).map(prefix).collect(),
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap();
@@ -549,14 +570,14 @@ struct SharedLoadCosts {
     /// Routes in the Loc-RIB, and in each peer's Adj-RIB-Out (precondition).
     loc_rib: usize,
     adj_rib_out: Vec<usize>,
-    /// Distinct `RareAttrs` allocations behind the Loc-RIB's best routes.
+    /// Distinct attribute records the Loc-RIB's best routes read (ADR-113).
+    loc_records: usize,
+    /// Distinct `RareAttrs` allocations behind them.
     loc_rare: usize,
     /// Distinct `AS_PATH` allocations behind them.
     loc_as_path: usize,
     /// Each peer's Adj-RIB-Out attribute sets.
     out_sets: Vec<usize>,
-    /// The distinct `received_at` of the Loc-RIB's routes, in order.
-    stamps: Vec<u32>,
 }
 
 /// Originates [`SHARED_LOAD`] /32s with one attribute set (one community, one
@@ -573,7 +594,10 @@ async fn shared_load_costs() -> SharedLoadCosts {
         })
         .collect();
     origination_service(Arc::clone(&state))
-        .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes,
+            expect_daemon_instance_id: None,
+        }))
         .await
         .unwrap();
     // Until every peer has been sent everything (each read frees room).
@@ -584,38 +608,40 @@ async fn shared_load_costs() -> SharedLoadCosts {
             .collect::<std::collections::HashSet<_>>()
             .len()
     };
-    let best: Vec<&Route<Ipv4Addr>> = state.rib.loc_rib.best_routes().map(|(_, r)| r).collect();
+    let best: Vec<RouteRef<'_, Ipv4Addr>> =
+        state.rib.loc_rib.best_routes().map(|(_, r)| r).collect();
     SharedLoadCosts {
         loc_rib: best.len(),
         adj_rib_out: PEERS
             .iter()
             .map(|(p, ..)| state.adj_ribs_out[p].len())
             .collect(),
+        loc_records: distinct(
+            best.iter()
+                // Where the record keeps the path, not the path itself.
+                .map(|r| std::ptr::from_ref(r.as_path()) as usize)
+                .collect(),
+        ),
         loc_rare: distinct(
             best.iter()
-                .map(|r| r.rare.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize))
+                .map(|r| r.rare().as_ref().map_or(0, |a| Arc::as_ptr(a) as usize))
                 .collect(),
         ),
         loc_as_path: distinct(
             best.iter()
-                .map(|r| Arc::as_ptr(&r.as_path) as usize)
+                .map(|r| Arc::as_ptr(r.as_path()) as usize)
                 .collect(),
         ),
         out_sets: PEERS
             .iter()
             .map(|(p, ..)| state.adj_ribs_out[p].attribute_sets())
             .collect(),
-        stamps: best
-            .iter()
-            .map(|r| r.received_at)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect(),
     }
 }
 
 /// Counted cost (ADR-025): [`SHARED_LOAD`] originated routes with one
-/// attribute set hold one `RareAttrs` and one `AS_PATH` in the Loc-RIB, and
+/// attribute set hold one record in the Loc-RIB (ADR-113), with one
+/// `RareAttrs` and one `AS_PATH`, and
 /// one attribute set in each peer's Adj-RIB-Out, not one per route. The
 /// bound is the design's: ADR-025 interns originated sets by value, the
 /// empty `AS_PATH` of an originated route is shared (`RouteBuilder::new`),
@@ -625,13 +651,12 @@ async fn shared_load_costs() -> SharedLoadCosts {
 async fn a_load_with_one_attribute_set_holds_one_allocation_of_it() {
     let costs = shared_load_costs().await;
     eprintln!("{costs:?}");
-    assert_eq!(costs.stamps.len(), 1, "one batch, one time");
     assert_eq!(
         costs,
         SharedLoadCosts {
-            stamps: costs.stamps.clone(),
             loc_rib: SHARED_LOAD as usize,
             adj_rib_out: vec![SHARED_LOAD as usize; PEERS.len()],
+            loc_records: 1,
             loc_rare: 1,
             loc_as_path: 1,
             out_sets: vec![1; PEERS.len()],
@@ -640,53 +665,15 @@ async fn a_load_with_one_attribute_set_holds_one_allocation_of_it() {
 }
 
 /// Negative control: with originations not interned, every route keeps its
-/// own `RareAttrs`, and the Loc-RIB count fails; the Adj-RIB-Out, which
+/// own record and `RareAttrs`, and the Loc-RIB counts fail; the Adj-RIB-Out, which
 /// shares by value on its own, still holds one set a peer.
 #[tokio::test(flavor = "current_thread")]
 async fn the_sharing_count_fails_when_originations_are_not_interned() {
     let _mutant = super::mutants::activate(super::mutants::Mutant::OriginationNotInterned);
     let costs = shared_load_costs().await;
     assert_eq!(costs.loc_rib, SHARED_LOAD as usize, "precondition");
+    assert_eq!(costs.loc_records, SHARED_LOAD as usize, "a record a route");
     assert_eq!(costs.loc_rare, SHARED_LOAD as usize, "a set a route");
     assert_eq!(costs.loc_as_path, 1);
     assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
-}
-
-/// A clock at a second boundary: `1_000` for its first `before` readings,
-/// `1_001` after. The batch's routes are stamped on cue across it.
-fn clock_crossing_a_second(before: u32) -> crate::grpc::batch_clock::Clock {
-    let readings = std::sync::atomic::AtomicU32::new(0);
-    Arc::new(move || {
-        let n = readings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < before { 1_000 } else { 1_001 }
-    })
-}
-
-/// Regression (#571's flake): a batch whose parsing crosses a second boundary
-/// still holds one attribute set in each Adj-RIB-Out. An `OriginateRoutes`
-/// batch is received at one time, so its routes carry one `received_at`;
-/// stamped as each was parsed, a batch crossing a second carried two, and
-/// its routes, alike in every attribute, kept two sets (the Adj-RIB-Out's
-/// sets include `received_at`, ADR-084). The clock here crosses the boundary
-/// halfway through the batch, so the check does not depend on when it runs.
-#[tokio::test(flavor = "current_thread")]
-async fn a_batch_that_crosses_a_second_holds_one_attribute_set() {
-    let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
-    let costs = shared_load_costs().await;
-    assert_eq!(costs.adj_rib_out, vec![SHARED_LOAD as usize; PEERS.len()]);
-    // Stamped with the batch's time, the clock's first reading.
-    assert_eq!(costs.stamps, [1_000]);
-    assert_eq!(costs.out_sets, vec![1; PEERS.len()]);
-}
-
-/// Negative control: stamped route by route, as before the fix, the same
-/// batch across the same boundary keeps two sets in each Adj-RIB-Out.
-#[tokio::test(flavor = "current_thread")]
-async fn the_crossing_check_fails_when_routes_are_stamped_one_by_one() {
-    let _clock = crate::grpc::batch_clock::set(clock_crossing_a_second(SHARED_LOAD / 2));
-    let _mutant = super::mutants::activate(super::mutants::Mutant::OriginationStampedPerRoute);
-    let costs = shared_load_costs().await;
-    assert_eq!(costs.adj_rib_out, vec![SHARED_LOAD as usize; PEERS.len()]);
-    assert_eq!(costs.stamps, [1_000, 1_001]);
-    assert_eq!(costs.out_sets, vec![2; PEERS.len()]);
 }

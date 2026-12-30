@@ -121,9 +121,15 @@ touched. Toward an **eBGP** peer it:
 
 Toward an **iBGP** peer the route goes unchanged unless `next_hop_self` is set.
 In every case the route's Graceful Restart staleness is reset: "stale" is our
-private bookkeeping, not something the peer is told. MED is dropped toward
-eBGP peers later, when attributes are built (`route_to_attributes`,
-RFC 4271 §5.1.4).
+private bookkeeping, not something the peer is told.
+
+[MED](../glossary.md#med) is settled after export policy (`egress_med` in
+`crates/ironbgpd/src/outbound.rs`). "The MULTI_EXIT_DISC attribute received
+from a neighboring AS MUST NOT be propagated to other neighboring ASes" (RFC
+4271 §5.1.4), so an eBGP peer is sent the MED of a route originated here and
+of no other. A route from an iBGP peer loses its MED too: that router may have
+received it from another AS, and the UPDATE does not say. iBGP and
+confederation peers are sent every MED.
 
 ### Export policy and the sticky labels
 
@@ -140,24 +146,28 @@ reason a newly configured eBGP peer receives nothing.
 
 A route that policy accepts can still be stopped by its
 [communities](../glossary.md#community), the sticky labels from earlier
-chapters. `is_export_suppressed` (in `ironbgp-rib/src/outbound.rs`) applies
-RFC 1997's well-known ones ([NO_EXPORT and NO_ADVERTISE](../glossary.md#no_export-and-no_advertise)):
+chapters, if ironbgpd *received* it with them. `is_export_suppressed` (in
+`ironbgp-rib/src/outbound.rs`) applies RFC 1997's well-known ones
+([NO_EXPORT and NO_ADVERTISE](../glossary.md#no_export-and-no_advertise)):
 
 - `NO_ADVERTISE`: "don't pass this on to anyone"; blocks every peer;
 - `NO_EXPORT`: "don't pass this outside our AS"; blocks `External` peers only;
 - `NO_EXPORT_SUBCONFED`: blocks `External` and confederation-member peers.
 
-**Subtle, and deliberate:** the labels are checked on the route *after* export
-policy has run. So an export policy that removes `NO_EXPORT` lets the route
-go to an eBGP peer. The test
-`test_propagate_prefix_export_policy_removes_no_export_allows_ebgp_announcement`
-in `outbound.rs` pins this down.
+**Subtle, and deliberate:** RFC 1997 defines each one for "All routes
+received carrying" it. So the labels are checked on the route as it was
+received (the Loc-RIB route), *before* export policy runs, and only for a
+learned route (`received_restriction_applies` in `outbound.rs`). A route
+ironbgpd originated is sent with them, for the receiving router to obey; a
+label an export policy adds is sent too; and an export policy that removes
+`NO_EXPORT` from a learned route does not let it out. The tests in
+`outbound_well_known_tests.rs` pin this down (#695).
 
 Two more rules that no policy can override, in `finish_export`:
 
-- `permitted_on_wire` asks `egress::check_as_path`
+- `egress::check_as_path`
   ([`crates/ironbgpd/src/egress.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/egress.rs))
-  to refuse an AS_PATH holding AS 0 (RFC 7607 §2) or an AS_SET (RFC 9774 §3).
+  refuses an AS_PATH holding AS 0 (RFC 7607 §2) or an AS_SET (RFC 9774 §3).
 - `keep_peer_out_of_next_hop`: a route we originated must not be sent to a
   peer with that peer's own address as next hop (RFC 4271 §5.1.3, "SHALL NOT");
   our own address is used instead, or the route is not sent.
@@ -220,9 +230,10 @@ Extended Message capability (RFC 8654). It is recorded per session in
 
 **A route too big for one UPDATE**, even alone (a huge AS_PATH or community
 list), cannot be announced. `GroupingV4::push` sets it aside, and
-`GroupingV4::finish` turns it into a *withdrawal* and logs a warning
-(`warn_withheld`). The peer then holds no stale copy, and the export readback
-shows it as eligible but `NOT_ADVERTISED`.
+`GroupingV4::finish` counts and logs it (`report_withheld`); it leaves the
+Adj-RIB-Out, which owes a *withdrawal* if the peer holds an older version. The
+peer then holds no stale copy, and the export readback shows it as eligible but
+`NOT_ADVERTISED`.
 
 IPv6 goes through `GroupingV6`, which packs prefixes into the
 `MP_REACH_NLRI` and `MP_UNREACH_NLRI` attributes (RFC 4760) instead of the
@@ -260,6 +271,9 @@ every stage:
 Why so small? So the backlog stays in the daemon, where an urgent change can
 **take turns** with a big table dump, instead of in a first-in-first-out
 queue it cannot pass. The comment on `UPDATE_CHANNEL` records the reasoning.
+The queue counts messages, not octets: with Extended Messages 16 UPDATEs can be
+far more than 64 KiB
+([#786](https://github.com/dbrucknr/ironbgp/issues/786)).
 
 A full queue never ends a session. A peer that stops reading altogether is
 closed by the session's `SendHoldTimer` (RFC 9687), in
@@ -340,21 +354,26 @@ in any way (one with a NEXT_HOP, one without, in
 
 </details>
 
-### Exercise 3: the label that policy can peel off
+### Exercise 3: the label that policy cannot peel off
 
 ```sh
-cargo test -p ironbgpd --bin ironbgpd no_export
+cargo test -p ironbgpd --bin ironbgpd well_known_egress_tests
 ```
 
-**Predict:** four tests run. One of them says an export policy can make a
-`NO_EXPORT` route go to an eBGP peer. Is that a bug?
+**Predict:** the controller originates a block with `NO_EXPORT`. Does the
+eBGP router get it? And if a peer sends ironbgpd a route with `NO_EXPORT`,
+can an export policy that strips the label send it to the eBGP router?
 
 <details><summary>Answer</summary>
 
-Four pass. It is not a bug: `finish_export` runs `export_policy.evaluate(&mut
-route)` first, and checks `is_export_suppressed` on the *edited* route. A
-policy that strips `NO_EXPORT` is an operator saying "this one may leave".
-The label is applied to what would actually go out, not to what came in.
+Yes, and no. `finish_export` asks `received_restriction_applies` first,
+before `export_policy.evaluate(&mut route)`. An originated route
+(`PeerType::Local`) is never held back for its labels: the router gets it,
+and keeps it inside its own AS. A learned route with `NO_EXPORT` is held back
+from the eBGP router, whatever the policy does to the copy it edits. RFC 1997
+puts the duty on whoever *received* the label. Until #695 the check ran on
+the edited route, for every route, so an originated `NO_EXPORT` block never
+reached the router.
 
 </details>
 

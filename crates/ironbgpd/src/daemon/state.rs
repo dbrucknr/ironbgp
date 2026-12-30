@@ -9,6 +9,7 @@ use super::{OriginatedNextHops, originated_next_hops};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::NonZeroU32,
     sync::Arc,
     time::Instant,
 };
@@ -27,7 +28,7 @@ pub(crate) type PeerSet = std::collections::HashSet<IpAddr, ahash::RandomState>;
 
 use ironbgp_policy::Policy;
 use ironbgp_rib::{
-    AdjRibIn, AdjRibOut, LocRib, PeerId, RareAttrsInterner, Route,
+    AdjRibIn, AdjRibOut, LocRib, PeerId, RareAttrsInterner, RecordTable, Route,
     oracle::{AlwaysReachable, NextHopOracle},
 };
 use ironbgp_session::message::{Capability, UpdateMessage};
@@ -76,9 +77,34 @@ pub(crate) struct DaemonState {
     /// readers clone: the interner frees a set once it holds the only
     /// reference, and a clone would hold another.
     pub(crate) originated_attrs: RareAttrsInterner,
+    /// One stored record per distinct set of attributes among them, counted
+    /// by route, so that it is freed with the last (ADR-113). What the
+    /// local-origin candidates of both Loc-RIBs read.
+    pub(crate) originated_records: RecordTable,
+    /// `originated_attrs` for received routes: one shared `RareAttrs` per distinct
+    /// value among every peer's routes, both families (ADR-104). Told of
+    /// every route an UPDATE names, and of the routes a session's end, a
+    /// family flush or a Graceful Restart sweep deletes; swept after each
+    /// UPDATE.
+    pub(crate) received_attrs: RareAttrsInterner,
     /// What the API changed in the originated routes since the last summary
     /// line (ADR-080).
     pub(crate) route_activity: crate::route_log::RouteActivity,
+    /// How many routes the API may originate, and what requests in flight
+    /// have claimed of it (ADR-093).
+    pub(crate) originated_limit: Arc<super::originated_limit::OriginatedLimit>,
+    /// What is wrong with each configured peer, for health reporting
+    /// (ADR-124). Read without the lock on this struct.
+    pub(crate) peer_conditions: Arc<super::peer_conditions::PeerConditions>,
+    /// The prefixes last originated as urgent: what a new session is sent
+    /// first (#789).
+    pub(crate) recent_urgent: super::recent_urgent::RecentUrgent<Ipv4Addr>,
+    pub(crate) recent_urgent_v6: super::recent_urgent::RecentUrgent<Ipv6Addr>,
+    /// The prefixes last withdrawn as urgent, for sessions that start later.
+    pub(crate) recent_withdrawn: super::recent_urgent::RecentUrgent<Ipv4Addr>,
+    pub(crate) recent_withdrawn_v6: super::recent_urgent::RecentUrgent<Ipv6Addr>,
+    /// The BMP stations, told of each session as it comes and goes (ADR-121).
+    pub(crate) bmp: Arc<crate::bmp::Stations>,
     pub(crate) import_policies: PeerMap<Policy<Route<Ipv4Addr>>>,
     pub(crate) import_policies_v6: PeerMap<Policy<Route<Ipv6Addr>>>,
     pub(crate) export_policies: PeerMap<Policy<Route<Ipv4Addr>>>,
@@ -113,6 +139,19 @@ pub(crate) struct DaemonState {
     /// negotiated (ADR-057). Forgotten per peer at each `on_established`, so
     /// each session logs its first discard of a family.
     pub(crate) unnegotiated_log: super::family_gate::DiscardLog,
+    /// The same rate limit, with the same lifecycle, for announced prefixes
+    /// ignored as semantically incorrect (RFC 4271 §6.3, `IgnoredNlri`).
+    pub(crate) ignored_nlri_log: super::family_gate::DiscardLog,
+    /// The same rate limit for announced routes refused for a fault of the
+    /// UPDATE's (#651). Kept until the peer is removed, not per session, so a
+    /// peer gets no new lines by reconnecting. In a mutex of its own because
+    /// the heartbeat takes the summaries that are due under the read lock.
+    pub(crate) refused_log:
+        std::sync::Mutex<super::family_gate::DiscardLog<super::refused_routes::Reason>>,
+    /// The same rate limit for the messages a peer may repeat, ROUTE-REFRESH
+    /// among them (#651). Not reset by a new session either.
+    pub(crate) message_log:
+        std::sync::Mutex<super::family_gate::DiscardLog<super::repeated_messages::Message>>,
     /// Each configured peer's Adj-RIB gauges, made at its first count and
     /// dropped when it is removed (`sync_received`, #522).
     pub(crate) rib_gauges: PeerMap<crate::metrics::PeerRibGauges>,
@@ -162,6 +201,10 @@ pub(crate) struct DaemonState {
     /// How much one pump, walk steps included, may do under the lock (see
     /// `outbound_queue`).
     pub(crate) hold_limits: HoldLimits,
+    /// The most withdrawals of stale routes a session's family owes at once
+    /// (#703): [`STALE_WITHDRAWALS_MOST`](super::stale_window::STALE_WITHDRAWALS_MOST),
+    /// smaller in tests that drive past it.
+    pub(crate) stale_withdrawals_most: usize,
     /// Hold-down stops decided but not yet queued to their session; see
     /// `unqueued_stops.rs` for the ordering contract `StartPeer` relies on.
     pub(crate) unqueued_stops: super::unqueued_stops::UnqueuedStops,
@@ -280,25 +323,24 @@ pub(crate) struct DaemonState {
     pub(crate) route_watchers: super::route_watch::RouteWatchers,
     /// Broadcast channel for peer session state changes.
     ///
-    /// `WatchPeers` gRPC handlers subscribe at call time. One that falls
-    /// more than 1024 events behind ends with `DATA_LOSS` and must
-    /// reconnect for a fresh snapshot (`ironbgpd_watch_lagged_total`).
+    /// `WatchPeers` gRPC handlers subscribe at call time. A `Changed` here
+    /// says only that some peer may have changed: each handler compares the
+    /// peers with what it last sent (#625).
+    ///
+    /// Send under the write lock, with the change it reports.
     pub(crate) peer_tx: broadcast::Sender<proto::PeerEvent>,
     /// Which peer changes are saved across a restart.
     pub(crate) peer_persistence: PeerPersistence,
     /// Where they are saved, with policy changes; `None` saves nothing.
     pub(crate) sidecar: Option<DynamicPeerStore>,
-    /// The originated-route store (ADR-073): every change to the originated
-    /// routes is written to it before it is applied. `None` keeps none.
-    pub(crate) originated_store: Option<crate::originated_store::OriginatedStore>,
     /// Where a management handler that panics is reported; the supervisor
     /// watches it as a required task (ADR-087).
     pub(crate) handler_panics: crate::management::HandlerPanics,
-    /// The store was begun, or kept, unconfirmed by this start, and every
-    /// first OPEN this process sends clears F: it is confirmed once every
-    /// configured peer has had a session with this process (#501). Cleared
-    /// when that is asked for.
-    pub(crate) store_awaits_confirmation: bool,
+    /// Whether an OPEN to a peer this process has not yet had a session with
+    /// may set the Forwarding State bit (ADR-027, ADR-073): only then can such
+    /// a peer still hold routes of an earlier process stale (RFC 4724 §4.2),
+    /// and is that session's window for their withdrawals opened (#703).
+    pub(crate) first_open_may_preserve: bool,
     /// Peers' definitions and the stored policy changes.
     pub(crate) policy_ledger: PolicyLedger,
     /// This process, for clients that must notice a restart.
@@ -307,6 +349,8 @@ pub(crate) struct DaemonState {
     ///
     /// `None` when no kernel FIB integration is configured (e.g. tests).
     pub(crate) fib_manager: Option<Arc<dyn ApplyFibChange>>,
+    /// Learned routes that originated ones displace from the kernel (#323).
+    pub(crate) displacements: super::displaced::Displacements,
     /// RPKI RTR client handle. `None` when `[daemon.rpki]` is not configured.
     /// Cheap to clone (Arc-backed); gRPC handlers clone it per-request like
     /// `fib_manager`.
@@ -332,6 +376,9 @@ pub(crate) struct DaemonState {
     pub(super) oracle_v4: Arc<dyn NextHopOracle + Send + Sync>,
     /// Next-hop oracle for IPv6 best-path recompute.
     pub(super) oracle_v6: Arc<dyn NextHopOracle + Send + Sync>,
+    /// The host's own addresses, which no received route may have as its next
+    /// hop (RFC 4271 §6.3 (a)).
+    pub(super) own_addresses: super::own_addresses::OwnAddressWatch,
     /// What a peer added at run time is validated against: the same rules the
     /// configuration file's peers pass at startup.
     pub(crate) peer_context: crate::validation::PeerContext,
@@ -497,6 +544,11 @@ impl DaemonState {
             .filter_map(|p| p.advertisement_interval.map(|i| (p.address, i)))
             .collect();
 
+        let send_rate_limits = peers
+            .iter()
+            .filter_map(|p| Some((p.address, NonZeroU32::new(p.send_rate_limit?)?)))
+            .collect();
+
         let peer_max_prefixes_v4: HashMap<IpAddr, u32> = peers
             .iter()
             .filter_map(|p| p.max_prefixes_v4.map(|n| (p.address, n)))
@@ -516,12 +568,9 @@ impl DaemonState {
             })
             .collect();
 
-        // `WatchPeers`: 1024 events. A subscriber that falls more than 1024
-        // events behind sees `RecvError::Lagged`, and its stream ends with
-        // DATA_LOSS ("watch stream fell behind"), counted in
-        // `ironbgpd_watch_lagged_total{stream="peers"}`; the client must
-        // reconnect for a fresh snapshot, which is O(peers). (`WatchRoutes`
-        // has no such bound: `route_watch`.)
+        // `WatchPeers`: 1024 signals. A subscriber that falls further behind
+        // loses the oldest and nothing else: it reads the peers' state, not
+        // the signals, and finds a lost removal by the peer's absence.
         let (peer_tx, _) = broadcast::channel(1024);
 
         let rib = Arc::new(RibSnapshot {
@@ -553,6 +602,8 @@ impl DaemonState {
             gr_peer_restarting: HashSet::new(),
             peer_roles,
             negotiated_roles: HashMap::new(),
+            opened_without_capabilities: HashSet::new(),
+            send_rate_limits,
         });
 
         let mut policy_ledger = PolicyLedger::default();
@@ -563,7 +614,19 @@ impl DaemonState {
         Self {
             rib,
             originated_attrs: RareAttrsInterner::new(),
+            originated_records: RecordTable::new(),
+            received_attrs: RareAttrsInterner::new(),
             route_activity: crate::route_log::RouteActivity::default(),
+            originated_limit: super::originated_limit::OriginatedLimit::unlimited(),
+            peer_conditions: Arc::new(super::peer_conditions::PeerConditions::new(
+                config::DEFAULT_PEER_DOWN_AFTER,
+                peers.iter().map(|p| p.address),
+            )),
+            recent_urgent: super::recent_urgent::RecentUrgent::default(),
+            recent_urgent_v6: super::recent_urgent::RecentUrgent::default(),
+            recent_withdrawn: super::recent_urgent::RecentUrgent::default(),
+            recent_withdrawn_v6: super::recent_urgent::RecentUrgent::default(),
+            bmp: Arc::new(crate::bmp::Stations::new(0)),
             import_policies,
             import_policies_v6,
             export_policies,
@@ -579,6 +642,9 @@ impl DaemonState {
             ipv4_capable_peers: Default::default(),
             ipv6_capable_peers: Default::default(),
             unnegotiated_log: super::family_gate::DiscardLog::default(),
+            ignored_nlri_log: super::family_gate::DiscardLog::default(),
+            refused_log: std::sync::Mutex::default(),
+            message_log: std::sync::Mutex::default(),
             rib_gauges: Default::default(),
             four_byte_peers: Default::default(),
             route_refresh_peers: Default::default(),
@@ -596,6 +662,7 @@ impl DaemonState {
             export_config_generation: peers.len() as u64,
             room: Arc::default(),
             hold_limits: HoldLimits::default(),
+            stale_withdrawals_most: super::stale_window::STALE_WITHDRAWALS_MOST,
             unqueued_stops: Default::default(),
             pending_decisions: Default::default(),
             pending_decisions_v6: Default::default(),
@@ -623,12 +690,12 @@ impl DaemonState {
             peer_tx,
             peer_persistence: PeerPersistence::default(),
             sidecar: None,
-            originated_store: None,
             handler_panics: crate::management::HandlerPanics::default(),
-            store_awaits_confirmation: false,
+            first_open_may_preserve: false,
             policy_ledger,
             instance_id: DaemonInstanceId::generate(),
             fib_manager: None,
+            displacements: Default::default(),
             rpki: None,
             rov_reject: None,
             rov_reject_export: None,
@@ -636,12 +703,12 @@ impl DaemonState {
             blackholes: BlackholeBooks::default(),
             oracle_v4: Arc::new(AlwaysReachable),
             oracle_v6: Arc::new(AlwaysReachable),
+            own_addresses: super::own_addresses::OwnAddressWatch::default(),
             // The daemon sets the rest from its configuration; see
             // `bootstrap`.
             peer_context: crate::validation::PeerContext {
                 local_as,
                 confederation_id,
-                md5_enforcement: crate::config::TcpMd5EnforcementConfig::default(),
                 graceful_restart_time: 0,
             },
         }

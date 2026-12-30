@@ -1,0 +1,28 @@
+# What to install: a name for the version, and the directory on this computer
+# with the two programs, `ironbgpd` and `ironbgp`. Both have to be given.
+ironbgp_version: ""
+ironbgp_programs: ""
+
+# The configuration file's tables, key for key (setups/ has examples).
+ironbgp_daemon: {}
+ironbgp_peers: []
+
+# Whether a running ironbgpd may be restarted to use what changed. Without it the
+# new files are put in place and the play says that a restart is due.
+ironbgp_restart: false
+
+# Whether to wait for every peer's session, and for how long. After a start
+# ironbgpd first waits for the controller's replay, up to `replay_timeout`.
+ironbgp_check_sessions: true
+ironbgp_session_wait: 180
+
+# How the `ironbgp` client on the host reaches the daemon to ask for the sessions.
+# The address comes from the setup. With [daemon.management.tls] give tls_ca,
+# tls_cert and tls_key, files on the host whose identity is one of the setup's
+# read_clients, and tls_server_name if the certificate is for another name.
+ironbgp_client: {}
+
+# collect.yml: a private directory on this computer for the result (required),
+# and how far back to take the log, as journalctl's --since.
+ironbgp_collect_to: ""
+ironbgp_collect_since: "2 hours ago"

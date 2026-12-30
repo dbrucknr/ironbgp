@@ -56,8 +56,8 @@ gh pr create --base main --head <topic> --title '<prefix>: <summary>' --body-fil
 ```
 
 The body says what changed and why, which issues it closes, and anything left
-for later (ideas that are not defects go here or in `TODO.md`, not in new
-issues).
+for later. Ideas that are not defects go here or, if they should outlive the
+PR, in the umbrella issue of their area (see AGENTS.md), not in new issues.
 
 ## 5. Ask for a Codex review
 
@@ -125,6 +125,21 @@ Pull requests run Test, Lint, MSRV, Docs, Book, End-to-end and Coverage
 (Codecov's statuses are reported, not required). Fuzz runs only on `main` and
 on manual runs; to run it on a branch before merging:
 `gh workflow run ci.yml --ref <topic>`.
+
+A stacked pull request gets the same run, against the branch it targets. When
+its base changes, by hand or because its parent merged and its branch was
+deleted, the `ci.yml` run for that head tested the old base. The run that counts
+is then a second one, whose checks are named `Base changed / ...`. It starts
+after any run still in flight. A skipped `Base changed` check only means that
+the title or description was edited.
+
+```sh
+gh run list --branch <topic> --workflow ci-base-changed.yml   # runs after a base change
+gh pr checks <pr>                                             # every check on the head
+```
+
+If the base changed and there is no such run, GitHub started none (a pull request
+with a merge conflict gets no runs): merge `main` in and push.
 
 ## 8. Merge with a merge commit, pinned to the tested head
 

@@ -249,7 +249,7 @@ speaker still originates; `absorb` refuses to start while `urgent` has any.
 `result.json` and `blocks.json`.
 
 Prometheus (<http://127.0.0.1:9090>) holds both daemons' metrics and their
-process and socket figures (`procmon.py`, from [`../observe`](../observe/README.md))
+process and socket figures (`procmon.py`, from [`../common/hosts`](../common/hosts/procmon.py))
 for the run.
 
 ## How it measures

@@ -31,8 +31,9 @@ use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ironbgp_policy::{BgpRoute, Condition};
-use ironbgp_types::Asn;
+use ironbgp_policy::{BgpRoute, Condition, OtcLeakCondition};
+use ironbgp_rib::RouteRef;
+use ironbgp_types::{Asn, IpAddress};
 
 /// How often a continuing run of one kind of drop is summarised in the log.
 pub(crate) const SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
@@ -184,6 +185,17 @@ impl<C> Counted<C> {
             afi,
             rule,
         }
+    }
+}
+
+impl Counted<OtcLeakCondition> {
+    /// The condition over a stored route, counted and logged the same.
+    pub(crate) fn rejects<A: IpAddress>(&self, route: RouteRef<'_, A>) -> bool {
+        let leak = self.inner.is_leak(route.otc());
+        if leak {
+            report(self.peer, self.afi, self.rule, &route.nlri(), route.otc());
+        }
+        leak
     }
 }
 

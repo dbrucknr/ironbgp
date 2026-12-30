@@ -21,9 +21,18 @@ RUN sed -i -e 's/^bgpd=no/bgpd=yes/' /etc/frr/daemons
 # 179 — BGP (container-to-container, never mapped to host)
 EXPOSE 179
 
-# vtysh -c "show bgp summary" exits 0 once bgpd is running and has a peer table.
+# Healthy once bgpd will keep a connection from its configured neighbors, which
+# is later than when it answers vtysh, and later than when it has read its
+# configuration. bgpd holds every neighbor in Idle after that read
+# (`shut_during_cfg`, FRR's bgp_vty.c `bgp_config_end`) for 1 s, or for what is
+# left of the route-map delay-timer if a route-map changed. Until then it
+# accepts a neighbor's TCP connection and closes it at once. A passive neighbor
+# leaves Idle for Active when the hold ends. So: at least one neighbor, and none
+# in Idle. `show bgp summary` alone succeeds even with no BGP instance.
 HEALTHCHECK --interval=1s --timeout=3s --retries=60 \
-    CMD vtysh -c "show bgp summary" >/dev/null 2>&1 || exit 1
+    CMD s=$(vtysh -c "show bgp summary json" 2>/dev/null) \
+        && echo "$s" | grep -q '"state":' \
+        && ! echo "$s" | grep -q '"state": *"Idle'
 
 # The base image's entrypoint (tini running /usr/lib/frr/docker-start) starts
 # watchfrr, which starts the daemons enabled above and stays in the foreground.

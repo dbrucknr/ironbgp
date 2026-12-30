@@ -256,7 +256,7 @@ fn a_reannounced_route_is_not_removed() {
     assert_eq!(
         state.adj_ribs_in[&a()]
             .get(&p4(ROUTE_V4))
-            .map(|r| r.staleness),
+            .map(ironbgp_rib::RouteRef::staleness),
         Some(Staleness::Fresh)
     );
     assert!(state.rib.loc_rib.best(&p4(ROUTE_V4)).is_some());
@@ -555,8 +555,12 @@ impl Loop {
             hold_time: 90,
             peer_capabilities: a_capabilities(0, self.restart_time),
             peer_type: PeerType::External,
-            local_addr: None,
+            local_addr: Some(std::net::IpAddr::V4(
+                crate::daemon::tests::INJECTED_LOCAL_V4,
+            )),
+            without_capabilities: false,
             updates: None,
+            connection: None,
         }))
         .await;
     }
@@ -747,6 +751,29 @@ async fn the_restart_time_deadline_updates_the_rib_gauges() {
         Some(0.0),
         "A's Adj-RIB-In gauge after the deadline"
     );
+}
+
+/// RFC 4724 §4.2: the retained routes are deleted "if the session does not get
+/// re-established within the "Restart Time" that the peer advertised
+/// previously", so not sooner and not later. The deadline is set and waited
+/// for on one clock: here tokio's is a minute ahead of the machine's, and a
+/// deadline taken from the machine's would be long past (#253).
+#[tokio::test(start_paused = true)]
+async fn the_restart_time_is_counted_on_the_clock_its_timer_uses() {
+    const RESTART_TIME: u16 = 5;
+    let prefix = "198.51.100.0/24";
+    let daemon = Loop::start_with(RESTART_TIME).await;
+    daemon.announce(prefix).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    daemon.lose().await;
+
+    tokio::time::sleep(Duration::from_secs(u64::from(RESTART_TIME) - 1)).await;
+    assert!(
+        daemon.holds(prefix).await,
+        "deleted before the Restart Time"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!daemon.holds(prefix).await, "held past the Restart Time");
 }
 
 // ── A real session ──────────────────────────────────────────────────────────

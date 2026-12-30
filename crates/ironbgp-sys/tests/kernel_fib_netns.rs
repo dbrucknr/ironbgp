@@ -8,7 +8,9 @@
 //!   (`RTM_GETROUTE` for one destination, which is what `ip route get` sends);
 //! - issue #59: when the kernel drops notifications because the socket's
 //!   receive buffer is full (`ENOBUFS`, netlink(7)), the snapshot reports the
-//!   loss and resynchronizes until it agrees with a fresh dump.
+//!   loss and resynchronizes until it agrees with a fresh dump;
+//! - issue #185: a dump also lists what the kernel cached about one
+//!   destination (a path MTU or a redirect), which is not a route.
 //!
 //! The tests run in parallel in one namespace, so each uses its own prefixes
 //! and interfaces (prefixed `ironbgptest`), and none adds a real default route.
@@ -47,8 +49,8 @@ use futures::{StreamExt, TryStreamExt};
 use ironbgp_sys::{
     FibSnapshot, FibWrite, FibWriter, KernelFib, OwnedRoute, RT_TABLE_MAIN, RouteLedger,
     fib::{
-        FibLookup, FibStatus, ImmediateNextHop, InterfaceIndex, KernelFibBuilder, RejectKind,
-        Resolution, ResyncBackoff,
+        CheckInterval, FibLookup, FibStatus, ImmediateNextHop, InterfaceIndex, KernelFibBuilder,
+        NoNextHop, RejectKind, Resolution, ResyncBackoff,
     },
 };
 use netlink_packet_core::{
@@ -58,11 +60,11 @@ use netlink_packet_route::{
     RouteNetlinkMessage,
     link::{LinkAttribute, LinkFlags},
     route::{
-        RouteAddress, RouteAttribute, RouteMessage, RoutePreference, RouteProtocol, RouteScope,
-        RouteType, RouteVia,
+        RouteAddress, RouteAttribute, RouteFlags, RouteMessage, RoutePreference, RouteProtocol,
+        RouteScope, RouteType, RouteVia,
     },
 };
-use rtnetlink::{Handle, LinkDummy, RouteMessageBuilder};
+use rtnetlink::{Handle, LinkDummy, LinkUnspec, RouteMessageBuilder};
 
 /// Every interface these tests create starts with this.
 const OWN_LINK_PREFIX: &str = "ironbgptest";
@@ -196,9 +198,17 @@ async fn eventually(
     }
 }
 
+/// A `KernelFib` on the main table that retries a dump soon: the tests change
+/// one table in parallel, which interrupts each other's dumps, and with the
+/// default delays a few in a row outlast the wait for it to be ready.
+fn main_table() -> KernelFibBuilder {
+    let backoff = ResyncBackoff::new(Duration::from_millis(20), Duration::from_millis(500));
+    KernelFib::builder(RT_TABLE_MAIN).resync_backoff(backoff.unwrap())
+}
+
 /// Starts a `KernelFib` on the main table and waits until it is ready.
 async fn start_fib() -> (Arc<RwLock<FibSnapshot>>, tokio::task::JoinHandle<()>) {
-    let (snap, _, task) = start_built_fib(KernelFib::builder(RT_TABLE_MAIN)).await;
+    let (snap, _, task) = start_built_fib(main_table()).await;
     (snap, task)
 }
 
@@ -1343,6 +1353,48 @@ async fn notifications_lost_to_enobufs_are_recovered_by_a_resync() {
     task.abort();
 }
 
+/// A snapshot that lacks routes the kernel has, with nothing lost, is found and
+/// repaired by the periodic check (issue #187), against the real dump of a
+/// table that holds every kind of route these tests make.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn a_silent_divergence_from_the_kernel_is_repaired() {
+    let handle = connect();
+    let oif = dummy(&handle, "ironbgptest187").await;
+    let interval = CheckInterval::new(Duration::from_millis(50)).unwrap();
+    let (snap, mut status, task) = start_built_fib(main_table().check_interval(interval)).await;
+    let (v4, v6): (Ipv4Addr, Ipv6Addr) = (
+        "10.187.0.0".parse().unwrap(),
+        "2001:db8:187::".parse().unwrap(),
+    );
+    let before = snap.read().unwrap().clone();
+    add_v4(&handle, v4, 24, oif, 10).await;
+    // Two gateways: an ECMP set, which one dump message describes.
+    ecmp_pair(&handle, v6, oif, [RouteProtocol::Static; 2]).await;
+    let known = |s: &FibSnapshot| (count_v4(s, v4), count_v6(s, v6)) == (1, 2);
+    eventually(&snap, "both known", known).await;
+
+    // As if neither had been notified. The other tests' links go down
+    // meanwhile, and the dump that follows one repairs the snapshot as well:
+    // then there was nothing for a check to find.
+    let found = status.borrow().checks().diverged;
+    for _ in 0..50 {
+        snap.write().unwrap().clone_from(&before);
+        eventually(&snap, "both known again", known).await;
+        if status.borrow().checks().diverged > found {
+            break;
+        }
+    }
+    let checks = status.borrow().checks();
+    assert!(
+        checks.diverged > found,
+        "never found by a check: {checks:?}"
+    );
+    wait_status(&mut status, "recovery", |s| s.health().is_ready()).await;
+    assert!(known(&snap.read().unwrap()));
+    task.abort();
+}
+
 // ── Issue #266: FibWriter writes states, whatever route is there ────────────
 //
 // ironbgpd's FIB writer keeps only the last operation per prefix, so each
@@ -1996,6 +2048,123 @@ async fn a_resolved_next_hop_can_be_installed() {
     handle.link().del(oif).execute().await.expect("delete link");
 }
 
+// ── The host's own addresses ────────────────────────────────────────────────
+
+/// Waits until the kernel's table `local` has a route for `address`.
+///
+/// Adding an IPv6 address answers before that: the route is added by a work
+/// item of the kernel's (`addrconf_dad_work`), without duplicate address
+/// detection too.
+async fn until_local(handle: &Handle, address: &str) {
+    let address: IpAddr = address.parse().unwrap();
+    let (request, destination) = match address {
+        IpAddr::V4(v4) => (
+            RouteMessageBuilder::<Ipv4Addr>::new().build(),
+            RouteAddress::Inet(v4),
+        ),
+        IpAddr::V6(v6) => (
+            RouteMessageBuilder::<Ipv6Addr>::new().build(),
+            RouteAddress::Inet6(v6),
+        ),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let routes: Vec<RouteMessage> = handle
+            .route()
+            .get(request.clone())
+            .execute()
+            .try_collect()
+            .await
+            .expect("route dump");
+        if routes.iter().any(|r| {
+            r.header.kind == RouteType::Local
+                && r.attributes
+                    .contains(&RouteAttribute::Destination(destination.clone()))
+        }) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no local route for {address}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// RFC 4271 §5.1.3: "A BGP speaker SHALL NOT install a route with itself as the
+/// next hop." The kernel's own record of what is ours is table `local`; an
+/// address counts from when it is assigned until it is removed, by name or with
+/// its interface, in both families.
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn an_address_assigned_to_the_host_is_not_a_next_hop_until_removed() {
+    let handle = connect();
+    let oif = dummy(&handle, "ironbgptest318").await;
+    let add = |address: &str, len: u8| {
+        let mut request = handle
+            .address()
+            .add(oif, address.parse::<IpAddr>().unwrap(), len);
+        // No duplicate address detection: usable at once.
+        request.message_mut().header.flags =
+            netlink_packet_route::address::AddressHeaderFlags::Nodad;
+        request.execute()
+    };
+    // The host's first addresses, whose subnets the ones under test are in.
+    add("10.66.18.1", 24).await.expect("add IPv4 address");
+    add("fd66:18::1", 64).await.expect("add IPv6 address");
+    // What is under test is the first read of the table, so it must be there.
+    until_local(&handle, "10.66.18.1").await;
+    until_local(&handle, "fd66:18::1").await;
+    let (snap, task) = start_fib().await;
+    let ours = |s: &FibSnapshot, v4: &str, v6: &str| {
+        [
+            s.next_hop_v4(v4.parse().unwrap()) == Err(NoNextHop::ThisHost),
+            s.next_hop_v6(v6.parse().unwrap()) == Err(NoNextHop::ThisHost),
+        ]
+    };
+    {
+        let s = snap.read().unwrap();
+        assert_eq!(ours(&s, "10.66.18.1", "fd66:18::1"), [true; 2], "dumped");
+        assert_eq!(ours(&s, "10.66.18.7", "fd66:18::7"), [false; 2]);
+        assert!(s.next_hop_v4("10.66.18.7".parse().unwrap()).is_ok());
+        assert!(s.next_hop_v6("fd66:18::7".parse().unwrap()).is_ok());
+    }
+
+    add("10.66.18.7", 32).await.expect("add IPv4 address");
+    add("fd66:18::7", 128).await.expect("add IPv6 address");
+    eventually(&snap, "the added addresses", |s| {
+        ours(s, "10.66.18.7", "fd66:18::7") == [true; 2]
+    })
+    .await;
+
+    let mut addresses = handle.address().get().set_link_index_filter(oif).execute();
+    while let Some(message) = addresses.try_next().await.expect("address dump") {
+        let added = [32, 128].contains(&message.header.prefix_len);
+        if added {
+            handle
+                .address()
+                .del(message)
+                .execute()
+                .await
+                .expect("delete");
+        }
+    }
+    eventually(&snap, "the removed addresses", |s| {
+        s.next_hop_v4("10.66.18.7".parse().unwrap()).is_ok()
+            && s.next_hop_v6("fd66:18::7".parse().unwrap()).is_ok()
+    })
+    .await;
+    assert_eq!(
+        ours(&snap.read().unwrap(), "10.66.18.1", "fd66:18::1"),
+        [true; 2]
+    );
+
+    handle.link().del(oif).execute().await.expect("delete link");
+    eventually(&snap, "the interface's addresses gone", |s| {
+        !s.is_own_address("10.66.18.1".parse().unwrap())
+            && !s.is_own_address("fd66:18::1".parse().unwrap())
+    })
+    .await;
+    task.abort();
+}
+
 // ── Routes the writer did not install ───────────────────────────────────────
 //
 // RFC 4271 §3.2 leaves it to local policy "whether a BGP route should override
@@ -2220,4 +2389,234 @@ async fn bgp_routes_are_those_of_the_installed_table_alone() {
     main.withdraw_v6(others6, 48).await.unwrap();
     own.withdraw_v4(ours4, 24).await.unwrap();
     own.withdraw_v6(ours6, 48).await.unwrap();
+}
+
+// ── Issue #185: cached path MTUs are not routes ─────────────────────────────
+//
+// When a router reports a smaller path MTU, or a redirect, the kernel keeps it
+// as an exception to the route it used, for that one destination and for a
+// limited time. A dump lists each one after its route, as a host route with
+// RTM_F_CLONED (rtnetlink(7): "the route is cloned from another route"), unless
+// the socket asked for strict checking (Linux 5.3+: `inet_dump_fib`,
+// `inet6_dump_fib`). Nothing is notified when one is made, expires or goes with
+// its route.
+
+/// Delivers an ICMP error saying that a UDP datagram from `from` to `to` did
+/// not fit a link of MTU 1300, as the router before that link sends it (RFC
+/// 1191 §4, RFC 4443 §3.2). It arrives over `lo`, which must be up. The
+/// kernel accepts it only for a socket that could have sent the datagram, so
+/// that socket is returned, to be kept until the exception is seen.
+fn report_path_mtu(from: IpAddr, to: IpAddr) -> std::net::UdpSocket {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    const MTU: u16 = 1300;
+    const DATAGRAM: u16 = 1400;
+    const UDP: u8 = 17;
+    let socket = std::net::UdpSocket::bind((from, 0)).expect("bind UDP");
+    socket.connect((to, 9)).expect("connect UDP");
+    let port = socket.local_addr().unwrap().port();
+
+    let (domain, protocol, mut message) = match (from, to) {
+        (IpAddr::V4(from), IpAddr::V4(to)) => {
+            // Destination unreachable, fragmentation needed; checksum below.
+            let mut m = vec![3, 4, 0, 0, 0, 0];
+            m.extend(MTU.to_be_bytes());
+            m.extend([0x45, 0]);
+            m.extend((20 + DATAGRAM).to_be_bytes());
+            m.extend([0, 0, 0x40, 0, 63, UDP, 0, 0]);
+            m.extend(from.octets());
+            m.extend(to.octets());
+            (Domain::IPV4, Protocol::ICMPV4, m)
+        }
+        (IpAddr::V6(from), IpAddr::V6(to)) => {
+            // Packet Too Big; the kernel fills in an ICMPv6 checksum.
+            let mut m = vec![2, 0, 0, 0];
+            m.extend(u32::from(MTU).to_be_bytes());
+            m.extend([0x60, 0, 0, 0]);
+            m.extend(DATAGRAM.to_be_bytes());
+            m.extend([UDP, 63]);
+            m.extend(from.octets());
+            m.extend(to.octets());
+            (Domain::IPV6, Protocol::ICMPV6, m)
+        }
+        _ => panic!("{from} and {to} are of different families"),
+    };
+    message.extend(port.to_be_bytes());
+    message.extend(9u16.to_be_bytes());
+    message.extend(DATAGRAM.to_be_bytes());
+    message.extend([0, 0]);
+    if from.is_ipv4() {
+        let mut sum: u32 = message
+            .chunks(2)
+            .map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]])))
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let checksum = !u16::try_from(sum).unwrap();
+        message[2..4].copy_from_slice(&checksum.to_be_bytes());
+    }
+    Socket::new(domain, Type::RAW, Some(protocol))
+        .expect("raw socket (needs CAP_NET_RAW)")
+        .send_to(&message, &std::net::SocketAddr::new(from, 0).into())
+        .expect("send ICMP");
+    socket
+}
+
+/// Waits until a plain dump lists an exception for `dst`: without one, the
+/// test would show nothing.
+async fn until_cached(handle: &Handle, dst: IpAddr) {
+    let (request, destination) = match dst {
+        IpAddr::V4(a) => (
+            RouteMessageBuilder::<Ipv4Addr>::new().build(),
+            RouteAddress::Inet(a),
+        ),
+        IpAddr::V6(a) => (
+            RouteMessageBuilder::<Ipv6Addr>::new().build(),
+            RouteAddress::Inet6(a),
+        ),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let routes: Vec<RouteMessage> = handle
+            .route()
+            .get(request.clone())
+            .execute()
+            .try_collect()
+            .await
+            .expect("route dump");
+        if routes.iter().any(|r| {
+            r.header.flags.contains(RouteFlags::Cloned)
+                && r.attributes
+                    .contains(&RouteAttribute::Destination(destination.clone()))
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the kernel lists no exception for {dst} (it does from Linux 5.3)"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// One family's addresses for the exception tests: the host's own, and an IGP
+/// and a BGP prefix, each with the destination whose path MTU is reported.
+struct Exceptions {
+    link: &'static str,
+    other_link: &'static str,
+    ours: &'static str,
+    len: u8,
+    igp: [&'static str; 2],
+    bgp: [&'static str; 2],
+}
+
+/// Mirrored, an exception would keep a next hop reachable after the route it
+/// belongs to is gone, since no notification removes it; and one of a BGP route
+/// would count as an IGP route (IPv4, where the kernel gives no protocol for it)
+/// or as one more BGP route (IPv6).
+async fn exceptions_are_not_routes(plan: Exceptions) {
+    let handle = connect();
+    let oif = dummy(&handle, plan.link).await;
+    let lo = LinkUnspec::new_with_index(1).up().build();
+    handle.link().set(lo).execute().await.expect("lo up");
+    let [ours, igp, igp_host, bgp, bgp_host] = [
+        plan.ours,
+        plan.igp[0],
+        plan.igp[1],
+        plan.bgp[0],
+        plan.bgp[1],
+    ]
+    .map(|a| a.parse::<IpAddr>().unwrap());
+    let len = plan.len;
+    let mut address = handle.address().add(oif, ours, len);
+    address.message_mut().header.flags = netlink_packet_route::address::AddressHeaderFlags::Nodad;
+    address.execute().await.expect("add address");
+    until_local(&handle, plan.ours).await;
+    add_unicast(&handle, igp, len, oif, 10).await;
+    let bgp_route = match bgp {
+        IpAddr::V4(a) => v4_route(a, None, oif, RouteProtocol::Bgp),
+        IpAddr::V6(a) => RouteMessageBuilder::<Ipv6Addr>::new()
+            .destination_prefix(a, len)
+            .output_interface(oif)
+            .priority(10)
+            .protocol(RouteProtocol::Bgp)
+            .build(),
+    };
+    new_route_with_flags(&handle, bgp_route, NLM_F_CREATE).await;
+
+    // One snapshot from before the exceptions, which reads the table again when
+    // a link goes down, and one that starts with them there.
+    let (resynced, mut status, resynced_task) = start_built_fib(main_table()).await;
+    let _senders = [igp_host, bgp_host].map(|host| report_path_mtu(ours, host));
+    until_cached(&handle, igp_host).await;
+    until_cached(&handle, bgp_host).await;
+    let before = status.borrow().resyncs();
+    let other = dummy(&handle, plan.other_link).await;
+    let deleted = handle.link().del(other).execute().await;
+    deleted.expect("delete link");
+    wait_status(&mut status, "a resync", |s| {
+        s.health().is_ready() && s.resyncs() > before
+    })
+    .await;
+    let (started, started_task) = start_fib().await;
+    let snapshots = [("resynced", &resynced), ("started", &started)];
+    for (name, snap) in snapshots {
+        let s = snap.read().unwrap();
+        assert_eq!(count(&s, igp), 1, "{name}: the IGP route");
+        assert!(reachable(&s, igp_host), "{name}: through the IGP route");
+        assert!(
+            !reachable(&s, bgp_host),
+            "{name}: only a BGP route leads there"
+        );
+        assert_eq!(count(&s, igp_host), 0, "{name}: the exception is no route");
+    }
+
+    let writer = FibWriter::new(RT_TABLE_MAIN, 20).expect("netlink socket");
+    let (v4, v6) = writer.bgp_routes().await.unwrap();
+    let listed: Vec<IpAddr> = v4
+        .into_iter()
+        .map(|(a, _)| IpAddr::V4(a))
+        .chain(v6.into_iter().map(|(a, _)| IpAddr::V6(a)))
+        .filter(|a| [bgp, bgp_host].contains(a))
+        .collect();
+    assert_eq!(listed, [bgp], "the BGP routes listed");
+
+    del_unicast(&handle, igp, len, oif, 10).await;
+    for (name, snap) in snapshots {
+        eventually(snap, "the IGP route gone", |s| count(s, igp) == 0).await;
+        let gone = [(igp_host, Err(libc::ENETUNREACH))];
+        assert_agrees(&handle, snap, &gone, name).await;
+    }
+    resynced_task.abort();
+    started_task.abort();
+    handle.link().del(oif).execute().await.expect("delete link");
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn an_ipv4_path_mtu_exception_is_not_a_route() {
+    exceptions_are_not_routes(Exceptions {
+        link: "ironbgptest185a",
+        other_link: "ironbgptest185c",
+        ours: "10.185.0.1",
+        len: 24,
+        igp: ["10.185.1.0", "10.185.1.5"],
+        bgp: ["10.185.2.0", "10.185.2.5"],
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see module docs"]
+async fn an_ipv6_path_mtu_exception_is_not_a_route() {
+    exceptions_are_not_routes(Exceptions {
+        link: "ironbgptest185b",
+        other_link: "ironbgptest185d",
+        ours: "2001:db8:185::1",
+        len: 64,
+        igp: ["2001:db8:185:1::", "2001:db8:185:1::5"],
+        bgp: ["2001:db8:185:2::", "2001:db8:185:2::5"],
+    })
+    .await;
 }

@@ -69,7 +69,7 @@ pub fn parse(sent_log: &str, recv_log: &str) -> Result<Streams, String> {
 }
 
 /// The join of the two logs, built a line at a time: what [`parse`] does to
-/// whole logs, for a reader that gets them as they grow (the observe lab's
+/// whole logs, for a reader that gets them as they grow (the soak and the
 /// live exporter). A receipt is joined to the probe sent with its (dst, seq),
 /// so the sender's line must be added first.
 #[derive(Debug, Default)]

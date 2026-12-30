@@ -17,8 +17,8 @@ the command that starts each one.
 | [ironbgpd and GoBGP in Docker Compose](#ironbgpd-and-gobgp-in-docker-compose) | one GoBGP | yes | `docker compose up` |
 | [End-to-end suite](#the-end-to-end-suite) | GoBGP, BIRD, FRR, mock peers | yes | `just e2e` |
 | [Load and soak](#load-and-soak-loopback-peers) | simulated peers | no | `just loadtest`, `just soak` |
-| [Comparison harnesses](#comparison-harnesses-host-network) | BIRD, FRR, GoBGP | yes | `just headtohead`, `just capacity` |
-| [containerlab](#containerlab) | FRR or cEOS, traffic hosts | yes | `just lab`; by hand: [the tutorial](../tutorials/containerlab/index.md) |
+| [Comparison harnesses](#comparison-harnesses-host-network) | BIRD, FRR, GoBGP, OpenBGPD, RustyBGP, Holo, ExaBGP | yes | `just headtohead`, `just headtohead-outbound`, `just capacity` |
+| [containerlab](#containerlab) | FRR or cEOS, traffic hosts | yes | `just demo`; `just lab`; by hand: [the tutorial](../tutorials/containerlab/index.md) |
 
 ## Local interop, without Docker
 
@@ -47,7 +47,7 @@ The longer walkthrough is
 ```text
  bridge 172.20.0.0/24
  ┌──────────────────────┐   eBGP   ┌───────────────────────────┐
- │ gobgpd  172.20.0.10  │◀────────▶│ ironbgpd     172.20.0.11  │──▶ host 127.0.0.1:51200 (gRPC)
+ │ gobgpd  172.20.0.10  │◀────────▶│ ironbgpd     172.20.0.11  │──▶ host 127.0.0.1:50051 (gRPC)
  └──────────────────────┘          └───────────────────────────┘
 ```
 
@@ -91,9 +91,12 @@ services:
       - ./config.toml:/etc/ironbgpd/config.toml:ro
     command: ["/etc/ironbgpd/config.toml"]
     ports:
-      - "127.0.0.1:51200:51200"   # gRPC management API, host loopback only
+      - "127.0.0.1:50051:50051"   # gRPC management API: host loopback only, never wider without mutual TLS
     cap_add:
       - NET_ADMIN       # required for kernel route installation (RTPROT_BGP)
+    # The image runs as 10179:10179, not root; it owns /etc/ironbgpd, where the
+    # route journal is kept beside config.toml. config.toml must be readable
+    # by that user (deploy/index.md, "Privileges").
     networks:
       bgp:
         ipv4_address: 172.30.0.11
@@ -142,7 +145,7 @@ networks:
 [daemon]
 local_as  = 65002
 bgp_id    = "10.0.0.2"
-grpc_port = 51200
+health_port = 9180   # what the image's HEALTHCHECK asks; loopback, not published
 # Needed for the published port: the default is loopback inside the container.
 # Unauthenticated, so for a throwaway lab only; otherwise use mutual TLS
 # (crates/ironbgpd/README.md, "Securing the management API").
@@ -157,7 +160,7 @@ export_default = "accept"
 
 `NET_ADMIN` is only needed for kernel route installation; omit it when
 ironbgpd only collects routes or applies policy. Then
-`cargo run -q -p ironbgp -- --address http://127.0.0.1:51200 peer list`.
+`cargo run -q -p ironbgp -- --address http://127.0.0.1:50051 peer list`.
 
 ## The end-to-end suite
 
@@ -183,7 +186,9 @@ and [Benchmarks and harnesses](../commands/benchmarks.md).
 
 ## Comparison harnesses: host network
 
-`headtohead` and `capacity` run BIRD 3.4.1, FRR 10.7.1 and GoBGP 4.12.0 in
+`headtohead` and `capacity` run BIRD 3.4.1, FRR 10.7.1 and GoBGP 4.12.0
+(`headtohead` also OpenBGPD 9.3, RustyBGP 0.2.0, Holo 0.9.0 and, outbound,
+ExaBGP 5.0.15) in
 containers with host networking, and ironbgpd natively, so all sessions run
 over loopback on one machine. Linux only.
 [HEADTOHEAD.md](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtest/HEADTOHEAD.md#method)
@@ -204,7 +209,7 @@ routes, with hosts on either side of the router to send traffic through it.
 walks through it by hand. `just lab` runs the automated scenario, which
 blocks and unblocks a target and judges the result from the router's BGP
 table, its kernel FIB and the traffic; `just lab-controls` shows that each of
-those checks can fail. Not in CI yet. What a run asserts, its negative
+those checks can fail. What a run asserts, its negative
 controls and its evidence:
 [lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md).
 

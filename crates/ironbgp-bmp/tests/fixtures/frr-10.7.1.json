@@ -1,0 +1,175 @@
+[{"step": "initial dump", "bytes": 4434, "rejected": {"192.0.2.2": 6, "2001:db8::3": 0},
+  "tables": {
+   "loc-rib": {
+    "192.0.2.128/25": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["0.0.0.0"], "communities": []},
+    "198.51.100.0/25": {"as_path": "64497", "origin": "IGP", "med": 10, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1", "64497:1"]},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:5::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]},
+    "2001:db8:a::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:c::/48": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["::"], "communities": []}},
+   "pre 192.0.2.2": {
+    "198.51.100.0/25": {"as_path": "64497", "origin": "IGP", "med": 10, "next_hops": ["192.0.2.2"]},
+    "198.51.100.128/25": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "2001:db8:5::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]},
+    "2001:db8:a::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]},
+    "2001:db8:dead::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]}},
+   "post 192.0.2.2": {
+    "198.51.100.0/25": {"as_path": "64497", "origin": "IGP", "med": 10, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1", "64497:1"]},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:5::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]},
+    "2001:db8:a::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]}},
+   "post 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []}}}},
+ {"step": "announce", "bytes": 5446, "rejected": {"192.0.2.2": 6, "2001:db8::3": 0},
+  "tables": {
+   "loc-rib": {
+    "192.0.2.128/25": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["0.0.0.0"], "communities": []},
+    "198.51.100.0/25": {"as_path": "64497", "origin": "IGP", "med": 10, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1", "64497:1"]},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:5::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]},
+    "2001:db8:a::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:c::/48": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["::"], "communities": []},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 192.0.2.2": {
+    "198.51.100.0/25": {"as_path": "64497", "origin": "IGP", "med": 10, "next_hops": ["192.0.2.2"]},
+    "198.51.100.128/25": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "2001:db8:5::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]},
+    "2001:db8:a::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]},
+    "2001:db8:dead::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]}},
+   "post 192.0.2.2": {
+    "198.51.100.0/25": {"as_path": "64497", "origin": "IGP", "med": 10, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1", "64497:1"]},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:5::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]},
+    "2001:db8:a::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]}},
+   "post 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []}}}},
+ {"step": "withdraw", "bytes": 6420, "rejected": {"192.0.2.2": 6, "2001:db8::3": 0},
+  "tables": {
+   "loc-rib": {
+    "192.0.2.128/25": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["0.0.0.0"], "communities": []},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:c::/48": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["::"], "communities": []},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 192.0.2.2": {
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]},
+    "2001:db8:dead::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]}},
+   "post 192.0.2.2": {
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]}},
+   "post 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []}}}},
+ {"step": "statistics", "bytes": 6816, "rejected": {"192.0.2.2": 6, "2001:db8::3": 0},
+  "tables": {
+   "loc-rib": {
+    "192.0.2.128/25": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["0.0.0.0"], "communities": []},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:c::/48": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["::"], "communities": []},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 192.0.2.2": {
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]},
+    "2001:db8:dead::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]}},
+   "post 192.0.2.2": {
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]}},
+   "post 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []}}}},
+ {"step": "B closes the session", "bytes": 6961, "rejected": {"192.0.2.2": 6, "2001:db8::3": 0},
+  "tables": {
+   "loc-rib": {
+    "192.0.2.128/25": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["0.0.0.0"], "communities": []},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:c::/48": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["::"], "communities": []},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 192.0.2.2": {
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]},
+    "2001:db8:dead::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]}},
+   "post 192.0.2.2": {
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 2001:db8::3": {
+},
+   "post 2001:db8::3": {
+}}},
+ {"step": "B returns", "bytes": 8453, "rejected": {"192.0.2.2": 6, "2001:db8::3": 0},
+  "tables": {
+   "loc-rib": {
+    "192.0.2.128/25": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["0.0.0.0"], "communities": []},
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:c::/48": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["::"], "communities": []},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 192.0.2.2": {
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["192.0.2.2"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]},
+    "2001:db8:dead::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::2"]}},
+   "post 192.0.2.2": {
+    "203.0.113.0/24": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "203.0.113.64/26": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["192.0.2.2"], "communities": ["64496:1"]},
+    "2001:db8:a1::/48": {"as_path": "64497", "origin": "IGP", "med": 0, "local_pref": 200, "next_hops": ["2001:db8::2", "fe80::2"], "communities": ["64496:1"]}},
+   "pre 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]}},
+   "post 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []}}}},
+ {"step": "the router closes A's session", "bytes": 8504, "rejected": {"192.0.2.2": 6, "2001:db8::3": 0},
+  "tables": {
+   "loc-rib": {
+    "192.0.2.128/25": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["0.0.0.0"], "communities": []},
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:c::/48": {"as_path": "", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["::"], "communities": []}},
+   "pre 192.0.2.2": {
+},
+   "post 192.0.2.2": {
+},
+   "pre 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "next_hops": ["2001:db8::3"]}},
+   "post 2001:db8::3": {
+    "2001:db8:5::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []},
+    "2001:db8:b::/48": {"as_path": "65550", "origin": "IGP", "med": 0, "local_pref": null, "next_hops": ["2001:db8::3", "fe80::3"], "communities": []}}}}]

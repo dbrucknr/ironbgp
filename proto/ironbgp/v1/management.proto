@@ -8,13 +8,36 @@ package ironbgp.v1;
 //     gRPC's usual default). A larger one is refused with OUT_OF_RANGE before
 //     the method runs, so nothing is applied, and is counted in
 //     ironbgpd_grpc_requests_too_large_total{method}. Split the batch.
-//     The daemon returns OUT_OF_RANGE for nothing else.
+//     The daemon returns OUT_OF_RANGE for nothing else, except an urgent batch
+//     of too many entries (OriginateUrgentRoutes, WithdrawUrgentRoutes), which
+//     is counted there too.
 //   - A response the client finds larger than its own receive limit also
 //     fails with OUT_OF_RANGE, at the client. No RPC that changes state has a
 //     response that grows with the number of peers or routes: theirs are a few
 //     bytes, except OriginateRoute's, which lists one next hop per peer (about
 //     90 bytes each). Listings are read-only, so an oversized one changes
 //     nothing; use a page size (ListRoutes, ListOriginatedRoutes).
+//
+// Requests in progress, for every RPC of every service below:
+//
+//   - The daemon works on a limited number of requests of each kind at once,
+//     over all its connections: 4 OriginateRoutes, 4
+//     WithdrawOriginatedRoutes, 64 OriginateRoute, 64
+//     WithdrawOriginatedRoute, 16 other changes, 48 reads, 8 WatchRoutes
+//     streams, and 16 streams of WatchPeers and reflection together. One more
+//     is refused with ABORTED, its message thrown away, and is counted in
+//     ironbgpd_management_requests_refused_total{kind}. Withdrawals have
+//     places that no other request can take.
+//   - A request whose message does not arrive within 60 s also fails with
+//     ABORTED.
+//   - ABORTED always means that nothing of the request was applied and that
+//     the same request can be sent again after a pause. It is never the limit
+//     on originated routes, which is RESOURCE_EXHAUSTED.
+//
+// Connections: past [daemon.management] max_connections (default 64) a new
+// connection is closed. The client sees its transport fail, not a status of
+// the daemon's: which code that is depends on the client's library (tonic:
+// UNKNOWN).
 
 // ── Common types ──────────────────────────────────────────────────────────────
 
@@ -158,10 +181,11 @@ enum Persistence {
   PERSISTENCE_EPHEMERAL = 1;
   /// Saved in the sidecar and applied again at startup.
   ///
-  /// For a policy change the response is sent after the sidecar is written, so
-  /// this confirms it. For AddPeer and RemovePeer it is not a confirmation:
-  /// the response is sent before the sidecar is written, and a write that fails
-  /// is only logged and counted (ironbgpd_sidecar_write_failures_total).
+  /// For a policy change and for AddPeer the response is sent after the
+  /// sidecar is written, so this confirms it (for AddPeer, from a daemon with
+  /// FEATURE_PEER_ADD_CONFIRMED). For RemovePeer it is not a confirmation: the
+  /// response is sent before the sidecar is written, and a write that fails is
+  /// only logged and counted (ironbgpd_sidecar_write_failures_total).
   PERSISTENCE_DURABLE = 2;
   /// The RPC changes no state, so there is nothing to keep.
   PERSISTENCE_NONE = 3;
@@ -180,18 +204,42 @@ service PeerService {
   rpc GetPeer(GetPeerRequest) returns (PeerState);
   /// Streams peer state changes. Sends the current state of all peers first
   /// (PEER_EVENT_CURRENT per peer, then PEER_EVENT_END_INITIAL), then streams
-  /// live PEER_EVENT_CHANGED events as sessions transition.
+  /// live PEER_EVENT_CHANGED events as peers change. The first event names the
+  /// process (PeerEvent.daemon_instance_id), also with no peers.
+  ///
+  /// A slow reader is not cut off: it is sent each changed peer as it is when
+  /// it reads. (An older daemon ends the stream with DATA_LOSS once the reader
+  /// is 1024 signals behind, and sends every peer for each signal.)
   rpc WatchPeers(WatchPeersRequest) returns (stream PeerEvent);
 
   /// Adds a new BGP peer at runtime without restarting the daemon.
   ///
-  /// The peer is immediately added to the routing state and a BGP session is
-  /// dialled.  Idempotent: calling AddPeer for an already-configured address
-  /// returns OK without modifying the existing session.
+  /// OK means the peer is in the routing state, and saved if the response says
+  /// DURABLE; a BGP session is then dialled (or held until CompleteReplay).
+  /// It says nothing about the session coming up.  Idempotent: calling AddPeer
+  /// for an already-configured address returns OK without modifying the
+  /// existing session.
   ///
-  /// Status codes:
+  /// The call waits for changes queued before it and for the sidecar to be
+  /// written, never for a peer.  A daemon without FEATURE_PEER_ADD_CONFIRMED
+  /// answers OK before it applies the peer, and only logs a refusal.
+  ///
+  /// Status codes (nothing is added, unless said otherwise):
   ///   INVALID_ARGUMENT — address is not a valid IP address, remote_as is 0,
-  ///                      or remote_as is 23456 (AS_TRANS, RFC 6793)
+  ///                      remote_as is 23456 (AS_TRANS, RFC 6793), or a
+  ///                      setting is one the config file would be refused
+  ///                      for; the message names each
+  ///   FAILED_PRECONDITION — the address is still being removed (RemovePeer);
+  ///                      retry once ListPeers no longer shows it
+  ///   INTERNAL         — the peer could not be saved, or its TCP MD5 key could
+  ///                      not be put on the BGP listener; the message says
+  ///                      which.  Also if the daemon takes no more changes
+  ///   UNAVAILABLE      — the daemon is shutting down.  If it stopped with the
+  ///                      call waiting, the peer may or may not have been
+  ///                      added and saved
+  ///
+  /// The same is unknown after a deadline or a lost connection: a call given
+  /// up on is still carried out, whole.  Call AddPeer again to find out.
   rpc AddPeer(AddPeerRequest) returns (AddPeerResponse);
 
   /// Removes a BGP peer at runtime.
@@ -216,7 +264,14 @@ service PeerService {
   ///   INVALID_ARGUMENT — address is not a valid IP address, or afi_safi
   ///                      is not a recognised address family
   ///   NOT_FOUND        — address is not a configured peer
-  ///   FAILED_PRECONDITION — session is not currently established
+  ///   FAILED_PRECONDITION — session is not currently established, or the peer
+  ///                         did not negotiate Route Refresh
+  ///   ABORTED — the session's command queue is full; nothing was sent or
+  ///             queued, so send it again after a pause. A session for which
+  ///             this does not pass is stuck
+  ///
+  /// OK means that the request is queued for the session, not that the peer
+  /// has it or has answered.
   rpc SoftReset(SoftResetRequest) returns (SoftResetResponse);
 
   /// Starts a peer's BGP session that the daemon is holding down, keeping
@@ -258,7 +313,8 @@ service PeerService {
   /// Status codes:
   ///   INVALID_ARGUMENT    — daemon_instance_id is empty
   ///   FAILED_PRECONDITION — daemon_instance_id is not this process's: the
-  ///                         daemon restarted since it was read
+  ///                         daemon restarted since it was read. The detail
+  ///                         WrongDaemonInstance carries this process's
   rpc CompleteReplay(CompleteReplayRequest) returns (CompleteReplayResponse);
 }
 
@@ -333,6 +389,17 @@ message PeerState {
   OriginatedNextHopMode originated_next_hop_v4 = 16;
   /// The same for an originated IPv6 route.
   OriginatedNextHopMode originated_next_hop_v6 = 17;
+  /// True while the session is Established and our OPEN on it was sent without
+  /// the Capabilities parameter, because the peer had refused that parameter
+  /// (RFC 5492 §3, ADR-107). The session carries IPv4 unicast only, and no
+  /// capability is in use on it: no IPv6, Route Refresh, four-octet AS numbers,
+  /// Extended Messages, Graceful Restart or BGP Role, whatever the peer's OPEN
+  /// listed. False when the session is not Established. A daemon from before
+  /// this field never sets it.
+  bool opened_without_capabilities = 18;
+  /// The peer's configured send_rate_limit, in prefixes a second (ADR-123).
+  /// Absent when it has none, and from a daemon from before this field.
+  optional uint32 send_rate_limit = 19;
 }
 
 /// Event type for WatchPeers stream.
@@ -342,7 +409,10 @@ enum PeerEventType {
   PEER_EVENT_TYPE_CURRENT     = 1;
   /// Snapshot complete; live deltas follow.
   PEER_EVENT_TYPE_END_INITIAL = 2;
-  /// A peer's session state changed.
+  /// A peer is not as this stream last sent it: its session, its settings or
+  /// a prefix count changed, or its session was lost and came back. Changes
+  /// the reader was too slow for arrive as one event, with the peer as it is
+  /// then. uptime_seconds alone is not a change.
   PEER_EVENT_TYPE_CHANGED     = 3;
   /// A peer was removed from the daemon (via RemovePeer or config reload).
   /// The `peer` field is always present and carries `address`, `remote_as`,
@@ -357,6 +427,11 @@ message PeerEvent {
   PeerEventType type = 1;
   /// Present for CURRENT, CHANGED and REMOVED; absent for END_INITIAL.
   optional PeerState peer = 2;
+  /// On the first event of the stream, whatever its type, the process that
+  /// serves it: see ListOriginatedRoutesResponse.daemon_instance_id. Empty on
+  /// every later event: a stream never outlives its process. Empty on the
+  /// first event too from a daemon before ADR-100.
+  string daemon_instance_id = 3;
 }
 
 message WatchPeersRequest {}
@@ -383,6 +458,34 @@ enum OriginatedNextHopMode {
   ORIGINATED_NEXT_HOP_MODE_PRESERVE    = 2;
 }
 
+/// This speaker's side of the relationship with an eBGP peer (RFC 9234 section
+/// 4: each role is named "for the local AS").
+///
+/// The numbers are not those of the capability on the wire, where 0 is
+/// Provider: here 0 has to mean that no role is given.
+enum BgpRole {
+  /// On AddPeer: no role. The capability is not sent, and routes are neither
+  /// marked with nor checked for Only to Customer (OTC).
+  BGP_ROLE_UNSPECIFIED = 0;
+  /// The daemon's AS is a transit provider of the peer's.
+  BGP_ROLE_PROVIDER    = 1;
+  /// The daemon is a route server, and the peer its client.
+  BGP_ROLE_RS          = 2;
+  /// The daemon is a client of the peer, a route server.
+  BGP_ROLE_RS_CLIENT   = 3;
+  /// The daemon's AS is a transit customer of the peer's.
+  BGP_ROLE_CUSTOMER    = 4;
+  /// The two ASes have a lateral peering relationship.
+  BGP_ROLE_PEER        = 5;
+}
+
+/// The settings of a "peers" entry in the config file, with the same meaning
+/// and checked by the same rules. The one it does not have is is_rr_client: a
+/// route reflection client has to be in the file.
+///
+/// A setting this request leaves out has its default, also when the config file
+/// has an entry for the address: AddPeer takes nothing from that entry. The
+/// peer has what the request gives until the daemon restarts and reads the file.
 message AddPeerRequest {
   /// IPv4 or IPv6 address of the new peer.
   string address = 1;
@@ -410,12 +513,94 @@ message AddPeerRequest {
   /// toward any peer (ADR-091; RFC 4271 section 10 suggests 30 toward eBGP).
   /// At most 600, else INVALID_ARGUMENT.
   optional uint32 advertisement_interval = 9;
+  /// The most IPv4 prefixes this peer may send, as the config file's
+  /// max_prefixes_v4: one more and the session is closed with a NOTIFICATION
+  /// Cease, subcode Maximum Number of Prefixes Reached (RFC 4271 section 6.7,
+  /// RFC 4486 section 4). Unset: no IPv4 limit. 0 closes the session at the
+  /// first IPv4 prefix (logged as a warning, as for the config file).
+  optional uint32 max_prefixes_v4 = 10;
+  /// The same for IPv6 (max_prefixes_v6), checked independently.
+  optional uint32 max_prefixes_v6 = 11;
+  /// Seconds after closing the session for a prefix limit at which it is
+  /// started again, as max_prefixes_restart. Unset or 0: it stays down until
+  /// StartPeer. At most 65535, else INVALID_ARGUMENT.
+  optional uint32 max_prefixes_restart = 12;
+
+  // The fields from here on need FEATURE_PEER_SETTINGS: a daemon without it
+  // ignores them and adds the peer with the defaults.
+
+  /// The Hold Time proposed in our OPEN, in seconds. Unset: the daemon's
+  /// hold_time. 0 turns the hold timer and our KEEPALIVEs off. 1 and 2 are
+  /// refused (RFC 4271 section 4.2: "MUST be either zero or at least three
+  /// seconds"), as is more than 65535.
+  optional uint32 hold_time = 13;
+  /// Seconds to wait after a failed dial before the next (RFC 4271 section 8,
+  /// ConnectRetryTime). Unset: 120. 1 to 65535.
+  optional uint32 connect_retry_time = 14;
+  /// The longest, in seconds, that a route kept by Graceful Restart may stay
+  /// stale (RFC 8538 section 4.1). Unset: 180. 0 turns this timer off. At most
+  /// 65535.
+  optional uint32 stale_route_time = 15;
+  /// This speaker's BGP Role on the session (RFC 9234). eBGP only. PeerState
+  /// returns it as configured_role.
+  BgpRole role = 16;
+  /// The peer is in another Member-AS of this speaker's confederation (RFC
+  /// 5065). Needs the daemon's confederation_id.
+  bool confederation_member = 17;
+  /// The prefixes, in CIDR notation, that this peer may blackhole (RFC 7999
+  /// section 3.3); any prefix one of them covers may be. Giving any is the
+  /// agreement to honour BLACKHOLE on this session. Empty: none, and an
+  /// announcement tagged BLACKHOLE is ignored. A prefix with host bits set is
+  /// refused.
+  repeated string blackhole_authorized_prefixes = 18;
+  /// The IP TTL (IPv6 hop limit) an eBGP session sends with, 1 to 255. Unset:
+  /// 1, so only a directly connected peer is reached. Refused for iBGP, and
+  /// together with ttl_security_hops.
+  optional uint32 ebgp_multihop = 19;
+  /// GTSM (RFC 5082): send with TTL 255, and have the kernel drop what arrives
+  /// from the peer with a TTL below 256 minus this. 1 (directly connected) to
+  /// 254. Unset: off. The peer needs GTSM too. Linux only.
+  optional uint32 ttl_security_hops = 20;
+  /// import_default for IPv6 routes. UNSPECIFIED means the same as
+  /// import_default.
+  PolicyAction import_default_v6 = 21;
+  /// Send this iBGP peer our own address as the next hop.
+  bool next_hop_self = 22;
+  /// The reason sent when the daemon stops (RFC 9003): at most 128 bytes of
+  /// UTF-8, no control characters. Unset: the daemon's shutdown_message. Set
+  /// but empty: no reason, whatever the daemon's is.
+  optional string shutdown_message = 23;
+  /// Seconds before a session that ended starts again by itself (RFC 4271
+  /// section 8.1.1, IdleHoldTime). Unset: 1. 1 to 65535, and below the daemon's
+  /// graceful_restart_time if that is set.
+  optional uint32 idle_hold_time = 24;
+  /// The longest that wait may grow to while the session keeps failing. Unset:
+  /// 60. Not below idle_hold_time.
+  optional uint32 max_idle_hold_time = 25;
+  /// How many times in a row the session is started again for a peer that keeps
+  /// refusing it, or that keeps passing its prefix limit (RFC 4486 section 4).
+  /// Unset: 10. 0: without bound. At most 65535.
+  optional uint32 automatic_retry_limit = 26;
+  /// The most prefixes a second this peer is sent in bulk (full tables and
+  /// ordinary changes), IPv4 and IPv6 together. Single-route calls, urgent calls
+  /// and End-of-RIB never wait for it; they count, but bulk keeps a quarter of
+  /// it, so the total can be above it. Unset: no limit. 0 is refused. Needs
+  /// FEATURE_PEER_SEND_RATE_LIMIT: a daemon without it ignores the field.
+  optional uint32 send_rate_limit = 27;
 }
 
 message AddPeerResponse {
   /// DURABLE, or EPHEMERAL for an address the config file names: at the next
   /// start the config file's entry is used.
   Persistence persistence = 1;
+  /// What `ironbgpd check` warns about in a peer with this request's settings,
+  /// one line each, starting with the name of the setting. The peer was added
+  /// all the same. For an address that was already configured, and so not
+  /// changed, they are still about this request.
+  ///
+  /// Empty also from a daemon without FEATURE_PEER_SETTINGS, which only logs
+  /// them.
+  repeated string warnings = 2;
 }
 
 message RemovePeerRequest {
@@ -493,7 +678,9 @@ service RibService {
   /// peer are returned.
   ///
   /// Status codes:
-  ///   INVALID_ARGUMENT — peer_address is non-empty and not a valid IP address
+  ///   INVALID_ARGUMENT — peer_address is non-empty and not a valid IP address,
+  ///                      or page_token is not one this RPC returned
+  ///   FAILED_PRECONDITION — page_size is 0 and the routes do not fit in 4 MiB
   rpc ListRoutes(ListRoutesRequest) returns (ListRoutesResponse);
 
   /// Returns all candidate routes (from all peers) for a single prefix.
@@ -511,6 +698,8 @@ service RibService {
   /// streams live ROUTE_EVENT_ANNOUNCED / ROUTE_EVENT_WITHDRAWN deltas.
   /// If peer_address is set, only routes from that peer are included in the
   /// snapshot; all deltas are delivered regardless (client-side filtering).
+  /// The first event names the process (RouteEvent.daemon_instance_id), also
+  /// with no routes.
   rpc WatchRoutes(WatchRoutesRequest) returns (stream RouteEvent);
 }
 
@@ -532,10 +721,14 @@ message ListRoutesRequest {
   string peer_address = 1;
 
   /// Maximum number of routes to return in this response.
-  /// 0 (default) means no limit — the server returns all matching routes in
-  /// one response, which fails with OUT_OF_RANGE at the client once it is
-  /// larger than the client's receive limit (4 MiB by default).
-  /// Use a non-zero value (e.g. 5000) to enable pagination.
+  /// 0 (default) returns all matching routes in one response, or fails with
+  /// FAILED_PRECONDITION if that is over 4 MiB, what a gRPC client accepts by
+  /// default. An older daemon sends it whatever its size.
+  ///
+  /// With a page size (e.g. 5000), the daemon also ends a page before its
+  /// routes pass 3 MiB encoded, so a page can hold fewer: follow
+  /// next_page_token until it is empty. A route larger than that is returned
+  /// alone. An older daemon counts routes only.
   uint32 page_size = 2;
 
   /// Cursor returned by a previous ListRoutes call.
@@ -544,6 +737,8 @@ message ListRoutesRequest {
 }
 
 message ListRoutesResponse {
+  /// IPv4 prefixes, then IPv6, each in address order. An older daemon orders
+  /// pages by the text of the prefix.
   repeated Route routes = 1;
 
   /// Cursor for the next page.  Empty when this is the last page.
@@ -552,7 +747,7 @@ message ListRoutesResponse {
 }
 
 message ListCandidatesRequest {
-  /// Prefix in CIDR notation for which to list all candidate routes.
+  /// IPv4 or IPv6 prefix in CIDR notation for which to list all candidate routes.
   string prefix = 1;
 }
 
@@ -576,6 +771,11 @@ message RouteEvent {
   optional Route route            = 2;
   /// Present for WITHDRAWN; absent otherwise.
   optional string withdrawn_prefix = 3;
+  /// On the first event of the stream, whatever its type, the process that
+  /// serves it: see ListOriginatedRoutesResponse.daemon_instance_id. Empty on
+  /// every later event: a stream never outlives its process. Empty on the
+  /// first event too from a daemon before ADR-100.
+  string daemon_instance_id = 4;
 }
 
 message WatchRoutesRequest {
@@ -723,7 +923,14 @@ enum NextHopRequirement {
 message OriginateRouteRequest {
   /// Prefix in CIDR notation, e.g. "1.2.3.4/32".
   string prefix   = 1;
-  /// Forwarding next-hop, an address of the prefix's family.
+  /// The next hop to advertise, an address of the prefix's family. It must
+  /// resolve for the route to be selected and advertised, but this host does
+  /// not forward by it: an originated route is not installed in the kernel, of
+  /// either family. While it is selected, a learned route to the same prefix is
+  /// not installed either: the kernel route the daemon added for it is removed,
+  /// and installed again when the originated route is withdrawn or its next hop
+  /// stops resolving. A host that forwards needs a route of its own for the
+  /// prefix.
   ///
   /// What a peer is sent depends on the peer, unless `next_hop_requirement` is
   /// EXACT (then it is this address, or the RPC fails):
@@ -745,14 +952,19 @@ message OriginateRouteRequest {
   /// Adj-RIB-Out entry for the prefix (see Route.advertised_next_hops); the
   /// success of this call does not by itself say any peer has this address.
   ///
-  /// IPv4 prefix: required, in dotted-decimal notation, not "0.0.0.0".
+  /// IPv4 prefix: required, in dotted-decimal notation, and a unicast host
+  /// address (RFC 4271 section 6.3: "a valid IP host address"; a receiver
+  /// treats an UPDATE with any other as withdrawn, RFC 7606 section 3(e)). Not
+  /// in 0.0.0.0/8 or 127.0.0.0/8, not multicast (224.0.0.0/4), not
+  /// 255.255.255.255 and not in 240.0.0.0/4. Private, shared, link-local and
+  /// documentation addresses are accepted.
   ///
   /// IPv6 prefix: "" or "::" means this speaker. Every peer is then sent the
   /// daemon's `local_ipv6`, and no peer is sent the route while that is unset;
   /// an EXACT request must name an address. Any other value must be an IPv6
   /// address that is not link-local, loopback, multicast or IPv4-mapped
   /// (RFC 2545 section 3: the global address). It must resolve for the route to
-  /// be advertised. An originated IPv6 route is not installed in the kernel.
+  /// be advertised.
   string next_hop = 2;
   /// ORIGIN attribute.
   Origin origin   = 3;
@@ -767,7 +979,8 @@ message OriginateRouteRequest {
   repeated bytes          extended_communities   = 6;
   /// LOCAL_PREF; absent means unset (not advertised to eBGP peers).
   optional uint32 local_pref = 7;
-  /// MULTI_EXIT_DISC; absent means unset.
+  /// MULTI_EXIT_DISC; absent means unset, which is not the same as 0. Sent to
+  /// every peer, eBGP peers included.
   optional uint32 med        = 8;
   /// Whether `next_hop` must be what peers are sent. UNSPECIFIED is the
   /// normal export policy.
@@ -793,14 +1006,26 @@ message OriginateRouteRequest {
   /// ListOriginatedRoutes to see the next hop in each peer's Adj-RIB-Out for
   /// the prefix, which may be a learned route's.
   NextHopRequirement next_hop_requirement = 9;
+  /// If set, originate only if this is the daemon process's
+  /// daemon_instance_id, as ListOriginatedRoutes or the first event of a
+  /// watch stream gave it. Otherwise the daemon restarted since, which loses
+  /// every originated route: the call fails with FAILED_PRECONDITION and the
+  /// detail WrongDaemonInstance, and nothing is originated. A controller that
+  /// sends it with every write cannot change one route of a process it has
+  /// not replayed the others to.
+  ///
+  /// Set but empty is an error. So is setting it on an entry of
+  /// OriginateRoutesRequest, which has a field of its own for the batch.
+  ///
+  /// A daemon without FEATURE_EXPECT_DAEMON_INSTANCE ignores it.
+  optional string expect_daemon_instance_id = 10;
 }
 
 message OriginateRouteResponse {
   /// Always EPHEMERAL: the route is not in the table after a restart, and the
   /// controller must originate it again. This holds with
-  /// forwarding_state_after_crash too: its originated-route store is read at
-  /// start only as evidence for the Graceful Restart F bit, never put back in
-  /// the table or advertised (ADR-073 decision 5).
+  /// forwarding_state_after_crash too: the Graceful Restart F bit it sets
+  /// speaks for the routes the peer retained, and restores none here.
   Persistence persistence = 1;
   /// The next hop in each peer's Adj-RIB-Out entry for the prefix as this
   /// call returns: an observation, not a delivery receipt, and possibly a
@@ -812,6 +1037,9 @@ message OriginateRouteResponse {
 /// Parameters for a batch origination call.
 message OriginateRoutesRequest {
   repeated OriginateRouteRequest routes = 1;
+  /// For the whole batch, as OriginateRouteRequest.expect_daemon_instance_id:
+  /// if it is not this process's, no entry is originated.
+  optional string expect_daemon_instance_id = 2;
 }
 
 /// A few bytes whatever the batch or the number of peers (ADR-061), so a
@@ -842,6 +1070,9 @@ message OriginatedRouteResult {
 message WithdrawOriginatedRouteRequest {
   /// Prefix in CIDR notation to withdraw.
   string prefix = 1;
+  /// As OriginateRouteRequest.expect_daemon_instance_id: if it is not this
+  /// process's, nothing is withdrawn.
+  optional string expect_daemon_instance_id = 2;
 }
 
 message WithdrawOriginatedRouteResponse {
@@ -851,6 +1082,21 @@ message WithdrawOriginatedRouteResponse {
 
 message WithdrawOriginatedRoutesRequest {
   repeated string prefixes = 1;
+  /// For the whole batch, as OriginateRouteRequest.expect_daemon_instance_id:
+  /// if it is not this process's, nothing is withdrawn.
+  optional string expect_daemon_instance_id = 2;
+}
+
+/// Why a call that names a daemon process was refused with
+/// FAILED_PRECONDITION: the daemon_instance_id it expected is not this
+/// process's. Nothing was applied. The daemon restarted since the caller read
+/// the ID, and its originated routes are gone: replay them.
+///
+/// Carried as a detail of the status, as OriginationLimitExceeded is. No other
+/// FAILED_PRECONDITION carries it.
+message WrongDaemonInstance {
+  /// The process that refused.
+  string daemon_instance_id = 1;
 }
 
 message WithdrawOriginatedRoutesResponse {
@@ -862,8 +1108,9 @@ message WithdrawOriginatedRoutesResponse {
 
 message ListOriginatedRoutesRequest {
   /// Maximum number of routes in this response. 0 (default) returns all of
-  /// them, which fails for tables larger than the client's message limit
-  /// (4 MiB by default in gRPC); use a page size for those.
+  /// them, or fails with FAILED_PRECONDITION if that is over 4 MiB, what a gRPC
+  /// client accepts by default; use a page size for those. An older daemon sends it
+  /// whatever its size.
   ///
   /// With a page size, the daemon also ends a page before its routes pass
   /// 3 MiB encoded, so a page can hold fewer: follow `next_page_token` until it
@@ -891,6 +1138,69 @@ message ListOriginatedRoutesResponse {
   /// Pass as `page_token` to get the next page; empty on the last one. Pages
   /// are read one at a time: changes made between them may or may not be seen.
   string next_page_token = 3;
+}
+
+// ── Limits on originated routes (ADR-093, ADR-099) ───────────────────────────
+
+/// One address family's limit on originated routes, and what counts toward it.
+/// A route adds one however its prefix is written; replacing a route that is
+/// originated adds nothing.
+message OriginationLimit {
+  /// The daemon's max_originated_routes_v4 or _v6. Absent if none is set: the
+  /// family has no limit. It is never 0.
+  optional uint64 max_routes = 1;
+  /// Routes of the family originated now: as many as ListOriginatedRoutes
+  /// would return.
+  uint64 originated = 2;
+  /// Places held by accepted requests that are still being applied, for the
+  /// routes they may yet add. They end with their request. 0 for a family
+  /// without a limit, where no places are held.
+  uint64 in_progress = 3;
+}
+
+message GetOriginationLimitsRequest {}
+
+/// The room left in a family with a limit is max_routes - originated -
+/// in_progress, or 0 if that is negative. A request that would add more than
+/// that to the family is refused.
+message GetOriginationLimitsResponse {
+  /// The process that answered: see
+  /// ListOriginatedRoutesResponse.daemon_instance_id. The limits are read once,
+  /// when it starts, so they hold for as long as this value does.
+  string daemon_instance_id = 1;
+  OriginationLimit ipv4 = 2;
+  OriginationLimit ipv6 = 3;
+}
+
+/// A limit that a refused request would have passed. The first three values are
+/// those the request was judged by.
+message ExceededOriginationLimit {
+  /// See OriginationLimit.
+  uint64 max_routes = 1;
+  uint64 originated = 2;
+  /// Places held by other requests.
+  uint64 in_progress = 3;
+  /// Routes the request would have added to the family: its distinct prefixes
+  /// that were not originated.
+  uint64 would_add = 4;
+}
+
+/// Says that a request was refused for a limit on originated routes, and by how
+/// much. Sent with the status RESOURCE_EXHAUSTED of OriginateRoute and
+/// OriginateRoutes, as a detail: in the trailer `grpc-status-details-bin`, a
+/// google.rpc.Status whose `details` holds one google.protobuf.Any with the
+/// type URL type.googleapis.com/ironbgp.v1.OriginationLimitExceeded.
+///
+/// A client library can produce RESOURCE_EXHAUSTED by itself (for a message
+/// over its own limit, or a connection told to calm down), so this detail, not
+/// the code, says that the daemon refused the request and applied nothing of
+/// it. A daemon that does not list FEATURE_ORIGINATION_LIMITS sends no detail.
+message OriginationLimitExceeded {
+  string daemon_instance_id = 1;
+  /// Each is set if the request would have passed that family's limit, so at
+  /// least one is.
+  ExceededOriginationLimit ipv4 = 2;
+  ExceededOriginationLimit ipv6 = 3;
 }
 
 // ── Export readback (ADR-066) ────────────────────────────────────────────────
@@ -923,8 +1233,10 @@ enum ExportSuppression {
   /// ExportStatus.requested_next_hop_resolves: a route whose next hop does
   /// not resolve is not selected (RFC 4271 section 9.1.2).
   EXPORT_SUPPRESSION_NO_SELECTED_ROUTE = 1;
-  /// The peer's export policy rejects it, a well-known community forbids it
-  /// (RFC 1997), or it may not be sent to this peer at all (RFC 9234 OTC).
+  /// The peer's export policy rejects it, it was received with a well-known
+  /// community that forbids it (RFC 1997; a route originated here is sent
+  /// with its communities), or it may not be sent to this peer at all
+  /// (RFC 9234 OTC).
   EXPORT_SUPPRESSION_EXPORT_POLICY     = 2;
   /// It was originated with NEXT_HOP_REQUIREMENT_EXACT and this peer would be
   /// sent export_next_hop instead, so it is not sent at all (ADR-018).
@@ -952,6 +1264,13 @@ enum ExportSuppression {
   /// The session did not negotiate the prefix's address family (RFC 4760
   /// section 8).
   EXPORT_SUPPRESSION_FAMILY_NOT_NEGOTIATED = 11;
+  /// An IPv4 route that needs this daemon's own address as its next hop
+  /// (toward an eBGP peer, or under next_hop_self), toward a peer whose
+  /// session has no IPv4 local address of this daemon's: a session over IPv6
+  /// (ADR-076). The BGP Identifier is not used instead, since it need not be a
+  /// host address (RFC 6286 section 2.1, RFC 4271 section 6.3). The gauge
+  /// ironbgpd_bgp_ipv4_next_hop_missing{peer} is 1 while such a session is up.
+  EXPORT_SUPPRESSION_NO_LOCAL_IPV4 = 12;
 }
 
 /// How far this daemon has got with what a peer is to hold for a prefix.
@@ -1112,7 +1431,9 @@ message ExportStatus {
   ExportEligibility eligibility = 9;
   ExportSuppression suppression = 10;
   /// ELIGIBLE: the next hop the peer is to be sent. NEXT_HOP_REQUIRED: the
-  /// one it would be sent instead of requested_next_hop. Otherwise "".
+  /// one it would be sent instead of requested_next_hop. Otherwise "". Also ""
+  /// where it is this daemon's own address toward an IPv4 peer with no session
+  /// yet: the session's local address, not known until it is up (ADR-076).
   string export_next_hop = 11;
 
   // ── Delivery: how far this daemon has got ──
@@ -1167,14 +1488,40 @@ service OriginationService {
   /// route to win best-path selection. Whether a receiving router accepts the
   /// route, or discards traffic for it, has to be checked at that router.
   ///
+  /// Overlapping routes: an UPDATE never leaves an address uncovered at a peer
+  /// unless the routes this daemon had for that peer left it uncovered at some
+  /// moment since the newest route the peer held for it was made. So a route
+  /// can be replaced without a gap by originating the new ones, waiting for
+  /// this call's answer, and only then withdrawing the old one: the daemon
+  /// sends the withdrawal after the new routes, however far behind the peer is.
+  /// Not promised: that a more specific route reaches a peer before the one
+  /// around it, nor that it leaves after it; nor anything for a route the peer
+  /// is not sent (see above). Until the old one is withdrawn the peer holds both,
+  /// which counts toward its maximum-prefix limit (ADR-101).
+  ///
   /// Status codes:
   ///   INVALID_ARGUMENT — prefix or next_hop is malformed, next_hop cannot be a
-  ///                      next hop (see OriginateRouteRequest), an EXACT
-  ///                      request names no address, or an extended_community
-  ///                      entry is not exactly 8 bytes
+  ///                      next hop (not a unicast host address of the
+  ///                      prefix's family; see OriginateRouteRequest), an EXACT
+  ///                      request names no address, an extended_community
+  ///                      entry is not exactly 8 bytes, or
+  ///                      expect_daemon_instance_id is set but empty
   ///   FAILED_PRECONDITION — next_hop_requirement is EXACT and an established
   ///                      peer would be sent this route with a different next
-  ///                      hop; nothing was originated
+  ///                      hop; or, with the detail WrongDaemonInstance,
+  ///                      expect_daemon_instance_id is not this process's.
+  ///                      Nothing was originated
+  ///   RESOURCE_EXHAUSTED — the route is new and would take its family past
+  ///                      the daemon's max_originated_routes_v4/_v6; nothing
+  ///                      was originated, and the routes originated before
+  ///                      stay. The detail OriginationLimitExceeded carries
+  ///                      the limit and the counts; the message has them in
+  ///                      words.
+  ///                      Replacing a route that is already originated is
+  ///                      never refused for this
+  ///   ABORTED — too many of these calls are in progress, or the request did
+  ///                      not arrive in time; nothing was originated. Send it
+  ///                      again after a pause
   rpc OriginateRoute(OriginateRouteRequest) returns (OriginateRouteResponse);
 
   /// Batch variant of OriginateRoute. Every entry is checked before any is
@@ -1199,12 +1546,26 @@ service OriginationService {
   ///   OUT_OF_RANGE — the request is over 4 MiB encoded; nothing was
   ///                      originated. Split the batch
   ///   INVALID_ARGUMENT — any entry has a malformed prefix, next_hop, or
-  ///                      extended_community, or two entries name the same
+  ///                      extended_community, a next_hop that cannot be a next
+  ///                      hop (as for OriginateRoute), or two entries name the same
   ///                      prefix (host bits ignored) with different routes;
-  ///                      identical repeats are accepted as one route. No
-  ///                      entry of the batch was originated
+  ///                      identical repeats are accepted as one route; or
+  ///                      expect_daemon_instance_id is set but empty, or set
+  ///                      on an entry. No entry of the batch was originated
   ///   FAILED_PRECONDITION — any EXACT entry cannot be honoured (see
-  ///                      OriginateRoute); no entry of the batch was originated
+  ///                      OriginateRoute); or, with the detail
+  ///                      WrongDaemonInstance, expect_daemon_instance_id is not
+  ///                      this process's. No entry of the batch was originated
+  ///   RESOURCE_EXHAUSTED — the prefixes of the batch that are not originated
+  ///                      yet, each counted once, would take a family past the
+  ///                      daemon's max_originated_routes_v4/_v6; no entry of
+  ///                      the batch, of either family, was originated. Near the
+  ///                      limit, what other calls in progress may still add
+  ///                      counts too. The detail OriginationLimitExceeded
+  ///                      carries the numbers
+  ///   ABORTED — too many of these calls are in progress, or the request did
+  ///                      not arrive in time; nothing was originated. Send it
+  ///                      again after a pause
   ///   UNAVAILABLE — the daemon began to shut down while applying the batch:
   ///                      the message says how many entries, from the first
   ///                      in request order, were originated; the rest were not
@@ -1213,8 +1574,20 @@ service OriginationService {
   /// Withdraws a single locally originated route.  No-op if the prefix was
   /// not previously originated.
   ///
+  /// A peer is sent the withdrawal after the overlapping routes that took over
+  /// before it was made, and without waiting for any made later: see
+  /// OriginateRoute.
+  ///
   /// Status codes:
-  ///   INVALID_ARGUMENT — prefix is not valid CIDR notation
+  ///   INVALID_ARGUMENT — prefix is not valid CIDR notation, or
+  ///                      expect_daemon_instance_id is set but empty
+  ///   FAILED_PRECONDITION — expect_daemon_instance_id is not this process's
+  ///                      (with the detail WrongDaemonInstance); nothing was
+  ///                      withdrawn
+  ///   ABORTED — too many withdrawals are in progress, or the request did not
+  ///                      arrive in time; nothing was withdrawn. Send it again
+  ///                      after a pause. Originations in progress are never the
+  ///                      reason
   rpc WithdrawOriginatedRoute(WithdrawOriginatedRouteRequest)
       returns (WithdrawOriginatedRouteResponse);
 
@@ -1225,20 +1598,98 @@ service OriginationService {
   /// Status codes:
   ///   OUT_OF_RANGE — the request is over 4 MiB encoded; nothing was
   ///                      withdrawn. Split the batch
-  ///   INVALID_ARGUMENT — any prefix is not valid CIDR notation; nothing was
+  ///   INVALID_ARGUMENT — any prefix is not valid CIDR notation, or
+  ///                      expect_daemon_instance_id is set but empty; nothing
+  ///                      was withdrawn
+  ///   FAILED_PRECONDITION — as for WithdrawOriginatedRoute; nothing was
   ///                      withdrawn
+  ///   ABORTED — as for WithdrawOriginatedRoute; nothing was withdrawn
   ///   UNAVAILABLE — the daemon began to shut down while withdrawing: the
   ///                      message says how many prefixes, from the first in
   ///                      request order, were withdrawn
   rpc WithdrawOriginatedRoutes(WithdrawOriginatedRoutesRequest)
       returns (WithdrawOriginatedRoutesResponse);
 
+  /// Originates routes ahead of what OriginateRoute, OriginateRoutes and the
+  /// daemon's own work have waiting for each peer: for routes that should reach
+  /// peers soon, while a large batch or a table is still being sent.
+  /// Otherwise it is OriginateRoutes: the same checks, order, answer and
+  /// status codes, and as little atomic.
+  ///
+  /// While a peer is owed both, 3 of every 4 UPDATEs it is sent carry urgent
+  /// changes and 1 carries the rest, so neither stops the other. Urgent
+  /// changes are not otherwise ahead of each other.
+  ///
+  /// The class belongs to the prefix, not to one version of its route: a
+  /// prefix owed to a peer as urgent stays so until it has been sent, whatever
+  /// changes it meanwhile. The last change applied decides what is sent,
+  /// whichever call made it, so an older OriginateRoutes still being applied
+  /// can replace a newer urgent route for the same prefix: do not send both at
+  /// once. A peer whose session starts later is sent the routes last originated
+  /// with this call first: up to 10,000 for each family that were not withdrawn
+  /// since. The daemon forgets which they are when it restarts.
+  ///
+  /// Send it on a connection of its own. On one that is also carrying a large
+  /// batch, the bytes of the batch already sent arrive first.
+  ///
+  /// Status codes: as OriginateRoutes, and
+  ///   OUT_OF_RANGE — also for more than 1,024 entries; nothing was
+  ///                      originated. The limit is there so that a whole table
+  ///                      is not sent as urgent by mistake
+  ///   UNIMPLEMENTED — the daemon is too old to have this call; use
+  ///                      OriginateRoutes
+  rpc OriginateUrgentRoutes(OriginateRoutesRequest) returns (OriginateRoutesResponse);
+
+  /// Withdraws routes, however they were originated, ahead of what else waits
+  /// for each peer: WithdrawOriginatedRoutes as OriginateUrgentRoutes is
+  /// OriginateRoutes.
+  ///
+  /// A withdrawal still goes after the overlapping routes that took over
+  /// before it was made (see OriginateRoute). Those a peer has not been sent
+  /// yet go with the urgent changes then, whichever call originated them.
+  ///
+  /// A peer whose session is down may keep the route (Graceful Restart, RFC
+  /// 4724). The last 10,000 prefixes of each family withdrawn with this call
+  /// are withdrawn there early in the next session, unless the daemon has a
+  /// route for them again; those of WithdrawOriginatedRoutes go at End-of-RIB.
+  ///
+  /// Status codes: as WithdrawOriginatedRoutes, and
+  ///   OUT_OF_RANGE — also for more than 1,024 prefixes; nothing was
+  ///                      withdrawn
+  ///   ABORTED — originations in progress, urgent or not, are never the
+  ///                      reason
+  ///   UNIMPLEMENTED — the daemon is too old to have this call; use
+  ///                      WithdrawOriginatedRoutes
+  rpc WithdrawUrgentRoutes(WithdrawOriginatedRoutesRequest)
+      returns (WithdrawOriginatedRoutesResponse);
+
   /// Returns the originated routes, optionally a page at a time.
   ///
   /// Status codes:
   ///   INVALID_ARGUMENT — page_token is not one this RPC returned
+  ///   FAILED_PRECONDITION — page_size is 0 and the routes do not fit in 4 MiB
   rpc ListOriginatedRoutes(ListOriginatedRoutesRequest)
       returns (ListOriginatedRoutesResponse);
+
+  /// Returns each family's limit on originated routes, how many are
+  /// originated, and how many places requests in progress hold (ADR-099).
+  /// Read-only. Call it when a controller starts, to check its own limit
+  /// against the daemon's, and after a restart.
+  ///
+  /// All the numbers are of one instant, between two steps of whatever is
+  /// being applied, and are the ones a request arriving at that instant would
+  /// be judged by. They include every change answered before this call was
+  /// made. They can change at once: an origination that would fit can still be
+  /// refused if another took the room first.
+  ///
+  /// It costs the same whatever the number of routes and takes no lock that a
+  /// change holds while it is applied, so it is answered while batches run and
+  /// at the limit.
+  ///
+  /// Status codes:
+  ///   ABORTED — too many reads are in progress; read it again
+  rpc GetOriginationLimits(GetOriginationLimitsRequest)
+      returns (GetOriginationLimitsResponse);
 
   /// Per-peer export readback (ADR-066): for each prefix asked for, whether
   /// the peer is to hold the selected route (eligibility, with the reason if
@@ -1275,7 +1726,8 @@ service OriginationService {
   ///                      expect_session_generation is set and is not the
   ///                      peer's now
   ///   ABORTED — the peer's session or export configuration changed while
-  ///                      the request was read; read it again
+  ///                      the request was read, or too many reads are in
+  ///                      progress; read it again
   rpc GetExportStatus(GetExportStatusRequest) returns (GetExportStatusResponse);
 }
 
@@ -1358,6 +1810,23 @@ enum Feature {
   FEATURE_EXPORT_STATUS = 3;
   /// AddPeer honours advertisement_interval (ADR-091).
   FEATURE_PEER_ADVERTISEMENT_INTERVAL = 4;
+  /// OriginationService.GetOriginationLimits is served, and a refusal for a
+  /// limit carries OriginationLimitExceeded (ADR-099).
+  FEATURE_ORIGINATION_LIMITS = 5;
+  /// The OriginationService calls that change routes honour
+  /// expect_daemon_instance_id (ADR-100).
+  FEATURE_EXPECT_DAEMON_INSTANCE = 6;
+  /// AddPeer honours max_prefixes_v4, max_prefixes_v6 and
+  /// max_prefixes_restart (RFC 4486 section 4).
+  FEATURE_PEER_MAX_PREFIXES = 7;
+  /// AddPeer answers once the peer is added and saved, or fails and says why.
+  /// Without it OK means only that the request was accepted.
+  FEATURE_PEER_ADD_CONFIRMED = 8;
+  /// AddPeer honours hold_time and every later field of AddPeerRequest up to
+  /// automatic_retry_limit, and returns warnings (ADR-117).
+  FEATURE_PEER_SETTINGS = 9;
+  /// AddPeer honours send_rate_limit (ADR-123).
+  FEATURE_PEER_SEND_RATE_LIMIT = 10;
 }
 
 message GetFeaturesRequest {}

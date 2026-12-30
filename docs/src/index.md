@@ -19,6 +19,9 @@ and the known limits.
 
 ## Other ways in
 
+**Want to see it work first?** `just demo` blocks traffic on a real router in
+about a minute ([what you need](tutorials/containerlab/index.md#2-install-and-prerequisites)).
+
 **New to ironbgp?** Take [Learn ironbgp: a guided
 course](learn/index.md). Eleven short chapters, each with exercises, lead from
 "what is BGP?" to running ironbgp against a router. It has an operator

@@ -144,6 +144,7 @@ mod tests {
             max_prefixes_restart: None,
             idle_hold_time: None,
             max_idle_hold_time: None,
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,
@@ -317,7 +318,7 @@ mod tests {
                     Op::Teardown { peer } if up[peer as usize] => {
                         state.on_terminated(
                             IpAddr::V4(peer_ip(peer)),
-                            TerminationReason::OperatorStop,
+                            TerminationReason::OperatorStop(None),
                             false,
                         );
                         up[peer as usize] = false;

@@ -374,7 +374,7 @@ fn a_withdrawal_in_the_exceeding_update_reaches_the_fib_and_peers() {
             &mut state,
             family.update(&[family.seed()], &family.fresh(), &[]),
         );
-        terminate(&mut state, TerminationReason::OperatorStop);
+        terminate(&mut state, TerminationReason::OperatorStop(None));
 
         for (peer, ip) in [(PEER_B, b()), (PEER_C, c())] {
             let sent = sent_to(&mut state, &mut receivers, peer);
@@ -402,7 +402,7 @@ fn a_blackhole_withdrawn_by_the_exceeding_update_loses_its_null_route() {
             &mut state,
             family.update(&[family.host()], &family.fresh(), &[]),
         );
-        terminate(&mut state, TerminationReason::OperatorStop);
+        terminate(&mut state, TerminationReason::OperatorStop(None));
 
         assert_eq!(fib.table(), Table::new(), "{family:?}");
     }
@@ -420,7 +420,7 @@ fn a_route_turned_into_a_blackhole_by_the_exceeding_update_leaves_the_fib() {
         // authorized scope, take A over the limit.
         let msg = family.update(&[], &[family.seed(), one, two], &[Community::BLACKHOLE]);
         exceed(&mut state, msg);
-        terminate(&mut state, TerminationReason::OperatorStop);
+        terminate(&mut state, TerminationReason::OperatorStop(None));
 
         assert!(family.withdraws(&sent_to(&mut state, &mut receivers, PEER_B), family.seed()));
         assert_eq!(fib.table(), Table::new(), "{family:?}");
@@ -439,7 +439,7 @@ fn a_blackhole_turned_into_a_route_by_the_exceeding_update_is_not_installed() {
             &mut state,
             family.update(&[], &[family.host(), one, two], &[]),
         );
-        terminate(&mut state, TerminationReason::OperatorStop);
+        terminate(&mut state, TerminationReason::OperatorStop(None));
 
         assert!(!fib.programmed(family.host()), "{family:?}");
         assert_eq!(fib.table(), Table::new(), "{family:?}");
@@ -466,7 +466,7 @@ fn another_peers_route_takes_over_from_what_the_exceeding_update_removes() {
                 worsened(family.update(&[], &[family.seed(), one, two], &[]))
             };
             exceed(&mut state, msg);
-            terminate(&mut state, TerminationReason::OperatorStop);
+            terminate(&mut state, TerminationReason::OperatorStop(None));
 
             let table = fib.table();
             assert_eq!(
@@ -673,13 +673,13 @@ fn in_service(family: Family, state: &DaemonState, fib: &KernelFib) -> Vec<Strin
             .rib
             .loc_rib
             .best_routes()
-            .map(|(n, r)| format!("{n} {:?}", r.next_hop))
+            .map(|(n, r)| format!("{n} {:?}", r.next_hop()))
             .collect(),
         Family::V6 => state
             .rib
             .loc_rib_v6
             .best_routes()
-            .map(|(n, r)| format!("{n} {:?}", r.next_hop))
+            .map(|(n, r)| format!("{n} {:?}", r.next_hop()))
             .collect(),
     };
     loc_rib.sort();
@@ -728,11 +728,11 @@ proptest! {
         }
 
         let (mut twin, _twin_receivers, twin_fib) = seeded(family, &slots);
-        terminate(&mut twin, TerminationReason::OperatorStop);
+        terminate(&mut twin, TerminationReason::OperatorStop(None));
 
         let (mut state, _receivers, fib) = seeded(family, &slots);
         exceed(&mut state, exceeding);
-        terminate(&mut state, TerminationReason::OperatorStop);
+        terminate(&mut state, TerminationReason::OperatorStop(None));
 
         prop_assert_eq!(
             in_service(family, &state, &fib),

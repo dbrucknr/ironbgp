@@ -210,6 +210,7 @@ impl RibService for Gated {
                     r#type: proto::RouteEventType::Withdrawn.into(),
                     route: None,
                     withdrawn_prefix: Some("192.0.2.0/24".into()),
+                    daemon_instance_id: String::new(),
                 })
             },
         ))))

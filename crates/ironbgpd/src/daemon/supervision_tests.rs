@@ -19,7 +19,7 @@ use std::{
 
 use ironbgp_client::{DaemonClient, IronbgpClient, types::AddPeerParams};
 use ironbgp_session::{
-    fsm::{SessionInfo, UpdateSender},
+    fsm::{SendProgress, SessionInfo, SessionUpdates, UpdateSender, UpdatesWritten},
     message::{
         Capability, CeaseError, NotificationError, NotificationMessage, PathAttribute,
         RouteRefreshMessage, UpdateMessage, decode_shutdown_message,
@@ -31,7 +31,7 @@ use ironbgp_sys::fib::ImmediateNextHop;
 use ironbgp_types::{AsPath, Asn, Nlri, Origin, PeerType};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     task::JoinHandle,
 };
 
@@ -66,6 +66,7 @@ const V6: Task = Task::BgpListener(ListenerFamily::Ipv6);
 // ── Sessions ─────────────────────────────────────────────────────────────
 
 /// What a mock session task is told to do.
+#[expect(clippy::large_enum_variant, reason = "a few of them, in a test")]
 enum Script {
     Emit(SessionEvent),
     Panic,
@@ -90,8 +91,11 @@ impl SessionHandle for MockSession {
     async fn next_event(&mut self) -> Option<SessionEvent> {
         let mut event = self.events.recv().await?;
         if let SessionEvent::Established(info) = &mut event {
-            info.updates
-                .get_or_insert_with(|| UpdateSender(self.updates.clone()));
+            info.updates.get_or_insert_with(|| SessionUpdates {
+                sender: UpdateSender(self.updates.clone()),
+                written: UpdatesWritten::default(),
+                progress: SendProgress::default(),
+            });
         }
         Some(event)
     }
@@ -223,8 +227,12 @@ fn established() -> SessionEvent {
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(65002)],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
+        without_capabilities: false,
         updates: None,
+        connection: None,
     })
 }
 
@@ -437,12 +445,21 @@ struct Daemon {
 }
 
 fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
+    let table = kernel.clone();
+    start_on(cfg, std::future::ready(kernel.parts()), table)
+}
+
+/// A daemon on the kernel `parts` describe. `kernel` is only what the test
+/// can control of it.
+fn start_on<W: FibWrite + Send + Sync + 'static>(
+    cfg: config::Config,
+    parts: impl Future<Output = KernelFibParts<W>> + Send + 'static,
+    kernel: Kernel,
+) -> Daemon {
     let (spawn, sessions, starts, told) = mock_sessions_recording();
     let health = Health::new();
     let stopped = StopRequests::none();
     let stop = stopped.sender();
-    let table = kernel.clone();
-    let kernel = std::future::ready(kernel.parts());
     let management =
         ManagementListener::load(&cfg.daemon.management, cfg.daemon.grpc_port, Path::new("."))
             .unwrap();
@@ -451,7 +468,7 @@ fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
         management,
         spawn,
         health.clone(),
-        kernel,
+        parts,
         stopped,
     ));
     Daemon {
@@ -461,7 +478,7 @@ fn start_with(cfg: config::Config, kernel: Kernel) -> Daemon {
         starts,
         told,
         stop,
-        kernel: table,
+        kernel,
     }
 }
 
@@ -495,15 +512,37 @@ async fn start_free_after(
     extra: impl Fn(&Ports) -> String,
     kernel: Kernel,
 ) -> (Daemon, Ports) {
+    start_free_by(first, extra, |cfg| start_with(cfg, kernel.clone())).await
+}
+
+/// [`start_free_after`], with each daemon started by `start`.
+async fn start_free_by(
+    first: Vec<Ports>,
+    extra: impl Fn(&Ports) -> String,
+    start: impl Fn(config::Config) -> Daemon,
+) -> (Daemon, Ports) {
     let mut first = first.into_iter();
+    let choose = || first.next().unwrap_or_else(ports);
+    start_free_but(&[], choose, extra, start).await
+}
+
+/// [`start_free_by`] on the ports `choose` returns for each try, for a test
+/// that holds one of them itself: a daemon that lost only what `expected`
+/// names (reason codes) is the one the test asked for.
+async fn start_free_but(
+    expected: &[&str],
+    mut choose: impl FnMut() -> Ports,
+    extra: impl Fn(&Ports) -> String,
+    start: impl Fn(config::Config) -> Daemon,
+) -> (Daemon, Ports) {
     let mut conflicts = Vec::new();
     for attempt in 1..=START_ATTEMPTS {
-        let ports = first.next().unwrap_or_else(ports);
+        let ports = choose();
         assert!(
             !extra(&ports).contains("metrics_port"),
             "a metrics exporter installs the process's only recorder: see `in_fresh_process`"
         );
-        match start_once(ports, &extra, kernel.clone()).await {
+        match start_once(ports, expected, &extra, &start).await {
             Ok(started) => return started,
             Err(conflict) => {
                 eprintln!("start {attempt}: {conflict}; trying other ports");
@@ -518,16 +557,17 @@ async fn start_free_after(
 }
 
 /// One start on `ports`; `Err` says which could not be bound, and the daemon
-/// has been stopped.
+/// has been stopped. One that `expected` names is no conflict.
 async fn start_once(
     ports: Ports,
+    expected: &[&str],
     extra: &impl Fn(&Ports) -> String,
-    kernel: Kernel,
+    start: &impl Fn(config::Config) -> Daemon,
 ) -> Result<(Daemon, Ports), String> {
     let lines = extra(&ports);
-    let daemon = start_with(config_with(&ports, &lines), kernel);
+    let daemon = start(config_with(&ports, &lines));
     let report = daemon.settled().await;
-    match port_conflict(&report, lines.contains("metrics_port")) {
+    match port_conflict(&report, lines.contains("metrics_port"), expected) {
         None => Ok((daemon, ports)),
         Some(conflict) => {
             daemon.run.abort();
@@ -540,8 +580,8 @@ async fn start_once(
 ///
 /// `with_metrics` also counts a metrics exporter that is down: the start is
 /// then given up on in a process of its own, never this one (see
-/// [`in_fresh_process`]).
-fn port_conflict(report: &Report, with_metrics: bool) -> Option<String> {
+/// [`in_fresh_process`]). What `expected` names is not counted.
+fn port_conflict(report: &Report, with_metrics: bool, expected: &[&str]) -> Option<String> {
     const FAILURES: [&str; 3] = [
         "management_server_bind_failed",
         "health_listener_bind_failed",
@@ -552,9 +592,15 @@ fn port_conflict(report: &Report, with_metrics: bool) -> Option<String> {
         "bgp_listener_ipv6_down",
         "metrics_exporter_down",
     ];
-    let failed = report.failed.iter().find(|r| FAILURES.contains(&r.reason));
+    let unexpected = |reason| !expected.contains(&reason);
+    let failed = report
+        .failed
+        .iter()
+        .find(|r| FAILURES.contains(&r.reason) && unexpected(r.reason));
     let degraded = report.degraded.iter().find(|r| {
-        DEGRADED.contains(&r.reason) && (with_metrics || r.reason != "metrics_exporter_down")
+        DEGRADED.contains(&r.reason)
+            && (with_metrics || r.reason != "metrics_exporter_down")
+            && unexpected(r.reason)
     });
     failed
         .or(degraded)
@@ -572,7 +618,7 @@ fn failed(exit: Result<Exit, tokio::task::JoinError>, health: &Health) -> (Fatal
 /// How long a test waits on the daemon before calling it hung. Not a latency
 /// bound: each wait it limits ends on an observation (a health report, or
 /// the run ending), and the limit only keeps a hung daemon from hanging the
-/// test run (TESTING_LESSONS.md entries 7 and 13). Startup takes about
+/// test run (TESTING.md lessons 7 and 13). Startup takes about
 /// 100 ms in a debug build, and about as long with 32 copies sharing two
 /// cores; a fixed 10 s limit was still seen to expire under load, so this
 /// one is far past anything a working daemon needs.
@@ -936,11 +982,33 @@ async fn the_startup_verdict_fails_at_once_when_startup_succeeds() {
     std::panic::resume_unwind(caught.expect_err("startup succeeded"));
 }
 
+/// A daemon on free ports but for the BGP port, which `taken` holds and names
+/// for each try, and which costs it `expected` (a reason code). The first try
+/// is given a management port that is taken too, so that losing a port the test
+/// does not hold, as to another process, is exercised on every run (#253).
+async fn start_with_bgp_port_taken(expected: &str, mut taken: impl FnMut() -> u16) -> Daemon {
+    let (_grpc, grpc) = taken_loopback_port();
+    let mut first = Some(grpc);
+    let choose = || {
+        let mut ports = ports();
+        ports.grpc = first.take().unwrap_or(ports.grpc);
+        ports.bgp = taken();
+        ports
+    };
+    let (daemon, ports) = start_free_but(&[expected], choose, |_| String::new(), start).await;
+    assert_ne!(ports.grpc, grpc, "started on the taken port");
+    daemon
+}
+
 #[tokio::test]
 async fn no_bindable_bgp_listener_fails_startup() {
-    let (_v4, _v6, bgp) = taken_dual_port();
-    let ports = Ports { bgp, ..ports() };
-    let daemon = start(config_with(&ports, ""));
+    let mut held = Vec::new();
+    let choose = || {
+        let (v4, v6, bgp) = taken_dual_port();
+        held.push((v4, v6));
+        bgp
+    };
+    let daemon = start_with_bgp_port_taken(Startup::NoBgpListener.code(), choose).await;
     assert_startup_failure(daemon, Startup::NoBgpListener).await;
 }
 
@@ -962,9 +1030,13 @@ async fn an_optional_fib_without_a_writer_is_degraded() {
 
 #[tokio::test]
 async fn one_listener_down_is_degraded() {
-    let (_taken, bgp) = taken_port();
-    let ports = Ports { bgp, ..ports() };
-    let daemon = start(config_with(&ports, ""));
+    let mut held = Vec::new();
+    let choose = || {
+        let (listener, bgp) = taken_port();
+        held.push(listener);
+        bgp
+    };
+    let daemon = start_with_bgp_port_taken("bgp_listener_ipv4_down", choose).await;
     let report = daemon.ready().await;
     assert!(degraded(&report, "bgp_listener_ipv4_down"), "{report:?}");
     assert!(!degraded(&report, "bgp_listener_ipv6_down"), "{report:?}");
@@ -974,7 +1046,9 @@ async fn one_listener_down_is_degraded() {
 #[tokio::test]
 async fn a_metrics_listener_that_cannot_be_bound_is_degraded() {
     let (_taken, port) = taken_loopback_port();
-    let daemon = start(config_with(&ports(), &format!("metrics_port = {port}")));
+    // Started again if its other ports are taken: only the metrics port is to
+    // be lost.
+    let (daemon, _) = start_tuned(&format!("metrics_port = {port}"), |_| {}).await;
     let report = daemon.ready().await;
     assert!(degraded(&report, "metrics_exporter_down"), "{report:?}");
     assert!(report.live);
@@ -1139,6 +1213,64 @@ async fn losing_both_listeners_at_run_time_is_fatal() {
     assert_eq!(report.failed[0].reason, "bgp_listeners_stopped");
 }
 
+/// Issue #312, on a whole daemon: `AddPeer` with a TCP MD5 key makes the IPv4
+/// listener replace its socket, the new one cannot be bound, and `/readyz`
+/// says so until it can. The daemon stays ready: IPv6 is still accepted.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_listener_not_bound_again_after_add_peer_shows_in_readyz() {
+    use super::listener_outage_tests::Blocker;
+
+    if !super::listener_md5_tests::host_supports_md5("listener not bound again") {
+        // No key goes on the socket, so it is never replaced.
+        return;
+    }
+    let mut blocker = None;
+    let choose = || {
+        // The blocker chooses the port and holds it until the test ends. It
+        // used to take one that `ports` had chosen and released. A process
+        // that another test was starting could still have a copy of that
+        // listener: the blocker was refused, and the daemon, a moment later,
+        // was not (#253).
+        let any = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0);
+        let blocker = blocker.insert(Blocker::beside(any).expect("a port the system chose"));
+        Ports {
+            bgp: blocker.addr().port(),
+            ..ports()
+        }
+    };
+    let health = |p: &Ports| format!("health_port = {}", p.health);
+    let (daemon, ports) = start_free_but(&[], choose, health, start).await;
+    let blocker = blocker.expect("chosen with the ports");
+    daemon.ready().await;
+    let readyz = http_get(ports.health, "/readyz").await;
+    assert!(readyz.contains(r#""status":"ok""#), "{readyz}");
+
+    blocker.block();
+    client(&ports)
+        .add_peer(AddPeerParams {
+            md5_password: Some(ironbgp_client::types::Md5Password::new("k").unwrap()),
+            ..AddPeerParams::new("192.0.2.51".parse().unwrap(), 65051)
+        })
+        .await
+        .unwrap();
+    daemon
+        .wait_for("degraded", |r| degraded(r, "bgp_listener_ipv4_down"))
+        .await;
+    let readyz = http_get(ports.health, "/readyz").await;
+    assert!(readyz.starts_with("HTTP/1.1 200 "), "{readyz}");
+    assert!(readyz.contains(r#""status":"degraded""#), "{readyz}");
+    assert!(readyz.contains("bgp_listener_ipv4_down"), "{readyz}");
+    assert!(!readyz.contains("bgp_listener_ipv6_down"), "{readyz}");
+
+    blocker.unblock();
+    daemon
+        .wait_for("recovered", |r| r.status == Status::Ok)
+        .await;
+    let readyz = http_get(ports.health, "/readyz").await;
+    assert!(readyz.contains(r#""status":"ok""#), "{readyz}");
+}
+
 // A metrics exporter installs the process's only metrics recorder, before the
 // management API binds. A start that is given up on because a port was taken
 // leaves it installed, and the next start in the process cannot install its
@@ -1148,7 +1280,7 @@ async fn losing_both_listeners_at_run_time_is_fatal() {
 // and when that process finds a port taken it says so and exits, and another
 // is started.
 
-const FRESH_PROCESS: &str = "IRONBGPD_TEST_FRESH_PROCESS";
+pub(super) const FRESH_PROCESS: &str = "IRONBGPD_TEST_FRESH_PROCESS";
 /// A management port for the first process to find taken, to test the retry.
 const TAKEN_MANAGEMENT_PORT: &str = "IRONBGPD_TEST_TAKEN_MANAGEMENT_PORT";
 const PORT_CONFLICT: &str = "PORT_CONFLICT";
@@ -1158,7 +1290,7 @@ const METRICS_TEST: &str =
 /// Runs `test` in processes of its own until one does not find a port taken.
 /// Returns how many it took. `taken_management_port` is what the first is
 /// told to use for the management API.
-fn in_fresh_process(test: &str, taken_management_port: Option<u16>) -> usize {
+pub(super) fn in_fresh_process(test: &str, taken_management_port: Option<u16>) -> usize {
     let exe = std::env::current_exe().unwrap();
     for attempt in 1..=START_ATTEMPTS {
         let mut command = std::process::Command::new(&exe);
@@ -1199,7 +1331,7 @@ async fn start_with_metrics() -> Daemon {
         ports.grpc = taken;
     }
     let lines = |p: &Ports| format!("metrics_port = {}", p.metrics);
-    match start_once(ports, &lines, Kernel::healthy()).await {
+    match start_once(ports, &[], &lines, &start).await {
         Ok((daemon, _)) => daemon,
         Err(conflict) => panic!("{PORT_CONFLICT}: {conflict}"),
     }
@@ -1227,7 +1359,8 @@ async fn losing_a_running_metrics_exporter_is_degraded() {
 #[tokio::test]
 async fn a_metrics_start_that_found_a_port_taken_runs_again_in_a_new_process() {
     let (_taken, port) = taken_loopback_port();
-    assert_eq!(in_fresh_process(METRICS_TEST, Some(port)), 2);
+    // At least: the second may find a port taken too, by another process.
+    assert!(in_fresh_process(METRICS_TEST, Some(port)) >= 2);
 }
 
 #[tokio::test]
@@ -1236,21 +1369,14 @@ async fn a_command_processor_panic_is_fatal_and_named() {
     daemon.ready().await;
     let mut client = client(&ports);
     // The session factory panics for this peer, inside the processor.
-    let doomed = AddPeerParams {
-        address: DOOMED_PEER.parse().unwrap(),
-        remote_as: 65099,
-        port: None,
-        import_default: None,
-        export_default: None,
-        md5_password: None,
-        originated_next_hop_v4: Default::default(),
-        originated_next_hop_v6: Default::default(),
-        advertisement_interval: None,
-    };
+    let doomed = AddPeerParams::new(DOOMED_PEER.parse().unwrap(), 65099);
     // Retried while the server is still starting to accept.
-    while client.add_peer(doomed.clone()).await.is_err() {
+    while client.list_peers().await.is_err() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The caller is not told that the peer was added, nor left waiting. The
+    // daemon may be gone before the answer is sent.
+    client.add_peer(doomed).await.expect_err("the add panicked");
     let (failure, _) = daemon.fatal().await;
     assert_eq!(failure.cause, Cause::TaskLost(Task::CommandProcessor));
     assert!(failure.detail.contains("injected"), "{}", failure.detail);
@@ -1409,8 +1535,495 @@ async fn failed_kernel_writes_are_reported_until_a_later_write_succeeds() {
     }
 }
 
+// ── No route writer (issue #313) ─────────────────────────────────────────
+//
+// The daemon runs on what `open_kernel_fib` itself hands it. Expected results
+// come from RFC 4271 §9.1.2, "If the NEXT_HOP attribute of a BGP route depicts
+// an address that is not resolvable [...] the BGP route MUST be excluded from
+// the Phase 2 decision function", and §9.1.2.1, resolvable "if the Routing
+// Table contains at least one resolvable route" that matches it. Neither asks
+// whether the speaker can write to that table.
+
+/// What the kernel integration hands the daemon when the route writer cannot
+/// be opened and the table is read by `track`.
+#[cfg(target_os = "linux")]
+async fn parts_without_writer<T>(
+    track: impl FnOnce(ironbgp_sys::KernelFib) -> T,
+) -> KernelFibParts<ironbgp_sys::FibWriter>
+where
+    T: Future<Output = io::Result<()>> + Send + 'static,
+{
+    super::bootstrap::open_kernel_fib(
+        config::FibTables {
+            install: 254,
+            next_hop: 254,
+        },
+        20,
+        // Not reached: the record is for a writer.
+        super::bootstrap::RouteInstall::Recorded(None),
+        |_, _| Err(io::Error::other("injected: no route writer")),
+        track,
+    )
+    .await
+}
+
+/// A daemon on [`parts_without_writer`].
+#[cfg(target_os = "linux")]
+async fn daemon_without_writer<T>(track: fn(ironbgp_sys::KernelFib) -> T) -> (Daemon, IronbgpClient)
+where
+    T: Future<Output = io::Result<()>> + Send + 'static,
+{
+    let (daemon, ports) = start_free_by(
+        Vec::new(),
+        |_| String::new(),
+        |mut cfg| {
+            // RFC 8212 §3: an eBGP peer is sent nothing without a policy.
+            cfg.peers[0].export_default = Some(config::ExportDefault::Accept);
+            // Our next hop for IPv6 routes, which the IPv4 session has none of.
+            // No route here uses it: one of our own addresses resolves for an
+            // originated route whatever the kernel table holds (§5.1.3).
+            cfg.daemon.local_ipv6 = Some("2001:db8::ffff".parse().unwrap());
+            start_on(cfg, parts_without_writer(track), Kernel::without_writer())
+        },
+    )
+    .await;
+    (daemon, client(&ports))
+}
+
+fn detail<'a>(report: &'a Report, reason: &str) -> &'a str {
+    let found = report.degraded.iter().find(|r| r.reason == reason);
+    found.and_then(|r| r.detail.as_deref()).unwrap_or("")
+}
+
+/// The peer comes up with both families and announces each prefix with the
+/// next hop beside it. Returns every UPDATE the peer is sent.
+#[cfg(target_os = "linux")]
+async fn learn(daemon: &Daemon, routes: &[(&str, &str)]) -> Arc<Mutex<Vec<UpdateMessage>>> {
+    use ironbgp_session::message::{MpReachNlri, Prefix};
+    use ironbgp_types::{AfiSafi, NextHop};
+
+    let SessionEvent::Established(mut info) = established() else {
+        unreachable!()
+    };
+    info.peer_capabilities.extend([
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+    ]);
+    let (updates, mut queued) = mpsc::channel(8);
+    info.updates = Some(SessionUpdates {
+        sender: UpdateSender(updates),
+        written: UpdatesWritten::default(),
+        progress: SendProgress::default(),
+    });
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&sent);
+    tokio::spawn(async move {
+        while let Some(update) = queued.recv().await {
+            log.lock().unwrap().push(update);
+        }
+    });
+    daemon.emit(SessionEvent::Established(info)).await;
+    for (prefix, next_hop) in routes {
+        let mut attributes = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(65002)])),
+        ];
+        let mut announced = vec![];
+        match next_hop.parse().unwrap() {
+            IpAddr::V4(next_hop) => {
+                attributes.push(PathAttribute::NextHop(next_hop));
+                announced.push(prefix.parse().unwrap());
+            }
+            IpAddr::V6(next_hop) => attributes.push(PathAttribute::MpReachNlri(MpReachNlri {
+                afi_safi: AfiSafi::IPV6_UNICAST,
+                next_hop: NextHop::V6(next_hop),
+                prefixes: vec![Prefix::V6(prefix.parse().unwrap())],
+            })),
+        }
+        daemon
+            .emit(SessionEvent::RouteUpdate(UpdateMessage {
+                withdrawn: vec![],
+                attributes,
+                announced,
+            }))
+            .await;
+    }
+    sent
+}
+
+/// Originates `prefix` with `next_hop` through the management API.
+#[cfg(target_os = "linux")]
+async fn originate(client: &mut IronbgpClient, prefix: &str, next_hop: &str) {
+    let params = ironbgp_client::types::OriginateRouteParams {
+        prefix: prefix.into(),
+        next_hop: next_hop.into(),
+        origin: ironbgp_client::types::Origin::Igp,
+        communities: vec![],
+        large_communities: vec![],
+        extended_communities: vec![],
+        local_pref: None,
+        med: None,
+        next_hop_requirement: Default::default(),
+    };
+    client.originate_route(params).await.unwrap();
+}
+
+/// Every prefix announced in `sent`, in either family, sorted.
+#[cfg(target_os = "linux")]
+fn announced(sent: &Mutex<Vec<UpdateMessage>>) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for update in sent.lock().unwrap().iter() {
+        prefixes.extend(update.announced.iter().map(ToString::to_string));
+        for attribute in &update.attributes {
+            if let PathAttribute::MpReachNlri(reach) = attribute {
+                prefixes.extend(reach.prefixes.iter().map(|p| match p {
+                    ironbgp_session::message::Prefix::V4(p) => p.to_string(),
+                    ironbgp_session::message::Prefix::V6(p) => p.to_string(),
+                }));
+            }
+        }
+    }
+    prefixes.sort();
+    prefixes
+}
+
+/// Waits until the daemon has a route for each of `prefixes` and has selected
+/// those for `selected` and no others. A lookup that fails says nothing about
+/// selection, so it never counts as a route not selected.
+#[cfg(target_os = "linux")]
+async fn wait_for_selection(client: &mut IronbgpClient, prefixes: &[&str], selected: &[&str]) {
+    let mut seen = None;
+    let wait = async {
+        loop {
+            // Candidates first: a route is one from the same step that decides
+            // whether it is selected, so none is taken for unselected early.
+            let mut received = 0;
+            for prefix in prefixes {
+                let candidates = client.list_candidates(prefix).await;
+                received += usize::from(candidates.is_ok_and(|c| c.len() == 1));
+            }
+            let mut best = Vec::new();
+            let mut failed = Vec::new();
+            for prefix in prefixes {
+                match client.get_best_route(prefix).await {
+                    Ok(Some(_)) => best.push(*prefix),
+                    Ok(None) => {}
+                    Err(e) => failed.push(format!("{prefix}: {e}")),
+                }
+            }
+            if received == prefixes.len() && failed.is_empty() && best == selected {
+                return;
+            }
+            seen = Some((received, best, failed));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let settled = tokio::time::timeout(HANG_GUARD, wait).await.is_ok();
+    assert!(
+        settled,
+        "wanted {selected:?} of {prefixes:?}; last received, selected and failed: {seen:?}"
+    );
+}
+
+/// A next hop on an attached subnet resolves and one no route covers does not,
+/// in both families, whether or not routes can be written. The peer is sent the
+/// originated routes whose next hop resolves, and only those: a route is not
+/// sent back to the peer it came from.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn next_hops_resolve_in_the_kernel_table_without_a_route_writer() {
+    let (daemon, mut client) = daemon_without_writer(|table| async move {
+        table.load_attached(
+            &[("192.0.2.0".parse().unwrap(), 24)],
+            &[("2001:db8::".parse().unwrap(), 64)],
+        );
+        std::future::pending::<()>().await;
+        drop(table);
+        Ok(())
+    })
+    .await;
+    let sent = learn(
+        &daemon,
+        &[
+            ("203.0.113.0/24", "192.0.2.2"),
+            ("2001:db8:1::/48", "2001:db8::2"),
+            ("198.51.100.0/24", "10.31.4.2"),
+            ("2001:db8:2::/48", "2001:db8:0:4::2"),
+        ],
+    )
+    .await;
+    originate(&mut client, "203.0.112.0/24", "192.0.2.3").await;
+    originate(&mut client, "2001:db8:3::/48", "2001:db8::3").await;
+    originate(&mut client, "198.51.101.0/24", "10.31.4.3").await;
+    wait_for_selection(
+        &mut client,
+        &[
+            "203.0.113.0/24",
+            "2001:db8:1::/48",
+            "198.51.100.0/24",
+            "2001:db8:2::/48",
+            "203.0.112.0/24",
+            "2001:db8:3::/48",
+            "198.51.101.0/24",
+        ],
+        &[
+            "203.0.113.0/24",
+            "2001:db8:1::/48",
+            "203.0.112.0/24",
+            "2001:db8:3::/48",
+        ],
+    )
+    .await;
+    let both = async {
+        while announced(&sent).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let _ = tokio::time::timeout(HANG_GUARD, both).await;
+    assert_eq!(announced(&sent), ["2001:db8:3::/48", "203.0.112.0/24"]);
+}
+
+/// The host's own table is read, over a real netlink socket: the daemon's
+/// tracker is `KernelFib::spawn`, and its first complete read of both families
+/// is signalled.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_kernel_table_is_read_without_a_route_writer() {
+    let mut parts = parts_without_writer(ironbgp_sys::KernelFib::spawn).await;
+    assert!(parts.writer.is_err());
+    let (v4, v6) = parts.oracles.expect("next hops are resolved on Linux");
+    tokio::time::timeout(HANG_GUARD, parts.changes.changed())
+        .await
+        .expect("the kernel table was never read")
+        .expect("nothing reads the kernel table");
+    for oracle in [v4, v6] {
+        assert!(oracle.0.generation() > 0, "over a table nobody reads");
+    }
+}
+
+/// The report says what is missing, the writer, and nothing else: the table is
+/// read, by a task that is watched.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_missing_route_writer_is_the_only_thing_reported() {
+    let (daemon, _) = daemon_without_writer(ironbgp_sys::KernelFib::spawn).await;
+    let report = daemon.ready().await;
+    assert!(
+        daemon.health.watched().contains(&Task::KernelFibTracking),
+        "{:?}",
+        daemon.health.watched()
+    );
+    let why = detail(&report, "kernel_fib_unavailable");
+    assert!(why.contains("injected: no route writer"), "{why}");
+    assert!(why.contains("advertised but not installed"), "{why}");
+    // Waited for: a link going down on this host has the table read again,
+    // which is reported for as long as it takes.
+    daemon
+        .wait_for("degraded by the writer alone", |r| {
+            r.degraded_codes() == ["kernel_fib_unavailable"]
+        })
+        .await;
+}
+
+/// The table cannot be read either, as where the process may not open a
+/// netlink socket. No next hop is known to resolve, so no route is selected,
+/// in either family, and the report says so beside the missing writer.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn without_a_route_writer_or_a_kernel_table_no_route_is_selected() {
+    const REASON: &str = "kernel_fib_tracking_unavailable";
+    let (daemon, mut client) = daemon_without_writer(|_| {
+        std::future::ready(Err(io::Error::other("injected: no netlink")))
+    })
+    .await;
+    let report = daemon.wait_for("reported", |r| degraded(r, REASON)).await;
+    assert!(report.ready, "the FIB is optional: {report:?}");
+    assert!(degraded(&report, "kernel_fib_unavailable"), "{report:?}");
+    let why = detail(&report, REASON);
+    assert!(why.contains("injected: no netlink"), "{why}");
+    assert!(why.contains("not selected or advertised"), "{why}");
+
+    learn(
+        &daemon,
+        &[
+            ("203.0.113.0/24", "192.0.2.1"),
+            ("2001:db8:1::/48", "2001:db8::1"),
+        ],
+    )
+    .await;
+    originate(&mut client, "198.51.100.0/24", "192.0.2.1").await;
+    originate(&mut client, "2001:db8:2::/48", "2001:db8::1").await;
+    wait_for_selection(
+        &mut client,
+        &[
+            "203.0.113.0/24",
+            "2001:db8:1::/48",
+            "198.51.100.0/24",
+            "2001:db8:2::/48",
+        ],
+        &[],
+    )
+    .await;
+}
+
+/// Off Linux `FibWriter::new` returns `Unsupported` (issue #65): the daemon
+/// runs, says that nothing is installed, and counts nothing as installed.
+/// Where the FIB is required it does not start.
+#[tokio::test]
+async fn a_platform_without_a_kernel_table_says_nothing_is_installed() {
+    let parts = || {
+        super::bootstrap::open_kernel_fib(
+            config::FibTables {
+                install: 254,
+                next_hop: 254,
+            },
+            20,
+            super::bootstrap::RouteInstall::Recorded(None),
+            |table, metric| {
+                if cfg!(target_os = "linux") {
+                    Err(io::ErrorKind::Unsupported.into())
+                } else {
+                    ironbgp_sys::FibWriter::new(table, metric)
+                }
+            },
+            |_| std::future::pending::<io::Result<()>>(),
+        )
+    };
+    let error = parts().await.writer.err().map(|e| e.kind());
+    assert_eq!(error, Some(io::ErrorKind::Unsupported));
+
+    let start = |cfg| start_on(cfg, parts(), Kernel::without_writer());
+    let (daemon, _) = start_free_by(Vec::new(), |_| String::new(), start).await;
+    let report = daemon.ready().await;
+    let why = detail(&report, "kernel_fib_unavailable");
+    assert!(why.contains("advertised but not installed"), "{why}");
+
+    let daemon = start(config_with(&ports(), "fib_required = true"));
+    assert_startup_failure(daemon, Startup::FibWriter).await;
+}
+
+/// Issue #187: the snapshot's losses, resynchronisations and checks are
+/// published from the start and as they change.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_snapshots_counts_are_published() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    metrics::with_local_recorder(&recorder, || {
+        runtime.block_on(async {
+            let _parts = parts_without_writer(ironbgp_sys::KernelFib::spawn).await;
+            let read_once = async {
+                loop {
+                    let series = snapshotter.snapshot().into_vec();
+                    let counts = |name: &str| -> Vec<String> {
+                        let named = series.iter().filter(|s| s.0.key().name() == name);
+                        named.map(|s| format!("{:?}", s.3)).collect()
+                    };
+                    if counts("ironbgpd_fib_snapshot_resyncs_total") == ["Counter(1)"] {
+                        assert_eq!(counts("ironbgpd_fib_snapshot_losses_total").len(), 1);
+                        assert_eq!(counts("ironbgpd_fib_snapshot_checks_total").len(), 4);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(HANG_GUARD, read_once)
+                .await
+                .expect("the first read of the table was not counted");
+        });
+    });
+}
+
+/// On a real table: a next hop on a link resolves and one no route covers does
+/// not, in both families, and the routes go when the link does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a disposable network namespace; see fib::kernel_tests"]
+async fn next_hops_resolve_and_follow_the_kernel_without_a_route_writer() {
+    const LINK: &str = "ironbgptest313";
+    const ROUTES: [(&str, &str); 4] = [
+        ("203.0.113.0/24", "10.31.3.2"),
+        ("2001:db8:1::/48", "fd31:3::2"),
+        ("198.51.100.0/24", "10.31.4.2"),
+        ("2001:db8:2::/48", "fd31:4::2"),
+    ];
+    let ip = |args: &str| {
+        let out = std::process::Command::new("ip")
+            .args(args.split(' '))
+            .output()
+            .expect("run ip");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "ip {args}: {stderr}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for line in ip("-o link show up").lines() {
+        let name = line.split(": ").nth(1).unwrap_or_default();
+        assert!(
+            name == "lo" || name.starts_with("ironbgptest"),
+            "refusing to add a link: interface {name:?} is up; run in a disposable network \
+             namespace"
+        );
+    }
+    ip(&format!("link add {LINK} type dummy"));
+    ip(&format!("link set {LINK} up"));
+    ip(&format!("addr add 10.31.3.1/24 dev {LINK}"));
+    ip(&format!("-6 addr add fd31:3::1/64 dev {LINK} nodad"));
+
+    let (daemon, mut client) = daemon_without_writer(ironbgp_sys::KernelFib::spawn).await;
+    learn(&daemon, &ROUTES).await;
+    let prefixes = ROUTES.map(|(prefix, _)| prefix);
+    wait_for_selection(&mut client, &prefixes, &prefixes[..2]).await;
+    ip(&format!("link set {LINK} down"));
+    wait_for_selection(&mut client, &prefixes, &[]).await;
+    ip(&format!("link del {LINK}"));
+}
+
+/// The gauges of selected routes the kernel does not hold are the writer's
+/// counts. Without one there is no series, not a 0 that says every selected
+/// route is installed.
+#[test]
+fn routes_not_installed_are_not_counted_as_zero_without_a_writer() {
+    for writer in [true, false] {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The daemon runs on this thread alone, so on this recorder.
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let kernel = if writer {
+                    Kernel::healthy()
+                } else {
+                    Kernel::without_writer()
+                };
+                let (daemon, _) = start_free_with(|_| String::new(), kernel).await;
+                daemon.ready().await;
+            });
+        });
+        let series = snapshotter.snapshot().into_vec();
+        for gauge in [
+            "ironbgpd_bgp_fib_routes_uninstalled",
+            "ironbgpd_bgp_fib_routes_blocked",
+        ] {
+            let count = series.iter().filter(|s| s.0.key().name() == gauge).count();
+            assert_eq!(
+                count,
+                if writer { 2 } else { 0 },
+                "{gauge}, writer={writer}"
+            );
+        }
+    }
+}
+
 // ── RPKI ─────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy)]
 enum CacheAction {
     /// Close the connection and stop listening.
     Close,
@@ -1420,38 +2033,61 @@ enum CacheAction {
 }
 
 /// An RTR cache that completes one empty synchronization (RFC 8210 §5.5,
-/// §5.8) and then does as it is told.
-async fn rtr_cache() -> (u16, oneshot::Sender<CacheAction>) {
+/// §5.8) with every router that connects, and then does as it is told.
+///
+/// Every one, because a daemon that finds a port taken is started again
+/// ([`start_free_after`]), and the first may have connected already. A cache
+/// that answered only that one left the second waiting (#253).
+async fn rtr_cache() -> (u16, watch::Sender<Option<CacheAction>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (tell, told) = oneshot::channel();
+    let (tell, mut told) = watch::channel(None);
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut reset_query = [0; 8];
-        stream.read_exact(&mut reset_query).await.unwrap();
-        // Version 1, Cache Response (3), Session ID 7, length 8.
-        let mut reply = vec![1, 3, 0, 7, 0, 0, 0, 8];
-        // Version 1, End of Data (7), Session ID 7, length 24, then serial
-        // number and the refresh, retry and expire intervals.
-        reply.extend([1, 7, 0, 7, 0, 0, 0, 24]);
-        for word in [1_u32, 3600, 600, 7200] {
-            reply.extend(word.to_be_bytes());
-        }
-        stream.write_all(&reply).await.unwrap();
-        match told.await {
-            Ok(CacheAction::ChangeSession) => {
-                // Version 1, Serial Notify (0), Session ID 8, length 12,
-                // serial number (§5.2).
-                stream
-                    .write_all(&[1, 0, 0, 8, 0, 0, 0, 12, 0, 0, 0, 2])
-                    .await
-                    .unwrap();
-                let _ = stream.read_to_end(&mut Vec::new()).await;
-            }
-            Ok(CacheAction::Close) | Err(_) => {}
+        loop {
+            let stream = tokio::select! {
+                accepted = listener.accept() => accepted.unwrap().0,
+                action = async { told.wait_for(Option::is_some).await.map(|a| *a) } => {
+                    if let Ok(Some(CacheAction::ChangeSession)) = action {
+                        // Synchronizes nobody from here on, so that what was
+                        // flushed stays flushed.
+                        std::future::pending::<()>().await;
+                    }
+                    return;
+                }
+            };
+            tokio::spawn(rtr_session(stream, told.clone()));
         }
     });
     (port, tell)
+}
+
+/// One router's connection to [`rtr_cache`]. A router that goes away early
+/// ends it.
+async fn rtr_session(
+    mut stream: tokio::net::TcpStream,
+    mut told: watch::Receiver<Option<CacheAction>>,
+) -> std::io::Result<()> {
+    let mut reset_query = [0; 8];
+    stream.read_exact(&mut reset_query).await?;
+    // Version 1, Cache Response (3), Session ID 7, length 8.
+    let mut reply = vec![1, 3, 0, 7, 0, 0, 0, 8];
+    // Version 1, End of Data (7), Session ID 7, length 24, then serial
+    // number and the refresh, retry and expire intervals.
+    reply.extend([1, 7, 0, 7, 0, 0, 0, 24]);
+    for word in [1_u32, 3600, 600, 7200] {
+        reply.extend(word.to_be_bytes());
+    }
+    stream.write_all(&reply).await?;
+    let action = told.wait_for(Option::is_some).await.map(|action| *action);
+    if let Ok(Some(CacheAction::ChangeSession)) = action {
+        // Version 1, Serial Notify (0), Session ID 8, length 12, serial
+        // number (§5.2).
+        stream
+            .write_all(&[1, 0, 0, 8, 0, 0, 0, 12, 0, 0, 0, 2])
+            .await?;
+        stream.read_to_end(&mut Vec::new()).await?;
+    }
+    Ok(())
 }
 
 async fn synchronized(daemon: &Daemon) {
@@ -1490,12 +2126,23 @@ async fn a_disconnect_with_data_still_usable_is_only_degraded() {
     let (daemon, _) = start_free(|_| rpki(port, true)).await;
     synchronized(&daemon).await;
 
-    assert!(tell.send(CacheAction::Close).is_ok());
+    assert!(tell.send(Some(CacheAction::Close)).is_ok());
     let report = daemon
         .wait_for("disconnected", |r| degraded(r, "rpki_cache_disconnected"))
         .await;
     assert!(report.ready, "{report:?}");
     assert!(!unmet(&report, "rpki_data_unavailable"));
+}
+
+/// The cache answers a daemon started after another had connected to it, as
+/// happens when the first found a port taken (#253).
+#[tokio::test]
+async fn the_mock_cache_answers_a_daemon_started_after_another() {
+    let (port, _tell) = rtr_cache().await;
+    let first = tokio::net::TcpStream::connect(("127.0.0.1", port));
+    let _first = first.await.unwrap();
+    let (daemon, _) = start_free(|_| rpki(port, true)).await;
+    synchronized(&daemon).await;
 }
 
 #[tokio::test]
@@ -1504,7 +2151,7 @@ async fn flushed_validation_data_makes_the_daemon_unready_again() {
     let (daemon, _) = start_free(|_| rpki(port, true)).await;
     synchronized(&daemon).await;
 
-    assert!(tell.send(CacheAction::ChangeSession).is_ok());
+    assert!(tell.send(Some(CacheAction::ChangeSession)).is_ok());
     let report = daemon
         .wait_for("flushed", |r| unmet(r, "rpki_data_unavailable"))
         .await;
@@ -1558,7 +2205,7 @@ async fn start_tuned(extra: &str, tune: impl Fn(&mut config::Config)) -> (Daemon
         tune(&mut cfg);
         let daemon = start_with(cfg, Kernel::healthy());
         let report = daemon.settled().await;
-        match port_conflict(&report, false) {
+        match port_conflict(&report, false, &[]) {
             None => return (daemon, ports),
             Some(conflict) => {
                 eprintln!("start {attempt}: {conflict}; trying other ports");
@@ -1856,17 +2503,7 @@ async fn a_session_that_never_closes_is_reported_at_the_deadline() {
     assert!(unmet(&report, "shutting_down"), "{report:?}");
     let mut client = client(&ports);
     let refused = client
-        .add_peer(AddPeerParams {
-            address: "192.0.2.50".parse().unwrap(),
-            remote_as: 65050,
-            port: None,
-            import_default: None,
-            export_default: None,
-            md5_password: None,
-            originated_next_hop_v4: Default::default(),
-            originated_next_hop_v6: Default::default(),
-            advertisement_interval: None,
-        })
+        .add_peer(AddPeerParams::new("192.0.2.50".parse().unwrap(), 65050))
         .await
         .expect_err("a change was accepted during shutdown");
     assert!(refused.to_string().contains("shutting down"), "{refused}");
@@ -2029,7 +2666,6 @@ fn no_profile_aborts_on_panic() {
     }
 }
 
-const HANDLER_PANIC_CHILD: &str = "IRONBGPD_TEST_HANDLER_PANIC_CHILD";
 const HANDLER_PANIC_TEST: &str =
     "daemon::supervision_tests::a_management_handler_panic_exits_the_process_with_an_error_line";
 
@@ -2037,14 +2673,13 @@ const HANDLER_PANIC_TEST: &str =
 /// that names the method and the panic, through `exit_status`, the function
 /// `main` ends with. The test runs itself in a child process, since the
 /// daemon's exit is the end of that process; the injected panic is a test
-/// build's mutant, so the child is this test binary, not `ironbgpd`.
+/// build's mutant, so the child is this test binary, not `ironbgpd`. The panic
+/// itself is one more ERROR line, with where it was (ADR-098).
 #[test]
 fn a_management_handler_panic_exits_the_process_with_an_error_line() {
-    if std::env::var_os(HANDLER_PANIC_CHILD).is_some() {
-        tracing_subscriber::fmt()
-            .with_env_filter(crate::log_filter_for(None))
-            .with_ansi(false)
-            .init();
+    use crate::panic_hook::tests::{child, location, run, scenario, the_report};
+    if scenario().is_some() {
+        let _flush = crate::start_log();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2059,25 +2694,18 @@ fn a_management_handler_panic_exits_the_process_with_an_error_line() {
                 .expect("the daemon kept running")
                 .expect("run_until panicked")
         });
-        std::process::exit(crate::exit_status(exit));
+        crate::log_output::exit(crate::exit_status(exit));
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            HANDLER_PANIC_TEST,
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(HANDLER_PANIC_CHILD, "1")
-        .env_remove("RUST_LOG")
-        .output()
-        .unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.status.code(), Some(1), "{text}");
+    let ended = run(child(HANDLER_PANIC_TEST, "handler"));
+    let text = ended.stdout + &ended.stderr;
+    assert_eq!(ended.status.code(), Some(1), "{text}");
+    let source = include_str!("../grpc_batch.rs");
+    let place = file!().replace("daemon/supervision_tests", "grpc_batch");
+    let injected = "assert!(\n        !active(Mutant::BatchPanicsAfterARun)";
+    let report = the_report(&text, &location(&place, source, injected));
+    assert!(report.contains(BATCH_PANIC), "{report}");
+    // Among the innermost frames, whatever is cut.
+    assert!(report.contains("batch::panic_after_a_run"), "{report}");
     let exiting = text
         .lines()
         .find(|line| line.contains("ironbgpd exiting"))
@@ -2095,3 +2723,6 @@ fn a_management_handler_panic_exits_the_process_with_an_error_line() {
         "{caught}"
     );
 }
+
+#[path = "lost_task_tests.rs"]
+mod lost_task;

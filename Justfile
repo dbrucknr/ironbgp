@@ -6,15 +6,26 @@
 # that "cargo" resolves to nightly before Homebrew's stable binary.
 #
 # `rustup which` is the platform-independent way to locate the real nightly
-# binary regardless of what `cargo` points to in PATH. Backtick variables are
-# lazy — evaluated only when a recipe that uses them is invoked, so running
-# `just test` never requires nightly to be installed.
-nightly-bin    := `rustup which --toolchain nightly cargo | xargs dirname`
-cargo-fuzz-bin := `which cargo-fuzz`
+# binary regardless of what `cargo` points to in PATH. just evaluates both
+# variables for every recipe, so neither may fail, or print, on a machine
+# without them: `just demo` needs no Rust at all.
+nightly-bin    := `rustup which --toolchain nightly cargo 2>/dev/null | sed 's|/cargo$||'`
+cargo-fuzz-bin := `which cargo-fuzz 2>/dev/null || echo cargo-fuzz`
 
 # Show available recipes
 default:
     @just --list
+
+# ── Demo ─────────────────────────────────────────────────────────────────────
+
+# Show ironbgp blocking traffic on a real router. Needs Docker and containerlab.
+# Uses the published image; `just demo --build` builds this checkout instead.
+demo *args:
+    @./scripts/demo.sh {{args}}
+
+# Remove everything `just demo` started.
+demo-down:
+    @./scripts/demo.sh down
 
 # ── Local interop (GoBGP + ironbgpd, no Docker) ────────────────────────────
 
@@ -112,10 +123,7 @@ stress-tests filter count='50' load='':
 # purely `cargo metadata` + a grep, no compilation.
 #
 # Lives in scripts/ rather than inline so CI can call it directly with plain
-# bash — invoking it via `just` would eagerly evaluate every top-level
-# backtick-assigned Justfile variable, including nightly-bin/cargo-fuzz-bin
-# (used only by the fuzz recipes), which fail on a runner that hasn't
-# installed cargo-fuzz/nightly.
+# bash, without installing just.
 check-test-bins:
     ./scripts/check-test-bins.sh
 
@@ -402,8 +410,8 @@ e2e-image-ids:
 # TCP proxy never touches it.  Only ironbgpd's gRPC port is mapped to the
 # host (for IronbgpClient), and HTTP/2 is unaffected by the proxy.
 #
-# Each test allocates its own bridge network name and host ports
-# (alloc_grpc_port/alloc_metrics_port), so tests are safe to run concurrently —
+# Each test has its own bridge network, and Docker chooses its host ports, so
+# tests are safe to run concurrently —
 # CI already does (`--test-threads=4`). --test-threads=8 here assumes a
 # reasonably powerful local machine; lower it if Docker Desktop's resource
 # limits make runs flaky. Requires cargo-nextest — see CONTRIBUTING.md.
@@ -451,6 +459,11 @@ lab-controls *args:
     docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
     cargo run -q -p ironbgp-lab -- controls --speaker-image "$tag" {{args}}
 
+# What the evidence records of a commit show, and what nothing shows (#291).
+# Usage: just lab-records [--commit v0.4.0] [--export FILE.jsonl] [RUN_DIRS...]
+lab-records *args:
+    @cargo run -q -p ironbgp-lab -- records {{args}}
+
 # The route-by-route judge on lab/frr-judge (#287): builds a uniquely tagged
 # ironbgpd image, runs the scenarios, judges every route per family.
 # Usage: just lab-judge --scenario low        (or all, or a,b,c; see --help)
@@ -458,7 +471,7 @@ lab-judge *args:
     #!/usr/bin/env bash
     set -euo pipefail
     tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
     cargo run -q -p ironbgp-lab -- judge --speaker-image "$tag" {{args}}
 
 # The judge's negative controls: a passing baseline, then each mutant (drop,
@@ -469,11 +482,48 @@ lab-judge-controls *args:
     #!/usr/bin/env bash
     set -euo pipefail
     base="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
-    docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base" .
-    docker build --target ironbgpd --build-arg CARGO_FEATURES=ironbgpd/lab-mutants \
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base" .
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd --build-arg CARGO_FEATURES=ironbgpd/lab-mutants \
         -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$base-lab-mutants" .
     cargo run -q -p ironbgp-lab -- judge-controls --speaker-image "$base" \
         --mutant-image "$base-lab-mutants" {{args}}
+
+# The origination soak (#286, lab/soak/README.md): a release image, one run, a
+# report of ten verdicts. The defaults are the 15-minute stage.
+# Usage: just lab-soak --out DIR [--routes N --duration S ...]
+lab-soak *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    cargo run -q --release -p ironbgp-lab -- soak --speaker-image "$tag" {{args}}
+
+# The soak's negative controls: a small run that must pass, then one for each
+# fault, which must fail the verdict that watches for it. About 80 minutes.
+# The latency limits are loose because the machine may be busy, and the RSS
+# limit because so small a process moves by more than 5 % from one cycle to the
+# next: each report says so.
+lab-soak-controls *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="ironbgp-lab:$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty)-$(date +%s)"
+    docker build --build-arg CARGO_PROFILE=release --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t "$tag" .
+    cargo run -q --release -p ironbgp-lab -- soak-controls --speaker-image "$tag" \
+        --routes 20000 --duration 250 --steady 14 --burst 5 --quiet 6 --settle 3 \
+        --toggle 3 --rate 100 --pool 1000 --burst-sizes 100,1000,5000 --burst-gap 1 --router-read 5 \
+        --rest-p99-ms 1000 --load-p99-ms 3000 --latency-samples 20 --rss-growth-pct 25 {{args}}
+
+# Watches a running soak in Grafana (http://127.0.0.1:3000) until Ctrl-C.
+# Usage: just lab-soak-dashboard RUN_DIR
+lab-soak-dashboard run_dir:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export IRONBGP_SOAK_RUN="$(realpath "{{run_dir}}")"
+    export CLAB_LABDIR_BASE="$(mktemp -d)"
+    trap 'containerlab destroy -t lab/soak/dashboard.clab.yml --cleanup; rm -rf "$CLAB_LABDIR_BASE"' EXIT
+    containerlab deploy -t lab/soak/dashboard.clab.yml
+    echo "http://127.0.0.1:${IRONBGP_OBS_GRAFANA_PORT:-3000} - Ctrl-C to stop"
+    sleep infinity
 
 # ── Stress ────────────────────────────────────────────────────────────────────
 
@@ -573,7 +623,7 @@ loadtest mrt_file='' *args:
 # replays a different collector peer's view, then a peer drops and returns,
 # withdraws, and replaces its routes), and requires identical Loc-RIB and peer
 # counters after every phase. See tools/ironbgp-loadtest/src/bin/equivalence.rs.
-# Extra arguments pass through, e.g. to also compare what a peer is sent:
+# Extra arguments pass through, e.g. to also compare everything a peer is sent:
 #   just equivalence ./latest-bview.gz main --limit 300 --observer
 #
 # Check that this tree behaves exactly like a git ref (default main) on a real table
@@ -594,20 +644,54 @@ equivalence mrt_file='' ref='main' *args:
         --baseline-bin target/equivalence/baseline-target/release/ironbgpd \
         --candidate-bin target/release/ironbgpd {{args}}
 
-# The current releases, not the e2e suite's Debian packages.
+# `just equivalence … --churn`: the observer peer's whole UPDATE stream is
+# compared (per prefix, every announcement's exact attribute bytes and every
+# withdrawal, step by step), through extra phases: an export-policy change
+# toward it and a Graceful Restart of a loader. A full table takes minutes;
+# `--limit 200000` is quicker. See tools/ironbgp-loadtest/README.md.
 #
-# Build the BIRD, FRR and GoBGP images the head-to-head benchmark runs
+# Check that this tree sends peers exactly what a git ref (default main) sends
+wire-diff mrt_file='' ref='main' *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "{{mrt_file}}" ]; then
+        echo "Usage: just wire-diff ./latest-bview.gz [git-ref] [equivalence options…]"
+        exit 1
+    fi
+    just equivalence "{{mrt_file}}" "{{ref}}" --churn {{args}}
+
+# Patches one community onto one prefix in a throwaway worktree of `ref`
+# (default HEAD) and passes only if `wire-diff`'s comparison reports it.
+# See scripts/wire-diff-control.sh.
+#
+# Negative control: show that wire-diff catches one changed community
+wire-diff-control mrt_file='' ref='HEAD' *args:
+    ./scripts/wire-diff-control.sh "{{mrt_file}}" "{{ref}}" {{args}}
+
+# The current releases, not the e2e suite's Debian packages. Versions and
+# sources: tools/ironbgp-loadtest/HEADTOHEAD.md. Holo builds from source
+# (several minutes the first time).
+#
+# Build the BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo images the head-to-head benchmark runs
 headtohead-images:
     docker build -t h2h-bird:3.4.1 --build-arg BIRD_VERSION=3.4.1 \
         -f tools/ironbgp-loadtest/headtohead/Dockerfile.bird tools/ironbgp-loadtest/headtohead
     docker pull quay.io/frrouting/frr:10.7.1
     docker build -t h2h-gobgp:4.12.0 --build-arg GOBGP_VERSION=4.12.0 \
         -f tools/ironbgp-e2e/Dockerfile tools/ironbgp-e2e
+    docker build -t h2h-openbgpd:9.3 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.openbgpd tools/ironbgp-loadtest/headtohead
+    docker build -t h2h-rustybgp:0.2.0 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.rustybgp tools/ironbgp-loadtest/headtohead
+    docker build -t h2h-holo:0.9.0 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.holo tools/ironbgp-loadtest/headtohead
+    docker build -t h2h-exabgp:5.0.15 \
+        -f tools/ironbgp-loadtest/headtohead/Dockerfile.exabgp tools/ironbgp-loadtest/headtohead
 
 # Linux and Docker. Method and results: tools/ironbgp-loadtest/HEADTOHEAD.md.
 # Extra arguments pass through, e.g. `--peers 1 --runs 1`.
 #
-# Same full-table workload against ironbgpd, BIRD, FRR and GoBGP
+# Same full-table workload against ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, RustyBGP and Holo
 headtohead mrt_file='' *args: headtohead-images
     #!/usr/bin/env bash
     set -euo pipefail
@@ -617,6 +701,23 @@ headtohead mrt_file='' *args: headtohead-images
     fi
     cargo build --release -p ironbgpd -p ironbgp-loadtest
     ./target/release/headtohead --mrt "{{mrt_file}}" {{args}}
+
+# Linux and Docker. Method and results: tools/ironbgp-loadtest/HEADTOHEAD.md.
+# Extra arguments pass through, e.g. `--routes 100000 --runs 1`.
+#
+# Time ironbgpd, BIRD, FRR, GoBGP, OpenBGPD, ExaBGP and RustyBGP sending N routes to a BIRD receiver
+headtohead-outbound *args: headtohead-images
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
+    ./target/release/headtohead --mode outbound {{args}}
+
+# Linux and Docker. Method: tools/ironbgp-loadtest/HEADTOHEAD.md. Needs the
+# BIRD, FRR and GoBGP images of `just headtohead-images`. Extra arguments pass
+# through, e.g. `--scenario "best path"` or `--daemons ironbgpd,bird`.
+#
+# Scripted BGP events into ironbgpd, BIRD, FRR and GoBGP, each outcome compared with the RFCs
+headtohead-reference *args:
+    cargo build --release -p ironbgpd -p ironbgp-loadtest
+    ./target/release/headtohead --mode reference {{args}}
 
 # A seeded, synthetic multi-peer workload against a real ironbgpd, judged by
 # what the peers receive. Needs 127.0.0.2-9 (Linux has them; on macOS see
@@ -646,7 +747,7 @@ fuzz-build:
 # Corpus dirs aren't committed (see .gitignore) — cargo-fuzz errors if the
 # target directory doesn't exist, so create it on a fresh clone / cache miss.
 fuzz-smoke: fuzz-build
-    mkdir -p tools/ironbgp-fuzz/corpus/session_framing tools/ironbgp-fuzz/corpus/session_message tools/ironbgp-fuzz/corpus/rtr_pdu tools/ironbgp-fuzz/corpus/bmp_stream tools/ironbgp-fuzz/corpus/client_convert tools/ironbgp-fuzz/corpus/update_rfc7606 tools/ironbgp-fuzz/corpus/open_negotiation tools/ironbgp-fuzz/corpus/prefix_text tools/ironbgp-fuzz/corpus/originated_store tools/ironbgp-fuzz/corpus/fib_journal
+    mkdir -p tools/ironbgp-fuzz/corpus/session_framing tools/ironbgp-fuzz/corpus/session_message tools/ironbgp-fuzz/corpus/rtr_pdu tools/ironbgp-fuzz/corpus/bmp_stream tools/ironbgp-fuzz/corpus/client_convert tools/ironbgp-fuzz/corpus/update_rfc7606 tools/ironbgp-fuzz/corpus/open_negotiation tools/ironbgp-fuzz/corpus/prefix_text tools/ironbgp-fuzz/corpus/fib_journal tools/ironbgp-fuzz/corpus/rib_interner tools/ironbgp-fuzz/corpus/loc_rib_peer_index
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_framing tools/ironbgp-fuzz/corpus/session_framing -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz session_message tools/ironbgp-fuzz/corpus/session_message -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz rtr_pdu tools/ironbgp-fuzz/corpus/rtr_pdu -- -max_total_time=60
@@ -655,8 +756,9 @@ fuzz-smoke: fuzz-build
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz update_rfc7606 tools/ironbgp-fuzz/corpus/update_rfc7606 -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz open_negotiation tools/ironbgp-fuzz/corpus/open_negotiation -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz prefix_text tools/ironbgp-fuzz/corpus/prefix_text -- -max_total_time=60
-    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz originated_store tools/ironbgp-fuzz/corpus/originated_store -- -max_total_time=60
     PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz fib_journal tools/ironbgp-fuzz/corpus/fib_journal -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz rib_interner tools/ironbgp-fuzz/corpus/rib_interner -- -max_total_time=60
+    PATH="{{nightly-bin}}:$PATH" {{cargo-fuzz-bin}} run --fuzz-dir tools/ironbgp-fuzz loc_rib_peer_index tools/ironbgp-fuzz/corpus/loc_rib_peer_index -- -max_total_time=60
 
 # Extended fuzzing of the framing decode path — runs until Ctrl-C, grows corpus
 fuzz-framing corpus="tools/ironbgp-fuzz/corpus/session_framing":
@@ -680,3 +782,10 @@ fuzz-rtr-pdu corpus="tools/ironbgp-fuzz/corpus/rtr_pdu":
 capacity *ARGS:
     cargo build --release -p ironbgpd -p ironbgp-stress
     ./target/release/capacity {{ARGS}}
+
+# Where ironbgpd gives out, and whether it does so safely: `climb`, `exhaust`,
+# `bursts` and `controls`. No Docker. See tools/ironbgp-stress/README.md.
+#   just limits climb --family ipv6
+limits *ARGS:
+    cargo build --release -p ironbgpd -p ironbgp-stress
+    ./target/release/limits {{ARGS}}

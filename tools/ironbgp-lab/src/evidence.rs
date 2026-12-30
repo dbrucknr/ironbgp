@@ -45,6 +45,18 @@ impl RunDir {
         })
     }
 
+    /// The run directory at `root`, which exists, for a step that writes into
+    /// it by itself. The caller has to look at `write_errors`, and leaves the
+    /// numbered observations to the run's own.
+    #[must_use]
+    pub fn existing(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            next_obs: 0,
+            write_errors: Vec::new(),
+        }
+    }
+
     /// Writes `rel` under the run directory and returns `rel`. A failure is
     /// remembered and fails the collection.
     pub fn write(&mut self, rel: &str, contents: impl AsRef<[u8]>) -> String {

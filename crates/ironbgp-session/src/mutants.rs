@@ -19,6 +19,9 @@ pub(crate) enum Mutant {
     /// ignores the `TcpConnected` and OPEN that follow, so the candidate is
     /// never answered.
     HalfOpenAdoptionInIdle,
+    /// A second connection's valid OPEN waits, unanswered, for as long as the
+    /// session's own connection is in `OpenSent`, as before #791.
+    SecondConnectionWaitsInOpenSent,
     /// A validated candidate is adopted in Idle even when no automatic
     /// restart is pending, starting a session that was to stay down.
     HeldDownSessionRevived,
@@ -26,6 +29,22 @@ pub(crate) enum Mutant {
     /// whose OPEN carried any Graceful Restart capability, as before #531:
     /// one with no family, or whose last instance lists none, included.
     CollisionOverrideOnAnyGracefulRestart,
+    /// Every event that a `LineBudget` bounds is logged in full, as before
+    /// #596 and #651.
+    LinesUnbounded,
+    /// A connection the session or the listener refuses is not counted.
+    RefusalUncounted,
+    /// The jitter factor is from 0.5 to 1.0, not RFC 4271 §10's 0.75 to 1.0.
+    JitterFactorOutOfRange,
+    /// The jitter factor is drawn once for each session, not each time a timer
+    /// is set (RFC 4271 §10).
+    JitterDrawnOnce,
+    /// The `HoldTimer` gets jitter too, so it expires before the negotiated
+    /// `HoldTime` (RFC 4271 §6.5).
+    JitterOnHoldTimer,
+    /// Jitter takes a one-second KEEPALIVE interval below one second (RFC 4271
+    /// §4.4).
+    KeepaliveJitterHasNoFloor,
 }
 
 #[cfg(test)]

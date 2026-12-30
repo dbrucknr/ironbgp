@@ -14,6 +14,7 @@ use clap::ValueEnum;
 use serde::Serialize;
 
 use super::driver::{Cut, Driver, Mutant, Req};
+use super::limit::{Action, Mode};
 use super::model::{Attrs, Family, Net, Origin, What, community};
 use super::run::Opts;
 use crate::exec::{docker_exec, now, run};
@@ -32,6 +33,11 @@ pub enum Scenario {
     Flips,
     /// Covering and overlapping prefixes changed independently.
     Overlap,
+    /// Blocks replaced by overlapping ones, make before break, behind a
+    /// large batch: a /24 split into /25s, into /32s, into /25s then /26s,
+    /// and by single calls, then each merged back, behind a large
+    /// withdrawal (`judge.wire.coverage`, #673).
+    Replace,
     /// Changes that land on batch boundaries (the daemon's and the driver's).
     BatchBoundary,
     /// The controller disconnects mid-batch, reconnects and sends again.
@@ -80,6 +86,16 @@ pub enum Scenario {
     /// is wanted; the new process gets the resulting table. The router must
     /// end with exactly that table.
     SpeakerOutage,
+    /// `--graceful-restart` only: `speaker-outage` with a controller that
+    /// reconciles. Once the new session is Established, and while its initial
+    /// update is still being sent, the controller asks again, one call each,
+    /// for the removals it decided during the outage, which the new process
+    /// never held. ADR-103: each must reach the router before End-of-RIB
+    /// (`judge.gr.reconciled`). Needs a table whose initial update outlasts
+    /// the controller's reaction (`--restart-routes`, some 100,000). The only
+    /// scenario that fails without ADR-103: where End-of-RIB comes within the
+    /// withdrawal limit, `restart` passes either way.
+    OutageReconcile,
     /// The speaker's host is lost: its side of the link goes silent (no
     /// FIN, no RST) and its container is destroyed, for longer than the
     /// Hold Time, so the router's Hold Timer detects it. While it is down
@@ -96,6 +112,40 @@ pub enum Scenario {
     /// retry can bring the session back; the router must end with exactly
     /// the controller's table (`judge.corrected_peer`).
     CorrectedPeer,
+    /// The router's maximum-prefix limit crossed by a burst, the router set
+    /// to log only (`limit.rs`).
+    LimitWarn,
+    /// The same, the router set to end the session.
+    LimitTeardown,
+    /// The same, with a time after which the session may come back.
+    LimitTimer,
+    /// The same, the router set to drop what is over the limit (XR, Junos).
+    LimitDiscard,
+    /// The same, the router set to hide it (Junos).
+    LimitHide,
+    /// Routes the import policy refuses take the received count, and not the
+    /// accepted one, over the limit.
+    LimitCounts,
+    /// ironbgpd's own limit (`max_originated_routes_v4`) below the router's,
+    /// and a controller that asks for more.
+    LimitOwn,
+    /// `--graceful-restart` only: as `restart`'s first stop, with
+    /// `shutdown_mode = "withdraw"`. The SIGTERM ends the session with a
+    /// Hard Reset (a Cease without "N", ADR-026), so the router must remove
+    /// the routes at the stop (RFC 8538 §3.2, RFC 4724 §4).
+    WithdrawStop,
+    /// `--graceful-restart` only: `restart` (SIGTERM, then SIGKILL) without
+    /// `forwarding_state_after_crash`. The router keeps the routes stale
+    /// while the speaker is down; the new process's OPEN has F = 0 (RFC 4724
+    /// §4.1), so the router removes them at that OPEN (§4.2) and the replay
+    /// installs them again.
+    RetainNoF,
+    /// `--graceful-restart` only: ironbgpd killed (SIGKILL), and the
+    /// controller's replay paced over `replay_timeout` and 30 s more, so the
+    /// timeout starts the session with part of the table (F = 0, ADR-073's
+    /// amendment), the rest follows, and the late `CompleteReplay` answers
+    /// `TIMED_OUT`. End-of-RIB comes only after it (ADR-062).
+    SlowReplay,
 }
 
 impl Scenario {
@@ -134,26 +184,120 @@ impl Scenario {
                 | Scenario::PartitionLong
                 | Scenario::RouterRestart
                 | Scenario::SpeakerOutage
+                | Scenario::OutageReconcile
                 | Scenario::HostLoss
                 | Scenario::CorrectedPeer
-        )
+                | Scenario::WithdrawStop
+                | Scenario::RetainNoF
+                | Scenario::SlowReplay
+        ) || self.limit().is_some_and(Mode::ends_sessions)
     }
 
-    /// Whether the scenario can run against `router`: every one can since
-    /// the partitions cut BGP alone at `XRd` (`link_qdisc`).
+    /// Restarts that try one of the speaker's Graceful Restart settings, so
+    /// they mean nothing without it. `all` leaves them out; `restarts`
+    /// runs them.
+    #[must_use]
+    pub fn needs_graceful_restart(self) -> bool {
+        Self::RESTARTS.contains(&self) || self == Scenario::OutageReconcile
+    }
+
+    /// Whether the controller reconciles after an outage
+    /// (`judge.gr.reconciled`).
+    #[must_use]
+    pub fn reconciles(self) -> bool {
+        self == Scenario::OutageReconcile
+    }
+
+    /// The scenarios whose table `--restart-routes` sizes.
+    #[must_use]
+    pub fn takes_restart_routes(self) -> bool {
+        matches!(
+            self,
+            Scenario::Restart | Scenario::SpeakerOutage | Scenario::HostLoss
+        ) || self.needs_graceful_restart()
+    }
+
+    /// The scenarios `--scenario restarts` runs, in order.
+    pub const RESTARTS: [Scenario; 3] = [
+        Scenario::WithdrawStop,
+        Scenario::RetainNoF,
+        Scenario::SlowReplay,
+    ];
+
+    /// Settings this scenario changes in the speaker's `--graceful-restart`
+    /// configuration (`run::GR_SPEAKER`): `(key, value)`, applied before a
+    /// mutant's. `forwarding_state_after_crash` needs `retain`, so a
+    /// `withdraw` stop turns it off too.
+    #[must_use]
+    pub fn gr_settings(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Scenario::WithdrawStop => &[
+                ("shutdown_mode", "\"withdraw\""),
+                ("forwarding_state_after_crash", "false"),
+            ],
+            Scenario::RetainNoF => &[("forwarding_state_after_crash", "false")],
+            _ => &[],
+        }
+    }
+
+    /// Whether this scenario's speaker has `forwarding_state_after_crash =
+    /// "replay"` (`checks::Gr::replay_f`): what its configuration says, not
+    /// what a mutant makes of it.
+    #[must_use]
+    pub fn replay_f(self) -> bool {
+        !self
+            .gr_settings()
+            .iter()
+            .any(|(k, v)| *k == "forwarding_state_after_crash" && *v == "false")
+    }
+
+    /// The limit scenarios, and what each tries.
+    #[must_use]
+    pub fn limit(self) -> Option<Mode> {
+        Some(match self {
+            Scenario::LimitWarn => Mode::At(Action::Warn),
+            Scenario::LimitTeardown => Mode::At(Action::Teardown),
+            Scenario::LimitTimer => Mode::At(Action::Timer),
+            Scenario::LimitDiscard => Mode::At(Action::Discard),
+            Scenario::LimitHide => Mode::At(Action::Hide),
+            Scenario::LimitCounts => Mode::Counts,
+            Scenario::LimitOwn => Mode::Own,
+            _ => return None,
+        })
+    }
+
+    /// Whether the scenario can run against `router`: the limits that keep
+    /// the session need a router with that action.
     #[must_use]
     pub fn runs_on(self, router: super::router::Kind) -> bool {
-        let _ = router;
-        true
+        use super::router::Kind;
+        match self {
+            Scenario::LimitDiscard => router != Kind::Frr,
+            Scenario::LimitHide => router == Kind::Vjunos,
+            _ => true,
+        }
     }
 
+    /// The scenarios `--scenario limits` runs, in order. `all` leaves them
+    /// out: each is about the router's configuration as much as ironbgpd.
+    pub const LIMITS: [Scenario; 7] = [
+        Scenario::LimitWarn,
+        Scenario::LimitTeardown,
+        Scenario::LimitTimer,
+        Scenario::LimitDiscard,
+        Scenario::LimitHide,
+        Scenario::LimitCounts,
+        Scenario::LimitOwn,
+    ];
+
     /// The scenarios `--scenario all` runs, in order.
-    pub const ALL: [Scenario; 22] = [
+    pub const ALL: [Scenario; 23] = [
         Scenario::Low,
         Scenario::V4Only,
         Scenario::V6Only,
         Scenario::Refusal,
         Scenario::Overlap,
+        Scenario::Replace,
         Scenario::Flips,
         Scenario::BatchBoundary,
         Scenario::Reconnect,
@@ -187,10 +331,12 @@ impl Scenario {
             Scenario::Load => load(ctx).await,
             Scenario::Flips => flips(ctx).await,
             Scenario::Overlap => overlap(ctx).await,
+            Scenario::Replace => replace(ctx).await,
             Scenario::BatchBoundary => batch_boundary(ctx).await,
             Scenario::Reconnect => reconnect(ctx).await,
             Scenario::Flap => flap(ctx).await,
-            Scenario::Restart => restart(ctx).await,
+            // `retain-no-f` is `restart` with one setting changed.
+            Scenario::Restart | Scenario::RetainNoF => restart(ctx).await,
             Scenario::Refusal => refusal(ctx).await,
             Scenario::PolicyReject => policy(ctx, false).await,
             Scenario::PolicyAccept => policy(ctx, true).await,
@@ -200,9 +346,22 @@ impl Scenario {
             Scenario::ControllerRestart => controller_restart(ctx).await,
             Scenario::Duplicates => duplicates(ctx).await,
             Scenario::Cuts => cuts(ctx).await,
-            Scenario::SpeakerOutage => speaker_outage(ctx).await,
+            Scenario::SpeakerOutage => speaker_outage(ctx, false).await,
+            Scenario::OutageReconcile => speaker_outage(ctx, true).await,
             Scenario::HostLoss => host_loss(ctx).await,
             Scenario::CorrectedPeer => corrected_peer(ctx).await,
+            Scenario::WithdrawStop => withdraw_stop(ctx).await,
+            Scenario::SlowReplay => slow_replay(ctx).await,
+            Scenario::LimitWarn
+            | Scenario::LimitTeardown
+            | Scenario::LimitTimer
+            | Scenario::LimitDiscard
+            | Scenario::LimitHide
+            | Scenario::LimitCounts
+            | Scenario::LimitOwn => match self.limit() {
+                Some(mode) => super::limit::drive(ctx, mode).await,
+                None => Err("not a limit scenario".into()),
+            },
         }
     }
 }
@@ -218,8 +377,9 @@ pub struct Ctx<'a> {
     /// Times ironbgpd will have started: 1, plus each restart.
     pub starts: usize,
     /// The router's table read while the session was down
-    /// (`run::reads_outage`): what it retained.
-    pub outage_reads: Vec<(f64, BTreeMap<Family, super::rib::Rib>)>,
+    /// (`run::reads_outage`): what it retained. Saved as they are made
+    /// (`outage`).
+    pub outage_reads: Vec<super::outage::Read>,
     /// The run's directory: `host-loss` keeps the speaker's state directory
     /// there (`speaker-state`, the topology's IRONBGP_LAB_SPEAKER_STATE).
     pub run_dir: std::path::PathBuf,
@@ -232,6 +392,8 @@ pub struct Ctx<'a> {
     /// `corrected-peer`: what the harness did and saw
     /// (`judge.corrected_peer`).
     pub corrected: Option<super::corrected::Corrected>,
+    /// The limit scenarios: what the harness did and saw (`judge.limit.*`).
+    pub limited: Option<super::limit::Limited>,
 }
 
 impl Ctx<'_> {
@@ -246,6 +408,13 @@ impl Ctx<'_> {
     /// Waits until the router reports the session Established in both
     /// families again.
     async fn wait_session(&self, timeout: f64) -> Result<(), String> {
+        self.wait_session_every(timeout, Duration::from_millis(200))
+            .await
+    }
+
+    /// As `wait_session`, asking the router every `every`: shorter for a
+    /// controller that acts the moment the session is up.
+    async fn wait_session_every(&self, timeout: f64, every: Duration) -> Result<(), String> {
         let deadline = now() + timeout;
         loop {
             if self.router.established().await {
@@ -254,7 +423,7 @@ impl Ctx<'_> {
             if now() > deadline {
                 return Err(format!("session not Established again within {timeout} s"));
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(every).await;
         }
     }
 
@@ -331,7 +500,9 @@ impl Ctx<'_> {
             ));
         }
         let t = now();
-        let (ribs, _) = self.router.read(None, "outage").await?;
+        let tag = super::outage::tag(self.outage_reads.len());
+        let mut dir = crate::evidence::RunDir::existing(&self.run_dir);
+        let (ribs, _) = self.router.read(Some(&mut dir), &tag).await?;
         self.driver.note(
             phase,
             &format!(
@@ -341,7 +512,24 @@ impl Ctx<'_> {
             ),
         )?;
         self.outage_reads.push((t, ribs));
-        Ok(())
+        super::outage::save_index(&mut dir, &self.outage_reads);
+        if !dir.write_errors.is_empty() {
+            return Err(format!("{phase}: {}", dir.write_errors.join("; ")));
+        }
+        // The replay waited for this read, which a real controller does not.
+        self.driver.mark(phase, What::Paused { since: t })
+    }
+
+    /// Waits until ironbgpd has handed the router's session the whole table
+    /// (`Driver::wait_table_sent`), within the latency limit, and notes how
+    /// long that took. Before a stop: a large table takes longer to send
+    /// than the scenarios' soaks.
+    async fn table_sent(&mut self, phase: &str) -> Result<(), String> {
+        let s = self.driver.wait_table_sent(self.opts.latency_limit).await?;
+        self.driver.note(
+            phase,
+            &format!("ironbgpd's table all sent, {s:.1} s after asking"),
+        )
     }
 
     /// Stops ironbgpd with `signal`, waits for the entrypoint to start it
@@ -465,6 +653,15 @@ impl Ctx<'_> {
 
     /// The hold time the session negotiated, from the router.
     async fn hold_time(&self) -> Result<f64, String> {
+        if self.router.kind == super::router::Kind::Vjunos {
+            return self
+                .router
+                .junos_neighbor()
+                .await?
+                .and_then(|n| n.hold)
+                .filter(|h| *h > 0.0)
+                .ok_or_else(|| "no hold time in show bgp neighbor".to_owned());
+        }
         if self.router.kind == super::router::Kind::Xrd {
             let out = docker_exec(
                 &self.router.container,
@@ -580,7 +777,7 @@ fn net(s: &str) -> Net {
 
 /// Small-scenario prefix `i` of `f`: IPv4 /32s from 198.18.0.0/17, IPv6
 /// /64s from 2001:db8:1000::/36.
-fn small(f: Family, i: usize) -> Net {
+pub(super) fn small(f: Family, i: usize) -> Net {
     match f {
         Family::Ipv4 => net("198.18.0.0/17").nth(32, i as u128),
         Family::Ipv6 => net("2001:db8:1000::/36").nth(64, i as u128),
@@ -588,7 +785,7 @@ fn small(f: Family, i: usize) -> Net {
 }
 
 /// Refused prefix `i` (inside the router's refusal ranges).
-fn refused_prefix(f: Family, i: usize) -> Net {
+pub(super) fn refused_prefix(f: Family, i: usize) -> Net {
     match f {
         Family::Ipv4 => net("198.18.255.0/24").nth(32, i as u128),
         Family::Ipv6 => net("2001:db8:ff00::/40").nth(48, i as u128),
@@ -606,6 +803,46 @@ fn large(f: Family, i: usize) -> Net {
 
 fn sizes(ctx: &Ctx<'_>, cap: usize) -> (usize, usize) {
     sizes_for(ctx.opts.routes, ctx.opts.routes_v6, cap)
+}
+
+/// A restart scenario's table: `--restart-routes` when given, uncapped,
+/// else `sizes` with the scenario's own cap.
+fn restart_sizes(ctx: &Ctx<'_>, cap: usize) -> (usize, usize) {
+    match ctx.opts.restart_routes {
+        Some(n) => sizes_for(n, ctx.opts.routes_v6, usize::MAX),
+        None => sizes(ctx, cap),
+    }
+}
+
+/// `--restart-routes`: only for the restart scenarios, at least the
+/// scenario's minimum, and within the load pool.
+///
+/// # Errors
+///
+/// When any of those does not hold.
+pub fn check_restart_routes(
+    scenario: Scenario,
+    n: usize,
+    routes_v6: Option<usize>,
+) -> Result<(), String> {
+    if !scenario.takes_restart_routes() {
+        return Err(format!(
+            "--restart-routes: not for {}, only the restart scenarios",
+            scenario.name()
+        ));
+    }
+    check_sizes(scenario, n, routes_v6)?;
+    let (n4, n6) = sizes_for(n, routes_v6, usize::MAX);
+    for ((f, pool), n) in POOL.into_iter().zip([n4, n6]) {
+        // churn_step's new prefix is n + v; a few spare.
+        if n + 16 > pool {
+            return Err(format!(
+                "--restart-routes: {n} {} routes; the pool holds {pool}",
+                f.name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn sizes_for(routes: usize, routes_v6: Option<usize>, cap: usize) -> (usize, usize) {
@@ -627,7 +864,7 @@ const POOL: [(Family, usize); 2] = [(Family::Ipv4, 1 << 22), (Family::Ipv6, 1 <<
 /// underflows after the speaker is already gone.
 fn min_routes(scenario: Scenario) -> usize {
     match scenario {
-        Scenario::SpeakerOutage | Scenario::HostLoss => 2,
+        Scenario::SpeakerOutage | Scenario::OutageReconcile | Scenario::HostLoss => 2,
         _ => 1,
     }
 }
@@ -982,11 +1219,134 @@ async fn overlap(ctx: &mut Ctx<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// One block's replacement: what it becomes, and how the calls are made.
+struct Split {
+    block: Net,
+    /// The routes that replace the block, step by step: each step is
+    /// announced, answered, and only then is the step before it withdrawn.
+    steps: Vec<Vec<Net>>,
+    /// One RPC per route (`OriginateRoute`, `WithdrawOriginatedRoute`),
+    /// whose changes go ahead of a pending batch (ADR-082), else batch calls.
+    singly: bool,
+}
+
+/// Every prefix of length `len` inside `p`.
+fn pieces(p: Net, len: u8) -> Vec<Net> {
+    (0..1u128 << (len - p.len)).map(|i| p.nth(len, i)).collect()
+}
+
+/// The blocks `replace` works on, per family: block `k` is IPv4
+/// 198.18.(64 + k).0/24 or IPv6 2001:db8:104k::/48, and what each
+/// becomes.
+fn splits(f: Family) -> Vec<Split> {
+    let block = |k: u8| match f {
+        Family::Ipv4 => net("198.18.64.0/18").nth(24, u128::from(k)),
+        Family::Ipv6 => net("2001:db8:1040::/44").nth(48, u128::from(k)),
+    };
+    // A /24 into its /25s, into its 256 /32s; the IPv6 counterparts are a
+    // /48 into /49s, into 256 /56s.
+    let (half, hosts, quarter) = match f {
+        Family::Ipv4 => (25, 32, 26),
+        Family::Ipv6 => (49, 56, 50),
+    };
+    vec![
+        Split {
+            block: block(0),
+            steps: vec![pieces(block(0), half)],
+            singly: false,
+        },
+        Split {
+            block: block(1),
+            steps: vec![pieces(block(1), hosts)],
+            singly: false,
+        },
+        Split {
+            block: block(2),
+            steps: vec![pieces(block(2), half), pieces(block(2), quarter)],
+            singly: false,
+        },
+        Split {
+            block: block(3),
+            steps: vec![pieces(block(3), half)],
+            singly: true,
+        },
+    ]
+}
+
+/// Each block's routes from one step to the next, announcing before
+/// withdrawing, all at once and as soon as each call is answered.
+async fn replace_all(ctx: &mut Ctx<'_>, phase: &str, back: bool) -> Result<(), String> {
+    let mut chains: Vec<(Vec<Vec<Net>>, bool)> = Vec::new();
+    for f in Family::ALL {
+        for s in splits(f) {
+            let mut chain = vec![vec![s.block]];
+            chain.extend(s.steps);
+            if back {
+                chain.reverse();
+            }
+            chains.push((chain, s.singly));
+        }
+    }
+    let longest = chains.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
+    for step in 1..longest {
+        for (chain, singly) in &chains {
+            let Some(new) = chain.get(step) else { continue };
+            let old = &chain[step - 1];
+            let reqs: Vec<Req> = new
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Req::Announce(*p, attrs(i, 0)))
+                .chain(old.iter().map(|p| Req::Withdraw(*p)))
+                .collect();
+            if *singly {
+                ctx.driver.apply_singly(phase, reqs).await?;
+            } else {
+                // `apply` sends the announcements, waits for the answer, then
+                // sends the withdrawals.
+                ctx.step(phase, reqs).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// #673: replacing a block by overlapping routes must not uncover it at the
+/// router, however far behind the session is. The blocks first, delivered;
+/// then a large batch, and while the session is still sending it, every
+/// block replaced (make before break: the new routes answered before the
+/// old one's withdrawal is asked for); then the large batch withdrawn, and
+/// while those withdrawals are still going out, everything replaced back.
+/// `judge.wire.coverage` judges every UPDATE; it fails the run if no
+/// replacement was made while its new routes were still on their way.
+async fn replace(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    for f in Family::ALL {
+        let reqs = splits(f)
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Req::Announce(s.block, attrs(i, 0)))
+            .collect();
+        ctx.step("blocks", reqs).await?;
+    }
+    ctx.gap().await;
+    let (n4, n6) = sizes(ctx, POOL[0].1.min(POOL[1].1));
+    bulk(ctx, n4, n6).await?;
+    replace_all(ctx, "replace-behind-load", false).await?;
+    ctx.gap().await;
+    let b = ctx.opts.batch.max(1);
+    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
+        let all: Vec<Req> = (0..n).map(|i| Req::Withdraw(large(f, i))).collect();
+        for chunk in all.chunks(b) {
+            ctx.step("unload", chunk.to_vec()).await?;
+        }
+    }
+    replace_all(ctx, "replace-back-behind-unload", true).await
+}
+
 /// ironbgpd applies a batch in runs of 16 entries
-/// (`crates/ironbgpd/src/daemon/outbound_queue.rs`, TIME_CHECK) and, with
-/// its route store on, journals 16,384 at a time (`grpc_batch.rs`,
-/// WRITE_CHUNK). One RPC each per family crosses both; the next RPC, sent
-/// at once, changes the prefixes on either side of each boundary.
+/// (`crates/ironbgpd/src/daemon/outbound_queue.rs`, TIME_CHECK) and at most
+/// 4,096 a hold (HOLD_PREFIXES). One RPC each per family crosses both; the
+/// next RPC, sent at once, changes the prefixes on either side of each
+/// boundary.
 async fn batch_boundary(ctx: &mut Ctx<'_>) -> Result<(), String> {
     let saved = ctx.driver.batch;
     ctx.driver.batch = usize::MAX;
@@ -1103,8 +1463,9 @@ async fn flap(ctx: &mut Ctx<'_>) -> Result<(), String> {
 }
 
 async fn restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
-    let (n4, n6) = sizes(ctx, 5000);
+    let (n4, n6) = restart_sizes(ctx, 5000);
     bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
     let mut rng = Rng::new(ctx.opts.seed);
     soak(ctx, &mut rng, n4, n6, 3.0, "before-restart").await?;
     ctx.restart_daemon("sigterm", "TERM").await?;
@@ -1113,10 +1474,127 @@ async fn restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
     // after a Cease and takes a connect retry to come back, longer than
     // the soak (lab/xrd-judge/README.md).
     ctx.wait_session(120.0).await?;
+    ctx.table_sent("sigterm").await?;
     soak(ctx, &mut rng, n4, n6, 3.0, "after-sigterm").await?;
     ctx.restart_daemon("sigkill", "KILL").await?;
     ctx.wait_session(120.0).await?;
     soak(ctx, &mut rng, n4, n6, 3.0, "after-sigkill").await
+}
+
+/// `withdraw-stop`: a table and churn, then ironbgpd stopped with SIGTERM
+/// under `shutdown_mode = "withdraw"` (`Scenario::gr_settings`), and the
+/// controller's replay to the new process; churn after.
+async fn withdraw_stop(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = restart_sizes(ctx, 5000);
+    bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
+    let mut rng = Rng::new(ctx.opts.seed);
+    soak(ctx, &mut rng, n4, n6, 3.0, "before-stop").await?;
+    ctx.restart_daemon("sigterm", "TERM").await?;
+    ctx.wait_session(120.0).await?;
+    soak(ctx, &mut rng, n4, n6, 3.0, "after-sigterm").await
+}
+
+/// Steps of `slow-replay`'s replay.
+const SLOW_CHUNKS: usize = 30;
+
+/// `slow-replay`'s replay: the table in `SLOW_CHUNKS` steps, each family
+/// spread evenly over them and ending in the last, however few its routes.
+/// So the last step always has routes of both families to send.
+fn slow_parts(wanted: &BTreeMap<Net, Attrs>) -> Vec<Vec<Req>> {
+    let mut parts: Vec<Vec<Req>> = vec![Vec::new(); SLOW_CHUNKS];
+    for f in Family::ALL {
+        let table: Vec<Req> = wanted
+            .iter()
+            .filter(|(p, _)| p.family() == f)
+            .map(|(p, a)| Req::Announce(*p, a.clone()))
+            .collect();
+        let n = table.len();
+        for (j, req) in table.into_iter().enumerate() {
+            // Counted from the end, so that the last route is in the last step.
+            parts[SLOW_CHUNKS - 1 - (n - 1 - j) * SLOW_CHUNKS / n].push(req);
+        }
+    }
+    parts
+}
+
+/// `slow-replay`: a table, then ironbgpd killed (SIGKILL). The controller
+/// replays the table to the new process in `SLOW_CHUNKS` even steps over
+/// `replay_timeout` and 30 s more (`slow_parts`), so the timeout starts the
+/// session part way through (ADR-019); then `CompleteReplay`, which must
+/// answer `TIMED_OUT`. The run fails (`harness.driver`) unless routes of
+/// both families were still to be replayed when the router was seen
+/// Established: otherwise the timeout cut nothing short. Changes follow on
+/// the new session.
+async fn slow_replay(ctx: &mut Ctx<'_>) -> Result<(), String> {
+    let (n4, n6) = restart_sizes(ctx, 2000);
+    bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    ctx.stop_daemon("outage", "KILL").await?;
+    ctx.read_outage("outage").await?;
+    ctx.driver
+        .note("outage", "ironbgpd answering again; replaying slowly")?;
+    let parts = slow_parts(&ctx.driver.wanted);
+    #[allow(clippy::cast_precision_loss)]
+    let pace = (ctx.opts.replay_timeout as f64 + 30.0) / SLOW_CHUNKS as f64;
+    let start = now();
+    let mut opened = None;
+    for (i, part) in parts.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let wait = start + pace * i as f64 - now();
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+        if opened.is_none() && ctx.router.established().await {
+            opened = Some(i);
+            let left = |f: Family| {
+                parts[i..]
+                    .iter()
+                    .flatten()
+                    .filter(|r| r.prefix().family() == f)
+                    .count()
+            };
+            let (v4, v6) = (left(Family::Ipv4), left(Family::Ipv6));
+            ctx.driver.note(
+                "outage",
+                &format!(
+                    "session Established at the router before replay step {i} of {SLOW_CHUNKS}, \
+                     with {v4} IPv4 and {v6} IPv6 routes still to replay"
+                ),
+            )?;
+            if v4 == 0 || v6 == 0 {
+                return Err(
+                    "nothing was left to replay in a family when replay_timeout started the \
+                     session: the timeout cut no replay short"
+                        .into(),
+                );
+            }
+        }
+        ctx.step("outage-replay", part.clone()).await?;
+    }
+    if opened.is_none() {
+        return Err(
+            "the replay ended before replay_timeout started the session: nothing was slow".into(),
+        );
+    }
+    if matches!(ctx.opts.mutant, Some(Mutant::NoCompleteReplay(_))) {
+        ctx.driver
+            .note("outage", "lab mutant: no CompleteReplay after the replay")?;
+    } else {
+        let outcome = ctx.driver.complete_replay("outage-complete").await?;
+        if outcome != "TimedOut" {
+            return Err(format!(
+                "outage: CompleteReplay answered {outcome}, not TimedOut: the timeout did not release the session"
+            ));
+        }
+    }
+    ctx.wait_session(120.0).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for (_, reqs) in churn_step(n4, n6, 1, 0) {
+        ctx.step("after-outage", reqs).await?;
+    }
+    Ok(())
 }
 
 async fn policy(ctx: &mut Ctx<'_>, accept_again: bool) -> Result<(), String> {
@@ -1173,6 +1651,27 @@ fn churn_step(n4: usize, n6: usize, v: u16, offset: usize) -> Vec<(Family, Vec<R
             (f, reqs)
         })
         .collect()
+}
+
+/// The removals of the table's own routes that the controller decides while
+/// the speaker is down (`speaker-outage`, `host-loss`): each family's last
+/// two.
+fn removed_in_outage(n4: usize, n6: usize) -> Vec<Req> {
+    [(Family::Ipv4, n4), (Family::Ipv6, n6)]
+        .into_iter()
+        .flat_map(|(f, n)| [n - 1, n - 2].map(|i| Req::Withdraw(large(f, i))))
+        .collect()
+}
+
+/// `churn_step` once the speaker is back, clear of `removed_in_outage`: it
+/// changes only `0..n - 2`, and its new prefix is `large(f, n + 1)`. The
+/// router drops a route removed in the outage without an UPDATE, at the next
+/// session's End-of-RIB (RFC 4724 §4.2) or with the old session, and only
+/// the table read at the end of the run shows that it did. Announcing the
+/// prefix again before that read would hide a route the router had kept
+/// (`judge.latency.session_end`: "unconfirmed").
+fn churn_after_outage(n4: usize, n6: usize) -> Vec<(Family, Vec<Req>)> {
+    churn_step(n4 - 2, n6 - 2, 3, 0)
 }
 
 /// A table, then the link cut for a sixth of the negotiated hold time
@@ -1314,12 +1813,21 @@ async fn controller_restart(ctx: &mut Ctx<'_>) -> Result<(), String> {
 /// must end with exactly that table: with Graceful Restart it kept the old
 /// routes stale, and End-of-RIB must take the four away (RFC 4724 §4.2);
 /// without, it dropped everything at the kill and learns the new table.
-async fn speaker_outage(ctx: &mut Ctx<'_>) -> Result<(), String> {
+///
+/// `reconcile` (`outage-reconcile`): once the router reports the new session
+/// Established, the controller asks for each of those removals again, one
+/// `WithdrawOriginatedRoute` each (ADR-082: a single call goes ahead of a
+/// pending batch), for prefixes the new process does not hold (ADR-103,
+/// decision 4). Without it the controller only replays, and the router keeps
+/// the four stale until End-of-RIB (ADR-103, "What a controller that only
+/// replays gets").
+async fn speaker_outage(ctx: &mut Ctx<'_>, reconcile: bool) -> Result<(), String> {
     // Seconds from origination to expiry: past the kill (3 s later) and
     // the new process's start.
     const LIFETIME: f64 = 8.0;
-    let (n4, n6) = sizes(ctx, 2000);
+    let (n4, n6) = restart_sizes(ctx, 2000);
     bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
     // The routes that expire: originated now, with a lifetime that ends
     // inside the outage.
     let mut expiring = Vec::new();
@@ -1338,11 +1846,9 @@ async fn speaker_outage(ctx: &mut Ctx<'_>) -> Result<(), String> {
             "the speaker was back before the routes' expiry: no expiry inside the outage".into(),
         );
     }
-    let mut gone = Vec::new();
-    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
-        gone.push(Req::Withdraw(large(f, n - 1)));
-        gone.push(Req::Withdraw(large(f, n - 2)));
-    }
+    let gone = removed_in_outage(n4, n6);
+    let mut removed: Vec<Req> = gone.clone();
+    removed.extend(expiring.iter().map(|p| Req::Withdraw(*p)));
     ctx.driver.decide("withdraw-in-outage", gone)?;
     tokio::time::sleep(Duration::from_secs_f64((expires_at - now()).max(0.0))).await;
     ctx.driver.decide(
@@ -1357,9 +1863,18 @@ async fn speaker_outage(ctx: &mut Ctx<'_>) -> Result<(), String> {
             .collect(),
     )?;
     ctx.replay_after_restart("outage").await?;
+    if reconcile {
+        // As soon as the session is up: the stale copies are still at the
+        // router until End-of-RIB.
+        ctx.wait_session_every(120.0, Duration::from_millis(20))
+            .await?;
+        ctx.driver
+            .apply_singly("reconcile-withdraw", removed)
+            .await?;
+    }
     ctx.wait_session(120.0).await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    for (_, reqs) in churn_step(n4 - 2, n6 - 2, 1, 0) {
+    for (_, reqs) in churn_after_outage(n4, n6) {
         ctx.step("after-outage", reqs).await?;
     }
     Ok(())
@@ -1378,8 +1893,12 @@ async fn silence_speaker(lab: &Lab, router: super::router::Kind, on: bool) -> Re
              tc filter add dev eth0 parent 1: protocol ip prio 2 u32 match ip sport 179 0xffff action drop"
         }
         (super::router::Kind::Xrd, false) => "tc qdisc del dev eth0 root",
-        (super::router::Kind::Frr, true) => "tc qdisc add dev eth1 root netem loss 100%",
-        (super::router::Kind::Frr, false) => "tc qdisc del dev eth1 root",
+        (super::router::Kind::Frr | super::router::Kind::Vjunos, true) => {
+            "tc qdisc add dev eth1 root netem loss 100%"
+        }
+        (super::router::Kind::Frr | super::router::Kind::Vjunos, false) => {
+            "tc qdisc del dev eth1 root"
+        }
     };
     docker_exec(
         &lab.container("netns"),
@@ -1392,8 +1911,8 @@ async fn silence_speaker(lab: &Lab, router: super::router::Kind, on: bool) -> Re
 }
 
 /// The `docker run` arguments that create `inspect`'s container again
-/// (as containerlab created it: name, labels, network namespace, privileges,
-/// entrypoint, environment, binds), with the bind of `/var/lib/ironbgpd`
+/// (as containerlab created it: name, labels, network namespace, user,
+/// privileges, entrypoint, environment, binds), with the bind of `/var/lib/ironbgpd`
 /// pointed at `state`.
 ///
 /// # Errors
@@ -1433,6 +1952,11 @@ pub fn recreate_args(
         ));
     }
     args.extend(["--network".into(), net.to_owned()]);
+    // The topology's `user`: without it the image's own, which is not root
+    // (#239), and the speaker's entrypoint could not address its link.
+    if let Some(user) = cfg["User"].as_str().filter(|u| !u.is_empty()) {
+        args.extend(["--user".into(), user.to_owned()]);
+    }
     if host["Privileged"].as_bool() == Some(true) {
         args.push("--privileged".into());
     }
@@ -1538,8 +2062,9 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
     // Seconds from origination to expiry: past the loss (3 s later), well
     // before the host is back.
     const LIFETIME: f64 = 20.0;
-    let (n4, n6) = sizes(ctx, 2000);
+    let (n4, n6) = restart_sizes(ctx, 2000);
     bulk(ctx, n4, n6).await?;
+    ctx.table_sent("bulk").await?;
     let mut expiring = Vec::new();
     for f in Family::ALL {
         let reqs: Vec<Req> = (0..2)
@@ -1611,11 +2136,7 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
         "host-loss",
         &format!("speaker container {old_container} destroyed"),
     )?;
-    let mut gone = Vec::new();
-    for (f, n) in [(Family::Ipv4, n4), (Family::Ipv6, n6)] {
-        gone.push(Req::Withdraw(large(f, n - 1)));
-        gone.push(Req::Withdraw(large(f, n - 2)));
-    }
+    let gone = removed_in_outage(n4, n6);
     ctx.driver.decide("withdraw-in-outage", gone)?;
     tokio::time::sleep(Duration::from_secs_f64((expires_at - now()).max(0.0))).await;
     if now() >= lost_at + down {
@@ -1737,11 +2258,7 @@ async fn host_loss(ctx: &mut Ctx<'_>) -> Result<(), String> {
         router_down_at,
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
-    // Churn clear of the prefixes withdrawn while the host was down
-    // (`large(f, n - 1)`, `large(f, n - 2)`): announcing one again before
-    // the router's table is read would leave its withdrawal unconfirmed
-    // (`judge.latency.session_end`). The new prefix is `large(f, n + 2)`.
-    for (_, reqs) in churn_step(n4 + 1, n6 + 1, 1, 0) {
+    for (_, reqs) in churn_after_outage(n4, n6) {
         ctx.step("after-host-loss", reqs).await?;
     }
     Ok(())
@@ -1949,7 +2466,7 @@ fn cut_after_batch(phase: &str, cut: Cut, announce: bool) -> Result<(), String> 
 }
 
 /// The scenarios `--scenario` names, in order: `all` is every one the
-/// router can run; naming one it cannot is an error.
+/// router can run but the limits, and `limits` is those; naming one it cannot is an error.
 ///
 /// # Errors
 ///
@@ -1959,6 +2476,10 @@ pub fn select(names: &[String], router: super::router::Kind) -> Result<Vec<Scena
     for n in names {
         if n == "all" {
             out.extend(Scenario::ALL.into_iter().filter(|s| s.runs_on(router)));
+        } else if n == "limits" {
+            out.extend(Scenario::LIMITS.into_iter().filter(|s| s.runs_on(router)));
+        } else if n == "restarts" {
+            out.extend(Scenario::RESTARTS);
         } else {
             let s = Scenario::from_str(n, true).map_err(|e| format!("--scenario {n}: {e}"))?;
             if !s.runs_on(router) {
@@ -1984,6 +2505,7 @@ mod tests {
             "Name": "/clab-x-speaker",
             "Config": {
                 "Image": "ironbgp-lab:t",
+                "User": "0",
                 "Entrypoint": ["sh", "/lab/entrypoint.sh"],
                 "Cmd": null,
                 "Env": ["RUST_LOG=info", "IRONBGP_LAB_MUTANT="],
@@ -2002,7 +2524,9 @@ mod tests {
         let a = recreate_args(&inspect, std::path::Path::new("/runs/x/fresh")).unwrap();
         let line = a.join(" ");
         assert!(
-            line.starts_with("run -d --name clab-x-speaker --network container:def --privileged"),
+            line.starts_with(
+                "run -d --name clab-x-speaker --network container:def --user 0 --privileged"
+            ),
             "{line}"
         );
         assert!(line.contains("--label containerlab=x"), "{line}");
@@ -2045,6 +2569,60 @@ mod tests {
         assert!(select(&["partition-short".to_owned()], Kind::Xrd).is_ok());
         assert!(select(&["partition-long".to_owned()], Kind::Frr).is_ok());
         assert!(select(&["nonsense".to_owned()], Kind::Frr).is_err());
+        // The limits, where the router has the action.
+        let limits = ["limits".to_owned()];
+        assert_eq!(select(&limits, Kind::Frr).unwrap().len(), 5);
+        assert_eq!(select(&limits, Kind::Xrd).unwrap().len(), 6);
+        assert_eq!(select(&limits, Kind::Vjunos).unwrap().len(), 7);
+        assert!(select(&["limit-hide".to_owned()], Kind::Xrd).is_err());
+    }
+
+    /// The restarts that try a Graceful Restart setting run by name or as
+    /// `restarts`, never in `all`, and say what they change: the judge's
+    /// model of the Forwarding State bit follows the scenario's settings.
+    #[test]
+    fn the_setting_restarts_are_their_own_group() {
+        use super::super::router::Kind;
+        let all = select(&["all".to_owned()], Kind::Frr).unwrap();
+        let restarts = select(&["restarts".to_owned()], Kind::Frr).unwrap();
+        assert_eq!(restarts, Scenario::RESTARTS);
+        assert!(restarts.iter().all(|s| !all.contains(s)));
+        assert!(
+            restarts
+                .iter()
+                .all(|s| s.needs_graceful_restart() && s.ends_sessions())
+        );
+        assert!(!Scenario::Restart.needs_graceful_restart());
+        assert!(!Scenario::WithdrawStop.replay_f());
+        assert!(!Scenario::RetainNoF.replay_f());
+        assert!(Scenario::SlowReplay.replay_f());
+        assert!(Scenario::SpeakerOutage.replay_f());
+        assert!(
+            Scenario::WithdrawStop
+                .gr_settings()
+                .contains(&("shutdown_mode", "\"withdraw\""))
+        );
+    }
+
+    /// A mutant's settings go on top of the scenario's: `gr-unexpected-f`
+    /// puts back what `retain-no-f` takes out.
+    #[test]
+    fn a_mutant_setting_overrides_the_scenario_setting() {
+        use super::super::run::{gr_speaker_config, set_setting, set_setting_noted};
+        let common = "[daemon]\nlocal_as = 64496\n\n[[peers]]\n";
+        let mut c = gr_speaker_config(common).unwrap();
+        for (k, v) in Scenario::RetainNoF.gr_settings() {
+            c = set_setting_noted(&c, k, v, "scenario retain-no-f");
+        }
+        assert!(c.contains("forwarding_state_after_crash = false # scenario retain-no-f"));
+        for (k, v) in Mutant::GrUnexpectedF(1).speaker_settings() {
+            c = set_setting(&c, k, v);
+        }
+        assert!(
+            c.contains("forwarding_state_after_crash = \"replay\" # lab mutant"),
+            "{c}"
+        );
+        assert_eq!(c.matches("forwarding_state_after_crash").count(), 1, "{c}");
     }
 
     /// Codex review of #603: with tables of fewer than four routes a
@@ -2078,11 +2656,80 @@ mod tests {
     }
 
     #[test]
+    fn restart_routes_size_only_the_restart_scenarios_within_the_pool() {
+        for s in [Scenario::Restart, Scenario::RetainNoF, Scenario::HostLoss] {
+            assert!(check_restart_routes(s, 2_900_000, None).is_ok(), "{s:?}");
+            // 100.64.0.0/10 holds 4,194,304; churn names a few past the table.
+            assert!(check_restart_routes(s, 4_194_304, None).is_err(), "{s:?}");
+        }
+        // host-loss withdraws the table's last two while the speaker is down.
+        assert!(check_restart_routes(Scenario::HostLoss, 1, None).is_err());
+        let e = check_restart_routes(Scenario::Load, 500_000, None).unwrap_err();
+        assert!(e.contains("only the restart scenarios"), "{e}");
+    }
+
+    /// However small the table, both families have routes left for the last
+    /// step, so the timeout (at 60 of the 90 s) always finds the replay
+    /// unfinished; and the steps are even, in order, and the whole table.
+    #[test]
+    fn a_slow_replay_has_routes_left_until_its_last_step() {
+        for n in (1..=100_usize).chain([500, 2000, 2011]) {
+            let n6 = n.div_ceil(4);
+            let mut wanted = BTreeMap::new();
+            for (f, n) in [(Family::Ipv4, n), (Family::Ipv6, n6)] {
+                wanted.extend((0..n).map(|i| (large(f, i), attrs(i, 0))));
+            }
+            let parts = slow_parts(&wanted);
+            assert_eq!(parts.len(), SLOW_CHUNKS);
+            for (f, n) in [(Family::Ipv4, n), (Family::Ipv6, n6)] {
+                let of = |p: &[Req]| -> Vec<Net> {
+                    p.iter()
+                        .map(Req::prefix)
+                        .filter(|p| p.family() == f)
+                        .collect()
+                };
+                let sizes: Vec<usize> = parts.iter().map(|p| of(p).len()).collect();
+                assert!(sizes[SLOW_CHUNKS - 1] > 0, "{n} {f:?}: {sizes:?}");
+                let (least, most) = (sizes.iter().min(), sizes.iter().max());
+                assert!(most.unwrap() - least.unwrap() <= 1, "{n} {f:?}: {sizes:?}");
+                let all: Vec<Net> = parts.iter().flat_map(|p| of(p)).collect();
+                let want: Vec<Net> = wanted.keys().copied().filter(|p| p.family() == f).collect();
+                assert_eq!(all, want, "{n} {f:?}");
+            }
+        }
+    }
+
+    #[test]
     fn churn_steps_never_name_a_prefix_twice() {
         for v in 0..4 {
             for (_, reqs) in churn_step(2000, 500, v, usize::from(v)) {
                 let mut seen = std::collections::HashSet::new();
                 assert!(reqs.iter().all(|r| seen.insert(r.prefix())));
+            }
+        }
+    }
+
+    /// A route removed during the outage leaves the router without an UPDATE,
+    /// so only the table read at the end confirms it: nothing after the
+    /// outage may ask for its prefix again. From the smallest table the
+    /// scenarios accept; past `churn_step`'s 100 prefixes the size no longer
+    /// matters.
+    #[test]
+    fn churn_after_an_outage_leaves_the_outages_removals_alone() {
+        for n4 in 2..=120 {
+            for n6 in [2, 3, n4, 500] {
+                let removed: Vec<Net> = removed_in_outage(n4, n6).iter().map(Req::prefix).collect();
+                assert_eq!(removed.len(), 4);
+                for (f, reqs) in churn_after_outage(n4, n6) {
+                    let n = if f == Family::Ipv4 { n4 } else { n6 };
+                    for r in &reqs {
+                        assert!(!removed.contains(&r.prefix()), "{n} {f:?}: {r:?}");
+                    }
+                    // Still a new route, one the table never held.
+                    let fresh = |r: &Req| (0..n).all(|i| large(f, i) != r.prefix());
+                    let new = reqs.iter().filter(|r| fresh(r)).count();
+                    assert_eq!(new, 1, "{n} {f:?}");
+                }
             }
         }
     }

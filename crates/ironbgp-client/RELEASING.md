@@ -65,7 +65,8 @@ No version of `ironbgp-client` is on crates.io yet, so for the first release:
    and `tests/`. Naming both packages in the dry run lets Cargo resolve
    `ironbgp-credentials` from the workspace before it is on crates.io.
    The proto file in the crate is a copy of the root `proto/` one; they must
-   be identical (`diff -r proto crates/ironbgp-client/proto`).
+   be identical (`diff -r proto crates/ironbgp-client/proto`; an ironbgpd test
+   checks it).
    - [ ] **Metadata contains no personal email.** `authors` is a name only,
      and the packaged files hold no address:
 

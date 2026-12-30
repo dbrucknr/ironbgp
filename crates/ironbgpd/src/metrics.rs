@@ -5,15 +5,26 @@
 //
 //   Gauges
 //     ironbgpd_bgp_session_up{peer}                              — 1 while established
+//     ironbgpd_bgp_session_without_capabilities{peer}            — 1 while established by an OPEN without capabilities, which
+//                                                                      the peer had refused (ADR-107): IPv4 unicast only
 //     ironbgpd_bgp_session_established_timestamp_seconds{peer}   — Unix timestamp of last establishment
 //     ironbgpd_bgp_adj_rib_in_prefixes{peer}                     — routes received from peer
 //     ironbgpd_bgp_adj_rib_out_prefixes{peer}                    — routes advertised to peer
 //     ironbgpd_bgp_loc_rib_prefixes{afi}                         — best-path routes in Loc-RIB
 //     ironbgpd_bgp_originated_routes{afi}                        — self-originated routes present in Loc-RIB
+//     ironbgpd_originated_route_limit{afi}                       — `[daemon] max_originated_routes_v4`/`_v6`, the most routes
+//                                                                  the management API may originate (ADR-093; no series for
+//                                                                  a family without a limit)
+//     ironbgpd_originated_routes_refused_total{afi}              — new routes not originated because their call would have
+//                                                                  passed the family's limit; the call is refused whole
 //     ironbgpd_bgp_fib_routes_installed{afi}                     — routes currently installed in the kernel FIB
 //     ironbgpd_bgp_fib_routes_uninstalled{afi}                   — selected routes the kernel does not hold
 //     ironbgpd_bgp_fib_routes_blocked{afi}                       — of those, ones another source's route stands in the way of
+//     ironbgpd_bgp_fib_displacement_removals_requested_total{afi} — learned routes the kernel was asked to remove because an
+//                                                                  originated route was selected over them (ADR-109)
 //     ironbgpd_bgp_fib_journal_failing                           — 1 while the route journal cannot be written
+//     ironbgpd_management_connections                            — management connections open now, of `[daemon.management]
+//                                                                  max_connections`; those still starting are not counted
 //     ironbgpd_gr_restart_detection{state}                       — 1 for whether the restart marker told a restart from a first start (#531)
 //     ironbgpd_sessions_held                                     — 1 while BGP sessions are held for the controller's replay
 //                                                                      (no series when `replay_timeout` is off)
@@ -27,6 +38,29 @@
 //     ironbgpd_bgp_ipv6_next_hop_missing{peer}                    — 1 while the session is established with IPv6 unicast and
 //                                                                      this daemon has no IPv6 next hop to give the peer
 //                                                                      (ADR-076): IPv6 routes that need one are not sent to it
+//     ironbgpd_bgp_ipv4_next_hop_missing{peer}                    — 1 while the session is established with IPv4 unicast over a
+//                                                                      session with no IPv4 local address (ADR-076, #686): IPv4
+//                                                                      routes that need this daemon's address are not sent to it
+//     ironbgpd_rib_shared_attribute_sets{kind}                   — distinct rare-attribute sets (communities and the like)
+//                                                                      held once and shared by every route that carries one
+//                                                                      (kind: received|originated; ADR-025, ADR-104). Returns
+//                                                                      to its earlier level within 9 heartbeats of the last
+//                                                                      table letting go of a set (72 at most).
+//                                                                      Refreshed each heartbeat
+//     ironbgpd_rib_stored_routes{table}                          — routes stored, both families: table=adj_rib_in, every
+//                                                                      peer's received routes; table=loc_rib, every
+//                                                                      candidate, originated ones included. Refreshed each
+//                                                                      heartbeat
+//     ironbgpd_rib_attribute_records                             — distinct attribute records those routes share
+//                                                                      (ADR-113), counting each until its last holder lets
+//                                                                      go. Returns to its earlier level once the routes that
+//                                                                      used them are withdrawn. Refreshed each heartbeat
+//     ironbgpd_rib_peer_slots{afi, state}                        — Loc-RIB peer indices (ADR-105): state=in_use, peers
+//                                                                      holding a candidate now; state=allocated, the most
+//                                                                      that have at once. In use returns to its earlier
+//                                                                      level once a removed peer's routes are gone;
+//                                                                      allocated never passes the peers configured, plus
+//                                                                      one for local origin. Refreshed each heartbeat
 //     ironbgpd_rpki_answer_records                               — the most records one answer from the RTR cache has
 //                                                                      staged since the daemon started (ADR-077): completed
 //                                                                      answers, and an unfinished one when it crossed three
@@ -42,10 +76,30 @@
 //                                                                      subscribers, summed over them (ADR-083): the backlog
 //                                                                      of slow watch clients. Each is bounded by twice the
 //                                                                      table, however fast it changes
+//     ironbgpd_bmp_station_connected{station}                    — 1 while the daemon is connected to that BMP station
+//                                                                      (ADR-121). No series without a `[[bmp_station]]`
+//     ironbgpd_bmp_station_dump_complete{station}                — 1 once the station has been sent all there was when it
+//                                                                      connected, End-of-RIB included; 0 while it is not
+//                                                                      connected or still being sent it (ADR-121)
+//     ironbgpd_bmp_station_pending_prefixes{station}             — prefixes changed and not yet sent to that station:
+//                                                                      at most twice the table, however fast it changes
+//     ironbgpd_log_queue_bytes                                   — log lines waiting to be written to standard output, in
+//                                                                      bytes (ADR-094): stays up while nobody reads it.
+//                                                                      Refreshed each heartbeat
+//     ironbgpd_memory_allocated_bytes                            — memory the daemon has allocated and not freed. Growth
+//                                                                      at rest is a leak. Refreshed each heartbeat; no
+//                                                                      series in a heap-profiling build
+//     ironbgpd_memory_resident_bytes                             — physical memory the process holds (VmRSS): what is in
+//                                                                      use, freed memory the allocator has kept, code and
+//                                                                      stacks. Refreshed each heartbeat; Linux only
 //     ironbgpd_bgp_outbound_walk_prefixes_walked{peer, afi}       — prefixes the session's current pass over the table
 //                                                                      (initial update, refresh, re-evaluation) has visited
 //     ironbgpd_bgp_outbound_walk_prefixes_remaining{peer, afi}    — about how many it has left (table size now less
 //                                                                      visited); both 0 while no pass is under way
+//
+//     ironbgpd_bgp_send_rate_limited_milliseconds_total{peer}     — counter, time routes for the peer waited only for its
+//                                                                      `send_rate_limit` (ADR-123). Its rate / 1000 is the
+//                                                                      part of the time spent waiting. No series without one
 //
 //   Histograms (control-plane stall instrumentation — PRODUCTION_READINESS.md PR-1)
 //     ironbgpd_state_lock_wait_seconds{kind}                     — time queued for the DaemonState lock
@@ -55,19 +109,10 @@
 //                                                                       outbound_heartbeat|grpc_* writes|grpc_read_* reads);
 //                                                                      buckets from 50 µs to 30 s, finer around a few ms.
 //                                                                      A management batch is one sample per hold
-//                                                                      (grpc_originate_batch, grpc_withdraw_batch, and
+//                                                                      (grpc_originate_batch, grpc_withdraw_batch,
+//                                                                      grpc_originate_urgent, grpc_withdraw_urgent, and
 //                                                                      grpc_originate_batch_check reads; ADR-064), so the
 //                                                                      count is its holds and each sample one hold's time
-//     ironbgpd_originated_store_journal_wait_seconds{kind}       — with the originated-route store on, how long a single
-//                                                                      change waited for the store's journal before it was
-//                                                                      written (kind: grpc_originate|grpc_withdraw). A batch
-//                                                                      holds the journal for one write of its originations or
-//                                                                      one hold of its withdrawals (#523, ADR-088)
-//     ironbgpd_originated_store_syncs_total                      — with the originated-route store on, flushes
-//                                                                      (fdatasync) of the store finished. One flush covers
-//                                                                      every write made before it began (group commit,
-//                                                                      ADR-088, #548)
-//     ironbgpd_originated_store_writes_per_sync                  — histogram: the writes each of those flushes covered
 //     ironbgpd_event_loop_batch_events                           — events coalesced under one `event_batch` lock hold
 //     ironbgp_session_event_send_blocked_seconds{peer}           — how long a session's events waited for room in its full
 //                                                                      event channel. The task is not parked: it holds the events,
@@ -83,6 +128,10 @@
 //                                                                      for a peer nothing was held for
 //
 //   Health (see `supervision`)
+//     ironbgpd_peer_condition{peer, condition}    — gauge, 1 while that is wrong with the peer (ADR-124):
+//                                                   condition=peer_down|peer_flapping|
+//                                                   peer_not_taking_updates|
+//                                                   peer_urgent_changes_waiting
 //     ironbgpd_health_ready                       — gauge, 1 while `/readyz` would pass
 //     ironbgpd_health_degraded{reason}            — gauge, 1 while that optional impairment holds
 //     ironbgpd_health_unmet_requirement{reason}   — gauge, 1 while that requirement is unmet (not ready)
@@ -90,6 +139,11 @@
 //     ironbgpd_task_restarts_total{task}          — counter, lost tasks replaced (only peer_session: ADR-032)
 //
 //   Counters
+//     ironbgpd_fib_snapshot_losses_total                         — times notifications of kernel route changes were lost
+//     ironbgpd_fib_snapshot_resyncs_total                        — complete reads of the kernel table, the first included
+//     ironbgpd_fib_snapshot_checks_total{result}                 — comparisons of the snapshot with the kernel (ADR-114);
+//                                                                      result: matched|diverged|inconclusive|failed. No
+//                                                                      series of these three off Linux
 //     ironbgpd_bgp_sessions_established_total{peer}
 //     ironbgpd_bgp_sessions_terminated_total{peer, reason}       — reason: unclean|notification|notification_sent|
 //                                                                      operator_stop|send_hold_timer_expired
@@ -102,7 +156,15 @@
 //                                                                      selections it collapses. No series until one is held
 //     ironbgpd_bgp_outbound_queue_full_total{peer}                — times work was left waiting for room in the session's
 //                                                                      UPDATE queue (back-pressure, not an error)
+//     ironbgpd_bgp_stale_withdrawals_deferred_total{peer, afi}    — withdrawals of routes a peer may hold stale (RFC 4724
+//                                                                      §4.2) left to End-of-RIB: the session's family owed
+//                                                                      STALE_WITHDRAWALS_MOST already (#703, ADR-103)
 //     ironbgpd_bgp_fib_write_failures_total{afi, op}             — op: install|blackhole|withdraw|withdraw_blackhole
+//     ironbgpd_bgp_fib_failures_total{afi, reason}               — routes that started to fail in the kernel, one for each
+//                                                                      event the log tells of (#651), where write_failures
+//                                                                      counts attempts; reason: blocked|refused|unresolved|
+//                                                                      this_host|blackhole|withdraw|withdraw_blackhole|
+//                                                                      shutdown|left_behind
 //     ironbgpd_bgp_import_policy_rejected_total{peer}            — routes rejected by import policy (excludes RFC 7999 BLACKHOLE)
 //     ironbgpd_bgp_unnegotiated_family_discarded_total{peer, family, kind}
 //                                                                    — parts of received UPDATEs discarded because their
@@ -111,6 +173,26 @@
 //                                                                      MP_UNREACH_NLRI or End-of-RIB. family: ipv4_unicast|
 //                                                                      ipv6_unicast|ipv4_multicast|ipv6_multicast|other;
 //                                                                      kind: announcement|withdrawal|end_of_rib
+//     ironbgpd_bgp_nlri_ignored_total{peer, reason}             — announced prefixes ignored for what they are, IPv4 and IPv6
+//                                                                      together; reason: semantic (multicast or reserved, RFC
+//                                                                      4271 §6.3). No series until the first
+//     ironbgpd_bgp_routes_refused_total{peer, reason}           — announced routes an UPDATE's own content made unusable, IPv4
+//                                                                      and IPv6 together, each once (#651); reason:
+//                                                                      missing_attribute|as_zero|as_set|as_loop|
+//                                                                      confed_as_path|next_hop_invalid|next_hop_own_address|
+//                                                                      blackhole_denied. Import policy, RFC 4456 loops and
+//                                                                      ignored prefixes are not among them. No series until
+//                                                                      the first
+//     ironbgpd_bgp_routes_not_sent_total{peer, afi, reason}      — routes a rule of the send path kept from the peer, per
+//                                                                      applied decision (#651); reason: as_zero|as_set|
+//                                                                      peers_own_address|next_hop_required|
+//                                                                      originator_unknown|too_large. Export policy and split
+//                                                                      horizon are not among them. No series until the first
+//     ironbgpd_bgp_route_refresh_requests_total{peer, family}    — ROUTE-REFRESH requests answered (RFC 2918); requests
+//                                                                      that come during a pass share the next one. family:
+//                                                                      ipv4_unicast|ipv6_unicast
+//     ironbgpd_bgp_end_of_rib_received_total{peer, family}       — End-of-RIBs received for a negotiated family, repeats
+//                                                                      included
 //     ironbgpd_bgp_otc_leak_rejected_total{peer, afi}            — routes from the peer made ineligible as RFC 9234 §5 leaks
 //                                                                      (ingress 1 and 2), counted per decision (`otc_drops`)
 //     ironbgpd_bgp_otc_egress_blocked_total{peer, afi, reason}   — routes RFC 9234 §5 kept from the peer, per applied export
@@ -122,19 +204,53 @@
 //                                                                      still stale at the family's End-of-RIB) or stale_timer
 //                                                                      (RFC 8538 §4.1). family: ipv4_unicast|ipv6_unicast.
 //                                                                      No series until a route is removed
-//     ironbgpd_sidecar_write_failures_total                      — AddPeer/RemovePeer changes that were not saved
-//     ironbgpd_single_change_waited_past_one_hold_total{kind}    — single changes that waited for the originated-route
-//                                                                      store's journal through more than one hold of a batch,
-//                                                                      which the design rules out (#523); each is also logged
-//                                                                      at WARN. No series until one does
+//     ironbgpd_log_lines_dropped_total{reason}                   — log lines that never reached standard output (ADR-094);
+//                                                                      reason: queue_full (nobody read it, or not fast
+//                                                                      enough) | write_failed (closed pipe, full disk).
+//                                                                      Refreshed each heartbeat, from 0
+//     ironbgpd_panics_total                                      — panics in the daemon since it started, whether or not they
+//                                                                      ended a task, and whether or not each was logged
+//                                                                      (ADR-098). Refreshed each heartbeat, from 0
+//     ironbgpd_sidecar_write_failures_total                      — RemovePeer changes (and AddPeer for a config-file address) that were not saved
 //     ironbgpd_grpc_requests_too_large_total{method}             — management requests refused, before the method ran,
 //                                                                      for being over the 4 MiB request limit
 //                                                                      (`grpc::MAX_REQUEST_BYTES`, ADR-061); method is the
 //                                                                      RPC's path, e.g. /ironbgp.v1.OriginationService/
 //                                                                      OriginateRoutes. No series until one is refused
-//     ironbgpd_watch_lagged_total{stream}                        — watch streams ended with DATA_LOSS for falling behind;
-//                                                                      stream: peers (`WatchPeers`, 1024 events). `WatchRoutes`
-//                                                                      does not lag (ADR-083). No series until one does
+//     ironbgpd_management_requests_denied_total{reason}         — management requests refused for who sent them; reason:
+//                                                                      no_certificate|unknown_client|read_only. No series
+//                                                                      until the first
+//     ironbgpd_management_connections_refused_total{reason}     — management connections closed before they were served
+//                                                                      (ADR-096); reason: max_connections (that many are
+//                                                                      open)|displaced (by a newer one, while starting)|
+//                                                                      start_timeout|start_failed (TLS, or not HTTP/2)
+//     ironbgpd_management_accept_errors_total                    — failed accepts on the management port: at the process's
+//                                                                      descriptor limit, about ten a second
+//     ironbgpd_bgp_listener_bind_failures_total{afi}             — failed attempts to bind the BGP listener again after a TCP
+//                                                                      MD5 key change (#312), about ten a second while it lasts;
+//                                                                      nothing listens for the family from the first until one
+//                                                                      succeeds. A failure at startup is a task failure instead
+//     ironbgpd_bgp_accept_errors_total{afi}                      — failed accepts on a BGP listener that is listening: at the
+//                                                                      process's descriptor limit, about ten a second
+//     ironbgpd_management_requests_refused_total{kind}           — management requests refused with ABORTED because as many
+//                                                                      of the kind as the daemon works on at once were in
+//                                                                      progress (ADR-096); kind: originate|originate_batch|
+//                                                                      originate_urgent|withdraw|withdraw_batch|
+//                                                                      withdraw_urgent|other_write|read|watch|watch_routes
+//     ironbgpd_http_connections_refused_total{listener}          — connections over the 16 that /metrics or /livez and
+//                                                                      /readyz serve at once; listener: metrics|health
+//     ironbgpd_bmp_station_connections_ended_total{station, reason}
+//                                                                    — connections to a BMP station that ended, or could not
+//                                                                      be made (ADR-121); reason: connect_failed|
+//                                                                      closed_by_station|failed|stalled (it took nothing for
+//                                                                      5 minutes)|behind (over 1 MiB of Peer Up and Peer Down
+//                                                                      waited for it). station: its address and port
+//     ironbgpd_session_command_queue_full_total{peer}            — times the daemon found a session's command queue full
+//                                                                      and left the command to wait for it (#532). More than
+//                                                                      a rare one means the session is stuck. No series
+//                                                                      until one is
+//     ironbgpd_bgp_inbound_connections_dropped_total{peer}       — inbound connections closed because the session's command
+//                                                                      queue was full (#532). No series until one is
 //     ironbgpd_replay_timeouts_total                             — replay holds ended by `replay_timeout` rather than
 //                                                                      `CompleteReplay`: sessions started, End-of-RIB withheld
 //     ironbgp_session_event_backlog_resets_total{peer}           — sessions reset (Cease / Out of Resources) because their
@@ -142,6 +258,18 @@
 //     ironbgp_session_send_hold_expired_total{peer}              — sessions closed by the RFC 9687 SendHoldTimer
 //     ironbgp_session_open_refused_total{peer, reason}           — peer OPENs refused with an OPEN Message Error; reason:
 //                                                                      the subcode, e.g. role_mismatch (RFC 9234 §4.2)
+//     ironbgp_session_connections_refused_total{peer, reason}    — connections from a configured peer that did not become the
+//                                                                      session's (#651); reason: tcp_md5|ttl|
+//                                                                      already_established|open|open_timeout|
+//                                                                      peer_notification|collision. No series until one is
+//     ironbgp_session_unauthenticated_connections_total{peer}    — inbound connections accepted without the TCP MD5
+//                                                                      configured for the peer (best-effort enforcement)
+//     ironbgp_session_malformed_attributes_total{peer, type_code, action}
+//                                                                    — malformed path attributes in received UPDATEs, one
+//                                                                      for each error the decoder found (RFC 7606, ADR-097);
+//                                                                      type_code: the number, or other if the decoder does
+//                                                                      not know it; action: session_reset|treat_as_withdraw|
+//                                                                      attribute_discard. No series until one is found
 //     ironbgp_session_close_drain_expired_total{peer}            — retired sessions whose peer had not ended the connection
 //                                                                      by the close deadline (ADR-058)
 //     ironbgp_session_automatic_restarts_stopped_total{peer}     — sessions left down by the RFC 4486 §4 bound on automatic
@@ -150,13 +278,10 @@
 //                                                                      the same peer, under RFC 4724 §5's Graceful Restart
 //                                                                      override (#531). No series until one is
 //
-// Cardinality note: series are keyed by peer IP and are never removed, only
-// zeroed, when a peer is deconfigured (RemovePeer). For a static peer set
-// (the common case — transit/blackhole upstreams rarely change) this is a
-// non-issue. For deployments that add/remove peers frequently via the
-// dynamic-peer gRPC API, this means the Prometheus registry accumulates one
-// stale zeroed series per removed peer for the lifetime of the process. See
-// TODO.md for the tracked follow-up (prune series on RemovePeer).
+// Cardinality note: a peer's series exist while it is configured. RemovePeer
+// removes every series with its `peer` label, those of ironbgp-session too, and
+// none is created for an address that is no configured peer (#243,
+// `metrics/peer_series.rs`). The label is the address without a port.
 //
 // Registration note: every gauge/counter above is created lazily — the first
 // time a peer's label value is used. A peer that is *configured* but never
@@ -165,17 +290,21 @@
 // dashboard. `register_peer` (below) pre-creates the peer-state gauges at
 // zero so a configured-but-never-established peer is still visible.
 
-use std::net::{IpAddr, SocketAddr};
+mod peer_series;
+
+use std::future::Future;
+use std::net::IpAddr;
+use std::time::Duration;
 
 use ironbgp_session::transport::TerminationReason;
-use metrics_exporter_prometheus::{
-    BuildError, ExporterFuture, Matcher, PrometheusBuilder, PrometheusRecorder,
-};
+use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusRecorder};
 
+use self::peer_series::PeerSeries;
 use crate::metrics_endpoint::MetricsEndpoint;
 use crate::supervision::{
     Task,
-    health::{Condition, Reason, Report},
+    health::{Condition, ListenerFamily, Reason, Report},
+    http,
 };
 
 /// Bucket upper bounds (seconds) for every `*_seconds` histogram.
@@ -211,9 +340,20 @@ const BATCH_BUCKETS: &[f64] = &[
     1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0,
 ];
 
+/// Time allowed for a whole scrape: Prometheus's own default `scrape_timeout`.
+const SCRAPE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often what the histograms have collected is drained, so that it does
+/// not grow while nobody scrapes: the exporter's own default.
+const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Install the Prometheus recorder and bind the HTTP scrape listener, which
 /// serves once the returned future is polled. The caller spawns it and watches
-/// it: `PrometheusBuilder::install` would spawn it with no handle.
+/// it; it never ends.
+///
+/// The listener is [`http::serve_get`], not the exporter's own, which serves
+/// any number of connections for any length of time, and at the process's
+/// descriptor limit retries `accept` in a loop that logs each failure (#624).
 ///
 /// Must be called from within a Tokio runtime. A failure here degrades the
 /// daemon rather than crashing it: BGP session management and route
@@ -225,16 +365,47 @@ const BATCH_BUCKETS: &[f64] = &[
 /// recorder may be installed per process) or if binding to the endpoint's
 /// address fails (e.g. already in use, or insufficient privilege for a low
 /// port number).
-pub(crate) fn install(endpoint: MetricsEndpoint) -> Result<ExporterFuture, BuildError> {
-    let (recorder, exporter) = build(endpoint.bind())?;
-    metrics::set_global_recorder(recorder)?;
+pub(crate) fn install(
+    endpoint: MetricsEndpoint,
+) -> Result<impl Future<Output = ()> + Send + 'static, String> {
+    let listener = std::net::TcpListener::bind(endpoint.bind())
+        .and_then(|listener| {
+            listener.set_nonblocking(true)?;
+            tokio::net::TcpListener::from_std(listener)
+        })
+        .map_err(|e| format!("failed to create HTTP listener: {e}"))?;
+    let series = PeerSeries::new(recorder).map_err(|e| e.to_string())?;
+    peer_series::install(&series)?;
     endpoint.announce();
-    Ok(exporter)
+    Ok(export(listener, series))
 }
 
-fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), BuildError> {
-    PrometheusBuilder::new()
-        .with_http_listener(bind)
+async fn export(listener: tokio::net::TcpListener, series: PeerSeries) {
+    let upkeep = series.clone();
+    let upkeep = async move {
+        loop {
+            tokio::time::sleep(UPKEEP_INTERVAL).await;
+            upkeep.run_upkeep();
+        }
+    };
+    // As the exporter's own listener answers: any path but this one is a
+    // scrape.
+    let scrapes = http::serve_get(listener, "metrics", SCRAPE_TIMEOUT, move |path| {
+        http::Response {
+            status: "200 OK",
+            content_type: "text/plain",
+            body: if path == "/health" {
+                "OK".to_owned()
+            } else {
+                series.render()
+            },
+        }
+    });
+    tokio::join!(upkeep, scrapes);
+}
+
+fn recorder() -> Result<PrometheusRecorder, BuildError> {
+    Ok(PrometheusBuilder::new()
         // Without explicit buckets the exporter renders histograms as
         // summaries (client-side quantiles), which cannot be aggregated across
         // peers or scrapes. The PR-1 latency histograms need real buckets so
@@ -243,10 +414,6 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
         .set_buckets_for_metric(Matcher::Suffix("_seconds".to_string()), LATENCY_BUCKETS)?
         .set_buckets_for_metric(
             Matcher::Full("ironbgpd_event_loop_batch_events".to_string()),
-            BATCH_BUCKETS,
-        )?
-        .set_buckets_for_metric(
-            Matcher::Full("ironbgpd_originated_store_writes_per_sync".to_string()),
             BATCH_BUCKETS,
         )?
         // A full match wins over the `_seconds` suffix above.
@@ -266,7 +433,7 @@ fn build(bind: SocketAddr) -> Result<(PrometheusRecorder, ExporterFuture), Build
             Matcher::Full("ironbgpd_state_lock_wait_seconds".to_string()),
             LOCK_BUCKETS,
         )?
-        .build()
+        .build_recorder())
 }
 
 /// Creates the task-failure counters at zero, so an alert on an increase sees
@@ -277,6 +444,80 @@ pub fn init_task_failures() {
     }
     metrics::counter!("ironbgpd_task_restarts_total", "task" => Task::PeerSession.label())
         .increment(0);
+}
+
+const BGP_LISTENER_BIND_FAILURES: &str = "ironbgpd_bgp_listener_bind_failures_total";
+const BGP_ACCEPT_ERRORS: &str = "ironbgpd_bgp_accept_errors_total";
+
+/// Creates the BGP listeners' failure counters at zero, for the same reason.
+pub fn init_listener_failures() {
+    for family in [ListenerFamily::Ipv4, ListenerFamily::Ipv6] {
+        metrics::counter!(BGP_LISTENER_BIND_FAILURES, "afi" => family.afi()).increment(0);
+        metrics::counter!(BGP_ACCEPT_ERRORS, "afi" => family.afi()).increment(0);
+    }
+}
+
+/// Counts a failed attempt to bind a BGP listener again.
+pub(crate) fn on_listener_bind_failure(family: ListenerFamily) {
+    metrics::counter!(BGP_LISTENER_BIND_FAILURES, "afi" => family.afi()).increment(1);
+}
+
+/// Counts a failed accept on a BGP listener that is listening.
+pub(crate) fn on_bgp_accept_error(family: ListenerFamily) {
+    metrics::counter!(BGP_ACCEPT_ERRORS, "afi" => family.afi()).increment(1);
+}
+
+/// Counts a command that found `peer`'s session's queue full and waits.
+pub(crate) fn on_session_command_queue_full(peer: IpAddr) {
+    metrics::counter!("ironbgpd_session_command_queue_full_total", "peer" => peer.to_string())
+        .increment(1);
+}
+
+/// Counts an inbound connection closed because its session's queue was full.
+pub(crate) fn on_inbound_connection_dropped(peer: IpAddr) {
+    metrics::counter!("ironbgpd_bgp_inbound_connections_dropped_total", "peer" => peer.to_string())
+        .increment(1);
+}
+
+const BMP_CONNECTED: &str = "ironbgpd_bmp_station_connected";
+const BMP_DUMPED: &str = "ironbgpd_bmp_station_dump_complete";
+const BMP_PENDING: &str = "ironbgpd_bmp_station_pending_prefixes";
+const BMP_ENDED: &str = "ironbgpd_bmp_station_connections_ended_total";
+
+/// Creates a BMP station's series: not connected, nothing owed, and nothing
+/// ended for any of `reasons` yet. `station` is its address and port.
+pub(crate) fn init_bmp_station(station: &str, reasons: &[&'static str]) {
+    set_bmp_station_connected(station, false);
+    set_bmp_station_dumped(station, false);
+    bmp_station_pending(station).set(0.0);
+    for &reason in reasons {
+        metrics::counter!(BMP_ENDED, "station" => station.to_owned(), "reason" => reason)
+            .increment(0);
+    }
+}
+
+pub(crate) fn set_bmp_station_connected(station: &str, connected: bool) {
+    metrics::gauge!(BMP_CONNECTED, "station" => station.to_owned()).set(if connected {
+        1.0
+    } else {
+        0.0
+    });
+}
+
+/// Whether the station has been sent all there was when it connected.
+pub(crate) fn set_bmp_station_dumped(station: &str, dumped: bool) {
+    metrics::gauge!(BMP_DUMPED, "station" => station.to_owned()).set(f64::from(u8::from(dumped)));
+}
+
+/// The gauge of the prefixes changed and not yet sent to a station. The caller
+/// keeps it: looking it up for each change would cost more than the change.
+pub(crate) fn bmp_station_pending(station: &str) -> metrics::Gauge {
+    metrics::gauge!(BMP_PENDING, "station" => station.to_owned())
+}
+
+/// Counts a connection to a BMP station that ended, or could not be made.
+pub(crate) fn on_bmp_station_ended(station: &str, reason: &'static str) {
+    metrics::counter!(BMP_ENDED, "station" => station.to_owned(), "reason" => reason).increment(1);
 }
 
 /// Counts the loss of a long-lived task.
@@ -303,7 +544,8 @@ pub fn publish_health(report: &Report) {
     }
 }
 
-/// Pre-creates the peer-state gauges at zero so a configured peer that never
+/// Accepts metrics of `peer`, which are dropped for an address that is no
+/// configured peer, and pre-creates the peer-state gauges at zero so a configured peer that never
 /// reaches Established is still visible on a dashboard (as "down"), rather
 /// than having no series at all until its first Established/Terminated
 /// event. Call once per peer, after `install` — at daemon startup for every
@@ -311,10 +553,31 @@ pub fn publish_health(report: &Report) {
 /// before that peer's session task is spawned (so there is no session yet
 /// that could have already set `session_up` to a nonzero value).
 pub fn register_peer(peer: IpAddr) {
+    peer_series::add_peer(peer);
     let p = peer.to_string();
     metrics::gauge!("ironbgpd_bgp_session_up", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+    set_session_without_capabilities(peer, false);
+    for condition in crate::daemon::peer_conditions::PeerCondition::ALL {
+        set_peer_condition(peer, condition.code(), false);
+    }
+}
+
+/// Whether `condition` holds for `peer` (ADR-124).
+pub fn set_peer_condition(peer: IpAddr, condition: &'static str, holds: bool) {
+    metrics::gauge!(
+        "ironbgpd_peer_condition",
+        "peer" => peer.to_string(),
+        "condition" => condition
+    )
+    .set(if holds { 1.0_f64 } else { 0.0 });
+}
+
+/// Removes every series of `peer`, in whichever crate it is recorded. What is
+/// still recorded for the peer afterwards goes nowhere ([`peer_series`]).
+pub fn remove_peer(peer: IpAddr) {
+    peer_series::remove_peer(peer);
 }
 
 /// Whether BGP sessions are being held until the controller has replayed
@@ -371,6 +634,36 @@ pub fn on_grpc_request_too_large(method: &str) {
         .increment(1);
 }
 
+/// How much of the log waits to be written, and what has been lost of it
+/// since the start (ADR-094).
+#[allow(clippy::cast_precision_loss)]
+pub fn set_log_queue(usage: crate::log_queue::Usage) {
+    metrics::gauge!("ironbgpd_log_queue_bytes").set(usage.waiting as f64);
+    for (reason, lines) in [
+        ("queue_full", usage.lost.queue_full),
+        ("write_failed", usage.lost.write_failed),
+    ] {
+        metrics::counter!("ironbgpd_log_lines_dropped_total", "reason" => reason).absolute(lines);
+    }
+}
+
+/// Publishes how much memory the daemon has allocated and not freed.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_memory_allocated(bytes: usize) {
+    metrics::gauge!("ironbgpd_memory_allocated_bytes").set(bytes as f64);
+}
+
+/// Publishes how much physical memory the process holds.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_memory_resident(bytes: usize) {
+    metrics::gauge!("ironbgpd_memory_resident_bytes").set(bytes as f64);
+}
+
+/// Panics since the daemon started (ADR-098).
+pub fn set_panics(count: u64) {
+    metrics::counter!("ironbgpd_panics_total").absolute(count);
+}
+
 /// A dynamic-peer change is in effect but could not be saved.
 pub fn on_sidecar_write_failure() {
     metrics::counter!("ironbgpd_sidecar_write_failures_total").increment(1);
@@ -393,11 +686,6 @@ pub fn add_watch_routes_pending(before: usize, after: usize) {
     } else {
         gauge.decrement((before - after) as f64);
     }
-}
-
-/// A watch stream ended with `DATA_LOSS` for falling behind.
-pub fn on_watch_lagged(stream: &'static str) {
-    metrics::counter!("ironbgpd_watch_lagged_total", "stream" => stream).increment(1);
 }
 
 /// [`OutboundGauges::set_pending`] by name, as before #509: for the negative
@@ -494,6 +782,29 @@ pub fn on_outbound_queue_full(peer: IpAddr) {
         .increment(1);
 }
 
+/// A withdrawal of a route `peer` may hold stale was left to End-of-RIB: its
+/// session's family owed as many as it may (#703, `STALE_WITHDRAWALS_MOST`).
+/// Each prefix once per window, for the first `DEFERRED_SEEN_MOST` (4,096)
+/// prefixes; past that, each request.
+pub fn on_stale_withdrawal_deferred(peer: IpAddr, v6: bool) {
+    metrics::counter!(
+        "ironbgpd_bgp_stale_withdrawals_deferred_total",
+        "peer" => peer.to_string(),
+        "afi" => if v6 { "ipv6" } else { "ipv4" }
+    )
+    .increment(1);
+}
+
+/// Bulk for `peer` was held back `ms` milliseconds more by its
+/// `send_rate_limit` (ADR-123).
+pub fn on_send_rate_limited(peer: IpAddr, ms: u64) {
+    metrics::counter!(
+        "ironbgpd_bgp_send_rate_limited_milliseconds_total",
+        "peer" => peer.to_string()
+    )
+    .increment(ms);
+}
+
 /// MRAI held back the announcement of `held` more destinations to `peer`.
 pub fn on_mrai_held(peer: IpAddr, held: u64) {
     if held > 0 {
@@ -540,10 +851,24 @@ pub fn on_session_established(peer: IpAddr) {
     .set(ts);
 }
 
+/// Whether `peer`'s established session began with an OPEN of ours without the
+/// Capabilities parameter (RFC 5492 §3, ADR-107).
+pub fn set_session_without_capabilities(peer: IpAddr, without: bool) {
+    metrics::gauge!("ironbgpd_bgp_session_without_capabilities", "peer" => peer.to_string())
+        .set(if without { 1.0_f64 } else { 0.0 });
+}
+
 /// Whether `peer`'s established session negotiated IPv6 unicast without an
 /// IPv6 next hop of ours to send it (ADR-076).
 pub fn set_ipv6_next_hop_missing(peer: IpAddr, missing: bool) {
     metrics::gauge!("ironbgpd_bgp_ipv6_next_hop_missing", "peer" => peer.to_string())
+        .set(if missing { 1.0_f64 } else { 0.0 });
+}
+
+/// Whether `peer`'s established session negotiated IPv4 unicast without an
+/// IPv4 next hop of ours to send it: no IPv4 local address (ADR-076, #686).
+pub fn set_ipv4_next_hop_missing(peer: IpAddr, missing: bool) {
+    metrics::gauge!("ironbgpd_bgp_ipv4_next_hop_missing", "peer" => peer.to_string())
         .set(if missing { 1.0_f64 } else { 0.0 });
 }
 
@@ -555,7 +880,7 @@ pub fn termination_reason_label(reason: &TerminationReason) -> &'static str {
         TerminationReason::Unclean => "unclean",
         TerminationReason::Notification(_) => "notification",
         TerminationReason::NotificationSent(_) => "notification_sent",
-        TerminationReason::OperatorStop => "operator_stop",
+        TerminationReason::OperatorStop(_) => "operator_stop",
         // RFC 9687 §7: report the reason in operational state.
         TerminationReason::SendHoldTimerExpired => "send_hold_timer_expired",
     }
@@ -574,7 +899,9 @@ pub fn on_session_terminated(peer: IpAddr, reason: &TerminationReason) {
     // Zero out per-peer RIB gauges so they don't show stale values.
     metrics::gauge!("ironbgpd_bgp_adj_rib_in_prefixes", "peer" => p.clone()).set(0.0_f64);
     metrics::gauge!("ironbgpd_bgp_adj_rib_out_prefixes", "peer" => p).set(0.0_f64);
+    set_session_without_capabilities(peer, false);
     set_ipv6_next_hop_missing(peer, false);
+    set_ipv4_next_hop_missing(peer, false);
 }
 
 pub fn on_route_update(peer: IpAddr) {
@@ -671,38 +998,75 @@ pub fn update_originated_routes(originated_v4: usize, originated_v6: usize) {
     metrics::gauge!("ironbgpd_bgp_originated_routes", "afi" => "ipv6").set(originated_v6 as f64);
 }
 
-/// Kernel FIB write operation, used only to label
-/// `ironbgpd_bgp_fib_write_failures_total` and to select the sign of the
-/// `ironbgpd_bgp_fib_routes_installed` adjustment in `on_fib_write`.
+/// Publishes how many distinct rare-attribute sets the received and the
+/// originated interners hold (ADR-025, ADR-104). Called each heartbeat.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_shared_attribute_sets(received: usize, originated: usize) {
+    metrics::gauge!("ironbgpd_rib_shared_attribute_sets", "kind" => "received")
+        .set(received as f64);
+    metrics::gauge!("ironbgpd_rib_shared_attribute_sets", "kind" => "originated")
+        .set(originated as f64);
+}
+
+/// Publishes how many routes the Adj-RIBs-In and the Loc-RIBs store, both
+/// families, and how many distinct attribute records they share (ADR-113).
+/// Called each heartbeat.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_stored_routes(adj_rib_in: usize, loc_rib: usize, records: usize) {
+    metrics::gauge!("ironbgpd_rib_stored_routes", "table" => "adj_rib_in").set(adj_rib_in as f64);
+    metrics::gauge!("ironbgpd_rib_stored_routes", "table" => "loc_rib").set(loc_rib as f64);
+    metrics::gauge!("ironbgpd_rib_attribute_records").set(records as f64);
+}
+
+/// Publishes each Loc-RIB's peer slots (ADR-105): `(in use, allocated)`
+/// for IPv4 and IPv6. Called each heartbeat.
+#[allow(clippy::cast_precision_loss)]
+pub fn set_peer_slots(v4: (usize, usize), v6: (usize, usize)) {
+    for (afi, (in_use, allocated)) in [("ipv4", v4), ("ipv6", v6)] {
+        metrics::gauge!("ironbgpd_rib_peer_slots", "afi" => afi, "state" => "in_use")
+            .set(in_use as f64);
+        metrics::gauge!("ironbgpd_rib_peer_slots", "afi" => afi, "state" => "allocated")
+            .set(allocated as f64);
+    }
+}
+
+/// Publishes the limits on originated routes (ADR-093), a gauge for each
+/// family that has one, and the refusal counters at 0. Called once at
+/// startup.
+#[allow(clippy::cast_precision_loss)]
+pub fn init_originated_limit(v4: Option<usize>, v6: Option<usize>) {
+    for (afi, limit) in [("ipv4", v4), ("ipv6", v6)] {
+        if let Some(limit) = limit {
+            metrics::gauge!("ironbgpd_originated_route_limit", "afi" => afi).set(limit as f64);
+        }
+        metrics::counter!("ironbgpd_originated_routes_refused_total", "afi" => afi).increment(0);
+    }
+}
+
+/// `routes` new routes of `afi` were refused because their call would have
+/// passed the family's limit.
+pub fn on_originated_routes_refused(afi: &'static str, routes: usize) {
+    metrics::counter!("ironbgpd_originated_routes_refused_total", "afi" => afi)
+        .increment(routes as u64);
+}
+
+/// Kernel FIB write operation, the `op` of
+/// `ironbgpd_bgp_fib_write_failures_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FibOp {
     Install,
-    /// An install over a route the writer already has in the kernel.
-    Replace,
     Blackhole,
     Withdraw,
-    /// A withdrawal that makes sure no route is left where the writer had
-    /// none installed.
-    Clear,
     WithdrawBlackhole,
 }
 
 impl FibOp {
     fn label(self) -> &'static str {
         match self {
-            FibOp::Install | FibOp::Replace => "install",
+            FibOp::Install => "install",
             FibOp::Blackhole => "blackhole",
-            FibOp::Withdraw | FibOp::Clear => "withdraw",
+            FibOp::Withdraw => "withdraw",
             FibOp::WithdrawBlackhole => "withdraw_blackhole",
-        }
-    }
-
-    /// +1 for routes that add a kernel FIB entry, -1 for routes that remove one.
-    fn gauge_delta(self) -> f64 {
-        match self {
-            FibOp::Install | FibOp::Blackhole => 1.0,
-            FibOp::Withdraw | FibOp::WithdrawBlackhole => -1.0,
-            FibOp::Replace | FibOp::Clear => 0.0,
         }
     }
 }
@@ -710,20 +1074,50 @@ impl FibOp {
 /// Pre-set `ironbgpd_bgp_fib_routes_installed{afi}` to `0` at daemon
 /// startup, matching `set_loc_rib_sizes`/`update_originated_routes`'s "always a
 /// real zero, never a missing series" convention — otherwise the gauge stays
-/// entirely absent until the first successful `on_fib_write` call, which is
+/// entirely absent until the first kernel write, which is
 /// indistinguishable on a dashboard from "never checked."
 ///
 /// This reflects only *this process's* FIB bookkeeping since startup; it does
 /// not reconcile against any kernel FIB state a prior ironbgpd process may
-/// have left behind (see TODO.md's documented external-reconciliation gap).
+/// have left behind (#240).
 pub fn init_fib_routes_installed() {
-    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv4").set(0.0);
-    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv6").set(0.0);
-    set_fib_routes_uninstalled("ipv4", 0);
-    set_fib_routes_uninstalled("ipv6", 0);
-    set_fib_routes_blocked("ipv4", 0);
-    set_fib_routes_blocked("ipv6", 0);
+    set_fib_routes_installed(0, 0);
     set_fib_journal_failing(false);
+    for afi in ["ipv4", "ipv6"] {
+        metrics::counter!(FIB_DISPLACEMENTS, "afi" => afi).absolute(0);
+    }
+}
+
+/// Creates the gauges of selected routes the kernel does not hold at zero.
+/// Not where the route writer could not be opened: it is what counts them, so
+/// they would stay at zero with nothing installed.
+pub fn init_fib_routes_not_installed() {
+    for afi in ["ipv4", "ipv6"] {
+        set_fib_routes_uninstalled(afi, 0);
+        set_fib_routes_blocked(afi, 0);
+    }
+}
+
+const FIB_DISPLACEMENTS: &str = "ironbgpd_bgp_fib_displacement_removals_requested_total";
+
+/// Count one learned route the daemon asked the kernel to remove because an
+/// originated route, which is not installed, was selected over it (ADR-109).
+/// The request, not its outcome: a removal the kernel refuses is a write
+/// failure, counted by [`on_fib_write_failed`].
+pub fn on_fib_displacement_requested(afi: &'static str) {
+    metrics::counter!(FIB_DISPLACEMENTS, "afi" => afi).increment(1);
+}
+
+/// Set `ironbgpd_bgp_fib_routes_installed{afi}`: the routes the kernel writer
+/// holds, null routes included.
+///
+/// This tracks actual kernel FIB state, as opposed to `loc_rib_prefixes`, which
+/// tracks intended state; persistent divergence between the two is itself a
+/// meaningful signal (the kernel is not converging with Loc-RIB).
+#[allow(clippy::cast_precision_loss)]
+pub fn set_fib_routes_installed(v4: usize, v6: usize) {
+    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv4").set(v4 as f64);
+    metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => "ipv6").set(v6 as f64);
 }
 
 /// Set `ironbgpd_bgp_fib_journal_failing`: 1 while kernel routes are not
@@ -747,30 +1141,53 @@ pub fn set_fib_routes_uninstalled(afi: &'static str, count: usize) {
     metrics::gauge!("ironbgpd_bgp_fib_routes_uninstalled", "afi" => afi).set(count as f64);
 }
 
-/// Records the outcome of one kernel FIB write from `fib::process_batch`.
-///
-/// On success, adjusts `ironbgpd_bgp_fib_routes_installed{afi}` by +1
-/// (install/blackhole) or -1 (withdraw/withdraw_blackhole) — this gauge
-/// tracks actual kernel FIB state, as opposed to `loc_rib_prefixes`, which
-/// tracks intended state; persistent divergence between the two is itself a
-/// meaningful signal (the kernel is not converging with Loc-RIB). On failure,
-/// increments `ironbgpd_bgp_fib_write_failures_total{afi, op}` and leaves
-/// the gauge untouched — nothing actually changed in the kernel.
-#[allow(clippy::cast_precision_loss)]
-pub fn on_fib_write(afi: &'static str, op: FibOp, success: bool) {
-    if success {
-        let delta = op.gauge_delta();
-        if delta != 0.0 {
-            metrics::gauge!("ironbgpd_bgp_fib_routes_installed", "afi" => afi).increment(delta);
-        }
-    } else {
-        metrics::counter!(
-            "ironbgpd_bgp_fib_write_failures_total",
-            "afi" => afi,
-            "op" => op.label()
-        )
-        .increment(1);
+/// Set the counts of the kernel FIB snapshot, the daemon's copy of the table
+/// next hops are resolved in: `ironbgpd_fib_snapshot_losses_total`,
+/// `ironbgpd_fib_snapshot_resyncs_total` and
+/// `ironbgpd_fib_snapshot_checks_total{result}`. The supervisor keeps the
+/// totals, so they are set, not added to.
+pub fn set_fib_snapshot_counts(
+    losses: u64,
+    resyncs: u64,
+    checks: ironbgp_sys::fib::SnapshotChecks,
+) {
+    metrics::counter!("ironbgpd_fib_snapshot_losses_total").absolute(losses);
+    metrics::counter!("ironbgpd_fib_snapshot_resyncs_total").absolute(resyncs);
+    for (result, count) in [
+        ("matched", checks.matched),
+        ("diverged", checks.diverged),
+        ("inconclusive", checks.inconclusive),
+        ("failed", checks.failed),
+    ] {
+        metrics::counter!("ironbgpd_fib_snapshot_checks_total", "result" => result).absolute(count);
     }
+}
+
+/// Counts a management request refused for who sent it. `reason` comes from a
+/// closed set (`management::gate`).
+pub fn on_management_request_denied(reason: &'static str) {
+    metrics::counter!("ironbgpd_management_requests_denied_total", "reason" => reason).increment(1);
+}
+
+/// Counts a kernel FIB write that failed.
+pub fn on_fib_write_failed(afi: &'static str, op: FibOp) {
+    metrics::counter!(
+        "ironbgpd_bgp_fib_write_failures_total",
+        "afi" => afi,
+        "op" => op.label()
+    )
+    .increment(1);
+}
+
+/// Counts a route the kernel could not be given, or could not be rid of, as it
+/// starts to fail. `reason` comes from a closed set (`fib::failure_log`).
+pub fn on_fib_failure(afi: &'static str, reason: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_fib_failures_total",
+        "afi" => afi,
+        "reason" => reason
+    )
+    .increment(1);
 }
 
 /// Increment `ironbgpd_bgp_import_policy_rejected_total{peer}` by `count`
@@ -779,7 +1196,7 @@ pub fn on_fib_write(afi: &'static str, op: FibOp, success: bool) {
 ///
 /// Deliberately excludes: RFC 7999 BLACKHOLE-community routes (bypass policy
 /// entirely by design), RFC 4271 transport-level drops, and export-side
-/// policy rejects (not yet instrumented — see TODO.md). This metric answers
+/// policy rejects (not yet instrumented, #242). This metric answers
 /// "is my import policy rejecting routes I expect to accept," not "how many
 /// routes total did I not use."
 ///
@@ -807,6 +1224,64 @@ pub fn on_unnegotiated_discard(peer: IpAddr, family: &'static str, kind: &'stati
         "peer" => peer.to_string(),
         "family" => family,
         "kind" => kind
+    )
+    .increment(1);
+}
+
+/// Increment `ironbgpd_bgp_nlri_ignored_total` for `count` announced prefixes
+/// from `peer`. `reason` is `semantic` (RFC 4271 §6.3, `daemon::ingress`).
+pub fn on_nlri_ignored(peer: IpAddr, reason: &'static str, count: usize) {
+    metrics::counter!(
+        "ironbgpd_bgp_nlri_ignored_total",
+        "peer" => peer.to_string(),
+        "reason" => reason
+    )
+    .increment(count as u64);
+}
+
+/// Increment `ironbgpd_bgp_routes_refused_total` for `count` announced routes
+/// from `peer`. `reason` comes from a closed set (`refused_routes::Reason`).
+pub fn on_routes_refused(peer: IpAddr, reason: &'static str, count: usize) {
+    if count > 0 {
+        metrics::counter!(
+            "ironbgpd_bgp_routes_refused_total",
+            "peer" => peer.to_string(),
+            "reason" => reason
+        )
+        .increment(count as u64);
+    }
+}
+
+/// Increment `ironbgpd_bgp_routes_not_sent_total` for `count` routes kept from
+/// `peer`. `reason` comes from a closed set (`unsent_routes::Reason`).
+pub fn on_routes_not_sent(peer: IpAddr, afi: &'static str, reason: &'static str, count: usize) {
+    metrics::counter!(
+        "ironbgpd_bgp_routes_not_sent_total",
+        "peer" => peer.to_string(),
+        "afi" => afi,
+        "reason" => reason
+    )
+    .increment(count as u64);
+}
+
+/// Count one ROUTE-REFRESH from `peer` that is answered. `family` comes from a
+/// closed set (`family_gate::FamilyLabel`).
+pub fn on_route_refresh(peer: IpAddr, family: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_route_refresh_requests_total",
+        "peer" => peer.to_string(),
+        "family" => family
+    )
+    .increment(1);
+}
+
+/// Count one End-of-RIB from `peer` for a negotiated family (`family` as in
+/// [`on_route_refresh`]).
+pub fn on_end_of_rib_received(peer: IpAddr, family: &'static str) {
+    metrics::counter!(
+        "ironbgpd_bgp_end_of_rib_received_total",
+        "peer" => peer.to_string(),
+        "family" => family
     )
     .increment(1);
 }
@@ -943,7 +1418,7 @@ mod tests {
 
         for (reason, expected_label) in [
             (TerminationReason::Unclean, "unclean"),
-            (TerminationReason::OperatorStop, "operator_stop"),
+            (TerminationReason::OperatorStop(None), "operator_stop"),
             (
                 TerminationReason::NotificationSent(NotificationMessage {
                     error: NotificationError::HoldTimerExpired,
@@ -1073,6 +1548,81 @@ mod tests {
     }
 
     #[test]
+    fn shared_attribute_sets_are_published_per_kind() {
+        let snap = capture(|| set_shared_attribute_sets(7, 2));
+        for (kind, value) in [("received", 7.0), ("originated", 2.0)] {
+            assert_eq!(
+                snap.get(&(
+                    "ironbgpd_rib_shared_attribute_sets".to_string(),
+                    vec![("kind".to_string(), kind.to_string())]
+                )),
+                Some(&DebugValue::Gauge(value.into())),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_routes_are_published_per_table_and_records_once() {
+        let snap = capture(|| set_stored_routes(50, 40, 3));
+        for (table, value) in [("adj_rib_in", 50.0), ("loc_rib", 40.0)] {
+            assert_eq!(
+                snap.get(&(
+                    "ironbgpd_rib_stored_routes".to_string(),
+                    vec![("table".to_string(), table.to_string())]
+                )),
+                Some(&DebugValue::Gauge(value.into())),
+                "{table}"
+            );
+        }
+        assert_eq!(
+            snap.get(&("ironbgpd_rib_attribute_records".to_string(), vec![])),
+            Some(&DebugValue::Gauge(3.0.into()))
+        );
+    }
+
+    #[test]
+    fn memory_in_use_and_memory_held_are_published_apart() {
+        let snap = capture(|| {
+            set_memory_allocated(3);
+            set_memory_resident(5);
+        });
+        for (name, value) in [
+            ("ironbgpd_memory_allocated_bytes", 3.0),
+            ("ironbgpd_memory_resident_bytes", 5.0),
+        ] {
+            assert_eq!(
+                snap.get(&(name.to_string(), vec![])),
+                Some(&DebugValue::Gauge(value.into())),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_slots_are_published_per_family_and_state() {
+        let snap = capture(|| set_peer_slots((3, 4), (1, 2)));
+        for (afi, state, value) in [
+            ("ipv4", "in_use", 3.0),
+            ("ipv4", "allocated", 4.0),
+            ("ipv6", "in_use", 1.0),
+            ("ipv6", "allocated", 2.0),
+        ] {
+            assert_eq!(
+                snap.get(&(
+                    "ironbgpd_rib_peer_slots".to_string(),
+                    vec![
+                        ("afi".to_string(), afi.to_string()),
+                        ("state".to_string(), state.to_string())
+                    ]
+                )),
+                Some(&DebugValue::Gauge(value.into())),
+                "{afi} {state}"
+            );
+        }
+    }
+
+    #[test]
     fn update_originated_routes_sets_both_afi_gauges() {
         let snap = capture(|| update_originated_routes(3, 1));
 
@@ -1124,110 +1674,65 @@ mod tests {
     }
 
     #[test]
-    fn init_fib_routes_installed_then_on_fib_write_increments_from_zero() {
+    fn the_snapshot_counts_are_published_each_as_itself() {
+        let mut checks = ironbgp_sys::fib::SnapshotChecks::default();
+        let zero = capture(|| set_fib_snapshot_counts(0, 0, checks));
+        assert_eq!(zero.len(), 6, "every series exists at 0: {zero:?}");
+        (checks.matched, checks.diverged) = (3, 4);
+        (checks.inconclusive, checks.failed) = (5, 6);
         let snap = capture(|| {
-            init_fib_routes_installed();
-            on_fib_write("ipv4", FibOp::Install, true);
+            // Totals: published twice, counted once.
+            set_fib_snapshot_counts(1, 2, checks);
+            set_fib_snapshot_counts(1, 2, checks);
         });
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_routes_installed".to_string(),
-                vec![("afi".to_string(), "ipv4".to_string())]
-            )),
-            Some(&DebugValue::Gauge(1.0.into())),
-            "a startup set(0.0) followed by increment(+1.0) must read 1, not accumulate incorrectly"
-        );
+        let expected = [
+            ("losses", None, 1),
+            ("resyncs", None, 2),
+            ("checks", Some("matched"), 3),
+            ("checks", Some("diverged"), 4),
+            ("checks", Some("inconclusive"), 5),
+            ("checks", Some("failed"), 6),
+        ];
+        let expected = expected.map(|(what, result, count)| {
+            let labels = result.map(|r| ("result".to_string(), r.to_string()));
+            (
+                (
+                    format!("ironbgpd_fib_snapshot_{what}_total"),
+                    labels.into_iter().collect::<Vec<_>>(),
+                ),
+                DebugValue::Counter(count),
+            )
+        });
+        assert_eq!(snap, HashMap::from(expected));
     }
 
     #[test]
-    fn on_fib_write_success_increments_routes_installed_gauge() {
-        let snap = capture(|| on_fib_write("ipv4", FibOp::Install, true));
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_routes_installed".to_string(),
-                vec![("afi".to_string(), "ipv4".to_string())]
-            )),
-            Some(&DebugValue::Gauge(1.0.into()))
-        );
-        assert!(
-            !snap.contains_key(&(
-                "ironbgpd_bgp_fib_write_failures_total".to_string(),
-                vec![
-                    ("afi".to_string(), "ipv4".to_string()),
-                    ("op".to_string(), "install".to_string())
-                ]
-            )),
-            "a success must not create a failure-counter series"
-        );
-    }
-
-    #[test]
-    fn on_fib_write_failure_increments_failure_counter_not_gauge() {
-        let snap = capture(|| on_fib_write("ipv6", FibOp::Withdraw, false));
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_write_failures_total".to_string(),
-                vec![
-                    ("afi".to_string(), "ipv6".to_string()),
-                    ("op".to_string(), "withdraw".to_string())
-                ]
-            )),
-            Some(&DebugValue::Counter(1))
-        );
-        assert!(
-            !snap.contains_key(&(
-                "ironbgpd_bgp_fib_routes_installed".to_string(),
-                vec![("afi".to_string(), "ipv6".to_string())]
-            )),
-            "a failure must not move the routes-installed gauge — nothing changed in the kernel"
-        );
-    }
-
-    #[test]
-    fn on_fib_write_withdraw_success_decrements_routes_installed_gauge() {
+    fn a_failed_fib_write_is_counted_by_family_and_operation() {
         let snap = capture(|| {
-            on_fib_write("ipv4", FibOp::Install, true);
-            on_fib_write("ipv4", FibOp::Install, true);
-            on_fib_write("ipv4", FibOp::Withdraw, true);
+            on_fib_write_failed("ipv4", FibOp::Install);
+            on_fib_write_failed("ipv4", FibOp::Blackhole);
+            on_fib_write_failed("ipv6", FibOp::Withdraw);
+            on_fib_write_failed("ipv6", FibOp::WithdrawBlackhole);
         });
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_routes_installed".to_string(),
-                vec![("afi".to_string(), "ipv4".to_string())]
-            )),
-            Some(&DebugValue::Gauge(1.0.into())),
-            "2 installs then 1 withdraw must net to 1"
-        );
-    }
-
-    #[test]
-    fn on_fib_write_blackhole_ops_use_the_blackhole_label() {
-        let snap = capture(|| on_fib_write("ipv4", FibOp::Blackhole, false));
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_write_failures_total".to_string(),
-                vec![
-                    ("afi".to_string(), "ipv4".to_string()),
-                    ("op".to_string(), "blackhole".to_string())
-                ]
-            )),
-            Some(&DebugValue::Counter(1))
-        );
-    }
-
-    #[test]
-    fn on_fib_write_withdraw_blackhole_ops_use_the_withdraw_blackhole_label() {
-        let snap = capture(|| on_fib_write("ipv6", FibOp::WithdrawBlackhole, false));
-        assert_eq!(
-            snap.get(&(
-                "ironbgpd_bgp_fib_write_failures_total".to_string(),
-                vec![
-                    ("afi".to_string(), "ipv6".to_string()),
-                    ("op".to_string(), "withdraw_blackhole".to_string())
-                ]
-            )),
-            Some(&DebugValue::Counter(1))
-        );
+        for (afi, op) in [
+            ("ipv4", "install"),
+            ("ipv4", "blackhole"),
+            ("ipv6", "withdraw"),
+            ("ipv6", "withdraw_blackhole"),
+        ] {
+            assert_eq!(
+                snap.get(&(
+                    "ironbgpd_bgp_fib_write_failures_total".to_string(),
+                    vec![
+                        ("afi".to_string(), afi.to_string()),
+                        ("op".to_string(), op.to_string())
+                    ]
+                )),
+                Some(&DebugValue::Counter(1)),
+                "{afi} {op}"
+            );
+        }
+        assert_eq!(snap.len(), 4, "and nothing else: {snap:?}");
     }
 
     #[test]

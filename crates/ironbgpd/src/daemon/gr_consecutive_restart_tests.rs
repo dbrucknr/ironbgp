@@ -74,7 +74,7 @@ fn announced(n_bit: bool) -> (DaemonState, Receivers, Arc<RecordingFib>) {
     let (mut state, receivers, fib) = established_gr();
     state.config_capabilities =
         build_local_capabilities(LOCAL_AS, 120, LocalRestartBits::RE_ESTABLISHING, None);
-    state.on_terminated(a(), TerminationReason::OperatorStop, false);
+    state.on_terminated(a(), TerminationReason::OperatorStop(None), false);
     establish_a(&mut state, n_bit);
     let scope = BlackholeScope::new(["192.0.2.0/24", "2001:db8:ffff::/48"]).unwrap();
     state.set_blackhole_scope(a(), Some(&scope));
@@ -107,13 +107,13 @@ fn restart_once_without_eor(state: &mut DaemonState, n_bit: bool) {
 fn adj_v4(state: &DaemonState, prefix: &str) -> Option<Staleness> {
     state.adj_ribs_in[&a()]
         .get(&p4(prefix))
-        .map(|r| r.staleness)
+        .map(ironbgp_rib::RouteRef::staleness)
 }
 
 fn adj_v6(state: &DaemonState, prefix: &str) -> Option<Staleness> {
     state.adj_ribs_in_v6[&a()]
         .get(&p6(prefix))
-        .map(|r| r.staleness)
+        .map(ironbgp_rib::RouteRef::staleness)
 }
 
 fn fib_withdrew_v4(fib: &RecordingFib, prefix: Nlri<Ipv4Addr>) -> bool {

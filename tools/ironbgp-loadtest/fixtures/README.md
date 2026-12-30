@@ -18,6 +18,7 @@ cargo build --release -p ironbgpd -p ironbgp-loadtest
 | 0 / 1 | `PASS` / `FAIL` | once the hook is required, or given `--require` |
 | 1 | `FAIL` | failed some other way, or the setup did not converge |
 | 2 | `CANNOT RUN HERE` | for example the `fib_table` case outside Linux |
+| 2 | `PRECONDITION NOT MET` | It ran, but never reached the state the hook is for, such as a full queue, so nothing was shown |
 
 Peers are identified by source address, so `127.0.0.2`–`.9` must be bindable
 (Linux; on macOS add `lo0` aliases). A seed fixes the operations, not their

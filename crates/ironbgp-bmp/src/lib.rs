@@ -1,4 +1,5 @@
-//! A BGP Monitoring Protocol (BMP, RFC 7854) monitoring station.
+//! A BGP Monitoring Protocol (BMP, RFC 7854) monitoring station, and the
+//! encoder a monitored router needs.
 //!
 //! A monitored router connects and streams its BGP state: an Initiation, a
 //! Peer Up for each Established peer, then each peer's routes as BGP UPDATEs
@@ -15,7 +16,10 @@
 //! - [`monitor`]: [`RouterMonitor`], one session's state, no I/O.
 //! - [`station`]: [`Station`], a TCP listener running a monitor per router.
 //!
-//! The station only receives. Sending BMP from `ironbgpd` is out of scope.
+//! - [`encode`]: the messages a monitored router sends to open and close a BMP
+//!   session and to report its peers. `ironbgpd` sends BMP with it.
+//!
+//! The station only receives.
 //!
 //! # Example
 //!
@@ -47,9 +51,11 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod encode;
 pub mod message;
 pub mod monitor;
 pub mod station;
+mod unknown_attrs;
 mod update;
 
 pub use codec::{BmpCodec, FrameError};

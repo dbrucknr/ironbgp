@@ -37,9 +37,9 @@ topology:
       kind: linux
       image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.2
-      entrypoint: ironbgpd /lab/ironbgpd.toml
+      entrypoint: ironbgpd /etc/ironbgpd/ironbgpd.toml
       binds:
-        - speaker/bulk.toml:/lab/ironbgpd.toml:ro
+        - speaker/bulk.toml:/etc/ironbgpd/ironbgpd.toml:ro
       env:
         RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
@@ -47,9 +47,9 @@ topology:
       kind: linux
       image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
       mgmt-ipv4: 198.51.100.3
-      entrypoint: ironbgpd /lab/ironbgpd.toml
+      entrypoint: ironbgpd /etc/ironbgpd/ironbgpd.toml
       binds:
-        - speaker/urgent.toml:/lab/ironbgpd.toml:ro
+        - speaker/urgent.toml:/etc/ironbgpd/ironbgpd.toml:ro
       env:
         RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=ironbgpd=info,ironbgp_session=info}
 
@@ -81,7 +81,7 @@ topology:
       network-mode: container:bulk
       cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
       binds:
-        - ../observe/hosts/procmon.py:/lab/procmon.py:ro
+        - ../common/hosts/procmon.py:/lab/procmon.py:ro
         - /proc:/host/proc:ro
 
     urgentmon:
@@ -90,7 +90,7 @@ topology:
       network-mode: container:urgent
       cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
       binds:
-        - ../observe/hosts/procmon.py:/lab/procmon.py:ro
+        - ../common/hosts/procmon.py:/lab/procmon.py:ro
         - /proc:/host/proc:ro
 
     prometheus:

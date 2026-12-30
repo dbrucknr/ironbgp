@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c7c32c347280f4eda732c62e4dcd048b6b1da34b929d9e322ad814a96026e875 # shrinks to (specs, hops) = ([Spec { addr: 2, kind: External, path: [Sequence([64496])], local_pref: None, origin: Egp, med: None, next_hop: None, received_at: 1, bgp_id: None, originator_id: Some(1), cluster_len: 0 }, Spec { addr: 4, kind: External, path: [Sequence([64496])], local_pref: None, origin: Egp, med: None, next_hop: None, received_at: 0, bgp_id: Some(2), originator_id: None, cluster_len: 0 }], [(true, Some(0)), (true, None), (true, Some(0)), (true, Some(0))])
+cc cbb8c11844faa105c5b3a3f3593766c0e9dc089ec10604bd9cf07b9faabe5fec # shrinks to (specs, _) = ([Spec { addr: 1, kind: External, path: [Sequence([64496]), Sequence([64496])], local_pref: None, origin: Igp, med: None, next_hop: None, received_at: 1, bgp_id: Some(1), originator_id: None, cluster_len: 0 }, Spec { addr: 2, kind: External, path: [Sequence([64496]), Sequence([64496])], local_pref: None, origin: Igp, med: None, next_hop: None, received_at: 0, bgp_id: None, originator_id: None, cluster_len: 0 }], [(false, None), (false, None), (false, None), (false, None)])

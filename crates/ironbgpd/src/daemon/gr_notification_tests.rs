@@ -79,6 +79,9 @@ enum Loss {
     CeaseReceived,
     /// The peer sends a Hard Reset.
     HardResetReceived,
+    /// The peer sends Hold Timer Expired with this Error Subcode. RFC 4271
+    /// §4.5 defines none for code 4, so a non-zero one is unregistered.
+    HoldTimerExpiredReceived(u8),
     /// An operator stops the session.
     OperatorStop,
 }
@@ -154,6 +157,7 @@ fn make_state() -> DaemonState {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -357,9 +361,10 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
         }
         Loss::AutomaticReset => session
             .stop_sender()
-            .send(SessionCommand::AutomaticStop(cease(
-                CeaseError::OutOfResources,
-            )))
+            .send(SessionCommand::AutomaticStop {
+                session: info.updates.clone().expect("the session's queue").sender,
+                notification: cease(CeaseError::OutOfResources),
+            })
             .await
             .unwrap(),
         Loss::CeaseReceived => {
@@ -371,6 +376,11 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
         Loss::HardResetReceived => {
             peer.send(&BgpMessage::Notification(cease(CeaseError::HardReset)))
                 .await;
+        }
+        Loss::HoldTimerExpiredReceived(subcode) => {
+            let mut bytes = vec![0xFF; 16];
+            bytes.extend([0, 21, 3, 4, subcode]);
+            peer.send_raw(&bytes).await;
         }
         Loss::OperatorStop => session.stop().await,
     }
@@ -399,6 +409,13 @@ async fn lose(loss: Loss, n_bit: bool) -> Routes {
             break reason;
         }
     };
+    if let Loss::HoldTimerExpiredReceived(subcode) = loss {
+        // The peer's subcode reaches the daemon as sent.
+        let TerminationReason::Notification(n) = &reason else {
+            panic!("{loss:?}: {reason:?}");
+        };
+        assert_eq!(n.error.codes(), (4, subcode), "{loss:?}");
+    }
     state.on_terminated(PEER_IP, reason, false);
     routes(&state)
 }
@@ -471,6 +488,22 @@ async fn received_cease_retains_only_with_the_n_bit() {
     assert_losses(Loss::CeaseReceived, Routes::Flushed, Routes::Retained).await;
 }
 
+/// A received Hold Timer Expired with an unregistered subcode is kept with that
+/// subcode, and the daemon reacts to it exactly as to subcode 0: flushed
+/// without the "N" bit (RFC 4724 §4), retained with it (RFC 8538 §4), with the
+/// a Graceful Restart deadline in both cases.
+#[tokio::test]
+async fn received_hold_timer_expired_is_handled_alike_whatever_its_subcode() {
+    for subcode in [0, 1] {
+        assert_losses(
+            Loss::HoldTimerExpiredReceived(subcode),
+            Routes::Flushed,
+            Routes::Retained,
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn received_hard_reset_flushes_with_and_without_the_n_bit() {
     assert_losses(Loss::HardResetReceived, Routes::Flushed, Routes::Flushed).await;
@@ -478,8 +511,8 @@ async fn received_hard_reset_flushes_with_and_without_the_n_bit() {
 
 /// An operator stop takes the peer's routes out of service whatever was
 /// negotiated. With the "N" bit exchanged this is only consistent with RFC 8538
-/// if the NOTIFICATION is a Hard Reset, which this speaker does not yet send
-/// (`TODO.md`).
+/// if the NOTIFICATION is a Hard Reset, which `RemovePeer` sends (#217,
+/// `remove_peer_hard_reset_tests`).
 #[tokio::test]
 async fn operator_stop_flushes_with_and_without_the_n_bit() {
     assert_losses(Loss::OperatorStop, Routes::Flushed, Routes::Flushed).await;

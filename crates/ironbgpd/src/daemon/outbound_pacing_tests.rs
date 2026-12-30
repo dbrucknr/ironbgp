@@ -629,6 +629,68 @@ async fn route_refresh_during_the_dump_re_advertises_what_was_already_sent() {
     assert!(missing.is_empty(), "not re-advertised: {missing:?}");
 }
 
+/// RFC 2918 sets no limit on how often a peer may ask. A burst of requests in
+/// the middle of the dump is answered by one more pass over the table, not one
+/// for each, and another peer is served meanwhile (#355).
+#[tokio::test]
+async fn a_burst_of_route_refreshes_is_answered_once_and_other_peers_are_served() {
+    const BURST: u64 = 200;
+    let daemon = Daemon::start(&[FIRST_PEER, SECOND_PEER], |_| {}).await;
+    let mut expected = distinct_routes(LONG_DUMP);
+    daemon.originate_large(&expected).await;
+    let caps = || vec![Capability::FourByteAsn(PEER_AS), Capability::RouteRefresh];
+    let mut other = daemon.accept_with(1, 90, caps()).await;
+    // Both keep their session however long the tables take on a busy machine.
+    let _other_alive = other.keep_alive();
+    other.read_initial_update().await;
+
+    // From here until it reads, this peer's dump cannot finish: the rest is
+    // more than the connection holds.
+    let mut asking = daemon.accept_with(0, 90, caps()).await;
+    drop(daemon.while_owed(FIRST_PEER, prefix(LONG_DUMP - 1)).await);
+    for _ in 0..BURST {
+        asking
+            .send(BgpMessage::RouteRefresh(RouteRefreshMessage::new(
+                AfiSafi::IPV4_UNICAST,
+            )))
+            .await;
+    }
+    let _asking_alive = asking.keep_alive();
+    // Every request has been handled, and the dump is still under way: the
+    // initial pass and one for each request were asked for.
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let state = daemon.while_owed(FIRST_PEER, prefix(LONG_DUMP - 1)).await;
+        let seen = state.outbound[&FIRST_PEER].v4.passes_seen;
+        if seen == 1 + BURST {
+            break;
+        }
+        assert!(seen <= BURST, "{seen} passes asked for");
+        drop(state);
+        assert!(Instant::now() < deadline, "{seen} passes asked for");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The other peer gets a new route while all that is owed.
+    let new = prefix(LONG_DUMP);
+    daemon.originate(&Table::from([(new, 7)])).await;
+    expected.insert(new, 7);
+    other.read_until(&expected).await;
+    drop(daemon.while_owed(FIRST_PEER, prefix(LONG_DUMP - 1)).await);
+
+    asking.read_initial_update().await;
+    asking.read_until_quiet(Duration::from_secs(1)).await;
+    assert_eq!(asking.table, expected);
+    let mut times = BTreeMap::new();
+    for p in &asking.announced {
+        *times.entry(*p).or_insert(0) += 1;
+    }
+    // The new route is a change as well, and may go once more as that.
+    times.remove(&new);
+    let not_twice: Vec<_> = times.iter().filter(|(_, n)| **n != 2).collect();
+    assert!(not_twice.is_empty(), "not announced twice: {not_twice:?}");
+}
+
 // ── (e) A stuck peer, and a healthy one ──────────────────────────────────
 
 /// RFC 9687 §4: the SendHoldTimer closes a session whose peer reads nothing,
@@ -906,8 +968,8 @@ struct LargeDump {
     block_mid_dump: bool,
     /// The initial walk had yet to reach the block's prefix when it was made.
     block_ahead: bool,
-    /// The longest the walk's pending list (its order list, stale items
-    /// included) was: what one window search looks through.
+    /// The longest the walk's pending list (its order list) was: what one
+    /// window search may look through.
     walked_peak: usize,
     /// Prefixes of the dump the peer had received when the block was made,
     /// and when it arrived.
@@ -1419,8 +1481,8 @@ async fn single_changes_during_a_batch_backlog() -> Backlog {
 /// that reads slower than the batch was applied goes ahead of the batch's
 /// backlog, not behind it. It waits only for what is already in the
 /// session's queue and the connection; on `main` before ADR-082 it waited
-/// for the whole batch. Counted in UPDATEs read, not in time (TESTING_LESSONS
-/// 5, 13).
+/// for the whole batch. Counted in UPDATEs read, not in time (TESTING.md
+/// lessons 5 and 13).
 #[tokio::test]
 async fn a_single_change_during_a_batch_backlog_goes_ahead_of_it() {
     let seen = single_changes_during_a_batch_backlog().await;
@@ -1454,5 +1516,48 @@ async fn the_backlog_check_fails_when_single_changes_wait_behind_the_batch() {
     assert!(
         seen.unblock_after >= seen.batch / 2,
         "the check missed an unblock behind the batch"
+    );
+}
+
+/// Issue #607, over a real session: the controller splits a block, making
+/// before it breaks. The halves are the end of an answered `OriginateRoutes`
+/// batch; then one `WithdrawOriginatedRoute` removes the block. Every set the
+/// controller asked for covers the block's addresses, so the peer must hold a
+/// route covering them after every UPDATE.
+#[tokio::test]
+async fn a_split_behind_a_batch_backlog_leaves_no_gap() {
+    const BATCH: u32 = 2 * LONG_DUMP;
+    let nlri = |s: &str| s.parse::<Nlri<Ipv4Addr>>().unwrap();
+    let block = nlri("198.51.100.0/24");
+    let halves = [nlri("198.51.100.0/25"), nlri("198.51.100.128/25")];
+    let daemon = Daemon::start(&[FIRST_PEER], |_| {}).await;
+    daemon.originate(&BTreeMap::from([(block, 5)])).await;
+    let mut peer = daemon.accept(0).await;
+    let _alive = peer.keep_alive();
+    peer.read_initial_update().await;
+    assert_eq!(peer.table, BTreeMap::from([(block, 5)]));
+
+    daemon.originate_large(&distinct_routes(BATCH)).await;
+    daemon
+        .originate(&halves.iter().map(|&h| (h, 5)).collect())
+        .await;
+    drop(daemon.while_owed(FIRST_PEER, halves[1]).await);
+    daemon.state.write().await.withdraw_originated_route(block);
+
+    let (mut read, mut uncovered) = (0_u32, 0_u32);
+    let mut opened = None;
+    while !halves.iter().all(|h| peer.table.contains_key(h)) {
+        peer.next_update().await;
+        read += 1;
+        if !peer.table.contains_key(&block) && !halves.iter().all(|h| peer.table.contains_key(h)) {
+            uncovered += 1;
+            opened.get_or_insert(Instant::now());
+        }
+    }
+    assert_eq!(
+        uncovered,
+        0,
+        "uncovered after {uncovered} of {read} UPDATEs, for {:?}",
+        opened.map(|at| at.elapsed())
     );
 }

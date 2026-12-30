@@ -184,8 +184,9 @@ receiving network has agreed it means. A few are well known:
 `Community::NO_EXPORT` ("don't pass this on outside your AS",
 `0xFFFFFF01`), `NO_ADVERTISE` ("don't pass this on to anyone") and
 `BLACKHOLE` (`0xFFFF029A`, "discard traffic to this prefix", RFC 7999). The
-type only names them; the export rules live in
-`ironbgp_rib::outbound::is_export_suppressed`, as the doc comment on
+type only names them; the export rules, which apply to routes *received*
+with one, live in `ironbgp_rib::outbound::is_export_suppressed`, as the doc
+comment on
 `struct Community` says. [Communities and BLACKHOLE](../bgp/communities.md)
 covers the rules.
 

@@ -4,14 +4,10 @@
 > [chapter 5](../05-outbound.md) and [chapter 6](../06-api-origination.md) of
 > the course.
 
-> **Verification status.** Every command on this page is taken from the
-> [containerlab tutorial](../../tutorials/containerlab/index.md), sections 5
-> and 6, whose output was recorded from real runs of this lab; the automated
-> harness (`just lab`, described in
+> **Verification status.** Run end to end as written on 2026-12-19, after
+> Lab 1. The automated harness (`just lab`, described in
 > [lab/README.md](https://github.com/dbrucknr/ironbgp/blob/main/lab/README.md))
-> checks the same block and unblock on every run. This page arranges them as
-> predict-then-observe steps; it has not itself been run end to end as
-> written.
+> checks the same block and unblock on every run.
 
 ## Goal
 
@@ -56,8 +52,8 @@ The sink has two addresses per family. `.10` / `::10` is the target; `.11` /
 ## Steps
 
 Start from a deployed lab with nothing originated: Lab 1 up to step 5, or
-Lab 1 with its cleanup's `withdraw` but not its `destroy`. Run from
-`lab/frr-block` with `IRONBGP_ADDRESS` set as in Lab 1.
+Lab 1 with its cleanup's `withdraw` but not its `just demo-down`. Run from the
+repository root, with the `ironbgp` function from Lab 1.
 
 ### Step 1: traffic flows before any route
 
@@ -183,8 +179,8 @@ docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 -W 1 203.0.113.10
 **What you should see:** `% Network not in table`; no kernel route (the
 command prints nothing); two `fibmon` lines for this round, one adding the
 `blackhole` route and one `Deleted blackhole …`, each with its own
-timestamp; and the ping gets through again. If you also did Lab 1's step 6
-on this deployment, `fibmon` shows that round's pair too.
+timestamp; and the ping gets through again. `fibmon` also shows a pair for
+the demo, and one for Lab 1's step 6 if you did it on this deployment.
 
 `ironbgp route withdraw` calls `fn withdraw_originated_route` in
 [`crates/ironbgpd/src/grpc.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/grpc.rs),
@@ -235,5 +231,5 @@ going on to Lab 3 (which redeploys with a different configuration anyway):
 
 ```sh
 ironbgp route list-originated
-containerlab destroy -t topology.clab.yml --cleanup
+just demo-down
 ```

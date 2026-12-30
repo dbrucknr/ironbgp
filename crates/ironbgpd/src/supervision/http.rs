@@ -1,9 +1,15 @@
-//! `/livez` and `/readyz` over plain HTTP, on a listener of their own.
+//! `/livez` and `/readyz` over plain HTTP, on a listener of their own, and the
+//! small HTTP server behind them, which also serves `/metrics`
+//! (`crate::metrics`).
 //!
 //! Independent of the management API and its authentication: it is read-only,
 //! reveals only the [`Report`](super::health::Report), and binds loopback
 //! unless configured otherwise. `GET` and `HEAD` are all it serves, one
 //! request per connection.
+//!
+//! Anyone who can reach such a listener can open connections to it, so each
+//! listener serves at most [`MAX_CONNECTIONS`] at once and gives each a
+//! deadline: a flood cannot take the descriptors BGP needs (#624, ADR-096).
 
 use std::{sync::Arc, time::Duration};
 
@@ -13,11 +19,11 @@ use tokio::{
     sync::Semaphore,
 };
 
-use super::health::Health;
+use super::{health::Health, log_limit::LogLimit};
 
-/// Connections served at once; more are closed.
-const MAX_CONNECTIONS: usize = 16;
-/// Time allowed for a whole request and its response.
+/// Connections one listener serves at once; more are closed.
+pub(crate) const MAX_CONNECTIONS: usize = 16;
+/// Time allowed for a whole health request and its response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Largest request head read.
 const MAX_REQUEST: usize = 4096;
@@ -26,29 +32,69 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// Serves health requests on `listener`. Never returns.
 pub(crate) async fn serve(listener: TcpListener, health: Health) {
+    serve_get(listener, "health", REQUEST_TIMEOUT, move |path| {
+        respond(path, &health)
+    })
+    .await;
+}
+
+/// An answer to a `GET`.
+pub(crate) struct Response {
+    pub(crate) status: &'static str,
+    pub(crate) content_type: &'static str,
+    pub(crate) body: String,
+}
+
+/// Serves `GET` and `HEAD` on `listener` with what `answer` makes of the
+/// request's path, allowing `timeout` for each connection. `name` is the
+/// listener's in the log and in `ironbgpd_http_connections_refused_total`.
+/// Never returns.
+pub(crate) async fn serve_get<F>(
+    listener: TcpListener,
+    name: &'static str,
+    timeout: Duration,
+    answer: F,
+) where
+    F: Fn(&str) -> Response + Clone + Send + Sync + 'static,
+{
+    let refused = metrics::counter!("ironbgpd_http_connections_refused_total", "listener" => name);
+    refused.increment(0);
+    let (refusals, errors) = (LogLimit::default(), LogLimit::default());
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
                 let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                    drop(stream);
+                    refused.increment(1);
+                    if let Some(refused) = refusals.event() {
+                        tracing::warn!(
+                            listener = name,
+                            refused,
+                            max_connections = MAX_CONNECTIONS,
+                            "HTTP connections refused: too many are open"
+                        );
+                    }
                     continue;
                 };
-                let health = health.clone();
+                let answer = answer.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
                     // A client that is slow or gone is its own problem.
-                    let _ = tokio::time::timeout(REQUEST_TIMEOUT, answer(stream, &health)).await;
+                    let _ = tokio::time::timeout(timeout, exchange(stream, answer)).await;
                 });
             }
             Err(e) => {
-                tracing::warn!(error = %e, "health listener accept error");
+                if let Some(errors) = errors.event() {
+                    tracing::warn!(listener = name, error = %e, errors, "HTTP listener accept error");
+                }
                 tokio::time::sleep(ACCEPT_RETRY).await;
             }
         }
     }
 }
 
-async fn answer(mut stream: TcpStream, health: &Health) -> std::io::Result<()> {
+async fn exchange(mut stream: TcpStream, answer: impl Fn(&str) -> Response) -> std::io::Result<()> {
     let mut request = Vec::new();
     let mut chunk = [0; 512];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -59,12 +105,12 @@ async fn answer(mut stream: TcpStream, health: &Health) -> std::io::Result<()> {
         request.extend_from_slice(&chunk[..read]);
     }
     stream
-        .write_all(response(&request, health).as_bytes())
+        .write_all(response(&request, answer).as_bytes())
         .await?;
     stream.shutdown().await
 }
 
-fn response(request: &[u8], health: &Health) -> String {
+fn response(request: &[u8], answer: impl Fn(&str) -> Response) -> String {
     let line = request.split(|&b| b == b'\r').next().unwrap_or_default();
     let line = std::str::from_utf8(line).unwrap_or_default();
     let mut words = line.split(' ');
@@ -73,13 +119,22 @@ fn response(request: &[u8], health: &Health) -> String {
     let path = path.split('?').next().unwrap_or_default();
 
     if !matches!(method, "GET" | "HEAD") {
-        return render("405 Method Not Allowed", "");
+        return render(&json("405 Method Not Allowed", String::new()));
     }
+    let answer = answer(path);
+    let mut response = render(&answer);
+    if method == "HEAD" {
+        response.truncate(response.len() - answer.body.len());
+    }
+    response
+}
+
+fn respond(path: &str, health: &Health) -> Response {
     let report = health.report();
     let ok = match path {
         "/livez" => report.live,
         "/readyz" => report.ready,
-        _ => return render("404 Not Found", ""),
+        _ => return json("404 Not Found", String::new()),
     };
     let status = if ok {
         "200 OK"
@@ -87,17 +142,25 @@ fn response(request: &[u8], health: &Health) -> String {
         "503 Service Unavailable"
     };
     // A struct of strings and booleans always serializes.
-    let body = serde_json::to_string(&report).unwrap_or_default();
-    let mut response = render(status, &body);
-    if method == "HEAD" {
-        response.truncate(response.len() - body.len());
-    }
-    response
+    json(status, serde_json::to_string(&report).unwrap_or_default())
 }
 
-fn render(status: &str, body: &str) -> String {
+fn json(status: &'static str, body: String) -> Response {
+    Response {
+        status,
+        content_type: "application/json",
+        body,
+    }
+}
+
+fn render(response: &Response) -> String {
+    let Response {
+        status,
+        content_type,
+        body,
+    } = response;
     format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
          Connection: close\r\n\r\n{body}",
         body.len()
     )

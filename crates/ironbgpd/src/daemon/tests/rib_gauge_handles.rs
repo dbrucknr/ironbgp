@@ -89,6 +89,7 @@ fn peer_config(i: usize) -> config::PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -222,9 +223,9 @@ fn check_gauges(ops: &[Op]) -> Result<(), String> {
                 // As the event loop's `Terminated` and `Retired` arms do.
                 crate::metrics::on_session_terminated(
                     peer_ip(peer),
-                    &TerminationReason::OperatorStop,
+                    &TerminationReason::OperatorStop(None),
                 );
-                state.on_terminated(peer_ip(peer), TerminationReason::OperatorStop, false);
+                state.on_terminated(peer_ip(peer), TerminationReason::OperatorStop(None), false);
                 if !state.remove_peer(peer_ip(peer)) {
                     return Err(format!("step {step}: peer {peer} was not removed"));
                 }
@@ -361,8 +362,8 @@ fn check_added_again_under_a_new_recorder() -> Result<(), String> {
         state.on_route_update(peer_ip(0), announce(0, PREFIXES[0]));
         state.on_route_update(peer_ip(0), announce(0, PREFIXES[1]));
         state.flush_pending();
-        crate::metrics::on_session_terminated(peer_ip(0), &TerminationReason::OperatorStop);
-        state.on_terminated(peer_ip(0), TerminationReason::OperatorStop, false);
+        crate::metrics::on_session_terminated(peer_ip(0), &TerminationReason::OperatorStop(None));
+        state.on_terminated(peer_ip(0), TerminationReason::OperatorStop(None), false);
         assert!(state.remove_peer(peer_ip(0)));
     });
     if gauge_of(

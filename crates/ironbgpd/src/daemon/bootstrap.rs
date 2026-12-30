@@ -30,7 +30,8 @@ use super::{
     },
     deferral::SelectionDeferral,
     event_loop::{forward_events, run_event_loop_quiescable},
-    gr_local::{ForwardingState, LocalRestartBits, SessionHistory},
+    gr_local::{LocalRestartBits, SessionHistory},
+    last_acts,
     peer::{bind_bgp_listener, run_command_processor, serve_bgp_listener},
     peering::policy_defaults,
     rpki_feed::{RovPolicy, install_rpki},
@@ -40,10 +41,14 @@ use super::{
 use crate::metrics_endpoint::MetricsEndpoint;
 use crate::persistence::{DynamicPeerStore, PeerPersistence};
 use crate::{
-    config, fib as crate_fib, grpc,
+    config,
+    daemon::peer_conditions::PeerCondition,
+    fib as crate_fib, grpc,
     management::ManagementListener,
     planned_restart,
-    shutdown::{self, ShutdownDeadline, ShutdownMessage, ShutdownMode, Signal, StopRequests},
+    shutdown::{
+        self, ShutdownDeadline, ShutdownMessage, ShutdownMode, Signal, StopRequests, policy::Ending,
+    },
     supervision::{
         FatalFailure, Startup, Supervisor, Task,
         health::{Condition, Health, ListenerFamily, Need, Requirements},
@@ -88,7 +93,8 @@ pub(crate) async fn run(
             .expect("main refuses a config without usable tables"),
         cfg.daemon.fib_metric,
         RouteInstall::configured(&cfg.daemon),
-        requirements(&cfg).fib,
+        ironbgp_sys::FibWriter::new,
+        ironbgp_sys::KernelFib::spawn,
     );
     run_until(
         cfg,
@@ -281,9 +287,6 @@ where
             format!("{}: {e}", record.display()),
         );
     }
-    // Also before any session exists: whether the first OPENs may claim
-    // preserved forwarding state after a crash (ADR-073).
-    set_up_originated_store(&mut cfg, &health).await;
     let policy = ShutdownPolicy {
         deadline: cfg.daemon.shutdown_deadline,
         mode: cfg.daemon.shutdown_mode,
@@ -298,18 +301,36 @@ where
         Err(exit) => return exit,
     };
     let Booted {
-        supervisor,
+        mut supervisor,
         lifecycle,
         sessions,
         kernel,
+        bmp,
     } = booted;
 
     let signal = tokio::select! {
-        failure = supervisor.run() => return Exit::Failed(failure),
-        signal = stop.next() => signal,
+        failure = supervisor.run() => Err(failure),
+        signal = stop.next() => Ok(signal),
     };
-    // Supervision ends with the selection above: from here every task is
-    // stopped on purpose.
+    let signal = match signal {
+        Ok(signal) => signal,
+        Err(failure) => {
+            let deadline = policy.deadline.after_a_loss();
+            last_acts::perform(
+                &failure,
+                &mut supervisor,
+                deadline,
+                &lifecycle,
+                &sessions,
+                &kernel,
+            )
+            .await;
+            return Exit::Failed(failure);
+        }
+    };
+    // Supervision ends here: every task is now stopped on purpose, and none
+    // that ends is to be reported as lost.
+    drop(supervisor);
     tracing::info!(
         %signal,
         mode = %policy.mode,
@@ -320,14 +341,21 @@ where
 
     // A second request is an operator who will not wait.
     let outcome = tokio::select! {
-        report = shutdown::coordinator::shut_down(
-            policy.deadline,
-            policy.mode,
-            policy.message.as_ref(),
-            &lifecycle,
-            &sessions,
-            &kernel,
-        ) => StopOutcome::Done(report),
+        (report, ()) = async { tokio::join!(
+            shutdown::coordinator::shut_down(
+                policy.deadline,
+                Ending::Stop {
+                    mode: policy.mode,
+                    message: policy.message.as_ref(),
+                },
+                &lifecycle,
+                &sessions,
+                &kernel,
+            ),
+            // At once: the events loop is about to stop, so a station would
+            // hear of no session's end anyway.
+            bmp.stop(BMP_FAREWELL.min(policy.deadline.total())),
+        ) } => StopOutcome::Done(report),
         again = stop.next() => {
             tracing::error!(%again, "second request to stop: exiting now");
             StopOutcome::Abandoned
@@ -352,12 +380,6 @@ where
     Exit::Stopped(Stopped { signal, outcome })
 }
 
-/// Reads the originated-route store before any session exists, and decides
-/// whether the first OPEN to each peer may set the Forwarding State bit on
-/// its account (ADR-073). With the setting anything but `"store"` (off, or
-/// `"replay"`, which keeps no store), a store left at the path is
-/// invalidated, so that a later start in `"store"` mode does not believe
-/// routes this process changes without it.
 /// Reads the restart marker, creating it durably if absent, and records what
 /// it says in `cfg.restart_detection` (#531, ADR-027's amendment). Detection
 /// that is unavailable degrades the start and leaves R clear; it does not
@@ -401,162 +423,6 @@ async fn set_up_restart_marker(cfg: &mut config::Config, health: &Health) {
     );
 }
 
-async fn set_up_originated_store(cfg: &mut config::Config, health: &Health) {
-    use crate::originated_store::{Invalidation, Opened, OriginatedStore};
-
-    let Some(path) = cfg.originated_store.path.clone() else {
-        return;
-    };
-    if cfg.daemon.forwarding_state_after_crash != config::CrashForwarding::Store {
-        let invalidated = {
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || crate::originated_store::invalidate(&path))
-                .await
-                .unwrap_or_else(|e| Invalidation::Failed(io_error(&e), io_error(&e)))
-        };
-        match invalidated {
-            Invalidation::Absent => {}
-            Invalidation::Removed | Invalidation::Truncated(_) => tracing::info!(
-                path = %path.display(),
-                %invalidated,
-                mode = %cfg.daemon.forwarding_state_after_crash,
-                "forwarding_state_after_crash is not \"store\": the originated-route store a \
-                 previous process left is no longer kept up to date"
-            ),
-            Invalidation::Failed(..) => {
-                tracing::error!(
-                    reason = Condition::OriginatedStoreUnusable.code(),
-                    path = %path.display(),
-                    %invalidated,
-                    mode = %cfg.daemon.forwarding_state_after_crash,
-                    "forwarding_state_after_crash is not \"store\", and the originated-route \
-                     store a previous process left could not be removed: remove it by hand \
-                     before setting \"store\" again"
-                );
-                health.degrade(
-                    Condition::OriginatedStoreUnusable,
-                    format!("{}: {invalidated}", path.display()),
-                );
-            }
-        }
-        return;
-    }
-    let on_failure = {
-        let health = health.clone();
-        let path = path.clone();
-        std::sync::Arc::new(move |failed: &crate::originated_store::Failed| {
-            tracing::error!(
-                reason = Condition::OriginatedStoreFailed.code(),
-                path = %path.display(),
-                %failed,
-                "a write to the originated-route store failed: the change is applied anyway, \
-                 the store is off until the next start, and that start clears the Forwarding \
-                 State bit"
-            );
-            health.degrade(
-                Condition::OriginatedStoreFailed,
-                format!("{}: {failed}", path.display()),
-            );
-        })
-    };
-    let opened = {
-        let path = path.clone();
-        tokio::task::spawn_blocking(move || OriginatedStore::open(&path, on_failure)).await
-    };
-    let (store, opened) = match opened {
-        Ok(opened) => opened,
-        // The open did not finish, so nothing keeps the file up to date:
-        // the next start must not believe it.
-        Err(e) => {
-            let invalidated = {
-                let path = path.clone();
-                tokio::task::spawn_blocking(move || crate::originated_store::invalidate(&path))
-                    .await
-                    .unwrap_or_else(|j| Invalidation::Failed(io_error(&j), io_error(&j)))
-            };
-            (
-                None,
-                Opened::Unusable {
-                    error: io_error(&e),
-                    invalidated,
-                },
-            )
-        }
-    };
-    match &opened {
-        Opened::Intact(contents) => tracing::info!(
-            path = %path.display(),
-            originations = contents.originations,
-            withdrawals = contents.withdrawals,
-            earlier_starts = contents.marks,
-            torn = contents.torn,
-            "the originated-route store was read intact: the routes the previous process \
-             originated are kept as stale forwarding state until CompleteReplay, and the first \
-             OPEN to each peer sets the Forwarding State bit"
-        ),
-        Opened::Unconfirmed(contents) => tracing::warn!(
-            path = %path.display(),
-            originations = contents.originations,
-            withdrawals = contents.withdrawals,
-            earlier_starts = contents.marks,
-            "the originated-route store was begun by a start that did not believe the store \
-             before it, and was never confirmed (not every configured peer had a session with \
-             that process whose first OPEN cleared the Forwarding State bit): a peer may still \
-             hold routes the store does not, so this start clears the Forwarding State bit, and \
-             peers remove the routes they kept when the sessions return"
-        ),
-        Opened::Missing => tracing::warn!(
-            path = %path.display(),
-            "forwarding_state_after_crash is on but there is no originated-route store (a \
-             first start, or it was lost): this start clears the Forwarding State bit, and \
-             peers remove the routes they kept when the sessions return"
-        ),
-        Opened::Corrupt { damage, aside } => {
-            let aside = match aside {
-                Ok(aside) => format!("moved to {}", aside.display()),
-                Err(e) => format!("could not be moved aside: {e}"),
-            };
-            tracing::error!(
-                reason = Condition::OriginatedStoreCorrupt.code(),
-                path = %path.display(),
-                %damage,
-                %aside,
-                "the originated-route store is damaged: this start clears the Forwarding State \
-                 bit, and peers remove the routes they kept when the sessions return"
-            );
-            health.degrade(
-                Condition::OriginatedStoreCorrupt,
-                format!("{}: {damage}; {aside}", path.display()),
-            );
-        }
-        Opened::Unusable { error, invalidated } => {
-            tracing::error!(
-                reason = Condition::OriginatedStoreUnusable.code(),
-                path = %path.display(),
-                %error,
-                %invalidated,
-                "the originated-route store cannot be used: this start clears the Forwarding \
-                 State bit, and peers remove the routes they kept when the sessions return"
-            );
-            health.degrade(
-                Condition::OriginatedStoreUnusable,
-                format!("{}: {error}; {invalidated}", path.display()),
-            );
-        }
-    }
-    if store.is_none() && !matches!(opened, Opened::Unusable { .. }) {
-        health.degrade(
-            Condition::OriginatedStoreUnusable,
-            format!(
-                "{}: cannot be written; the next start clears the Forwarding State bit",
-                path.display()
-            ),
-        );
-    }
-    cfg.originated_store.preserved = opened.preserved();
-    cfg.originated_store.store = store;
-}
-
 fn io_error(e: &impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }
@@ -577,7 +443,12 @@ struct Booted {
     lifecycle: crate::management::Lifecycle,
     sessions: DaemonSessions,
     kernel: KernelRoutes,
+    bmp: Arc<crate::bmp::Stations>,
 }
+
+/// How long a stop waits for the BMP stations to take the end of their stream,
+/// beside everything else it does.
+const BMP_FAREWELL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Starts everything, and the sessions last.
 async fn boot<H, F, W>(
@@ -624,6 +495,7 @@ where
     }
     // Before any session exists, so none of its events go unrecorded.
     start_metrics(metrics, &cfg.peers, &health, &mut supervisor);
+    crate::supervision::descriptors::warn_if_too_few(management.max_connections, cfg.peers.len());
     // Once the exporter is installed: what the restart marker said (#531).
     if cfg.restart_detection != crate::restart_marker::Detection::NotChecked {
         crate::metrics::set_restart_detection(
@@ -665,12 +537,22 @@ where
         }
         Err(e) => {
             tracing::warn!(
-                "FIB integration unavailable: {e} — running without kernel route install"
+                "FIB integration unavailable: {e} — running without kernel route install: \
+                 learned routes are advertised but not installed, and any a previous run left \
+                 in the kernel stay there. Resolving next hops does not need the route writer"
             );
-            health.degrade(Condition::KernelFibUnavailable, e.to_string());
+            health.degrade(
+                Condition::KernelFibUnavailable,
+                format!("{e}; learned routes are advertised but not installed"),
+            );
             None
         }
     };
+    // Without a writer nothing counts them, and a 0 would say that every
+    // selected route is installed.
+    if fib_writer.is_some() || kernel.disabled {
+        crate::metrics::init_fib_routes_not_installed();
+    }
     if let Some(snapshot) = kernel.snapshot {
         probe_snapshot(snapshot, needs.fib, &health);
     }
@@ -694,6 +576,8 @@ where
     {
         let mut guard = state.write().await;
         if let Some((v4, v6)) = kernel.oracles {
+            let addresses = v4.0.clone();
+            guard.read_own_addresses_with(move || addresses.own_addresses());
             guard.set_oracles(v4, v6);
         }
         if let Some(writer) = fib_writer {
@@ -715,6 +599,35 @@ where
                 peers.join(",")
             })
         });
+        // ADR-093: degraded, never not ready; nothing is wrong with the
+        // routes already originated.
+        let limit = Arc::clone(&guard.originated_limit);
+        health.probe(
+            Condition::OriginatedRoutesNearLimit,
+            Need::Optional,
+            move || limit.near_limit(),
+        );
+        // ADR-124: degraded, never not ready; a restart cures none.
+        for (condition, peer_condition) in [
+            (Condition::PeerDown, PeerCondition::Down),
+            (Condition::PeerFlapping, PeerCondition::Flapping),
+            (
+                Condition::PeerNotTakingUpdates,
+                PeerCondition::NotTakingUpdates,
+            ),
+            (
+                Condition::PeerUrgentChangesWaiting,
+                PeerCondition::UrgentChangesWaiting,
+            ),
+        ] {
+            let conditions = Arc::clone(&guard.peer_conditions);
+            health.probe(condition, Need::Optional, move || {
+                conditions.detail(peer_condition)
+            });
+        }
+        // Once the exporter is installed.
+        let [v4, v6] = guard.originated_limit.max();
+        crate::metrics::init_originated_limit(v4, v6);
         // ADR-062: after the replay timeout, until `CompleteReplay`.
         let replay_timed_out = guard.replay_timed_out.subscribe();
         health.probe(Condition::ReplayIncomplete, Need::Optional, move || {
@@ -733,6 +646,8 @@ where
             SelectionDeferral::new(daemon_start, cfg.daemon.selection_deferral_time)
         };
     }
+
+    let bmp = start_bmp(&cfg, &state, &mut supervisor).await;
 
     // Channel for gRPC → event-loop command injection (AddPeer / RemovePeer).
     let (cmd_tx, cmd_rx) = mpsc::channel::<DaemonCommand>(32);
@@ -826,6 +741,8 @@ where
         events: tokio::sync::Mutex::new(None),
         close_drains: state.read().await.close_drains.clone(),
     };
+    #[cfg(test)]
+    health.record_state(&state);
     let state_for_start = Arc::clone(&state);
     let stop_for_start = Arc::clone(&stop_senders);
     supervisor.watch(
@@ -857,6 +774,7 @@ where
         lifecycle,
         sessions,
         kernel: KernelRoutes(fib_manager),
+        bmp,
     })
 }
 
@@ -979,18 +897,29 @@ impl RouteInstall {
 
 /// Starts kernel FIB tracking and opens the route writer, after removing the
 /// routes a previous run recorded as its own and left behind.
-async fn open_kernel_fib(
+///
+/// The two are independent: the table is tracked whether or not the writer
+/// opens, because the oracles answer from it either way, and over a table
+/// nobody reads they would call every next hop unresolvable (#313).
+///
+/// `open_writer` and `track` are `FibWriter::new` and `KernelFib::spawn`,
+/// which a test replaces to make either fail.
+pub(super) async fn open_kernel_fib<T>(
     tables: config::FibTables,
     fib_metric: u32,
     install: RouteInstall,
-    need: Need,
-) -> KernelFibParts<ironbgp_sys::FibWriter> {
+    open_writer: impl FnOnce(u32, u32) -> std::io::Result<ironbgp_sys::FibWriter>,
+    track: impl FnOnce(ironbgp_sys::KernelFib) -> T,
+) -> KernelFibParts<ironbgp_sys::FibWriter>
+where
+    T: Future<Output = std::io::Result<()>> + Send + 'static,
+{
     // Spawn the kernel FIB tracker and install the FibManager.
     //
     // KernelFib dumps the initial routing table and then tracks RTM_NEWROUTE /
     // RTM_DELROUTE events; KernelOracle exposes the snapshot for next-hop
     // reachability queries.  FibWriter handles the write side (route install /
-    // remove).  On non-Linux platforms both are no-ops.
+    // remove).  Elsewhere there is no table to read and no writer to open.
     //
     // The tracker follows the table next hops are resolved against; the writer
     // owns the one routes are installed into (issue #300).
@@ -1025,16 +954,13 @@ async fn open_kernel_fib(
                 slot,
             });
 
-    // Elsewhere the writer does nothing, which is no forwarding to require.
+    // Off Linux this always fails, as where a netlink socket cannot be opened:
+    // nothing is installed, and the daemon says so or, where the FIB is
+    // required, does not start.
     let mut writer = if disabled {
         Err(std::io::Error::other("fib_install = false"))
-    } else if need == Need::Required && !cfg!(target_os = "linux") {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "kernel FIB integration is only available on Linux",
-        ))
     } else {
-        ironbgp_sys::FibWriter::new(tables.install, fib_metric)
+        open_writer(tables.install, fib_metric)
     };
 
     // Gap 4: remove what a previous run left behind, before the event loop
@@ -1061,28 +987,35 @@ async fn open_kernel_fib(
 
     let mut tracker = None;
     let mut snapshot: Option<Box<dyn Fn() -> SnapshotState + Send + Sync>> = None;
-    // The table is tracked wherever next hops are resolved, installing or not.
-    if writer.is_ok() || disabled {
+    // Elsewhere there is no table to track: `spawn` is a stub that returns at
+    // once, and no oracle was built.
+    if cfg!(target_os = "linux") {
         // The supervisor recovers from netlink loss on its own and reports
         // through the status channel; it returns only if no netlink socket
         // can be opened at all.
         tokio::spawn(crate_fib::log_fib_status(kernel_fib.status()));
-        // Elsewhere `spawn` is a stub that returns at once.
-        if cfg!(target_os = "linux") {
-            let status = kernel_fib.status();
-            snapshot = Some(Box::new(move || match status.borrow().health() {
-                SnapshotHealth::Ready { .. } => SnapshotState::Current,
-                SnapshotHealth::Degraded { cause, .. } => {
-                    SnapshotState::Stale(format!("resynchronizing: {cause}"))
-                }
-                _ => SnapshotState::Loading,
-            }));
-            tracker = Some(tokio::spawn(async move {
-                kernel_fib.spawn().await.map_err(|e| {
-                    format!("{e}; next-hop reachability will not reflect the kernel routing table")
-                })
-            }));
-        }
+        tokio::spawn(crate_fib::publish_fib_status(kernel_fib.status()));
+        let status = kernel_fib.status();
+        snapshot = Some(Box::new(move || match status.borrow().health() {
+            SnapshotHealth::Ready { .. } => SnapshotState::Current,
+            SnapshotHealth::Degraded { cause, .. } => {
+                SnapshotState::Stale(format!("resynchronizing: {cause}"))
+            }
+            _ => SnapshotState::Loading,
+        }));
+        let tracking = track(kernel_fib);
+        tracker = Some(tokio::spawn(async move {
+            // The table was never read. RFC 4271 §9.1.2 keeps a route whose
+            // NEXT_HOP is not resolvable out of selection, and nothing here
+            // can say that one is.
+            tracking.await.map_err(|e| {
+                format!(
+                    "{e}; the kernel routing table was not read, so no next hop but an \
+                     IPv6 link-local one resolves, and routes with any other are not selected or \
+                     advertised"
+                )
+            })
+        }));
     }
 
     KernelFibParts {
@@ -1113,11 +1046,9 @@ fn start_metrics(
     if let Some(endpoint) = metrics {
         match crate::metrics::install(endpoint) {
             Ok(exporter) => {
-                supervisor.watch(
-                    Task::MetricsExporter,
-                    tokio::spawn(async move { exporter.await.map_err(|e| format!("{e:?}")) }),
-                );
+                supervisor.watch(Task::MetricsExporter, tokio::spawn(exporter));
                 crate::metrics::init_task_failures();
+                crate::metrics::init_listener_failures();
                 // Pre-register every statically-configured peer so a peer
                 // that never reaches Established (misconfigured, unreachable)
                 // is still visible as "down" rather than having no metrics
@@ -1156,6 +1087,27 @@ fn start_metrics(
 }
 
 /// Spawns the RPKI RTR client when configured.
+/// Starts one task for each BMP station. Before any session exists, so that
+/// none of them goes unreported.
+async fn start_bmp(
+    cfg: &config::Config,
+    state: &Arc<RwLock<DaemonState>>,
+    supervisor: &mut Supervisor,
+) -> Arc<crate::bmp::Stations> {
+    let stations = Arc::new(crate::bmp::Stations::new(cfg.bmp_stations.len()));
+    let speaker = crate::bmp::loc_rib::Speaker {
+        state: Arc::downgrade(state),
+        local_as: cfg.daemon.local_as,
+        router_id: cfg.daemon.bgp_id,
+    };
+    state.write().await.bmp = Arc::clone(&stations);
+    for (index, station) in cfg.bmp_stations.iter().enumerate() {
+        let task = crate::bmp::station::run(station, index, &stations, &speaker);
+        supervisor.watch(Task::BmpStation, tokio::spawn(task));
+    }
+    stations
+}
+
 async fn start_rpki(
     rpki: Option<config::RpkiConfig>,
     need: Need,
@@ -1309,7 +1261,11 @@ fn start_bgp_listeners(
     for (family, listener) in bound {
         supervisor.watch(
             Task::BgpListener(family),
-            tokio::spawn(serve_bgp_listener(listener, Arc::clone(incoming_senders))),
+            tokio::spawn(serve_bgp_listener(
+                listener,
+                Arc::clone(incoming_senders),
+                health.clone(),
+            )),
         );
     }
     Ok(())
@@ -1404,7 +1360,8 @@ where
         // The listener key is configured before the peer can appear in
         // incoming_senders.
         if let Some(auth) = session_tcp_md5(peer, md5_enforcement) {
-            set_listener_key(&md5_passwords, peer.address, auth);
+            // Logged; the peer stays, with its inbound connections refused.
+            let _ = set_listener_key(&md5_passwords, peer.address, auth);
         }
 
         // Not started here: nothing dials out until everything the daemon
@@ -1448,17 +1405,14 @@ where
         config_capabilities,
     );
     state.startup_gate = startup_gate;
+    state.originated_limit = super::originated_limit::OriginatedLimit::of(&cfg.daemon);
+    state.peer_conditions = Arc::new(super::peer_conditions::PeerConditions::new(
+        cfg.daemon.peer_down_after,
+        cfg.peers.iter().map(|p| p.address),
+    ));
     state.close_drains = close_drains;
     state.peer_context = crate::validation::PeerContext::of(&cfg.daemon);
-    state
-        .originated_store
-        .clone_from(&cfg.originated_store.store);
-    // A store this start did not believe is confirmed once every peer has
-    // been told F = 0; with F = 1 on another account (ADR-027), a peer keeps
-    // routes the store does not hold, and it is not (#501).
-    state.store_awaits_confirmation = state.originated_store.is_some()
-        && !cfg.originated_store.preserved
-        && spawn_config.first_open_forwarding.otherwise == ForwardingState::NotPreserved;
+    state.first_open_may_preserve = spawn_config.first_open_forwarding.may_preserve();
     if let Some(path) = &cfg.sidecar_path {
         state.sidecar = Some(DynamicPeerStore::new(path.clone()));
         state.peer_persistence =

@@ -1,7 +1,9 @@
 // daemon/fib.rs — RIB/FIB operations: insert, withdraw, recompute, snapshot, FIB change handling.
+use super::displaced::AskedFor;
 #[allow(clippy::wildcard_imports)]
 use super::*;
 use ironbgp_types::IpAddress;
+use std::collections::BTreeSet;
 
 /// The most owed prefixes one [`DaemonState::step_fib_recompute`] re-runs.
 pub(crate) const FIB_RECOMPUTE_PREFIXES: usize = 4096;
@@ -25,21 +27,30 @@ pub(crate) const FIB_RECOMPUTE_TIME: std::time::Duration = std::time::Duration::
 ///   programmed again (a blackhole bypasses the Loc-RIB, so no best-path
 ///   change announces it).
 ///
-/// A best route that `installable` refuses is not programmed, and one that
-/// becomes best removes the prefix's kernel route: the route it displaced
-/// must not go on forwarding (RFC 4271 §9.1.2: routes "now considered invalid
-/// are removed from the Routing Table").
+/// A best route that is not [`installable`] is not programmed. When one becomes
+/// best, the kernel route this daemon added for the prefix, if any, is removed.
+/// That is this project's policy (ADR-109), which RFC 4271 §3.2 leaves to it:
+/// the kernel holds the selected route where it is installable, and otherwise
+/// none of ours. Another source's route for the prefix is never touched.
 ///
-/// Pure: only calls the closures it is given.
+/// Returns the learned routes that originated ones displaced, each with its
+/// peer (see [`AskedFor`]). Apart from that record it only calls the closures
+/// it is given.
 fn program_effects<A: IpAddress>(
     effects: RibEffects<A>,
     book: &BlackholeBook<A>,
-    loc_rib: &LocRib<A>,
-    installable: impl Fn(&Route<A>) -> bool,
+    selection: Selection<'_, A>,
     apply: impl Fn(BestPathChange<A>),
     install_blackhole: impl Fn(Nlri<A>),
     withdraw_blackhole: impl Fn(Nlri<A>),
-) {
+) -> Vec<(Nlri<A>, PeerId)> {
+    let Selection {
+        loc_rib,
+        originated,
+        asked,
+        oracle,
+    } = selection;
+    let mut displaced = Vec::new();
     for change in effects.best {
         let nlri = match &change {
             BestPathChange::Announced(n, _) | BestPathChange::Withdrawn(n) => *n,
@@ -47,27 +58,65 @@ fn program_effects<A: IpAddress>(
         };
         if !book.is_blackholed(&nlri) {
             apply(match change {
-                BestPathChange::Announced(n, route) if !installable(&route) => {
+                BestPathChange::Announced(n, route) if !installable(route.view()) => {
+                    if let Some(peer) = asked.originated(&n, loc_rib, oracle) {
+                        displaced.push((n, peer));
+                    }
                     BestPathChange::Withdrawn(n)
                 }
-                change => change,
+                BestPathChange::Announced(n, route) => {
+                    if originated.contains(&n) {
+                        asked.learned(n, loc_rib);
+                    }
+                    BestPathChange::Announced(n, route)
+                }
+                change => {
+                    asked.clear(&nlri);
+                    change
+                }
             });
         }
     }
     for change in effects.blackhole {
         match change {
-            BlackholeChange::Install(n) => install_blackhole(n),
+            BlackholeChange::Install(n) => {
+                asked.clear(&n);
+                install_blackhole(n);
+            }
             BlackholeChange::Withdraw(n) => {
                 withdraw_blackhole(n);
                 if !book.is_blackholed(&n)
                     && let Some(route) = loc_rib.best(&n)
                     && installable(route)
                 {
-                    apply(BestPathChange::Announced(n, route.clone()));
+                    if originated.contains(&n) {
+                        asked.learned(n, loc_rib);
+                    }
+                    apply(BestPathChange::Announced(n, route.to_route()));
                 }
             }
         }
     }
+    displaced
+}
+
+/// One family's selection, as [`program_effects`] reads it.
+struct Selection<'a, A: IpAddress> {
+    loc_rib: &'a LocRib<A>,
+    originated: &'a BTreeSet<Nlri<A>>,
+    asked: &'a mut AskedFor<A>,
+    oracle: &'a dyn NextHopOracle,
+}
+
+/// Whether a best route belongs in the kernel: one a peer sent does, one
+/// originated here does not, in either family (ADR-109).
+///
+/// An originated route says what to advertise. Its next hop is meant for the
+/// peers, and is not an instruction to this host's forwarding table. RFC 4271
+/// §3.2 leaves it to local policy "whether a specific BGP route should be
+/// installed in the Routing Table".
+fn installable<A: IpAddress>(route: RouteRef<'_, A>) -> bool {
+    route.peer_type() != PeerType::Local
 }
 
 /// The prefixes whose best path a batch of Loc-RIB mutations removed or
@@ -85,6 +134,10 @@ pub(super) fn changed_nlris<A: IpAddress>(changes: &[BestPathChange<A>]) -> Vec<
 impl DaemonState {
     /// Programs one IPv4 batch of RIB effects into the FIB port, if there is one.
     ///
+    /// A locally originated route is never installed: when one becomes best,
+    /// the kernel route this daemon added for the prefix is removed (see
+    /// [`installable`]), and a learned route displaced so is reported.
+    ///
     /// While IPv4 selection is deferred (RFC 4724 §4.1, ADR-089), the
     /// changes are held back: see
     /// [`SelectionDeferral::hold_fib_v4`](super::deferral::SelectionDeferral::hold_fib_v4).
@@ -95,25 +148,48 @@ impl DaemonState {
         let effects = self.selection_deferral.hold_fib_v4(effects);
         self.bound_pending_selection();
         if let Some(fm) = &self.fib_manager {
-            program_effects(
+            let displaced = program_effects(
                 effects,
                 &self.blackholes.v4,
-                &self.rib.loc_rib,
-                // Originated IPv4 routes are not held back here (issue 280).
-                |_| true,
+                Selection {
+                    loc_rib: &self.rib.loc_rib,
+                    originated: &self.rib.originated_routes,
+                    asked: &mut self.displacements.v4,
+                    oracle: &*self.oracle_v4,
+                },
                 |c| fm.apply_v4(c),
                 |n| fm.apply_blackhole_v4(n),
                 |n| fm.withdraw_blackhole_v4(n),
             );
+            self.displacements
+                .report(AfiSafi::IPV4_UNICAST, &displaced, Instant::now());
+        }
+    }
+
+    /// Before `nlri` is originated: notes the learned route the kernel was
+    /// last asked for, which the originated one may displace. None was while a
+    /// null route has the prefix. While selection is deferred no learned
+    /// route is in the Loc-RIB (ADR-089), so there is none to note.
+    pub(super) fn note_asked_v4(&mut self, nlri: Nlri<Ipv4Addr>) {
+        if self.fib_manager.is_some()
+            && !self.blackholes.v4.is_blackholed(&nlri)
+            && self.rib.loc_rib.best(&nlri).is_some_and(installable)
+        {
+            self.displacements.v4.learned(nlri, &self.rib.loc_rib);
+        }
+    }
+
+    /// IPv6 counterpart of [`note_asked_v4`](Self::note_asked_v4).
+    pub(super) fn note_asked_v6(&mut self, nlri: Nlri<Ipv6Addr>) {
+        if self.fib_manager.is_some()
+            && !self.blackholes.v6.is_blackholed(&nlri)
+            && self.rib.loc_rib_v6.best(&nlri).is_some_and(installable)
+        {
+            self.displacements.v6.learned(nlri, &self.rib.loc_rib_v6);
         }
     }
 
     /// IPv6 counterpart of [`program_fib_v4`](Self::program_fib_v4).
-    ///
-    /// A locally originated route is never installed: it says what to
-    /// advertise, and its next hop is not an instruction to this host's
-    /// forwarding table. When one becomes best, the kernel route for the prefix
-    /// is removed.
     ///
     /// Held back while IPv6 selection is deferred, as for IPv4.
     pub(super) fn program_fib_v6(&mut self, effects: RibEffects<Ipv6Addr>) {
@@ -123,18 +199,26 @@ impl DaemonState {
         let effects = self.selection_deferral.hold_fib_v6(effects);
         self.bound_pending_selection();
         if let Some(fm) = &self.fib_manager {
-            program_effects(
+            let displaced = program_effects(
                 effects,
                 &self.blackholes.v6,
-                &self.rib.loc_rib_v6,
-                |route| route.peer_type != PeerType::Local,
+                Selection {
+                    loc_rib: &self.rib.loc_rib_v6,
+                    originated: &self.rib.originated_routes_v6,
+                    asked: &mut self.displacements.v6,
+                    oracle: &*self.oracle_v6,
+                },
                 |c| fm.apply_v6(c),
                 |n| fm.apply_blackhole_v6(n),
                 |n| fm.withdraw_blackhole_v6(n),
             );
+            self.displacements
+                .report(AfiSafi::IPV6_UNICAST, &displaced, Instant::now());
         }
     }
 
+    /// A learned route put straight in the table.
+    #[cfg(test)]
     pub(crate) fn rib_insert_v4(
         &mut self,
         peer: PeerId,
@@ -144,6 +228,8 @@ impl DaemonState {
         self.rib_mut().loc_rib.insert(peer, route, &*oracle)
     }
 
+    /// The same for a withdrawal.
+    #[cfg(test)]
     pub(crate) fn rib_withdraw_v4(
         &mut self,
         peer: &PeerId,
@@ -174,6 +260,8 @@ impl DaemonState {
             .withdraw_peer_from(peer, likely, &*oracle)
     }
 
+    /// A learned route put straight in the table.
+    #[cfg(test)]
     pub(crate) fn rib_insert_v6(
         &mut self,
         peer: PeerId,
@@ -181,15 +269,6 @@ impl DaemonState {
     ) -> BestPathChange<Ipv6Addr> {
         let oracle = Arc::clone(&self.oracle_v6);
         self.rib_mut().loc_rib_v6.insert(peer, route, &*oracle)
-    }
-
-    pub(crate) fn rib_withdraw_v6(
-        &mut self,
-        peer: &PeerId,
-        nlri: &Nlri<Ipv6Addr>,
-    ) -> BestPathChange<Ipv6Addr> {
-        let oracle = Arc::clone(&self.oracle_v6);
-        self.rib_mut().loc_rib_v6.withdraw(peer, nlri, &*oracle)
     }
 
     pub(crate) fn rib_withdraw_peer_v6(&mut self, peer: &PeerId) -> Vec<BestPathChange<Ipv6Addr>> {
@@ -259,6 +338,9 @@ impl DaemonState {
     ///
     /// [`LocRib::reresolve`]: ironbgp_rib::LocRib::reresolve
     pub(crate) fn on_fib_change(&mut self) {
+        // First: a received route whose next hop is now this host is not a
+        // candidate for what follows.
+        self.follow_own_addresses();
         #[cfg(test)]
         let (all, nothing) = (
             super::mutants::active(super::mutants::Mutant::FibChangeRecomputesAll),
@@ -286,9 +368,11 @@ impl DaemonState {
     }
 
     /// Whether re-runs queued by [`on_fib_change`](Self::on_fib_change) are
-    /// still owed.
+    /// still owed, of selection or of import.
     pub(crate) fn fib_recompute_owed(&self) -> bool {
-        self.rib.loc_rib.owes_recompute() || self.rib.loc_rib_v6.owes_recompute()
+        self.own_addresses.owes_import()
+            || self.rib.loc_rib.owes_recompute()
+            || self.rib.loc_rib_v6.owes_recompute()
     }
 
     /// Re-runs selection for at most [`FIB_RECOMPUTE_PREFIXES`] owed prefixes,
@@ -304,6 +388,15 @@ impl DaemonState {
             return;
         }
         let started = Instant::now();
+        // The walk after a change of the host's addresses, and selection, in
+        // holds of their own. By turns: the walk is as long as the tables, and
+        // selection does not wait for its end.
+        let selection = self.rib.loc_rib.owes_recompute() || self.rib.loc_rib_v6.owes_recompute();
+        let walk = self.own_addresses.owes_import();
+        if walk && (self.own_addresses.take_turn() || !selection) {
+            self.step_own_address_import(started);
+            return;
+        }
         #[cfg(test)]
         let unbounded = super::mutants::active(super::mutants::Mutant::FibRecomputeInOneHold);
         #[cfg(not(test))]
@@ -357,6 +450,7 @@ impl DaemonState {
         }
         if !changed_nlris_v6.is_empty() {
             self.propagate_to_all_peers_v6(&changed_nlris_v6);
+            self.emit_route_events_v6(&changed_nlris_v6);
         }
     }
 }

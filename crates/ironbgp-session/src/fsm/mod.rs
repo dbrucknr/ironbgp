@@ -47,9 +47,10 @@
 //! never less than
 //! [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use bytes::Bytes;
 use ironbgp_types::{AfiSafi, PeerType, ReservedAsZero, Role, SpeakerAsn};
 
 mod idle_hold;
@@ -57,6 +58,9 @@ mod idle_hold;
 mod idle_hold_tests;
 #[cfg(test)]
 mod open_as_zero_tests;
+mod open_retry;
+#[cfg(test)]
+mod open_retry_tests;
 mod recovery;
 mod required_capability;
 #[cfg(test)]
@@ -65,6 +69,10 @@ mod required_capability_tests;
 mod role_correctness_tests;
 mod route_refresh;
 mod send_hold;
+mod send_progress;
+mod updates_written;
+#[cfg(test)]
+mod updates_written_tests;
 
 pub(crate) use idle_hold::Damping;
 pub use idle_hold::{DAMPING_RESET_AFTER, IdleHoldPolicy, MIN_IDLE_HOLD_TIME, refuses_retry};
@@ -74,12 +82,15 @@ pub use recovery::UpdateRecovery;
 pub(crate) use recovery::make_treat_as_withdraw;
 pub use required_capability::RequiredCapability;
 pub use send_hold::{InvalidSendHoldTime, SendHoldTime};
+pub use send_progress::SendProgress;
+pub use updates_written::UpdatesWritten;
 
 use crate::message::{
     BgpMessage, Capability, CeaseError, DecodeFailure, DecodeFailureClass, MessageType,
     NotificationError, NotificationMessage, OpenMessage, OpenMsgError, UpdateMessage,
     encode_capability_value,
 };
+use crate::transport::refusal_log::warn_or_debug;
 
 /// Placed in the two-byte `my_as` field when the real ASN exceeds 16 bits
 /// (RFC 6793).
@@ -298,9 +309,10 @@ pub enum FsmInput {
     /// closes a connection the same way ("no NOTIFICATION message should be
     /// sent -- the previous TCP session is simply closed").
     CloseWithoutNotification,
-    /// The local system tears down an Established session by its own logic:
-    /// send the given NOTIFICATION, close, and reconnect after the
-    /// `IdleHoldTimer`.
+    /// The local system tears down the connection by its own logic: send the
+    /// given NOTIFICATION if an OPEN has gone out, close, and reconnect after
+    /// the `IdleHoldTimer`. Applies in every state but Idle, where §8.2.2 says
+    /// it is ignored, so a restart already pending there stands.
     ///
     /// This covers an RFC 4271 §8.1.2 Event 8 (`AutomaticStop`) that should be
     /// retried, such as running out of room to send to the peer, and an UPDATE
@@ -312,7 +324,8 @@ pub enum FsmInput {
     /// maximum-prefix limit, is [`FsmInput::NotificationToSend`].
     ///
     /// The full [`NotificationMessage`] is carried so the data field is
-    /// preserved verbatim.
+    /// preserved verbatim. Before Established it should be a Cease, which is
+    /// what §8.2.2 has [`State::OpenSent`] and [`State::OpenConfirm`] send.
     AutomaticStop(crate::message::NotificationMessage),
     /// An UPDATE with a malformed path attribute was received, together with
     /// its RFC 7606 recovery decision.
@@ -373,8 +386,8 @@ pub enum FsmOutput {
     /// (Re)start the connect-retry timer. The interval carried is always the
     /// FSM's 120 s constant, and the transport does not use it: it waits
     /// [`SessionConfig::connect_retry_time`](crate::transport::SessionConfig),
-    /// never less than
-    /// [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
+    /// less jitter ([`TimerJitter`](crate::transport::TimerJitter)), never less
+    /// than [`MIN_CONNECT_RETRY_TIME`](crate::transport::MIN_CONNECT_RETRY_TIME).
     StartConnectRetryTimer(Duration),
     /// Cancel the connect-retry timer.
     StopConnectRetryTimer,
@@ -391,7 +404,8 @@ pub enum FsmOutput {
     StopHoldTimer,
     /// (Re)start the keepalive timer. This is a one-shot timer; the FSM
     /// re-emits this action each time [`FsmInput::KeepaliveTimerExpired`]
-    /// is processed.
+    /// is processed. The transport takes jitter off the value each time
+    /// ([`TimerJitter`](crate::transport::TimerJitter)).
     StartKeepaliveTimer(Duration),
     /// Cancel the keepalive timer.
     StopKeepaliveTimer,
@@ -421,8 +435,14 @@ pub struct SessionInfo {
     pub peer_bgp_id: Ipv4Addr,
     /// Negotiated hold time (`min(local, peer)`; `0` means disabled).
     pub hold_time: u16,
-    /// Capabilities advertised by the peer in its OPEN.
+    /// Capabilities advertised by the peer in its OPEN. Empty if ours was sent
+    /// without the Capabilities parameter (RFC 5492 §3, after the peer refused
+    /// it), whatever the peer's carried: none can be used then.
     pub peer_capabilities: Vec<Capability>,
+    /// Whether our OPEN on this session was sent without the Capabilities
+    /// parameter, after the peer refused it (RFC 5492 §3). The session then
+    /// carries IPv4 unicast only, with no capability in use either way.
+    pub without_capabilities: bool,
     /// Whether this is an iBGP or eBGP session.
     ///
     /// `Internal` when `peer_as == local_as`; `External` otherwise.
@@ -431,15 +451,48 @@ pub struct SessionInfo {
     /// Local TCP address for this session (RFC 4271 §5.1.3 `NEXT_HOP` source).
     ///
     /// Set by the transport layer from `TcpStream::local_addr()` at connect
-    /// time. `None` for injected (test) transports that bypass real TCP.
+    /// time. For a transport injected with `spawn_with`, what its
+    /// `BgpTransport::local_addr` reports (by default `None`).
     /// Carries the full address family (v4 or v6, matching the session's own
     /// transport) — the daemon decides how to use it per address family.
     pub local_addr: Option<IpAddr>,
-    /// Where to queue the UPDATEs to send on this session, and only this one.
+    /// Where to queue the UPDATEs to send on this session, and only this one,
+    /// and how many of them have been written.
     ///
     /// Set by the transport layer, like `local_addr`; `None` from the FSM
     /// itself and from test doubles that have no queue. See [`UpdateSender`].
-    pub updates: Option<UpdateSender>,
+    pub updates: Option<SessionUpdates>,
+    /// The connection the session runs on, for an observer such as a BMP
+    /// station. Set by the transport layer, like `local_addr`; `None` from
+    /// the FSM itself and from a transport that does not keep it.
+    pub connection: Option<ConnectionRecord>,
+}
+
+/// The connection of an Established session as RFC 7854 §4.10 (BMP Peer Up)
+/// describes it: its two ends, and the OPENs exchanged on it as they were on
+/// the wire, headers included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionRecord {
+    /// This end's address and port.
+    pub local: SocketAddr,
+    /// The peer's address and port.
+    pub remote: SocketAddr,
+    /// "The full OPEN message transmitted by the monitored router to its peer."
+    pub sent_open: Bytes,
+    /// "The full OPEN message received by the monitored router from its peer."
+    pub received_open: Bytes,
+}
+
+/// One Established session's outbound UPDATEs: the queue that takes them, and
+/// how many of those it took have been written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionUpdates {
+    /// Where to queue them.
+    pub sender: UpdateSender,
+    /// How many have been written to the connection in full.
+    pub written: UpdatesWritten,
+    /// Whether the peer still acknowledges what is written.
+    pub progress: SendProgress,
 }
 
 /// The sending end of one session's outbound UPDATE queue.
@@ -457,6 +510,23 @@ pub struct SessionInfo {
 ///   session is up and its queue has no room yet. Wait for room.
 /// - [`TrySendError::Closed`](tokio::sync::mpsc::error::TrySendError::Closed):
 ///   the session has ended. Whatever was meant for it is moot.
+///
+/// # What the caller must not send
+///
+/// The session writes each UPDATE as given. It does not check or change the
+/// attributes, and it has no way to refuse an UPDATE that the queue has
+/// taken, so these rules are the caller's to keep (`ironbgpd` does):
+///
+/// - RFC 7607 §2: "A BGP speaker MUST NOT originate or propagate a route with
+///   an AS number of zero in the `AS_PATH`, `AS4_PATH`, `AGGREGATOR`, or
+///   `AS4_AGGREGATOR` attributes."
+/// - RFC 9774 §3: no `AS_SET` or `AS_CONFED_SET` in an `AS_PATH` or
+///   `AS4_PATH`, unless the operator has explicitly configured it.
+/// - RFC 4271 §5: a Partial bit received with a route is sent on with it
+///   ([`PathAttribute::PartialBits`](crate::message::PathAttribute::PartialBits)).
+///
+/// A peer that keeps to those RFCs treats a route with a set, or with AS 0 in
+/// its `AS_PATH`, as withdrawn.
 ///
 /// Compares equal to another sender of the same queue.
 #[derive(Debug, Clone)]
@@ -518,6 +588,14 @@ pub struct Fsm {
     reconnect_capabilities: Option<Vec<Capability>>,
     /// Whether this session has ever reached [`State::Established`].
     has_been_established: bool,
+    /// What the next OPEN carries (RFC 5492 §3, see `open_retry`).
+    next_open: open_retry::NextOpen,
+    /// What the last OPEN sent carried in its Capabilities parameter, if it
+    /// had one. Before the first, the configured set.
+    open_form: open_retry::OpenForm,
+    /// Whether a session has been Established, since the last `ManualStart`,
+    /// by an OPEN of ours that carried the Capabilities parameter.
+    capabilities_accepted: bool,
     /// What the last session to reach [`State::Established`] negotiated about
     /// Graceful Restart. Kept after it ends: RFC 8538 §2, new Graceful Restart
     /// parameters "apply once the session has transitioned into ESTABLISHED
@@ -541,12 +619,15 @@ impl Fsm {
     pub fn new(config: FsmConfig) -> Self {
         Self {
             state: State::Idle,
+            open_form: open_retry::OpenForm::Full(config.capabilities.clone()),
             config,
             peer_open: None,
             negotiated_hold_time: 0,
             send_hold_running: false,
             reconnect_capabilities: None,
             has_been_established: false,
+            next_open: open_retry::NextOpen::default(),
+            capabilities_accepted: false,
             last_established: Negotiated::default(),
         }
     }
@@ -577,15 +658,11 @@ impl Fsm {
         if self.state != State::Idle || self.has_been_established {
             return false;
         }
+        if let open_retry::OpenForm::Full(current) = &mut self.open_form {
+            current.clone_from(&caps);
+        }
         self.config.capabilities = caps;
         true
-    }
-
-    /// The capability set of the current OPEN, or of the next one before it is
-    /// sent. [`SessionConfig::capabilities`](crate::transport::SessionConfig)
-    /// is only where it starts.
-    pub(crate) fn local_capabilities(&self) -> &[crate::message::Capability] {
-        &self.config.capabilities
     }
 
     /// BGP Identifier received in the peer's OPEN message.
@@ -614,7 +691,7 @@ impl Fsm {
     /// one [`Fsm::validate_open`] checked against the expected peer AS.
     pub(crate) fn collision_as_numbers(&self, peer: &OpenMessage) -> (u32, u32) {
         match (
-            four_octet_as(&self.config.capabilities),
+            four_octet_as(self.local_capabilities()),
             four_octet_as(&peer.capabilities),
         ) {
             (Some(ours), Some(theirs)) => (ours, theirs),
@@ -682,8 +759,8 @@ impl Fsm {
     ///
     /// The transport sends this same OPEN on a second connection it tracks
     /// for RFC 4271 §6.8 collision detection. If that connection is adopted,
-    /// [`FsmInput::TcpConnected`] builds the same message again, because the
-    /// capability set was fixed when this OPEN was built.
+    /// [`FsmInput::TcpConnected`] builds the same message again:
+    /// [`Self::next_open_was_sent`] gives it the capabilities that were sent.
     #[must_use]
     pub(crate) fn current_open(&self) -> Option<OpenMessage> {
         if !matches!(self.state, State::OpenSent | State::OpenConfirm) {
@@ -710,12 +787,16 @@ impl Fsm {
     /// the Receiving Speaker"), and a new connection from it is an ordinary
     /// collision.
     ///
-    /// `false` before the peer's OPEN has been validated.
+    /// `false` before the peer's OPEN has been validated, and if ours carried no
+    /// capabilities: RFC 5492 §3, "If either peer has not advertised it, the
+    /// capability cannot be used."
     #[must_use]
     pub fn peer_has_graceful_restart(&self) -> bool {
-        self.peer_open
-            .as_ref()
-            .is_some_and(|o| lists_graceful_restart_families(&o.capabilities))
+        self.open_form != open_retry::OpenForm::WithoutCapabilities
+            && self
+                .peer_open
+                .as_ref()
+                .is_some_and(|o| lists_graceful_restart_families(&o.capabilities))
     }
 
     /// Feed one input event, advance the FSM, and return the ordered list of
@@ -726,10 +807,19 @@ impl Fsm {
         // "unexpected message type".
         let input = match input {
             FsmInput::MessageReceived(BgpMessage::MalformedUpdate(m)) => {
-                FsmInput::MalformedUpdate(UpdateRecovery::classify(m))
+                FsmInput::MalformedUpdate(UpdateRecovery::classify(*m))
             }
             other => other,
         };
+        match &input {
+            FsmInput::MessageReceived(message) => self.note_refused_capabilities(message),
+            // The operator starts afresh, and so does what is known of the peer.
+            FsmInput::ManualStart if self.state == State::Idle => {
+                self.next_open = open_retry::NextOpen::default();
+                self.capabilities_accepted = false;
+            }
+            _ => {}
+        }
         let mut outputs = match self.state {
             State::Idle => self.on_idle(&input),
             State::Connect => self.on_connect(&input),
@@ -828,7 +918,8 @@ impl Fsm {
             // (UpdateMsgErr) are handled here for every recovery outcome.
             // Events 21 and 22 too: no NOTIFICATION without
             // `SendNOTIFICATIONwithoutOPEN`.
-            FsmInput::MessageReceived(BgpMessage::Update(_))
+            FsmInput::AutomaticStop(_)
+            | FsmInput::MessageReceived(BgpMessage::Update(_))
             | FsmInput::MalformedUpdate(_)
             | FsmInput::DecodeFailed(_) => self.drop_and_restart_pre_open(),
             _ => vec![],
@@ -851,7 +942,8 @@ impl Fsm {
             | FsmInput::CloseWithoutNotification => self.do_stop_pre_open(),
             // RFC 4271 §8.2.2 Active: "In response to any other event
             // (Events 8, 10-11, 13, 19, 23, 25-28)" — as Connect above.
-            FsmInput::MessageReceived(BgpMessage::Update(_))
+            FsmInput::AutomaticStop(_)
+            | FsmInput::MessageReceived(BgpMessage::Update(_))
             | FsmInput::MalformedUpdate(_)
             | FsmInput::DecodeFailed(_) => self.drop_and_restart_pre_open(),
             _ => vec![],
@@ -862,7 +954,7 @@ impl Fsm {
     fn on_open_sent(&mut self, input: FsmInput) -> Vec<FsmOutput> {
         match input {
             FsmInput::MessageReceived(BgpMessage::Open(peer_open)) => {
-                match self.validate_open(&peer_open) {
+                match self.validate_open(&peer_open, true) {
                     Ok(negotiated) => {
                         self.negotiated_hold_time = negotiated;
                         self.peer_open = Some(peer_open);
@@ -966,6 +1058,19 @@ impl Fsm {
                     FsmOutput::CloseTcpConnection,
                 ]
             }
+            // RFC 4271 §8.2.2 OpenSent, Event 8: "sends the NOTIFICATION with a
+            // Cease, sets the ConnectRetryTimer to zero, releases all the BGP
+            // resources, drops the TCP connection, ... and changes its state
+            // to Idle." As above, but the session starts again by itself.
+            FsmInput::AutomaticStop(msg) => {
+                self.state = State::Idle;
+                vec![
+                    FsmOutput::StopHoldTimer,
+                    FsmOutput::SendMessage(BgpMessage::Notification(msg)),
+                    FsmOutput::CloseTcpConnection,
+                    FsmOutput::StartIdleHoldTimer,
+                ]
+            }
             // RFC 4271 §8.2.2, OpenSent/Event 19: "If this connection is to
             // be dropped due to connection collision, the local system
             // sends a NOTIFICATION with a Cease" (subcode Connection
@@ -1023,11 +1128,14 @@ impl Fsm {
                 };
                 self.state = State::Established;
                 self.has_been_established = true;
+                self.capabilities_accepted |= !self.local_capabilities().is_empty();
+                // A refusal on a collision candidate that this session outlived.
+                self.next_open = open_retry::NextOpen::default();
                 self.last_established = Negotiated {
-                    n_bit_exchanged: sets_n_bit(&self.config.capabilities)
+                    n_bit_exchanged: sets_n_bit(self.local_capabilities())
                         && sets_n_bit(&info.peer_capabilities),
                     retains_on_tcp_failure: retains_on_tcp_failure(
-                        &self.config.capabilities,
+                        self.local_capabilities(),
                         &info.peer_capabilities,
                     ),
                 };
@@ -1145,6 +1253,22 @@ impl Fsm {
                     FsmOutput::CloseTcpConnection,
                 ]
             }
+            // RFC 4271 §8.2.2 OpenConfirm, Event 8: "sends the NOTIFICATION
+            // message with a Cease, ... drops the TCP connection, ... and
+            // changes its state to Idle." As above, but the session starts
+            // again by itself. No `SessionTerminated`: none was Established.
+            FsmInput::AutomaticStop(msg) => {
+                self.peer_open = None;
+                self.negotiated_hold_time = 0;
+                self.state = State::Idle;
+                vec![
+                    FsmOutput::StopHoldTimer,
+                    FsmOutput::StopKeepaliveTimer,
+                    FsmOutput::SendMessage(BgpMessage::Notification(msg.clone())),
+                    FsmOutput::CloseTcpConnection,
+                    FsmOutput::StartIdleHoldTimer,
+                ]
+            }
             // RFC 4271 §8.2.2, OpenConfirm/Event 23 (OpenCollisionDump):
             // "the local system: sends a NOTIFICATION with a Cease... drops
             // the TCP connection... changes its state to Idle" — this FSM
@@ -1199,6 +1323,8 @@ impl Fsm {
                 Outcome::TreatAsWithdraw(update) | Outcome::AttributeDiscard(update) => {
                     self.accept_update(update)
                 }
+                // Still Event 27, so the HoldTimer restarts.
+                Outcome::NothingLeft => self.reset_hold_if_active(),
             },
             FsmInput::MessageReceived(BgpMessage::Notification(_)) | FsmInput::TcpFailed => {
                 self.end_without_notification()
@@ -1263,7 +1389,9 @@ impl Fsm {
             // from its peer." So whether one is allowed here depends on our
             // OPEN alone; without it, the arm below sends an FSM Error.
             FsmInput::MessageReceived(BgpMessage::RouteRefresh(request))
-                if self.config.capabilities.contains(&Capability::RouteRefresh) =>
+                if self
+                    .local_capabilities()
+                    .contains(&Capability::RouteRefresh) =>
             {
                 self.on_route_refresh(&request)
             }
@@ -1399,6 +1527,7 @@ impl Fsm {
                 return self.do_stop_pre_open();
             }
         };
+        self.choose_open();
         let open = self.make_open(public_as);
         self.state = State::OpenSent;
         vec![
@@ -1453,16 +1582,20 @@ impl Fsm {
             my_as,
             hold_time: self.config.hold_time,
             bgp_id: self.config.local_bgp_id,
-            capabilities: self.config.capabilities.clone(),
+            capabilities: self.local_capabilities().to_vec(),
         }
     }
 
     /// Validate a received OPEN, returning the negotiated hold time on success.
     /// Validates the peer's OPEN message. Returns the negotiated hold time on
     /// success, or `(error, data)` where `data` is the NOTIFICATION payload.
+    ///
+    /// What it logs is at DEBUG unless `in_full`: no timer paces the OPENs of
+    /// collision candidates.
     pub(crate) fn validate_open(
         &self,
         peer: &OpenMessage,
+        in_full: bool,
     ) -> Result<u16, (NotificationError, Vec<u8>)> {
         // RFC 4271 §6.2: the Data field is "the largest, locally-supported
         // version number less than the version the remote BGP peer bid", or
@@ -1535,7 +1668,7 @@ impl Fsm {
         for required in &self.config.required_capabilities {
             if !required.is_met_by(&peer.capabilities)
                 && let Some(capability) =
-                    required.reported(&self.config.capabilities, self.config.public_as)
+                    required.reported(self.local_capabilities(), self.config.public_as)
                 && !unsupported.contains(&capability)
             {
                 unsupported.push(capability);
@@ -1555,7 +1688,7 @@ impl Fsm {
         // speaker MUST reject the connection using the Role Mismatch
         // Notification." Under the non-strict default, a side that advertises
         // no Role is not a mismatch; only a pair outside Table 2 is.
-        let local_role = self.config.capabilities.iter().find_map(|c| match c {
+        let local_role = self.local_capabilities().iter().find_map(|c| match c {
             Capability::Role(r) => Some(*r),
             _ => None,
         });
@@ -1578,7 +1711,7 @@ impl Fsm {
         let peer_role = match received.split_first() {
             None => None,
             Some((&first, rest)) if rest.iter().all(|&r| r == first) => Some(first),
-            Some(_) => return Err(role_mismatch("conflicting", local_role, &received)),
+            Some(_) => return Err(role_mismatch("conflicting", local_role, &received, in_full)),
         };
         // RFC 9234 §4.2, strict mode: "the connection is rejected using the
         // Role Mismatch Notification" if no Role is received.
@@ -1588,15 +1721,15 @@ impl Fsm {
                 .required_capabilities
                 .contains(&RequiredCapability::Role)
         {
-            return Err(role_mismatch("missing", local_role, &received));
+            return Err(role_mismatch("missing", local_role, &received, in_full));
         }
         // Table 2 lists only assigned Roles, so an unassigned received value
         // corresponds to none of ours.
         if let (Some(local), Some(peer_value)) = (local_role, peer_role) {
             match Role::from_wire_value(peer_value) {
-                None => return Err(role_mismatch("unassigned", local_role, &received)),
+                None => return Err(role_mismatch("unassigned", local_role, &received, in_full)),
                 Some(peer) if !local.is_compatible_with(peer) => {
-                    return Err(role_mismatch("pair", local_role, &received));
+                    return Err(role_mismatch("pair", local_role, &received, in_full));
                 }
                 Some(_) => {}
             }
@@ -1627,10 +1760,17 @@ impl Fsm {
             peer_as,
             peer_bgp_id: peer.bgp_id,
             hold_time: self.negotiated_hold_time,
-            peer_capabilities: peer.capabilities.clone(),
+            // RFC 5492 §3: "a given capability can be used on a peering if
+            // that capability has been advertised by both peers."
+            peer_capabilities: match self.open_form {
+                open_retry::OpenForm::Full(_) => peer.capabilities.clone(),
+                open_retry::OpenForm::WithoutCapabilities => Vec::new(),
+            },
+            without_capabilities: self.open_form == open_retry::OpenForm::WithoutCapabilities,
             peer_type,
             local_addr: None,
             updates: None,
+            connection: None,
         })
     }
 }
@@ -1641,14 +1781,17 @@ impl Fsm {
 /// why: `reason` is `conflicting` (received values differ), `missing` (strict
 /// mode, none received), `unassigned` (a value outside Table 1) or `pair` (a
 /// pair outside Table 2). The line is in the session's span, which names the
-/// peer; a refused peer is retried only after the Idle hold time, which backs
-/// off, so the line repeats at most once per attempt.
+/// peer. On the session's own connection a refused peer is retried only after
+/// the Idle hold time, which backs off, so the line repeats at most once per
+/// attempt; a collision candidate's is at DEBUG unless `in_full`.
 fn role_mismatch(
     reason: &'static str,
     local: Option<Role>,
     received: &[u8],
+    in_full: bool,
 ) -> (NotificationError, Vec<u8>) {
-    tracing::warn!(
+    warn_or_debug!(
+        in_full,
         target: crate::transport::SESSION_LOG_TARGET,
         reason,
         local_role = local.map(Role::as_wire_value),

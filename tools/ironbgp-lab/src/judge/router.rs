@@ -1,4 +1,4 @@
-//! The receiving router, FRR or Cisco XRd: the only part of the judge that
+//! The receiving router, FRR, Cisco XRd or Juniper vJunos: the only part of the judge that
 //! differs between them. The ledger, the session capture and its decoder,
 //! and the verdicts are the same for both.
 //!
@@ -8,6 +8,8 @@
 //!   Adj-RIB-In (RFC 7854) as what it received (`bmp.rs`); and what it
 //!   installed, from `show route`, `show cef` and `show bgp`
 //!   ([`Router::installed`]).
+//! - **vJunos-router** (`lab/vjunos-judge`): Junos's own JSON over SSH
+//!   (`junos.rs`), the forwarding table included.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -19,6 +21,8 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
 use super::bmp;
+use super::junos;
+use super::limit::{self, Counted, Held};
 use super::model::{Family, Net, PeerRoute, SPEAKER_V4, SPEAKER_V6};
 use super::rib::{self, Rib};
 use super::run::TSHARK_IMAGE;
@@ -35,6 +39,24 @@ pub const WRONG_AS: u32 = 64511;
 pub enum Kind {
     Frr,
     Xrd,
+    Vjunos,
+}
+
+/// The line of `show version` with the software and its version, or its first
+/// line if none looks like that: what the router says, in its own words.
+fn version_line(kind: Kind, text: &str) -> Result<String, String> {
+    let marker = match kind {
+        Kind::Frr => "FRRouting ",
+        Kind::Xrd => "Cisco IOS XR Software",
+        Kind::Vjunos => "Junos: ",
+    };
+    let lines = || text.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines()
+        .find(|l| l.starts_with(marker))
+        .or_else(|| lines().next())
+        // FRR adds the container's name and the kernel in brackets.
+        .map(|l| l.split(" (").next().unwrap_or(l).to_owned())
+        .ok_or_else(|| "show version said nothing".to_owned())
 }
 
 /// Where XRd's BMP client connects: the management network's gateway, the
@@ -45,7 +67,12 @@ pub const BMP_LISTEN: &str = "198.51.100.254:11019";
 pub struct Router {
     pub kind: Kind,
     pub container: String,
+    /// `XRd` only.
     pub bmp: Option<BmpListener>,
+    /// vJunos only.
+    pub junos: Option<junos::Cli>,
+    /// vJunos: the `short-read` control, applied to the final read.
+    pub short_read: Option<u64>,
 }
 
 /// Per family: the session state, and the prefixes the router counts as
@@ -90,10 +117,31 @@ impl Router {
         .stdout)
     }
 
+    /// Junos's CLI. Every vJunos run has one.
+    fn junos(&self) -> Result<&junos::Cli, String> {
+        self.junos
+            .as_ref()
+            .ok_or_else(|| "no SSH connection to the router".to_owned())
+    }
+
+    /// vJunos: the session, if Junos lists the neighbour.
+    ///
+    /// # Errors
+    ///
+    /// When Junos cannot be asked or its answer not read.
+    pub async fn junos_neighbor(&self) -> Result<Option<junos::Neighbor>, String> {
+        let text = self
+            .junos()?
+            .json(&format!("show bgp neighbor {SPEAKER_V4}"))
+            .await?;
+        junos::parse_neighbor(&text)
+    }
+
     async fn cli(&self, cmd: &str) -> Result<String, String> {
         let args: Vec<&str> = match self.kind {
             Kind::Frr => vec!["vtysh", "-c", cmd],
             Kind::Xrd => vec!["/pkg/bin/xr_cli", cmd],
+            Kind::Vjunos => return self.junos()?.raw(cmd).await,
         };
         let out = docker_exec(&self.container, &args, Duration::from_secs(900))
             .await?
@@ -103,6 +151,15 @@ impl Router {
             return Err(format!("router rejected {cmd:?}: {}", out.trim()));
         }
         Ok(out)
+    }
+
+    /// What the router says it is, on one line.
+    ///
+    /// # Errors
+    ///
+    /// When the router cannot be asked or its answer names no version.
+    pub async fn version(&self) -> Result<String, String> {
+        version_line(self.kind, &self.cli("show version").await?)
     }
 
     /// Session state and prefix counts per family.
@@ -135,6 +192,16 @@ impl Router {
                 }
                 Ok(out)
             }
+            Kind::Vjunos => Ok(self
+                .junos_neighbor()
+                .await?
+                .map(|n| {
+                    n.accepted
+                        .iter()
+                        .map(|(f, c)| (*f, (n.state.clone(), *c)))
+                        .collect()
+                })
+                .unwrap_or_default()),
         }
     }
 
@@ -149,14 +216,157 @@ impl Router {
     ///
     /// When the router refuses or cannot be asked.
     pub async fn clear(&self) -> Result<(), String> {
+        if self.kind == Kind::Vjunos {
+            return self
+                .junos()?
+                .act(
+                    &format!("clear bgp neighbor {SPEAKER_V4}"),
+                    "Cleared 1 connections",
+                )
+                .await;
+        }
         self.cli(&format!("clear bgp {SPEAKER_V4}"))
             .await
             .map(|_| ())
     }
 
+    /// How many sessions the router counts with the speaker since its BGP
+    /// started.
+    ///
+    /// # Errors
+    ///
+    /// When the router cannot be asked or its answer not read.
+    pub async fn sessions_so_far(&self) -> Result<usize, String> {
+        match self.kind {
+            Kind::Frr => {
+                let text = self
+                    .cli(&format!("show bgp neighbors {SPEAKER_V4} json"))
+                    .await?;
+                let v: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|e| format!("neighbor JSON: {e}"))?;
+                v.get(SPEAKER_V4.to_string())
+                    .and_then(|n| n.get("connectionsEstablished"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "no connectionsEstablished".to_owned())
+            }
+            Kind::Xrd => {
+                let text = self.cli(&format!("show bgp neighbor {SPEAKER_V4}")).await?;
+                parse_connections(&text).ok_or_else(|| "no Connections established".to_owned())
+            }
+            Kind::Vjunos => {
+                let n = self
+                    .junos_neighbor()
+                    .await?
+                    .ok_or("Junos lists no such neighbour")?;
+                Ok(n.flaps + usize::from(n.state == "Established"))
+            }
+        }
+    }
+
+    /// Has the router bring its table in line with what the speaker has for
+    /// it, the session staying up: `clear bgp ... soft in`, which asks with a
+    /// ROUTE-REFRESH (RFC 2918) where nothing is kept.
+    ///
+    /// # Errors
+    ///
+    /// When the router refuses or cannot be asked.
+    pub async fn refresh_in(&self) -> Result<(), String> {
+        match self.kind {
+            Kind::Frr => self.cli(&format!("clear bgp {SPEAKER_V4} soft in")).await,
+            Kind::Xrd => {
+                self.cli(&format!("clear bgp ipv4 unicast {SPEAKER_V4} soft in"))
+                    .await
+            }
+            Kind::Vjunos => {
+                self.junos()?
+                    .raw(&format!("clear bgp neighbor {SPEAKER_V4} soft-inbound"))
+                    .await
+            }
+        }
+        .map(|_| ())
+    }
+
+    /// `limit-counts`: the limit that ends the session changed from one that
+    /// counts `old` routes to one that counts `new`.
+    ///
+    /// # Errors
+    ///
+    /// When the router refuses the change, or has only one statement.
+    pub async fn count_instead(&self, old: Counted, new: Counted) -> Result<(), String> {
+        match self.kind {
+            Kind::Frr => {
+                let mut args = vec![
+                    "vtysh",
+                    "-c",
+                    "configure terminal",
+                    "-c",
+                    "router bgp 64497",
+                ];
+                let line = limit::frr_line(new);
+                for af in ["address-family ipv4 unicast", "address-family ipv6 unicast"] {
+                    args.extend(["-c", af, "-c", &line, "-c", "exit-address-family"]);
+                }
+                docker_exec(&self.container, &args, Duration::from_secs(30))
+                    .await
+                    .map(|_| ())
+            }
+            Kind::Xrd => Err("XR has one limit statement".into()),
+            Kind::Vjunos => {
+                self.junos()?
+                    .configure(&limit::junos_change(old, new))
+                    .await
+            }
+        }
+    }
+
+    /// What the router holds from the speaker, per family, read while the
+    /// scenario goes on: the selected routes, and the forwarding table where
+    /// the lab has one. XR's come from its CLI, not BMP, whose advertisement
+    /// interval would put them 15 s behind.
+    ///
+    /// # Errors
+    ///
+    /// When the router cannot be asked or a reply is not whole.
+    pub async fn held(&self) -> Result<BTreeMap<Family, Held>, String> {
+        let mut out = BTreeMap::new();
+        if self.kind == Kind::Xrd {
+            for f in Family::ALL {
+                let afi = f.name();
+                let rib = self.show(&format!("show route {afi} bgp")).await?;
+                let cef = self.show(&format!("show cef {afi}")).await?;
+                let rib_count = self.show(&format!("show route {afi} summary")).await?;
+                let cef_count = self.show(&format!("show cef {afi} summary")).await?;
+                out.insert(f, xr_held(f, &rib, &cef, &rib_count, &cef_count)?);
+            }
+            return Ok(out);
+        }
+        let (ribs, _) = self.read(None, "held").await?;
+        for (f, rib) in ribs {
+            let fib = if self.kind == Kind::Vjunos {
+                let cli = self.junos()?;
+                let table = cli.json(&junos::forwarding_command(f)).await?;
+                let summary = cli.json(&junos::forwarding_summary_command(f)).await?;
+                Some(junos::discarded(f, &table, &summary)?.0)
+            } else {
+                None
+            };
+            out.insert(
+                f,
+                Held {
+                    selected: rib.routes.into_keys().collect(),
+                    stale: rib.stale.len(),
+                    fib,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     /// Restarts the router's BGP process. FRR: bgpd is killed (SIGKILL)
     /// and watchfrr starts it again with its configuration. XRd: `process
-    /// restart bgp`.
+    /// restart bgp`. vJunos: `restart routing`, the routing process (rpd),
+    /// which is BGP's.
     ///
     /// # Errors
     ///
@@ -171,6 +381,11 @@ impl Router {
             .await
             .map(|_| ()),
             Kind::Xrd => self.cli("process restart bgp").await.map(|_| ()),
+            Kind::Vjunos => {
+                self.junos()?
+                    .act("restart routing", "Routing protocols process started")
+                    .await
+            }
         }
     }
 
@@ -202,6 +417,13 @@ impl Router {
                     "router bgp 64497\n neighbor {SPEAKER_V4}\n  shutdown\n !\n!\n"
                 ))
                 .await
+            }
+            Kind::Vjunos => {
+                self.junos()?
+                    .configure(&format!(
+                        "set protocols bgp group speaker neighbor {SPEAKER_V4} shutdown"
+                    ))
+                    .await
             }
         }
     }
@@ -273,6 +495,26 @@ impl Router {
                 }
                 return Ok(xr_tables(&t));
             }
+            Kind::Vjunos => {
+                let cli = self.junos()?;
+                for f in Family::ALL {
+                    let afi = f.name();
+                    let mut all = cli.json(&junos::table_command(f)).await?;
+                    if let (Some(how), "final") = (self.short_read, tag) {
+                        all = junos::shorten(&all, how)?;
+                    }
+                    if let Some(d) = dir.as_deref_mut() {
+                        d.write(&format!("router/{tag}-rib-{afi}.json"), &all);
+                    }
+                    let received = cli.json(&junos::received_command(f)).await?;
+                    if let Some(d) = dir.as_deref_mut() {
+                        d.write(&format!("router/{tag}-received-{afi}.json"), &received);
+                    }
+                    let (rib, refused) = junos::tables(f, &all, &received)?;
+                    ribs.insert(f, rib);
+                    filtered.insert(f, refused);
+                }
+            }
         }
         Ok((ribs, filtered))
     }
@@ -321,6 +563,16 @@ impl Router {
                     "router bgp 64497\n neighbor {SPEAKER_V4}\n  {line}\n !\n!\n"
                 ))
                 .await
+            }
+            Kind::Vjunos => {
+                let what = format!("protocols bgp group speaker neighbor {SPEAKER_V4} local-as");
+                self.junos()?
+                    .configure(&if wrong {
+                        format!("set {what} {WRONG_AS}")
+                    } else {
+                        format!("delete {what}")
+                    })
+                    .await
             }
         }
     }
@@ -375,7 +627,24 @@ impl Router {
     /// # Errors
     ///
     /// When XR cannot be asked or its answer not read.
+    ///
+    /// vJunos: the same from `show bgp neighbor` (its flaps and one), once
+    /// the link's IPv6 address is in use too (`junos::has_direct`).
     pub async fn stable_for(&self, secs: u64) -> Result<Option<usize>, String> {
+        if self.kind == Kind::Vjunos {
+            let link = self
+                .junos()?
+                .json("show route 2001:db8:100::/64 exact table inet6.0 detail")
+                .await?;
+            return Ok(match self.junos_neighbor().await? {
+                Some(n)
+                    if n.state == "Established" && n.since >= secs && junos::has_direct(&link)? =>
+                {
+                    Some(n.flaps + 1)
+                }
+                _ => None,
+            });
+        }
         for f in Family::ALL {
             let text = self
                 .cli(&format!("show bgp {} unicast summary", f.name()))
@@ -404,6 +673,8 @@ impl Router {
     /// the table, each in `show bgp`, `show route` and `show cef` with the
     /// speaker's address as next hop.
     ///
+    /// vJunos: the whole forwarding table (`junos::installed`).
+    ///
     /// # Errors
     ///
     /// Per family, why the installed state is not the expected one.
@@ -415,6 +686,14 @@ impl Router {
         dir: &mut RunDir,
     ) -> Result<String, String> {
         let afi = f.name();
+        if self.kind == Kind::Vjunos {
+            let cli = self.junos()?;
+            let table = cli.json(&junos::forwarding_command(f)).await?;
+            let summary = cli.json(&junos::forwarding_summary_command(f)).await?;
+            dir.write(&format!("router/installed-{afi}.json"), &table);
+            dir.write(&format!("router/installed-{afi}-summary.json"), &summary);
+            return junos::installed(f, accepted, &table, &summary);
+        }
         let rib_text = self.cli(&format!("show route {afi} summary")).await?;
         let cef_text = self.cli(&format!("show cef {afi} summary")).await?;
         dir.write(
@@ -469,8 +748,50 @@ impl Router {
     }
 }
 
+/// XR's two tables, each with as many of the speaker's prefixes as XR's own
+/// count of it: a list that is an error, or cut short, is not an empty table.
+fn xr_held(
+    f: Family,
+    rib: &str,
+    cef: &str,
+    rib_count: &str,
+    cef_count: &str,
+) -> Result<Held, String> {
+    let (selected, fib) = (xr_prefixes(f, rib), xr_prefixes(f, cef));
+    let (bgp, total) = parse_route_summary(rib_count)?;
+    let in_cef = parse_cef_summary(cef_count)?.checked_sub(total - bgp);
+    if selected.len() as u64 != bgp || Some(fib.len() as u64) != in_cef {
+        return Err(format!(
+            "{}: {} routes listed where XR counts {bgp}, and {} in CEF where it counts {in_cef:?}: not the whole table",
+            f.name(),
+            selected.len(),
+            fib.len()
+        ));
+    }
+    Ok(Held {
+        selected,
+        stale: 0,
+        fib: Some(fib),
+    })
+}
+
+/// The scenarios' prefixes of `f` named in `show route <afi> bgp` or `show
+/// cef <afi>`: the lab's own ranges, 198.18.0.0/15 and 2001:db8::/32 less
+/// the link's 2001:db8:100::/48.
+fn xr_prefixes(f: Family, text: &str) -> BTreeSet<Net> {
+    let range = |s: &str| Net::parse(s).expect("a valid range");
+    let (within, link) = match f {
+        Family::Ipv4 => (range("198.18.0.0/15"), None),
+        Family::Ipv6 => (range("2001:db8::/32"), Some(range("2001:db8:100::/48"))),
+    };
+    text.split_whitespace()
+        .filter_map(|w| Net::parse(w).ok())
+        .filter(|p| within.covers(p) && !link.is_some_and(|l| l.covers(p)))
+        .collect()
+}
+
 /// `n` prefixes evenly spaced over `set` (all of them if fewer).
-fn spread(set: &BTreeSet<Net>, n: usize) -> Vec<Net> {
+pub(crate) fn spread(set: &BTreeSet<Net>, n: usize) -> Vec<Net> {
     let v: Vec<Net> = set.iter().copied().collect();
     if v.len() <= n {
         return v;
@@ -771,6 +1092,34 @@ async fn decode_bmp_pcap(dir: &Path, tag: &str) -> Result<wire::Capture, String>
     wire::decode(out.stdout.as_bytes())
 }
 
+/// One family's table and refused routes as [`Router::read`] saved them under
+/// `tag` in a run directory, for a router read by its CLI's JSON. For
+/// `ironbgp-lab rejudge`.
+///
+/// # Errors
+///
+/// A file that is missing or does not parse, or a router read over BMP, whose
+/// tables are not saved ([`recorded_xr_tables`]).
+pub fn recorded_family(
+    run_dir: &Path,
+    kind: Kind,
+    tag: &str,
+    f: Family,
+) -> Result<(Rib, BTreeMap<Net, PeerRoute>), String> {
+    let afi = f.name();
+    let read = |what: &str| {
+        let name = format!("router/{tag}-{what}-{afi}.json");
+        std::fs::read_to_string(run_dir.join(&name)).map_err(|e| format!("{name}: {e}"))
+    };
+    let tables = match kind {
+        Kind::Frr => rib::parse_rib(&read("rib")?)
+            .and_then(|rib| Ok((rib, rib::parse_filtered(&read("filtered")?)?))),
+        Kind::Vjunos => junos::tables(f, &read("rib")?, &read("received")?),
+        Kind::Xrd => Err("XRd's tables are its BMP stream".into()),
+    };
+    tables.map_err(|e| format!("router/{tag}, {afi}: {e}"))
+}
+
 /// XR's tables as a recorded run's BMP stream (`bmp/` of its run
 /// directory) gave them at its final read: Loc-RIB from `final-bgp.pcap`
 /// and the pre-policy view from `final-pre-bgp.pcap`, each folded with the
@@ -816,6 +1165,19 @@ pub async fn recorded_xr_tables(bmp_dir: &Path) -> Result<Tables, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_is_the_routers_own_line() {
+        let frr = "\nFRRouting 10.7.1_git (router) on Linux(7.2).\nCopyright\n";
+        assert_eq!(
+            version_line(Kind::Frr, frr).unwrap(),
+            "FRRouting 10.7.1_git"
+        );
+        let junos = "Hostname: r\nModel: x\nJunos: 26.2R1\n";
+        assert_eq!(version_line(Kind::Vjunos, junos).unwrap(), "Junos: 26.2R1");
+        assert_eq!(version_line(Kind::Xrd, "\nOther 1\nb").unwrap(), "Other 1");
+        assert!(version_line(Kind::Xrd, " \n").is_err());
+    }
 
     #[test]
     fn a_failed_read_is_not_the_routers_detection() {
@@ -869,6 +1231,27 @@ mod tests {
         let cef = "  Prefixes: 1010 total\n    1002 rib, 0 lsd, 0:0 aib, 0 internal, 8 default, 0 lsm, 0 ipv6\n";
         assert_eq!(parse_cef_summary(cef).unwrap(), 1002);
         assert!(parse_cef_summary("").is_err());
+    }
+
+    #[test]
+    fn a_list_short_of_xrs_count_is_not_an_empty_table() {
+        let rib = "B    198.18.0.1/32 [20/0] via 198.51.100.2, 00:00:05\nB    198.18.0.2/32 [20/0] via 198.51.100.2, 00:00:05\n";
+        let cef = "198.18.0.1/32  198.51.100.2/32  <recursive>\n198.18.0.2/32  198.51.100.2/32  <recursive>\n";
+        let routes = |bgp: u64| format!("bgp 64497   {bgp} 0 0 0\nTotal   {} 0 0 0\n", bgp + 2);
+        let in_cef = |n: u64| format!("    {n} rib, 0 lsd, 2 aib\n");
+        let held = |rib: &str, cef: &str, bgp: u64, n: u64| {
+            xr_held(Family::Ipv4, rib, cef, &routes(bgp), &in_cef(n))
+        };
+        let h = held(rib, cef, 2, 4).unwrap();
+        assert_eq!((h.selected.len(), h.fib.unwrap().len()), (2, 2));
+        // Nothing held, and XR counts nothing.
+        let gone = held("% No matching routes found\n", "", 0, 2).unwrap();
+        assert!(gone.selected.is_empty() && gone.fib.unwrap().is_empty());
+        // A refused command, and a reply cut short, in either table.
+        assert!(held("% Invalid input\n", cef, 2, 4).is_err());
+        assert!(held(rib, "", 2, 4).is_err());
+        assert!(held(rib.lines().next().unwrap(), cef, 2, 4).is_err());
+        assert!(xr_held(Family::Ipv4, "", "", "", "").is_err());
     }
 
     #[test]

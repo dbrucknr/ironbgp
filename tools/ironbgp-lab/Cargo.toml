@@ -19,6 +19,7 @@ test = false
 
 [dependencies]
 ironbgp-client = { workspace = true }
+tonic      = { workspace = true }
 clap       = { workspace = true }
 tokio      = { workspace = true, features = ["process", "signal", "io-util", "fs"] }
 serde      = { version = "1", features = ["derive"] }

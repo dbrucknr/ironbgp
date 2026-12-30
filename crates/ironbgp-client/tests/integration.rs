@@ -22,7 +22,8 @@ use tonic::{Request, Response, Status};
 // file that the main crate uses.
 
 mod proto {
-    #![allow(clippy::all, unused_qualifications)]
+    // `dead_code`: a message that only a refusal carries is used by no RPC.
+    #![allow(clippy::all, dead_code, unused_qualifications)]
     tonic::include_proto!("ironbgp.v1");
 }
 
@@ -58,6 +59,8 @@ fn proto_peer() -> ProtoPeerState {
         peer_gr_restart_time: 0,
         configured_role: String::new(),
         negotiated_role: String::new(),
+        opened_without_capabilities: false,
+        send_rate_limit: None,
         originated_next_hop_v6: Default::default(),
         originated_next_hop_v4: Default::default(),
     }
@@ -189,6 +192,7 @@ impl PeerService for MockPeerWithEvents {
         let event = PeerEvent {
             r#type: proto::PeerEventType::EndInitial as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         };
         let stream = futures::stream::once(async move { Ok(event) });
         Ok(Response::new(Box::pin(stream)))
@@ -261,10 +265,7 @@ impl RibService for MockRib {
         &self,
         req: Request<proto::ListRoutesRequest>,
     ) -> Result<Response<ListRoutesResponse>, Status> {
-        // Page-aware: `list_routes()` always sends an empty page_token and
-        // only reads `.routes`, so it's unaffected by `next_page_token`.
-        // `list_all_routes()` loops on it — this lets one mock serve both
-        // the single-page callers and a real two-page pagination test.
+        // Two pages, which both `list_routes()` and `list_all_routes()` read.
         if req.into_inner().page_token.is_empty() {
             Ok(Response::new(ListRoutesResponse {
                 routes: vec![proto_route("10.0.0.0/8"), proto_route("192.168.0.0/16")],
@@ -304,6 +305,7 @@ impl RibService for MockRib {
                         r#type,
                         route: None,
                         withdrawn_prefix: None,
+                        daemon_instance_id: String::new(),
                     })
                 })
                 .to_vec()
@@ -359,6 +361,7 @@ impl RibService for MockRibWithEvents {
             r#type: proto::RouteEventType::EndInitial as i32,
             route: None,
             withdrawn_prefix: None,
+            daemon_instance_id: String::new(),
         };
         let stream = futures::stream::once(async move { Ok(event) });
         Ok(Response::new(Box::pin(stream)))
@@ -438,6 +441,20 @@ impl OriginationService for MockOrigination {
         }))
     }
 
+    async fn originate_urgent_routes(
+        &self,
+        request: Request<proto::OriginateRoutesRequest>,
+    ) -> Result<Response<proto::OriginateRoutesResponse>, Status> {
+        self.originate_routes(request).await
+    }
+
+    async fn withdraw_urgent_routes(
+        &self,
+        request: Request<proto::WithdrawOriginatedRoutesRequest>,
+    ) -> Result<Response<proto::WithdrawOriginatedRoutesResponse>, Status> {
+        self.withdraw_originated_routes(request).await
+    }
+
     async fn list_originated_routes(
         &self,
         _req: Request<proto::ListOriginatedRoutesRequest>,
@@ -447,6 +464,13 @@ impl OriginationService for MockOrigination {
             daemon_instance_id: "mock-instance".to_owned(),
             next_page_token: String::new(),
         }))
+    }
+
+    async fn get_origination_limits(
+        &self,
+        _: Request<proto::GetOriginationLimitsRequest>,
+    ) -> Result<Response<proto::GetOriginationLimitsResponse>, Status> {
+        Err(Status::unimplemented("not used"))
     }
 
     async fn get_export_status(
@@ -523,8 +547,13 @@ impl PeerService for MockPeerRemoveOk {
         &self,
         _req: Request<proto::WatchPeersRequest>,
     ) -> Result<Response<Self::WatchPeersStream>, Status> {
-        let events = [99, proto::PeerEventType::EndInitial as i32]
-            .map(|r#type| Ok(PeerEvent { r#type, peer: None }));
+        let events = [99, proto::PeerEventType::EndInitial as i32].map(|r#type| {
+            Ok(PeerEvent {
+                r#type,
+                peer: None,
+                daemon_instance_id: String::new(),
+            })
+        });
         Ok(Response::new(Box::pin(futures::stream::iter(events))))
     }
 
@@ -766,9 +795,10 @@ async fn list_routes_no_filter_returns_all() {
 
     let routes = client.list_routes(None).await.expect("list_routes");
 
-    assert_eq!(routes.len(), 2);
+    assert_eq!(routes.len(), 3);
     assert_eq!(routes[0].prefix, "10.0.0.0/8");
     assert_eq!(routes[1].prefix, "192.168.0.0/16");
+    assert_eq!(routes[2].prefix, "203.0.113.0/24");
 }
 
 #[tokio::test]
@@ -910,6 +940,31 @@ async fn withdraw_originated_routes_inherent_returns_count() {
         .await
         .expect("withdraw_originated_routes");
     assert_eq!(count, 2);
+}
+
+/// The urgent batches, through the client and through its trait.
+#[tokio::test]
+async fn urgent_batches_return_their_counts() {
+    let addr = start_server().await;
+    let mut client = client_for(addr);
+    let prefixes = || vec!["192.0.2.0/24".to_owned(), "198.51.100.0/24".to_owned()];
+    let routes = || {
+        prefixes()
+            .iter()
+            .map(|p| make_params(p))
+            .collect::<Vec<_>>()
+    };
+    let originated = client.originate_urgent_routes(routes()).await.unwrap();
+    assert_eq!(originated.count, 2);
+    assert_eq!(client.withdraw_urgent_routes(prefixes()).await.unwrap(), 2);
+    let originated = DaemonClient::originate_urgent_routes(&mut client, routes())
+        .await
+        .unwrap();
+    assert_eq!(originated.count, 2);
+    let withdrawn = DaemonClient::withdraw_urgent_routes(&mut client, prefixes())
+        .await
+        .unwrap();
+    assert_eq!(withdrawn, 2);
 }
 
 #[tokio::test]
@@ -1083,15 +1138,9 @@ use ironbgp_client::types::AddPeerParams;
 
 fn add_peer_params(import_default: Option<bool>, export_default: Option<bool>) -> AddPeerParams {
     AddPeerParams {
-        address: "10.0.0.1".parse().unwrap(),
-        remote_as: 65001,
-        port: None,
         import_default,
         export_default,
-        md5_password: None,
-        originated_next_hop_v6: Default::default(),
-        advertisement_interval: None,
-        originated_next_hop_v4: Default::default(),
+        ..AddPeerParams::new("10.0.0.1".parse().unwrap(), 65001)
     }
 }
 

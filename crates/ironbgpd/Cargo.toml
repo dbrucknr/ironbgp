@@ -14,6 +14,7 @@ keywords.workspace = true
 [dependencies]
 ahash = { workspace = true }
 ironbgp-credentials = { workspace = true, features = ["serde"] }
+ironbgp-bmp     = { workspace = true }
 ironbgp-policy  = { workspace = true }
 ironbgp-rib     = { workspace = true }
 ironbgp-rpki    = { workspace = true }
@@ -26,19 +27,23 @@ socket2            = { workspace = true }
 tonic              = { workspace = true }
 tonic-prost        = { workspace = true }
 tonic-reflection   = { workspace = true }
-# Management API TLS and access control. All five are already in the tree
+tonic-types        = { workspace = true }
+# Management API TLS, access control and limits. All seven are already in the tree
 # through tonic or metrics-exporter-prometheus.
 rustls             = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio-rustls       = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 rustls-webpki      = { version = "0.103", default-features = false, features = ["std"] }
 http               = "1"
+http-body          = "1"
 tower-layer        = "0.3"
 tower-service      = "0.3"
+# The limit on open file descriptors (`supervision::descriptors`) and the
+# host's name (`config::BmpStationConfig`).
+nix                = { version = "0.31", default-features = false, features = ["resource", "hostname"] }
 prost              = { workspace = true }
-# Checksums of the originated-route store's records (ADR-073); already in the
-# tree through other dependencies.
-crc32fast          = "1"
 prost-types        = { workspace = true }
 async-stream       = { workspace = true }
+bytes              = { workspace = true }
 futures            = { workspace = true }
 serde              = { version = "1", features = ["derive"] }
 serde_json         = "1"
@@ -51,12 +56,15 @@ metrics-exporter-prometheus = { workspace = true }
 # Background threads purge freed pages, so no allocation under the state lock
 # pays for purging them (ADR-071: up to 28 ms of system time in one hold).
 tikv-jemallocator  = { workspace = true, features = ["background_threads"] }
+# Reads the allocator's count for `ironbgpd_memory_allocated_bytes`.
+# `stats` builds jemalloc with it, as jemalloc does by default.
+tikv-jemalloc-ctl  = { workspace = true, features = ["stats"] }
 # Heap profiler, only with `--features dhat-heap` (see the feature below).
 dhat               = { version = "0.3", optional = true }
 
 [features]
 # Heap profiling: replaces jemalloc with dhat's tracking allocator and writes
-# dhat-heap.json in the working directory on SIGINT or SIGTERM. Much slower;
+# dhat-heap.json in the working directory when the daemon stops. Much slower;
 # never for production. View the file with dh_view.html from valgrind's DHAT,
 # or https://nnethercote.github.io/dh_view/dh_view.html
 dhat-heap = ["dep:dhat"]
@@ -64,6 +72,10 @@ dhat-heap = ["dep:dhat"]
 # crates/ironbgp-session/src/lab_mutant.rs. Never in a default or published
 # build.
 lab-mutants = ["ironbgp-session/lab-mutants"]
+# The RIB's consistency checks (crates/ironbgp-rib/src/invariants.rs) and the
+# daemon's own over it: a violation is logged at ERROR and panics. For labs
+# and soaks; never in a default or published build.
+invariants = ["ironbgp-rib/invariants"]
 
 [build-dependencies]
 tonic-prost-build = "0.14"
@@ -72,6 +84,7 @@ tonic-prost-build = "0.14"
 proptest          = { workspace = true }
 ironbgp-client = { workspace = true, features = ["test-util"] }
 ironbgp-rpki   = { workspace = true, features = ["test-util"] }
+ironbgp-sys    = { workspace = true, features = ["test-util"] }
 tempfile          = "3"
 tokio-util        = { workspace = true }
 tokio             = { workspace = true, features = ["test-util"] }

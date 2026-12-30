@@ -17,7 +17,9 @@ impl DaemonState {
     /// each route is re-evaluated under the peer's current export policy as
     /// the walk reaches it, and what the Adj-RIB-Out then holds is sent again,
     /// or withdrawn if the peer held it and no longer may; a prefix already
-    /// pending stays where it is. A request while another pass is under way
+    /// pending stays where it is, and may go twice: once as the change it is,
+    /// once for the walk (accepted, #595: ADR-022, amendment of 2026-12-24). A
+    /// request while another pass is under way
     /// (the initial walk, say) is a follow-up full pass once it ends, never
     /// the rest of the current one: so a request during the initial update
     /// re-advertises what it already sent too, not only the rest. No
@@ -53,6 +55,7 @@ impl DaemonState {
                         .peer_queue(peer_ip)
                         .map(|q| q.v4.request_walk(WalkMode::Refresh, end))
                         .is_some()
+                    && begin(self.adj_ribs_out.get_mut(&peer_ip))
             }
             AfiSafi::IPV6_UNICAST => {
                 if self.selection_deferral.v6_deferred() {
@@ -64,6 +67,7 @@ impl DaemonState {
                         .peer_queue(peer_ip)
                         .map(|q| q.v6.request_walk(WalkMode::Refresh, end))
                         .is_some()
+                    && begin(self.adj_ribs_out_v6.get_mut(&peer_ip))
             }
             _ => false,
         };
@@ -77,10 +81,16 @@ impl DaemonState {
         }
         self.pump_peer(peer_ip);
         self.sync_advertised(peer_ip);
-        tracing::info!(
-            peer = %peer_ip,
-            %afi_safi,
-            "re-advertising Adj-RIB-Out on ROUTE-REFRESH (RFC 2918 §4)"
-        );
+        self.report_route_refresh(peer_ip, afi_safi);
     }
+}
+
+/// Starts the refresh in the peer's table (`AdjRibOut::begin_refresh`), and
+/// says whether it has one.
+fn begin<A: ironbgp_types::IpAddress>(adj: Option<&mut AdjRibOut<A>>) -> bool {
+    #[cfg(test)]
+    if super::mutants::active(super::mutants::Mutant::RefreshLetsChangesSettle) {
+        return adj.is_some();
+    }
+    adj.map(AdjRibOut::begin_refresh).is_some()
 }

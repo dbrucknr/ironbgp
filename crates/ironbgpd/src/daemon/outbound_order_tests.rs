@@ -277,9 +277,9 @@ fn withdraw_then_announce_in_one_batch_leaves_the_new_route() {
 /// Prefix 2 opens the attribute group that prefix 1's replacement joins, so
 /// that group is sent ahead of prefix 1's older announcement.
 ///
-/// An iBGP peer gets the replacement directly. For an eBGP peer MRAI holds a
-/// plain replacement back, so the second sequence withdraws in between (a
-/// withdrawal is not delayed, and restarts the destination's interval).
+/// Both peers get the replacement directly: nothing was sent before the
+/// batch, so MRAI has no earlier UPDATE to keep it from (§9.2.1.1). The
+/// second sequence withdraws in between.
 #[test]
 fn replaced_announcement_sharing_a_group_leaves_the_replacement() {
     for observer in OBSERVERS {
@@ -312,18 +312,32 @@ fn no_change_does_not_discard_a_pending_announcement() {
     }
 }
 
-/// RFC 4271 §9.2.1.1: MRAI holds the replacement back (`NoChange`), so the
-/// first route goes now and "the last route selected SHALL be advertised at the
-/// end of MinRouteAdvertisementIntervalTimer".
+/// RFC 4271 §9.2.1.1: once the first route has gone, MRAI holds the
+/// replacement back (`NoChange`), and "the last route selected SHALL be
+/// advertised at the end of MinRouteAdvertisementIntervalTimer". Two routes
+/// selected before either goes are one UPDATE, of the last: no UPDATE was
+/// sent before it to keep apart from.
 #[test]
 fn mrai_hold_does_not_discard_the_pending_announcement() {
     for family in FAMILIES {
         let (mut state, mut rx) = net(Observer::Ebgp);
         state.set_advertisement_interval(IpAddr::V4(PEER_B), 30);
+        feed(&mut state, announce(family, 1, 2, 0));
         feed(&mut state, announce(family, 1, 0, 0));
-        feed(&mut state, announce(family, 1, 1, 0));
         let mut msgs = sent_to(&mut state, &mut rx, PEER_B);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "{family:?}: one UPDATE, of the last selected"
+        );
+        feed(&mut state, announce(family, 1, 1, 0));
+        msgs.extend(sent_to(&mut state, &mut rx, PEER_B));
         let first = view(&msgs);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "{family:?}: the change inside the interval is held"
+        );
         assert_eq!(first.len(), 1, "{family:?}");
         assert_eq!(first, adj_rib_out_view(&state), "{family:?}");
 

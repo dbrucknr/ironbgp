@@ -20,7 +20,7 @@
 //! window runs from just before the kill to the end of the changes.
 
 use super::{
-    Arc, Args, AtomicBool, ChangeRecord, Duration, DutHandle, Guard, Instant, Monitor,
+    Arc, Args, AtomicBool, ChangeRecord, DumpClass, Duration, DutHandle, Guard, Instant, Monitor,
     OBSERVER_GRACE, Ordering, POLL, Path, Res, RouteWatch, RunDetail, RunMetrics, Verdict, alive,
     change_pair, change_prefix, docker, join_changes, judge_session_held, lock_diff, ms,
     parse_prom, quantile, receiver_container, receivers, record_lock_summary, run_cmd,
@@ -111,7 +111,10 @@ pub(super) async fn gr_expiry(
     let stop = Arc::new(AtomicBool::new(false));
     let w1: Arc<RouteWatch> = Arc::default();
     let observer = tokio::spawn(watch_routes(1, Arc::clone(&w1), Arc::clone(&stop)));
+    // Receiver 0's log goes with its container, which this phase kills.
+    detail.sessions.read(&[0]).await?;
     let t0 = Instant::now();
+    detail.sessions.open("gr-expiry", &[1], t0);
     let mut records: Vec<ChangeRecord> = Vec::new();
     let mut k = 1_000_000_u32;
     let mut marks: Option<(Instant, Instant)> = None;
@@ -210,6 +213,8 @@ pub(super) async fn gr_expiry(
     .await;
     stop.store(true, Ordering::Relaxed);
     let _ = observer.await;
+    let read = detail.sessions.read(&[1]).await;
+    detail.sessions.classify(&mut records, 1);
 
     // Records, whatever the verdict.
     let mut out = String::from(
@@ -231,6 +236,8 @@ pub(super) async fn gr_expiry(
     }
     let _ = std::fs::write(dir.join("gr-expiry-changes.tsv"), out);
     phase?;
+    read?;
+    detail.sessions.close();
 
     let h = window.expect("set with the marks");
     record_lock_summary(m, "gr_expiry", &h);
@@ -256,12 +263,12 @@ pub(super) async fn gr_expiry(
             .filter_map(|r| r.vis.first().map(|v| ms(*v)))
             .collect()
     };
-    let steady = |r: &ChangeRecord| r.start < tk;
+    let steady = |r: &ChangeRecord| r.class != DumpClass::Outage && r.start < tk;
     // From one second before the Restart Time ran out (the kill plus
     // `--gr-restart-time`; the expiry is seen only once its hold is over) to
     // the end.
     let due = f64::from(args.gr_restart_time) - 1.0;
-    let around = |r: &ChangeRecord| signed(r.start, tk) >= due;
+    let around = |r: &ChangeRecord| r.class != DumpClass::Outage && signed(r.start, tk) >= due;
     for (label, pred) in [
         ("steady", &steady as &dyn Fn(&ChangeRecord) -> bool),
         ("expiry", &around),
@@ -404,6 +411,9 @@ pub(super) async fn watch_during_changes(
         .map(|i| tokio::spawn(watch_routes(i, Arc::clone(&watches[i]), Arc::clone(&stop))))
         .collect();
     let t0 = Instant::now();
+    detail
+        .sessions
+        .open("watch-during-changes", &super::all_receivers(), t0);
     let mut records: Vec<ChangeRecord> = Vec::new();
     let mut spans: Vec<(Instant, Instant, u64)> = Vec::new();
     let mut window = None;
@@ -465,6 +475,8 @@ pub(super) async fn watch_during_changes(
     for o in observers {
         let _ = o.await;
     }
+    let read = detail.sessions.read(&super::all_receivers()).await;
+    detail.sessions.classify(&mut records, 0);
 
     let during = |t: Instant| spans.iter().any(|&(s, e, _)| t >= s && t <= e);
     let mut out = String::from("prefix\top\twall_start\tduring_watch\tapi_ms");
@@ -498,6 +510,8 @@ pub(super) async fn watch_during_changes(
     }
     let _ = std::fs::write(dir.join("watch-changes.tsv"), out);
     phase?;
+    read?;
+    detail.sessions.close();
     for (j, (s, e, c)) in spans.iter().enumerate() {
         if *c < n {
             return Err(format!(
@@ -518,7 +532,10 @@ pub(super) async fn watch_during_changes(
         }
     }
     for (label, want) in [("during", true), ("outside", false)] {
-        let sel: Vec<&ChangeRecord> = records.iter().filter(|r| during(r.start) == want).collect();
+        let sel: Vec<&ChangeRecord> = records
+            .iter()
+            .filter(|r| r.class != DumpClass::Outage && during(r.start) == want)
+            .collect();
         let mut a: Vec<f64> = sel.iter().map(|r| ms(r.api)).collect();
         let mut v: Vec<f64> = sel
             .iter()

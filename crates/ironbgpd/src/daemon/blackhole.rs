@@ -21,8 +21,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ironbgp_policy::{Condition, OtcLeakCondition};
-use ironbgp_rib::{PeerId, Route};
+use ironbgp_policy::OtcLeakCondition;
+use ironbgp_rib::{PeerId, RouteRef};
 use ironbgp_types::{Community, IpAddress, Nlri};
 
 use crate::blackhole::{BlackholeScope, ScopeFamily};
@@ -30,7 +30,7 @@ use crate::otc_drops::{Counted, OtcDrop};
 
 /// `true` when `route` carries the RFC 7999 BLACKHOLE community
 /// (`65535:666`, `0xFFFF029A`).
-pub(crate) fn carries_blackhole_community<A: IpAddress>(route: &Route<A>) -> bool {
+pub(crate) fn carries_blackhole_community<A: IpAddress>(route: RouteRef<'_, A>) -> bool {
     route
         .rare_or_default()
         .communities
@@ -147,22 +147,18 @@ impl<A: ScopeFamily> BlackholeAgreement<A> {
     /// community ([`carries_blackhole_community`]).
     pub(crate) fn authorize(
         &self,
-        route: &Route<A>,
+        route: RouteRef<'_, A>,
     ) -> Result<AuthorizedBlackhole<A>, BlackholeDenied> {
         let Some(scope) = &self.scope else {
             return Err(BlackholeDenied::NotAgreed);
         };
-        if !scope.covers(&route.nlri) {
+        if !scope.covers(&route.nlri()) {
             return Err(BlackholeDenied::OutOfScope);
         }
-        if self
-            .leak_guard
-            .as_ref()
-            .is_some_and(|g| Condition::<Route<A>>::matches(g, route))
-        {
+        if self.leak_guard.as_ref().is_some_and(|g| g.rejects(route)) {
             return Err(BlackholeDenied::RouteLeak);
         }
-        Ok(AuthorizedBlackhole { nlri: route.nlri })
+        Ok(AuthorizedBlackhole { nlri: route.nlri() })
     }
 }
 
@@ -340,7 +336,7 @@ pub(crate) struct BlackholeBooks {
 #[cfg(test)]
 mod tests {
     use ironbgp_policy::OtcLeakCondition;
-    use ironbgp_rib::RouteBuilder;
+    use ironbgp_rib::{Route, RouteBuilder};
     use ironbgp_types::{AsPath, Asn, Origin, Role};
 
     use super::*;
@@ -368,7 +364,7 @@ mod tests {
         let a = BlackholeAgreement::<Ipv4Addr>::denied();
         assert!(a.is_denied());
         assert_eq!(
-            a.authorize(&route("192.0.2.1/32", true)),
+            a.authorize(route("192.0.2.1/32", true).view()),
             Err(BlackholeDenied::NotAgreed)
         );
     }
@@ -377,14 +373,14 @@ mod tests {
     #[test]
     fn agreement_authorizes_only_covered_prefixes() {
         let a = agreed(&["192.0.2.0/24"]);
-        let ok = a.authorize(&route("192.0.2.1/32", true)).unwrap();
+        let ok = a.authorize(route("192.0.2.1/32", true).view()).unwrap();
         assert_eq!(ok.nlri(), "192.0.2.1/32".parse().unwrap());
         assert_eq!(
-            a.authorize(&route("198.51.100.1/32", true)),
+            a.authorize(route("198.51.100.1/32", true).view()),
             Err(BlackholeDenied::OutOfScope)
         );
         assert_eq!(
-            a.authorize(&route("192.0.0.0/16", true)),
+            a.authorize(route("192.0.0.0/16", true).view()),
             Err(BlackholeDenied::OutOfScope),
             "a prefix shorter than the authorized one is not covered"
         );
@@ -404,23 +400,27 @@ mod tests {
             .community(Community::BLACKHOLE)
             .otc(Asn::new(64501))
             .build();
-        assert_eq!(a.authorize(&leaked), Err(BlackholeDenied::RouteLeak));
-        assert!(a.authorize(&route("192.0.2.1/32", true)).is_ok());
+        assert_eq!(a.authorize(leaked.view()), Err(BlackholeDenied::RouteLeak));
+        assert!(a.authorize(route("192.0.2.1/32", true).view()).is_ok());
     }
 
     #[test]
     fn carries_blackhole_community_detects_only_the_well_known_value() {
-        assert!(carries_blackhole_community(&route("192.0.2.1/32", true)));
-        assert!(!carries_blackhole_community(&route("192.0.2.1/32", false)));
+        assert!(carries_blackhole_community(
+            route("192.0.2.1/32", true).view()
+        ));
+        assert!(!carries_blackhole_community(
+            route("192.0.2.1/32", false).view()
+        ));
         let other: Route<Ipv4Addr> =
             RouteBuilder::new("192.0.2.1/32".parse().unwrap(), Origin::Igp, AsPath::new())
                 .community(Community::from_parts(65535, 667))
                 .build();
-        assert!(!carries_blackhole_community(&other));
+        assert!(!carries_blackhole_community(other.view()));
     }
 
     fn auth(a: &BlackholeAgreement<Ipv4Addr>, p: &str) -> AuthorizedBlackhole<Ipv4Addr> {
-        a.authorize(&route(p, true)).unwrap()
+        a.authorize(route(p, true).view()).unwrap()
     }
 
     /// One kernel null route per prefix: installed by the first holder,
@@ -498,6 +498,6 @@ mod tests {
         )
         .community(Community::BLACKHOLE)
         .build();
-        assert_eq!(p.v6.authorize(&r6), Err(BlackholeDenied::OutOfScope));
+        assert_eq!(p.v6.authorize(r6.view()), Err(BlackholeDenied::OutOfScope));
     }
 }

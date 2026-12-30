@@ -24,6 +24,7 @@ testing rules (independent oracles, negative controls) are in
 | Kernel FIB tests | Real rtnetlink and TCP MD5 in a network namespace (Linux, privileged) | [Build and test: kernel FIB tests](../commands/build-test.md#kernel-fib-tests) |
 | Fuzz targets | Arbitrary bytes into the decoders, no panics | `just fuzz-smoke` |
 | End-to-end | Sessions and routes against GoBGP, BIRD, FRR and mock peers in Docker | `just e2e` |
+| Reference scenarios | The same events into ironbgpd, BIRD, FRR and GoBGP, each judged against the RFC text ([results](../gen/results/headtohead.md#reference-scenarios---mode-reference)). By hand, not in CI | `just headtohead-reference` |
 | Soak | Seeded churn across several peers, judged by what the peers receive | `just soak` |
 
 ## Through the `just` recipes
@@ -53,7 +54,9 @@ its [README](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-loadtes
 [Churn and soak](../commands/benchmarks.md#churn-and-soak-soak). No
 deployment-scale soak has been run yet
 ([#236](https://github.com/dbrucknr/ironbgp/issues/236),
-[#286](https://github.com/dbrucknr/ironbgp/issues/286)).
+[#286](https://github.com/dbrucknr/ironbgp/issues/286));
+[How we test ironbgp under load](../performance/load-tests.md) says what it will
+be and how it will be judged.
 
 ## Coverage
 

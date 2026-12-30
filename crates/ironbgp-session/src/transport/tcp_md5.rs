@@ -114,8 +114,8 @@ pub fn protect_socket<P: TcpMd5Port + ?Sized>(
         }
         Err(TcpMd5Error::Unsupported(reason)) => {
             let refusal = Md5NotEnforceable { peer, reason };
-            // Logged here because the session loop folds every connect error
-            // into `TcpFailed`; this is the only place that knows why.
+            // This host's fault, not the peer's, so at ERROR; the session logs
+            // the failed attempt as well.
             tracing::error!(%peer, reason = reason.label(), "{refusal}");
             Err(io::Error::new(io::ErrorKind::Unsupported, refusal))
         }
@@ -215,9 +215,6 @@ pub(crate) mod tests {
     fn platform_unsupported() -> Result<(), TcpMd5Error> {
         Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Platform))
     }
-    fn ipv6_unsupported() -> Result<(), TcpMd5Error> {
-        Err(TcpMd5Error::Unsupported(TcpMd5Unsupported::Ipv6Peer))
-    }
     fn no_buffer_space() -> Result<(), TcpMd5Error> {
         Err(TcpMd5Error::Os(io::Error::from(io::ErrorKind::OutOfMemory)))
     }
@@ -264,7 +261,6 @@ pub(crate) mod tests {
                 TcpMd5Unsupported::Kernel { errno: 92 },
             ),
             (platform_unsupported, TcpMd5Unsupported::Platform),
-            (ipv6_unsupported, TcpMd5Unsupported::Ipv6Peer),
         ] {
             let s = socket();
             let err = protect_socket(

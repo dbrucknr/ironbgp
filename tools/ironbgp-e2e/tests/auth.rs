@@ -1,12 +1,14 @@
 //! End-to-end tests for TCP MD5 authentication (RFC 2385).
 //!
 //! These tests verify that ironbgpd correctly enforces TCP MD5SIG at the
-//! kernel level.  Both containers run as Linux processes inside Docker and
-//! require `CAP_NET_ADMIN` so the kernel accepts `setsockopt(TCP_MD5SIG)`.
+//! kernel level.  Both containers run as Linux processes inside Docker. The
+//! harnesses grant `CAP_NET_ADMIN`, but `setsockopt(TCP_MD5SIG)` needs no
+//! capability: a process with none sets it (checked for #239, Linux 7.2), as
+//! `TESTING.md` records.
 //!
 //! **CI note**: These tests run only in the `e2e` GitHub Actions job, which
 //! builds the Docker images and provides a native Linux Docker environment
-//! where `CAP_NET_ADMIN` works without additional configuration.
+//! whose kernel has `CONFIG_TCP_MD5SIG`.
 //!
 //! **Docker Desktop cannot run them.** Its `LinuxKit` kernel is built without
 //! `CONFIG_TCP_MD5SIG`, so `setsockopt(TCP_MD5SIG)` fails with `ENOPROTOOPT`.
@@ -32,8 +34,8 @@ use std::{net::IpAddr, time::Duration};
 
 use ironbgp_client::{DaemonClient, types::SessionState};
 use ironbgp_e2e::{
-    DockerNetwork, GOBGPD_IMAGE, IRONBGPD_IMAGE, Md5Harness, Md5InboundHarness, alloc_grpc_port,
-    alloc_test_id, docker_start, wait_container_healthy, wait_for_established,
+    DockerNetwork, GOBGPD_IMAGE, IMAGE_CONFIG_PATH, IRONBGPD_IMAGE, Md5Harness, Md5InboundHarness,
+    alloc_test_id, docker_start, management_url, wait_container_healthy, wait_for_established,
     write_daemon_config_md5, write_gobgp_config,
 };
 
@@ -68,7 +70,7 @@ async fn md5_matching_key_session_establishes() {
 /// SYN.  The BGP session must never reach `Established`.
 ///
 /// This test uses the **existing dynamic-neighbor GoBGP config** (no MD5) and
-/// starts ironbgpd with `md5_password` configured.  Only ironbgpd needs
+/// starts ironbgpd with `md5_password` configured.  Only ironbgpd is granted
 /// `CAP_NET_ADMIN` here — GoBGP's container runs with its normal privileges.
 ///
 /// **Requires a native Linux Docker host** (see the module docs). On Docker
@@ -81,7 +83,6 @@ async fn md5_key_mismatch_session_never_establishes() {
         return;
     }
     let test_id = alloc_test_id();
-    let grpc_host_port = alloc_grpc_port();
     let network_name = format!("ironbgp-md5-mismatch-test-{test_id}");
 
     // Isolated network — no subnet override needed; dynamic IPs are fine here
@@ -97,7 +98,7 @@ async fn md5_key_mismatch_session_never_establishes() {
         GOBGPD_IMAGE,
         &network_name,
         None,  // No fixed IP — GoBGP uses dynamic neighbors, ironbgpd's IP unknown at start.
-        false, // GoBGP does not set TCP_MD5SIG — no CAP_NET_ADMIN needed.
+        false, // GoBGP does not set TCP_MD5SIG here.
         &gobgpd_config_path,
         "/etc/gobgp/gobgpd.conf",
         None,
@@ -126,21 +127,20 @@ async fn md5_key_mismatch_session_never_establishes() {
     let ironbgpd_config = write_daemon_config_md5(&[(gobgpd_ip, 65001)], "ironbgp-only-key");
     let ironbgpd_config_path = ironbgpd_config.path().to_str().unwrap().to_owned();
 
-    let _ironbgpd = docker_start(
+    let ironbgpd = docker_start(
         &format!("ironbgpd-mismatch-{test_id}"),
         IRONBGPD_IMAGE,
         &network_name,
         None, // Auto-assigned IP; GoBGP uses dynamic neighbors.
-        true, // CAP_NET_ADMIN required for setsockopt(TCP_MD5SIG).
+        true, // CAP_NET_ADMIN, as the other harnesses; TCP_MD5SIG needs none.
         &ironbgpd_config_path,
-        "/etc/ironbgpd.toml",
-        Some(grpc_host_port),
-        Some("/etc/ironbgpd.toml"),
+        IMAGE_CONFIG_PATH,
+        Some(ironbgp_e2e::IRONBGPD_GRPC_PORT),
+        Some(IMAGE_CONFIG_PATH),
     );
 
-    let mut client =
-        ironbgp_client::IronbgpClient::connect(format!("http://127.0.0.1:{grpc_host_port}"))
-            .expect("connect IronbgpClient");
+    let mut client = ironbgp_client::IronbgpClient::connect(management_url(&ironbgpd.0))
+        .expect("connect IronbgpClient");
 
     // Allow 15 s — longer than a normal TCP retry but short enough for the
     // test suite to complete quickly.  If the session DOES establish, that is a
@@ -162,6 +162,7 @@ async fn md5_key_mismatch_session_never_establishes() {
 
 /// GoBGP dials ironbgpd with the shared key: the listener has the key, so
 /// the kernel accepts the signed handshake and the session establishes.
+/// RFC 2385 §2.0 — the receiver validates each signed segment with its own key; RFC 5925 §8 restates it.
 #[tokio::test]
 async fn md5_inbound_matching_key_session_establishes() {
     if skip_without_native_linux_md5("md5_inbound_matching_key_session_establishes") {
@@ -178,6 +179,7 @@ async fn md5_inbound_matching_key_session_establishes() {
 /// unsigned connection was accepted and the session established
 /// unauthenticated. Now the listener's kernel drops the unsigned SYN
 /// (`TCP_MD5NOTFOUND`) and the session never establishes.
+/// RFC 5925 §8 — where TCP MD5 is required it must be "validated on all incoming segments" (RFC 2385 §2.0).
 #[tokio::test]
 async fn md5_inbound_unsigned_peer_never_establishes() {
     if skip_without_native_linux_md5("md5_inbound_unsigned_peer_never_establishes") {
@@ -193,6 +195,7 @@ async fn md5_inbound_unsigned_peer_never_establishes() {
 
 /// GoBGP dials ironbgpd with the wrong key: the digest check fails
 /// (`TCP_MD5FAILURE`) and the session never establishes.
+/// RFC 2385 §2.0 — "A failing comparison must result in the segment being dropped".
 #[tokio::test]
 async fn md5_inbound_wrong_key_never_establishes() {
     if skip_without_native_linux_md5("md5_inbound_wrong_key_never_establishes") {

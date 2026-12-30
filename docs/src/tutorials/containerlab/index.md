@@ -4,6 +4,9 @@
 > the [glossary](../../glossary.md), and the
 > [plain-language introduction](../../start/index.md) gives the picture. You
 > need a Linux machine with Docker, and to be at ease in a terminal.
+>
+> **In a hurry?** `just demo` shows a route reach a router and stop traffic,
+> in about a minute. This page is the long version.
 
 **In short.** You will build a small network on your own machine:
 `ironbgpd`, a router, and two hosts that send traffic through the router.
@@ -70,37 +73,28 @@ You need:
   binary setuid root and creates a `clab_admins` group; add yourself to it
   (`sudo usermod -aG clab_admins $USER`, then log in again) and you can run
   `containerlab` without `sudo`. Every command below ran that way.
-- **Rust** and **`protoc`** 3 or later, to build the `ironbgp`
-  command-line client. Its build compiles the API's `.proto` files, so it
-  needs the Protocol Buffers compiler on the host (`apt install
-  protobuf-compiler`; see the [README](https://github.com/dbrucknr/ironbgp#readme)).
+- [**just**](https://just.systems/man/en/packages.html), which runs the
+  repository's recipes. Without it, run `./scripts/demo.sh` instead of
+  `just demo`, and `./scripts/demo.sh down` instead of `just demo-down`.
 
-Check the tools:
-
-```console
-$ containerlab version | grep version
-    version: 0.83.0
-$ docker version --format '{{.Server.Version}}'
-29.10.1
-$ protoc --version
-libprotoc 3.21.12
-```
-
-Build the ironbgpd image and the client, from the repository root:
-
-```sh
-docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t ironbgp-lab:tutorial .
-cargo build -p ironbgp
-export PATH="$PWD/target/debug:$PATH"
-```
-
-The first `docker build` compiles ironbgpd and takes several minutes. The
-FRR image (pinned by digest in the topology) and the host image
-(`nicolaka/netshoot`) are pulled by containerlab when you deploy.
+You need no Rust: the published image holds ironbgpd and its client,
+`ironbgp`. To run your own changes, `just demo --build` builds the image from
+the checkout.
 
 ## 3. Deploy the lab
 
-This is the whole topology file:
+From the repository root:
+
+```sh
+just demo
+ironbgp() { docker exec clab-ironbgp-frr-block-speaker ironbgp "$@"; }
+```
+
+`just demo` starts the lab, blocks and unblocks one address to show that it
+works, and leaves the lab running. The second line lets you type `ironbgp`
+for the client inside the speaker's container.
+
+This is the topology file it deployed:
 
 ```yaml
 {{#include ../../../../lab/frr-block/topology.clab.yml}}
@@ -115,8 +109,8 @@ Line by line:
 - **`kind: linux`** is a plain container. containerlab has kinds for vendor
   routers too (`arista_ceos` in [section 8](#8-swap-the-router)), which know
   how to boot and configure them.
-- **`image`** is the container image. The speaker image is the one you just
-  built: set `IRONBGP_LAB_SPEAKER_IMAGE` to its tag.
+- **`image`** is the container image. Set `IRONBGP_LAB_SPEAKER_IMAGE` to run
+  another build of ironbgpd.
 - **`entrypoint`** and **`binds`** for the speaker: containerlab attaches
   `eth1` only after the container has started, so a small script waits for
   it, gives it its addresses, and then starts ironbgpd with the bound
@@ -141,52 +135,6 @@ It has one [peer](../../glossary.md#peer), the router, and no
 the `ironbgp` client talks to, listens on the lab's management network
 without authentication: fine for a lab on your machine, never for anything
 else ([Starting the daemon](../../dev/daemon.md) has the secure set-up).
-
-Deploy it. `CLAB_LABDIR_BASE` keeps containerlab's working directory out of
-the repository:
-
-```console
-$ cd lab/frr-block
-$ export IRONBGP_LAB_SPEAKER_IMAGE=ironbgp-lab:tutorial CLAB_LABDIR_BASE=/tmp
-$ containerlab deploy -t topology.clab.yml
-...
-09:54:27 INFO Adding host entries path=/etc/hosts
-╭───────────────────────────┬──────────────────────────────┬─────────┬───────────────────╮
-│            Name           │          Kind/Image          │  State  │   IPv4/6 Address  │
-├───────────────────────────┼──────────────────────────────┼─────────┼───────────────────┤
-│ clab-ironbgp-frr-block-capture │ linux                        │ running │ N/A               │
-│ clab-ironbgp-frr-block-fibmon  │ linux                        │ running │ N/A               │
-│ clab-ironbgp-frr-block-router  │ linux                        │ running │ 172.20.20.4       │
-│ clab-ironbgp-frr-block-sink    │ linux                        │ running │ 172.20.20.5       │
-│ clab-ironbgp-frr-block-source  │ linux                        │ running │ 172.20.20.2       │
-│ clab-ironbgp-frr-block-speaker │ linux                        │ running │ 172.20.20.3       │
-╰───────────────────────────┴──────────────────────────────┴─────────┴───────────────────╯
-```
-
-The table is trimmed (it also lists images and IPv6 addresses). The
-`172.20.20.x` addresses are on containerlab's management network, which only
-your machine can reach; containerlab also adds the container names to
-`/etc/hosts`, so `clab-ironbgp-frr-block-speaker` resolves. Point the client at
-the speaker's API:
-
-```sh
-export IRONBGP_ADDRESS=http://clab-ironbgp-frr-block-speaker:51200
-```
-
-Before any BGP, check that traffic flows. Each container is reachable with
-`docker exec`:
-
-```console
-$ docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 203.0.113.10
-64 bytes from 203.0.113.10: icmp_seq=1 ttl=63 time=0.113 ms
-64 bytes from 203.0.113.10: icmp_seq=2 ttl=63 time=0.061 ms
-64 bytes from 203.0.113.10: icmp_seq=3 ttl=63 time=0.054 ms
-3 packets transmitted, 3 received, 0% packet loss, time 414ms
-$ docker exec clab-ironbgp-frr-block-source ping -c 3 -i 0.2 2001:db8:200::10
-3 packets transmitted, 3 received, 0% packet loss, time 415ms
-```
-
-`ttl=63`: the packet crossed one router.
 
 ## 4. Watch the session come up
 
@@ -251,7 +199,7 @@ BGP neighbor is 198.51.100.2, remote AS 64496, local AS 64497, external link
   session, and so on.
 - **Hold time** is the lower of the two offers: ironbgpd offered 90
   seconds, FRR 180. If either side hears nothing for 90 seconds it closes the
-  session; [KEEPALIVE](../../glossary.md#keepalive) messages every 30 seconds
+  session; [KEEPALIVE](../../glossary.md#keepalive) messages at least every 30 seconds
   prevent that ([hold time](../../glossary.md#hold-time)).
 - **Graceful Restart** is advertised by ironbgpd, but with a restart time
   of 0: the router should not keep ironbgpd's routes if the session drops.
@@ -442,7 +390,7 @@ and fails if anything is off, is one command from the repository root:
 
 ## 7. Break things on purpose
 
-Run these in order on the lab you deployed. Each one starts with nothing
+Run these in order on the lab from section 3. Each one starts with nothing
 originated and the session Established.
 
 ### Deny the route with policy
@@ -525,10 +473,14 @@ configuration that differs only in this:
 {{#include ../../../../lab/common/speaker/ironbgpd-gr.toml:graceful-restart}}
 ```
 
-Redeploy with it (from `lab/frr-block`):
+Remove the demo's lab and deploy the same topology by hand with that
+configuration. `CLAB_LABDIR_BASE` keeps containerlab's working files out of
+the repository:
 
 ```console
-$ containerlab destroy -t topology.clab.yml --cleanup
+$ just demo-down
+$ cd lab/frr-block
+$ export CLAB_LABDIR_BASE=/tmp
 $ IRONBGP_LAB_SPEAKER_CONF=../common/speaker/ironbgpd-gr.toml containerlab deploy -t topology.clab.yml
 $ docker exec clab-ironbgp-frr-block-router vtysh -c "show bgp neighbors 198.51.100.2" | grep -E "BGP state|Remote GR|Received Restart"
   BGP state = Established, up for 00:00:04
@@ -653,7 +605,7 @@ BGP summary information for VRF default
 Router identifier 198.51.100.1, local AS number 64497
   Neighbor     V AS           MsgRcvd   MsgSent  InQ OutQ  Up/Down State   PfxRcd PfxAcc
   198.51.100.2 4 64496              4         5    0    0 00:00:05 Estab   0      0
-$ export IRONBGP_ADDRESS=http://clab-ironbgp-ceos-block-speaker:51200
+$ ironbgp() { docker exec clab-ironbgp-ceos-block-speaker ironbgp "$@"; }
 $ ironbgp route originate 203.0.113.10/32 --next-hop 198.51.100.2 --community 64496:666
 $ docker exec clab-ironbgp-ceos-block-router Cli -c "show ip bgp 203.0.113.10/32"
 BGP routing table entry for 203.0.113.10/32
@@ -689,30 +641,16 @@ Linux, Cisco XRd, BIRD) are not in the lab yet.
 
 ### Watch it live
 
-`lab/observe` is this cEOS lab with Prometheus, Grafana and gnmic beside it:
-ironbgpd's metrics scraped every second, its process and BGP socket from
-`/proc` and `ss`, block and unblock latency judged live from the probe logs
-as the automated run judges them, and the router's
-BGP state and prefix counts pushed over gNMI as they change, all on one
-dashboard at `http://127.0.0.1:3000`. Its
-[README](https://github.com/dbrucknr/ironbgp/blob/main/lab/observe/README.md)
-explains each panel and how to keep a run's data.
+`just lab-soak-dashboard RUN_DIR` puts a running soak on a Grafana dashboard
+at `http://127.0.0.1:3000`: ironbgpd's metrics scraped every second, and its
+process and BGP socket from `/proc` and `ss`
+([lab/soak](https://github.com/dbrucknr/ironbgp/blob/main/lab/soak/README.md)).
 
 ## 9. Clean up
 
-From the lab's directory:
-
-```console
-$ containerlab destroy -t topology.clab.yml --cleanup
-09:59:17 INFO Destroying lab name=ironbgp-ceos-block
-09:59:17 INFO Removed container name=clab-ironbgp-ceos-block-capture
-...
-09:59:18 INFO Removing host entries path=/etc/hosts
-$ docker ps -aq --filter label=containerlab | wc -l
-0
-```
-
-`--cleanup` also removes the lab's working directory.
+`just demo-down` removes the lab that `just demo` started. Remove one you
+deployed by hand from its directory, with
+`containerlab destroy -t topology.clab.yml --cleanup`.
 
 ## Troubleshooting
 

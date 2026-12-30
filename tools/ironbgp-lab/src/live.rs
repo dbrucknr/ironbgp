@@ -1,5 +1,5 @@
-//! The probe judgement of [`crate::probe`], made live: the observe lab's
-//! probe exporter (`ironbgp-lab probe-exporter`, `lab/observe/README.md`).
+//! The probe judgement of [`crate::probe`], made live: the soak's
+//! `soak.blocking` and the probe exporter (`ironbgp-lab probe-exporter`).
 //!
 //! It reads the same two logs a run's report reads, the sender's (every
 //! datagram sent: dst, seq, send time) and the sink's (every datagram
@@ -718,6 +718,14 @@ impl Live {
     #[must_use]
     pub fn rows(&self) -> Vec<Row> {
         self.rows.iter().cloned().collect()
+    }
+
+    /// The same, taken out: whoever judges a whole run takes them after each
+    /// [`Live::advance`], before the oldest of more than `ROWS_KEPT` are
+    /// forgotten.
+    #[must_use]
+    pub fn take_rows(&mut self) -> Vec<Row> {
+        self.rows.drain(..).collect()
     }
 
     /// Marks not judged yet, per target and op.

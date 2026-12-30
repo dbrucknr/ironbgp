@@ -281,3 +281,107 @@ fn lock_hold_survey_received() {
         },
     );
 }
+
+/// Outside the profile: A announced N IPv4 and N IPv6 routes, and the host's
+/// addresses change (#318), touching none of the routes and then all of them.
+/// The longest hold, its parts, and how many there were.
+#[test]
+#[ignore = "performance measurement; see the file comment"]
+fn lock_hold_survey_own_addresses() {
+    use std::sync::{Arc, Mutex};
+
+    use ironbgp_session::message::{MpReachNlri, Prefix};
+    use ironbgp_sys::fib::{Ipv4Prefix, Ipv6Prefix, OwnAddresses};
+
+    let n = n();
+    let (mut state, mut rx) = make_state(LOCAL_AS, &[(a(), AS_A), (b(), AS_B)]);
+    let caps = [
+        Capability::MultiProtocol(AfiSafi::IPV4_UNICAST),
+        Capability::MultiProtocol(AfiSafi::IPV6_UNICAST),
+    ];
+    state.on_established(a(), PEER_A, PeerType::External, AS_A, 90, &caps, None);
+    state.on_established(b(), PEER_B, PeerType::External, AS_B, 90, &caps, None);
+    announce_n_from_a(&mut state, &mut rx, n);
+    let v6_next_hop: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    for from in (0..n).step_by(1_000) {
+        let prefixes = (from..(from + 1_000).min(n))
+            .map(|i| {
+                let addr = (0x2001_0db8_u128 << 96) | (1 << 80) | u128::from(i);
+                Prefix::V6(Nlri::new(addr.into(), 128).unwrap())
+            })
+            .collect();
+        let msg = UpdateMessage {
+            withdrawn: vec![],
+            attributes: vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath::from_sequence(vec![Asn::new(AS_A)])),
+                PathAttribute::MpReachNlri(MpReachNlri {
+                    afi_safi: AfiSafi::IPV6_UNICAST,
+                    next_hop: NextHop::V6(v6_next_hop),
+                    prefixes,
+                }),
+            ],
+            announced: vec![],
+        };
+        state.on_route_update(a(), msg);
+        if from % 100_000 == 0 {
+            settle(&mut state, &mut rx);
+        }
+    }
+    settle(&mut state, &mut rx);
+    assert_eq!(state.adj_ribs_in_v6[&a()].len(), n as usize);
+
+    let own = Arc::new(Mutex::new(OwnAddresses::default()));
+    let read = Arc::clone(&own);
+    state.read_own_addresses_with(move || read.lock().unwrap().clone());
+    let addresses = |v4: &str, v6: std::net::Ipv6Addr| {
+        OwnAddresses::new(
+            [Ipv4Prefix::new(v4.parse().unwrap(), 32).unwrap()],
+            [Ipv6Prefix::new(v6, 128).unwrap()],
+        )
+    };
+    let none = addresses("203.0.113.1", "2001:db8::99".parse().unwrap());
+    let every = addresses(&RESOLVABLE_V4.to_string(), v6_next_hop);
+    for (what, to) in [
+        ("touching no route", none),
+        ("touching every route", every),
+        ("undone", OwnAddresses::default()),
+    ] {
+        *own.lock().unwrap() = to;
+        let mut holds = Vec::new();
+        let started = Instant::now();
+        state.on_fib_change();
+        let step = started.elapsed();
+        state.flush_pending();
+        holds.push((started.elapsed(), step));
+        while state.fib_recompute_owed() {
+            let started = Instant::now();
+            state.step_fib_recompute();
+            let step = started.elapsed();
+            state.flush_pending();
+            holds.push((started.elapsed(), step));
+        }
+        holds.sort_unstable();
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let total: Duration = holds.iter().map(|h| h.0).sum();
+        let (longest, step) = holds[holds.len() - 1];
+        println!(
+            "SURVEY n={n}+{n} addresses changed, {what}: {} holds, {:.0} ms in all, median \
+             {:.2} ms, p99 {:.2} ms, longest {:.2} ms (step {:.2} ms), next {:.2?}",
+            holds.len(),
+            ms(total),
+            ms(holds[holds.len() / 2].0),
+            ms(holds[holds.len() * 99 / 100].0),
+            ms(longest),
+            ms(step),
+            holds
+                .iter()
+                .rev()
+                .skip(1)
+                .take(5)
+                .map(|h| ms(h.0))
+                .collect::<Vec<_>>(),
+        );
+        settle(&mut state, &mut rx);
+    }
+}

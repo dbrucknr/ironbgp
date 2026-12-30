@@ -237,7 +237,10 @@ fn dual_family_peer_is_sent_both_families() {
 /// connection (the path a dead session task takes too, ADR-032).
 #[test]
 fn a_reconnect_renegotiates_ipv4_unicast() {
-    for reason in [TerminationReason::Unclean, TerminationReason::OperatorStop] {
+    for reason in [
+        TerminationReason::Unclean,
+        TerminationReason::OperatorStop(None),
+    ] {
         let (mut state, mut rx) = daemon();
         originate_v4(&mut state);
 

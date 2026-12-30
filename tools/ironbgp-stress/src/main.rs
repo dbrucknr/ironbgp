@@ -208,7 +208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // originate_routes is synchronous — returns after the daemon commits all
         // routes, so no polling needed. (list_routes hits the 4 MB gRPC limit at
-        // ~26k routes; tracked in TODO.md and plans/stress-test-full-table.md.)
+        // ~26k routes, #115.)
         let elapsed = start.elapsed();
 
         let final_kb = sample_rss_kb(pid);

@@ -6,8 +6,8 @@
 
 use crate::stdout::outln;
 use ironbgp_client::types::{
-    AdvertisedNextHop, AsSegment, AsSegmentType, PeerEvent, PeerState, PolicyDirection, Route,
-    RouteEvent, SessionState, StoredPolicy,
+    AdvertisedNextHop, AsSegment, AsSegmentType, OriginationLimit, OriginationLimits, PeerEvent,
+    PeerState, PolicyDirection, Route, RouteEvent, SessionState, StoredPolicy,
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -100,7 +100,7 @@ pub fn print_peer_table(peers: &[PeerState]) {
     );
     for p in peers {
         outln!(
-            "{:<16} {:>10}  {:<4}  {:<11}  {:>8}  {:>4} {:>4} {:>4}",
+            "{:<16} {:>10}  {:<4}  {:<11}  {:>8}  {:>4} {:>4} {:>4}{}",
             p.address.to_string(),
             p.remote_as,
             fmt_peer_type(p),
@@ -109,8 +109,17 @@ pub fn print_peer_table(peers: &[PeerState]) {
             p.prefixes_received,
             p.prefixes_accepted,
             p.prefixes_advertised,
+            capabilities_note(p).map_or_else(String::new, |note| format!("  ({note})")),
         );
     }
+}
+
+/// What to say of a session our OPEN of which had no capabilities (RFC 5492
+/// §3), or `None` for any other: it is Established like any other, and lacks
+/// everything beyond base BGP-4.
+fn capabilities_note(peer: &PeerState) -> Option<&'static str> {
+    peer.opened_without_capabilities
+        .then_some("no capabilities: IPv4 unicast only")
 }
 
 /// Print a detailed key-value view of a single peer.
@@ -127,6 +136,9 @@ pub fn print_peer_detail(peer: &PeerState) {
         }
     );
     outln!("State:      {}", fmt_session_state(peer));
+    if let Some(note) = capabilities_note(peer) {
+        outln!("            {note}; the peer refused ours");
+    }
     outln!("Uptime:     {}", format_uptime(peer.uptime_seconds));
     outln!("Hold time:  {}s", peer.hold_time);
     outln!("Received:   {} prefix(es)", peer.prefixes_received);
@@ -137,6 +149,9 @@ pub fn print_peer_detail(peer: &PeerState) {
     }
     if let Some(role) = &peer.negotiated_role {
         outln!("            {role} (negotiated)");
+    }
+    if let Some(limit) = peer.send_rate_limit {
+        outln!("Send rate limit: {limit} prefixes/s");
     }
     outln!(
         "Originated next hop: IPv4 {}, IPv6 {}",
@@ -405,6 +420,44 @@ pub(crate) fn format_origin(origin: ironbgp_client::types::Origin) -> &'static s
     }
 }
 
+// ── Limits on originated routes ──────────────────────────────────────────────
+
+/// Print each family's limit on originated routes and what counts toward it.
+pub fn print_origination_limits(limits: &OriginationLimits) {
+    for line in origination_limit_lines(limits) {
+        outln!("{line}");
+    }
+}
+
+fn origination_limit_lines(limits: &OriginationLimits) -> [String; 3] {
+    let row = |family: &str, limit: &str, originated: &str, in_progress: &str, room: &str| {
+        format!("{family:<7} {limit:>12} {originated:>12} {in_progress:>12} {room:>12}")
+    };
+    let family = |name, l: &OriginationLimit| {
+        let (limit, room) = match l.max_routes {
+            Some(max) => (
+                max.to_string(),
+                max.saturating_sub(l.originated)
+                    .saturating_sub(l.in_progress)
+                    .to_string(),
+            ),
+            None => ("none".to_owned(), "\u{2014}".to_owned()),
+        };
+        row(
+            name,
+            &limit,
+            &l.originated.to_string(),
+            &l.in_progress.to_string(),
+            &room,
+        )
+    };
+    [
+        row("FAMILY", "LIMIT", "ORIGINATED", "IN-PROGRESS", "ROOM"),
+        family("ipv4", &limits.ipv4),
+        family("ipv6", &limits.ipv6),
+    ]
+}
+
 // ── RPKI output ───────────────────────────────────────────────────────────────
 
 /// Print RTR session status and ROA cache statistics.
@@ -604,6 +657,8 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: None,
             negotiated_role: None,
+            opened_without_capabilities: false,
+            send_rate_limit: None,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
         }
@@ -640,6 +695,17 @@ mod tests {
     #[test]
     fn print_peer_detail_smoke() {
         let peer = make_peer(SessionState::Established, Some(PeerType::External));
+        print_peer_detail(&peer);
+    }
+
+    /// Only the session that lacks them says so.
+    #[test]
+    fn a_session_without_capabilities_is_said_to_carry_ipv4_unicast_only() {
+        let mut peer = make_peer(SessionState::Established, Some(PeerType::External));
+        assert_eq!(capabilities_note(&peer), None);
+        peer.opened_without_capabilities = true;
+        assert!(capabilities_note(&peer).is_some_and(|note| note.contains("IPv4 unicast only")),);
+        print_peer_table(std::slice::from_ref(&peer));
         print_peer_detail(&peer);
     }
 
@@ -800,6 +866,37 @@ mod tests {
             print_peer_event(&event);
         }
         assert_eq!(peer_event_line(&PeerEvent::EndInitial), "END_INITIAL");
+    }
+
+    /// "none" for no limit, and no room given then; the room is what the API
+    /// defines, and never below 0.
+    #[test]
+    fn origination_limits_show_no_limit_and_the_room() {
+        let limit = |max_routes, originated, in_progress| OriginationLimit {
+            max_routes,
+            originated,
+            in_progress,
+        };
+        let lines = |ipv4, ipv6| {
+            origination_limit_lines(&OriginationLimits {
+                daemon_instance_id: ironbgp_client::types::DaemonInstanceId("one".to_owned()),
+                ipv4,
+                ipv6,
+            })
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        };
+        assert_eq!(
+            lines(limit(Some(100), 60, 15), limit(None, 7, 0)),
+            [
+                "FAMILY LIMIT ORIGINATED IN-PROGRESS ROOM",
+                "ipv4 100 60 15 25",
+                "ipv6 none 7 0 \u{2014}",
+            ]
+        );
+        assert_eq!(
+            lines(limit(Some(2), 1, 2), limit(Some(1), 1, 0))[1..],
+            ["ipv4 2 1 2 0", "ipv6 1 1 0 0"]
+        );
     }
 
     #[test]

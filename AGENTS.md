@@ -8,8 +8,25 @@ oracles, and evidence. Keep deployment claims and remaining gates in
 `PRODUCTION_READINESS.md`; record durable design decisions in `DECISIONS.md`.
 
 Before writing or reviewing a test that involves time, concurrency, a peer, a
-port or a negative control, read [TESTING_LESSONS.md](TESTING_LESSONS.md): the
-mistakes this project's tests actually made, and how to check for each.
+port or a negative control, read the matching
+[lessons in TESTING.md](TESTING.md#lessons): the mistakes this project's tests
+actually made, and how to check for each. A table there says which ones apply.
+
+## Keep callers' business logic out
+
+ironbgp is a general, RFC-compliant BGP system. **Nothing of the business logic
+of a program that drives it may enter the daemon, its API, its client or their
+defaults.** Read [the principle](ENGINEERING_PRINCIPLES.md#keep-the-daemon-independent-of-what-drives-it)
+before a change that such a program prompted, and check it when reviewing one:
+
+1. The issue or PR states the need in BGP terms, without the program's concepts.
+2. The change makes sense to an operator who has never heard of that program.
+3. It keeps every RFC requirement under a load that never pauses, and a test
+   shows it when the change is about order, priority or a limit.
+4. Names, comments, errors and API text use BGP's words, and each limit says
+   what it comes from.
+
+If one of these fails, the change belongs in the calling program.
 
 ## When to open an issue
 
@@ -27,11 +44,33 @@ the first place below that fits:
      profile.
 
    State which of these it is in the issue body, and give it a priority.
-4. **Otherwise, don't open an issue.** Record the idea in the PR description,
-   or in `TODO.md` if it should outlive the PR.
+4. **Otherwise, don't open a new issue.** Record the idea in the PR
+   description or, if it should outlive the PR, as a line in its area's
+   umbrella issue (#667 metrics, #668 management API, #669 test tooling).
 
 When a PR closes an issue, also close or update the issues it makes obsolete.
 Don't open an issue only to note that a follow-up is possible.
+
+## Link work to its issue
+
+An issue tells the truth only if the work done on it is recorded there. In a
+triage on 2026-12-21, 21 of 126 open issues were partly done and none of them
+said so, because no PR had named them.
+
+- **Before starting**, search open and recently closed issues for the area
+  (`gh issue list --search ...`, then read the likely ones). Work that changes
+  behaviour should have an issue, or a line in an umbrella issue.
+- **Every PR names its issues** in the description, one per line:
+  - `Closes #N` when the PR finishes the issue, so it closes on merge;
+  - `Part of #N` when it does only some of it. When it merges, comment on the
+    issue with what is now done and what is left;
+  - `No issue:` and a reason, for changes with nothing to track, such as typos
+    or CI housekeeping.
+- **Check the issues a change touches.** A fix often settles, overtakes or
+  changes the priority of an issue next to it. Close or update those issues in
+  the same PR, with a sentence saying why.
+- **Keep the title's priority (`[P1]`, `[P2]`, `[P3]`) and the body's
+  priority the same.** Change both, and say why in a comment.
 
 ## Tests that come with a change
 
@@ -80,7 +119,9 @@ of them merges.
      merged itself.
 2. **Stack a PR on the one it builds on.** If PR B needs PR A, base B on A's
    branch rather than on `main`, and say so in B's description. Review stays
-   small, and the merge order is explicit.
+   small, and the merge order is explicit. CI runs on B against A's branch, and
+   again when B's base changes; merge B only after that second run
+   (`Base changed / ...`) passes.
 3. **One agent or contributor owns each area at a time.** Parallel work should
    go to different areas. Changes in one area then arrive as a stack that has
    already been tested together, instead of as parallel PRs that conflict.
@@ -137,4 +178,4 @@ behavior governed by an RFC:
    RFC's error-handling and security-considerations sections.
 
 See `RFC_AUDIT.md` for the full log of findings this discipline is meant
-to prevent going forward, and `TODO.md` for the specific gaps still open.
+to prevent going forward, and the open GitHub issues for the gaps that remain.

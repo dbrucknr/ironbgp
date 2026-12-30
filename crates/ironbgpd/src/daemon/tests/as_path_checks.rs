@@ -197,7 +197,7 @@ fn test_local_pref_honored_from_confed_member_peer() {
     );
     let route = rib.best(&nlri("192.168.0.0/16")).unwrap();
     assert_eq!(
-        route.local_pref,
+        route.local_pref(),
         Some(LocalPref::new(200)),
         "LOCAL_PREF from a ConfedMember peer must be honored (RFC 5065 §5.2)"
     );

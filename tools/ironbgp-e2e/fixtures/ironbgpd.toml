@@ -10,7 +10,7 @@
 local_as  = 65002
 bgp_id    = "10.0.0.2"
 hold_time = 9
-grpc_port = 51200
+health_port = 9180
 # Reachable through the mapped port. Plaintext and unauthenticated: for this
 # local development environment only.
 management = { address = "0.0.0.0", allow_insecure = true }

@@ -57,6 +57,7 @@ fn make_state_gr(
                 max_prefixes_restart: None,
                 idle_hold_time: None,
                 max_idle_hold_time: None,
+                send_rate_limit: None,
                 automatic_retry_limit: None,
                 role: None,
                 confederation_member: false,
@@ -168,7 +169,11 @@ fn clean_termination_flushes_immediately() {
     establish_with_gr(&mut state, 120);
     state.on_route_update(IpAddr::V4(PEER_IP), announce(&["10.0.0.0/8"]));
 
-    state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, true);
+    state.on_terminated(
+        IpAddr::V4(PEER_IP),
+        TerminationReason::OperatorStop(None),
+        true,
+    );
 
     assert_eq!(
         state.rib.loc_rib.len(),
@@ -344,7 +349,11 @@ fn gr_clean_termination_during_window_flushes_immediately() {
 
     // Peer re-establishes, then we tear it down (operator stop).
     establish_with_gr(&mut state, 30);
-    state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, true);
+    state.on_terminated(
+        IpAddr::V4(PEER_IP),
+        TerminationReason::OperatorStop(None),
+        true,
+    );
 
     assert_eq!(
         state.rib.loc_rib.len(),
@@ -407,16 +416,16 @@ fn deadline_expiry_notifies_fib_manager() {
 #[test]
 fn drain_expired_removes_past_deadlines_leaves_future() {
     let mut gr = GracefulRestartState::new();
-    let past = Instant::now()
+    let past = tokio::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap();
-    let future = Instant::now() + std::time::Duration::from_secs(300);
+    let future = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     let expired_ip = Ipv4Addr::new(10, 0, 0, 1);
     let live_ip = Ipv4Addr::new(10, 0, 0, 2);
     gr.deadlines.insert(IpAddr::V4(expired_ip), past);
     gr.deadlines.insert(IpAddr::V4(live_ip), future);
 
-    let drained = gr.drain_expired(Instant::now());
+    let drained = gr.drain_expired(tokio::time::Instant::now());
 
     assert_eq!(
         drained,
@@ -709,8 +718,8 @@ fn eor_prunes_stale_v6_routes_not_refreshed_by_peer() {
 /// `on_gr_deadline_expired` must propagate withdrawals to other
 /// established IPv6-capable peers for IPv6 routes that were only
 /// reachable via the expired peer — regression guard for the gap where
-/// only the v4 side was re-propagated (TODO.md GR known-gaps item 6,
-/// closed 2026-07-03; mirrors `deadline_expiry_propagates_withdrawal_
+/// only the v4 side was re-propagated (closed
+/// 2026-07-03; mirrors `deadline_expiry_propagates_withdrawal_
 /// to_observer` above, for IPv6).
 #[test]
 fn deadline_expiry_propagates_v6_withdrawal_to_observer() {
@@ -781,8 +790,7 @@ fn stale_marking_keeps_equally_preferred_route_selected() {
     );
 
     // Both peers announce the same prefix with the same attributes;
-    // PEER_IP wins on the ordinary tie-breakers (older eBGP route, lower
-    // peer address).
+    // PEER_IP wins on the last tie-breaker, the lower peer address.
     state.on_route_update(IpAddr::V4(PEER_IP), announce(&["10.0.0.0/8"]));
     state.on_route_update(IpAddr::V4(PEER2_IP), announce(&["10.0.0.0/8"]));
 
@@ -798,7 +806,7 @@ fn stale_marking_keeps_equally_preferred_route_selected() {
 
     let best_after = state.rib.loc_rib.best(&nlri("10.0.0.0/8"));
     assert_eq!(
-        best_after.map(|r| r.staleness),
+        best_after.map(ironbgp_rib::RouteRef::staleness),
         Some(ironbgp_rib::Staleness::GrStale),
         "the retained route is marked stale"
     );

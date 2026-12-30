@@ -42,6 +42,7 @@
 //!     fn clear_stored_policy(&mut self, _: IpAddr, _: ironbgp_client::types::PolicyDirection) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
 //!     }
+//!     fn expect_daemon_instance(&mut self, _: Option<ironbgp_client::types::DaemonInstanceId>) {}
 //!     fn originate_route(&mut self, _: OriginateRouteParams) -> impl Future<Output = Result<Vec<ironbgp_client::types::AdvertisedNextHop>, ClientError>> + Send {
 //!         async { Ok(vec![]) }
 //!     }
@@ -52,6 +53,12 @@
 //!         async { Ok(()) }
 //!     }
 //!     fn withdraw_originated_routes(&mut self, _: Vec<String>) -> impl Future<Output = Result<u32, ClientError>> + Send {
+//!         async { Ok(0) }
+//!     }
+//!     fn originate_urgent_routes(&mut self, _: Vec<OriginateRouteParams>) -> impl Future<Output = Result<ironbgp_client::types::OriginateRoutesOutcome, ClientError>> + Send {
+//!         async { Ok(ironbgp_client::types::OriginateRoutesOutcome { count: 0 }) }
+//!     }
+//!     fn withdraw_urgent_routes(&mut self, _: Vec<String>) -> impl Future<Output = Result<u32, ClientError>> + Send {
 //!         async { Ok(0) }
 //!     }
 //!     fn list_originated_routes(&mut self) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send {
@@ -66,6 +73,9 @@
 //!     fn originated_routes_page(&mut self, _: std::num::NonZeroU32, _: Option<&str>) -> impl Future<Output = Result<ironbgp_client::types::OriginatedRoutesPage, ClientError>> + Send {
 //!         async { Ok(ironbgp_client::types::OriginatedRoutesPage { daemon_instance_id: None, routes: vec![], next_page_token: None }) }
 //!     }
+//!     fn origination_limits(&mut self) -> impl Future<Output = Result<ironbgp_client::types::OriginationLimits, ClientError>> + Send {
+//!         async { Err(ClientError::Unsupported("GetOriginationLimits")) }
+//!     }
 //!     fn get_export_status(&mut self, _: IpAddr, _: Vec<String>, _: ironbgp_client::types::ExpectedScope) -> impl Future<Output = Result<ironbgp_client::types::ExportReadback, ClientError>> + Send {
 //!         async { Err(ClientError::Unsupported("GetExportStatus")) }
 //!     }
@@ -75,8 +85,8 @@
 //!     fn watch_peers(&mut self) -> impl Future<Output = Result<ironbgp_client::BoxStream<ironbgp_client::types::PeerEvent>, ClientError>> + Send {
 //!         async { Ok(Box::pin(futures::stream::empty()) as ironbgp_client::BoxStream<_>) }
 //!     }
-//!     fn add_peer(&mut self, _: ironbgp_client::types::AddPeerParams) -> impl Future<Output = Result<(), ClientError>> + Send {
-//!         async { Ok(()) }
+//!     fn add_peer(&mut self, _: ironbgp_client::types::AddPeerParams) -> impl Future<Output = Result<ironbgp_client::types::AddPeerOutcome, ClientError>> + Send {
+//!         async { Ok(Default::default()) }
 //!     }
 //!     fn remove_peer(&mut self, _: IpAddr) -> impl Future<Output = Result<(), ClientError>> + Send {
 //!         async { Ok(()) }
@@ -104,19 +114,19 @@ use std::{future::Future, net::IpAddr, num::NonZeroU32};
 use crate::{
     BoxStream, IronbgpClient,
     error::ClientError,
+    pages::RoutePages,
     proto::{
         ClearStoredPolicyRequest, CompleteReplayRequest, GetBestRouteRequest, GetPeerRequest,
-        GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListRoutesRequest,
-        ListStoredPoliciesRequest, PolicyAction, PolicyDirection as ProtoPolicyDirection,
-        RemovePeerRequest, SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest,
-        StartPeerRequest, ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest,
-        WithdrawOriginatedRouteRequest, WithdrawOriginatedRoutesRequest,
+        GetRpkiStatusRequest, ListCandidatesRequest, ListPeersRequest, ListStoredPoliciesRequest,
+        PolicyAction, PolicyDirection as ProtoPolicyDirection, RemovePeerRequest,
+        SetExportDefaultRequest, SetImportDefaultRequest, SoftResetRequest, StartPeerRequest,
+        ValidateRoaRequest, WatchPeersRequest, WatchRoutesRequest,
     },
     types::{
-        AddPeerParams, AdvertisedNextHop, DaemonInstanceId, ExpectedScope, ExportReadback,
-        OriginateRouteParams, OriginateRoutesOutcome, OriginatedRoutes, OriginatedRoutesPage,
-        PeerEvent, PeerState, PolicyDirection, ReplayOutcome, RoaValidity, Route, RouteEvent,
-        RpkiStatus, StoredPolicy,
+        AddPeerOutcome, AddPeerParams, AdvertisedNextHop, DaemonInstanceId, ExpectedScope,
+        ExportReadback, OriginateRouteParams, OriginateRoutesOutcome, OriginatedRoutes,
+        OriginatedRoutesPage, OriginationLimits, PeerEvent, PeerState, PolicyDirection,
+        ReplayOutcome, RoaValidity, Route, RouteEvent, RpkiStatus, StoredPolicy,
     },
 };
 
@@ -144,22 +154,29 @@ pub trait DaemonClient {
 
     /// Return all best routes, optionally filtered to routes won by `peer`.
     ///
-    /// Fails with [`ClientError::Rpc`] / `OUT_OF_RANGE` when the response is
-    /// over the client's 4 MiB message limit, which a table of a few tens of
-    /// thousands of routes can reach.  Use [`list_all_routes`]
-    /// for large tables.
-    ///
-    /// [`list_all_routes`]: DaemonClient::list_all_routes
+    /// The same as [`list_all_routes`](Self::list_all_routes).
     fn list_routes(
         &mut self,
         peer: Option<IpAddr>,
     ) -> impl Future<Output = Result<Vec<Route>, ClientError>> + Send;
 
-    /// Return all best routes using automatic pagination.
+    /// Return all best routes, optionally filtered to routes won by `peer`,
+    /// read a page at a time and gathered in memory.
     ///
-    /// Issues multiple `ListRoutes` RPCs with a fixed page size so the
-    /// response never exceeds the gRPC message-size limit.  Safe for any
-    /// table size.
+    /// The daemon ends a page by encoded size, so large attributes make more
+    /// pages, not a failure. An older daemon counts routes only; a page of its
+    /// that is over this client's 8 MiB limit is asked for again in smaller
+    /// ones. Routes that change while the pages are read may or may not be
+    /// included, and a daemon restart in between is not detected.
+    ///
+    /// # Errors
+    ///
+    /// The listing is whole or it fails: an error on any page returns none of
+    /// the routes read before it. [`ClientError::Rpc`] as the RPC fails, with
+    /// `OUT_OF_RANGE` if a single route is over the limit;
+    /// [`ClientError::Convert`] if the daemon returns malformed data, or
+    /// ([`RepeatedPageToken`](crate::error::ConvertError::RepeatedPageToken))
+    /// the same page twice.
     fn list_all_routes(
         &mut self,
         peer: Option<IpAddr>,
@@ -219,6 +236,13 @@ pub trait DaemonClient {
         direction: PolicyDirection,
     ) -> impl Future<Output = Result<(), ClientError>> + Send;
 
+    /// Send every origination and withdrawal from now on to the daemon process
+    /// `instance` only (`None`: to whichever answers). A daemon that has
+    /// restarted refuses them, with
+    /// [`ClientError::wrong_daemon_instance`]. Sends nothing itself; see
+    /// [`IronbgpClient::expect_daemon_instance`].
+    fn expect_daemon_instance(&mut self, instance: Option<DaemonInstanceId>);
+
     /// Inject a single locally originated route into the daemon's Loc-RIB.
     /// Returns the next hop each established peer has for it; see
     /// [`IronbgpClient::originate_route`].
@@ -248,6 +272,20 @@ pub trait DaemonClient {
         prefixes: Vec<String>,
     ) -> impl Future<Output = Result<u32, ClientError>> + Send;
 
+    /// Originate up to 1,024 routes ahead of what else waits for each peer; see
+    /// [`IronbgpClient::originate_urgent_routes`].
+    fn originate_urgent_routes(
+        &mut self,
+        routes: Vec<OriginateRouteParams>,
+    ) -> impl Future<Output = Result<OriginateRoutesOutcome, ClientError>> + Send;
+
+    /// Withdraw up to 1,024 routes ahead of what else waits for each peer; see
+    /// [`IronbgpClient::withdraw_urgent_routes`].
+    fn withdraw_urgent_routes(
+        &mut self,
+        prefixes: Vec<String>,
+    ) -> impl Future<Output = Result<u32, ClientError>> + Send;
+
     /// Return all currently originated routes.
     fn list_originated_routes(
         &mut self,
@@ -272,7 +310,8 @@ pub trait DaemonClient {
     /// # Errors
     ///
     /// [`ClientError::Rpc`] with `FAILED_PRECONDITION` if the daemon restarted
-    /// since `instance` was read.
+    /// since `instance` was read; [`ClientError::wrong_daemon_instance`] then
+    /// names the new process, if the daemon is recent enough to say.
     fn complete_replay(
         &mut self,
         instance: &DaemonInstanceId,
@@ -295,6 +334,19 @@ pub trait DaemonClient {
         page_size: NonZeroU32,
         page_token: Option<&str>,
     ) -> impl Future<Output = Result<OriginatedRoutesPage, ClientError>> + Send;
+
+    /// Return each family's limit on originated routes and what counts toward
+    /// it now. See
+    /// [`IronbgpClient::origination_limits`](crate::IronbgpClient::origination_limits).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Unsupported`] if the daemon does not serve it;
+    /// [`ClientError::Rpc`] on gRPC failure; [`ClientError::Convert`] on a
+    /// malformed answer.
+    fn origination_limits(
+        &mut self,
+    ) -> impl Future<Output = Result<OriginationLimits, ClientError>> + Send;
 
     /// Per-peer export readback (ADR-066): for each of `prefixes` (1 to
     /// 1,024, either family), whether `peer` is to hold the selected route,
@@ -355,17 +407,35 @@ pub trait DaemonClient {
 
     /// Add a new BGP peer at runtime without restarting the daemon.
     ///
-    /// Idempotent — calling this for an already-configured address returns `Ok(())`
+    /// Idempotent — calling this for an already-configured address returns `Ok`
     /// without modifying the existing session.
+    ///
+    /// `Ok` means the daemon has the peer, and has saved it unless its config
+    /// file names the address. It does not mean the session is up. A daemon
+    /// older than this answer (one that does not list
+    /// `FEATURE_PEER_ADD_CONFIRMED`) returns `Ok` before it applies the peer.
+    ///
+    /// [`AddPeerOutcome::warnings`] is worth showing to whoever asked for the
+    /// peer: settings that are allowed, but may not do what was meant.
     ///
     /// # Errors
     ///
-    /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` for a malformed
-    /// address, `remote_as = 0`, or `remote_as = 23456 (AS_TRANS)`.
+    /// Returns [`ClientError::Rpc`], with nothing added, for:
+    ///
+    /// - `INVALID_ARGUMENT`: a malformed address, `remote_as = 0`,
+    ///   `remote_as = 23456 (AS_TRANS)`, or a setting the daemon's config file
+    ///   would be refused for. The message names each;
+    /// - `FAILED_PRECONDITION`: the address is still being removed; retry once
+    ///   [`list_peers`](Self::list_peers) no longer shows it;
+    /// - `INTERNAL`: the peer could not be saved, or its TCP MD5 key could not
+    ///   be put on the daemon's listener. The message says which.
+    ///
+    /// After `UNAVAILABLE`, a deadline or a lost connection the peer may have
+    /// been added: call again, which is safe.
     fn add_peer(
         &mut self,
         params: AddPeerParams,
-    ) -> impl Future<Output = Result<(), ClientError>> + Send;
+    ) -> impl Future<Output = Result<AddPeerOutcome, ClientError>> + Send;
 
     /// Remove a BGP peer at runtime.
     ///
@@ -391,7 +461,9 @@ pub trait DaemonClient {
     ///
     /// Returns [`ClientError::Rpc`] with `NOT_FOUND` if the peer is not
     /// configured, `FAILED_PRECONDITION` if the session is not Established or
-    /// if the peer did not negotiate the Route Refresh capability.
+    /// if the peer did not negotiate the Route Refresh capability, and
+    /// `ABORTED` if the session's command queue is full: nothing was queued,
+    /// so call again after a pause.
     fn soft_reset(
         &mut self,
         address: IpAddr,
@@ -480,73 +552,19 @@ impl DaemonClient for IronbgpClient {
         PeerState::try_from(resp).map_err(ClientError::from)
     }
 
-    /// Return every best route in the Loc-RIB, optionally filtered by peer.
-    ///
-    /// When `peer` is [`Some`], only routes whose best-path winner is that peer
-    /// address are returned.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClientError::Rpc`] on gRPC failure, or
-    /// [`ClientError::Convert`] if the server returns malformed data.
     async fn list_routes(&mut self, peer: Option<IpAddr>) -> Result<Vec<Route>, ClientError> {
-        let resp = self
-            .rib
-            .list_routes(ListRoutesRequest {
-                peer_address: peer.map_or_else(String::new, |a| a.to_string()),
-                page_size: 0,
-                page_token: String::new(),
-            })
-            .await?
-            .into_inner();
-
-        resp.routes
-            .into_iter()
-            .map(|r| Route::try_from(r).map_err(ClientError::from))
-            .collect()
+        self.list_all_routes(peer).await
     }
 
-    /// Return all best routes using automatic pagination, optionally filtered
-    /// to routes won by `peer`.
-    ///
-    /// Unlike [`list_routes`], this method works for any table size — it
-    /// issues multiple `ListRoutes` RPCs with `page_size = 5000` and
-    /// accumulates the results.  Use this instead of `list_routes` when the
-    /// table may exceed ~26k routes (the gRPC 4 MB response limit).
-    ///
-    /// [`list_routes`]: DaemonClient::list_routes
     async fn list_all_routes(&mut self, peer: Option<IpAddr>) -> Result<Vec<Route>, ClientError> {
-        const PAGE_SIZE: u32 = 5_000;
+        /// Routes per request at most; the daemon also ends a page by size.
+        const PAGE_SIZE: NonZeroU32 = NonZeroU32::new(5_000).unwrap();
         let peer_address = peer.map_or_else(String::new, |a| a.to_string());
-
-        let mut all: Vec<Route> = Vec::new();
-        let mut page_token = String::new();
-
-        loop {
-            let resp = self
-                .rib
-                .list_routes(ListRoutesRequest {
-                    peer_address: peer_address.clone(),
-                    page_size: PAGE_SIZE,
-                    page_token: page_token.clone(),
-                })
-                .await?
-                .into_inner();
-
-            let page: Vec<Route> = resp
-                .routes
-                .into_iter()
-                .map(|r| Route::try_from(r).map_err(ClientError::from))
-                .collect::<Result<_, _>>()?;
-
+        let mut pages = RoutePages::new(self, peer_address, PAGE_SIZE);
+        let mut all = Vec::new();
+        while let Some(page) = pages.next_page().await? {
             all.extend(page);
-
-            if resp.next_page_token.is_empty() {
-                break;
-            }
-            page_token = resp.next_page_token;
         }
-
         Ok(all)
     }
 
@@ -684,6 +702,10 @@ impl DaemonClient for IronbgpClient {
         Ok(())
     }
 
+    fn expect_daemon_instance(&mut self, instance: Option<DaemonInstanceId>) {
+        IronbgpClient::expect_daemon_instance(self, instance);
+    }
+
     async fn originate_route(
         &mut self,
         params: OriginateRouteParams,
@@ -699,24 +721,25 @@ impl DaemonClient for IronbgpClient {
     }
 
     async fn withdraw_originated_route(&mut self, prefix: &str) -> Result<(), ClientError> {
-        self.origination
-            .withdraw_originated_route(WithdrawOriginatedRouteRequest {
-                prefix: prefix.into(),
-            })
-            .await?;
-        Ok(())
+        IronbgpClient::withdraw_originated_route(self, prefix).await
     }
 
     async fn withdraw_originated_routes(
         &mut self,
         prefixes: Vec<String>,
     ) -> Result<u32, ClientError> {
-        let resp = self
-            .origination
-            .withdraw_originated_routes(WithdrawOriginatedRoutesRequest { prefixes })
-            .await?
-            .into_inner();
-        Ok(resp.count)
+        IronbgpClient::withdraw_originated_routes(self, prefixes).await
+    }
+
+    async fn originate_urgent_routes(
+        &mut self,
+        routes: Vec<OriginateRouteParams>,
+    ) -> Result<OriginateRoutesOutcome, ClientError> {
+        IronbgpClient::originate_urgent_routes(self, routes).await
+    }
+
+    async fn withdraw_urgent_routes(&mut self, prefixes: Vec<String>) -> Result<u32, ClientError> {
+        IronbgpClient::withdraw_urgent_routes(self, prefixes).await
     }
 
     async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
@@ -747,6 +770,10 @@ impl DaemonClient for IronbgpClient {
         page_token: Option<&str>,
     ) -> Result<OriginatedRoutesPage, ClientError> {
         IronbgpClient::originated_routes_page(self, page_size, page_token).await
+    }
+
+    async fn origination_limits(&mut self) -> Result<OriginationLimits, ClientError> {
+        IronbgpClient::origination_limits(self).await
     }
 
     async fn get_export_status(
@@ -783,7 +810,7 @@ impl DaemonClient for IronbgpClient {
         Ok(crate::watch::until_first_error(stream))
     }
 
-    async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {
+    async fn add_peer(&mut self, params: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
         IronbgpClient::add_peer(self, params).await
     }
 
@@ -922,6 +949,8 @@ mod tests {
             Ok(())
         }
 
+        fn expect_daemon_instance(&mut self, _: Option<DaemonInstanceId>) {}
+
         async fn originate_route(
             &mut self,
             _: OriginateRouteParams,
@@ -949,6 +978,20 @@ mod tests {
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
         }
 
+        async fn originate_urgent_routes(
+            &mut self,
+            routes: Vec<OriginateRouteParams>,
+        ) -> Result<OriginateRoutesOutcome, ClientError> {
+            self.originate_routes(routes).await
+        }
+
+        async fn withdraw_urgent_routes(
+            &mut self,
+            prefixes: Vec<String>,
+        ) -> Result<u32, ClientError> {
+            self.withdraw_originated_routes(prefixes).await
+        }
+
         async fn complete_replay(
             &mut self,
             _: &DaemonInstanceId,
@@ -966,6 +1009,10 @@ mod tests {
                 routes: vec![],
                 next_page_token: None,
             })
+        }
+
+        async fn origination_limits(&mut self) -> Result<OriginationLimits, ClientError> {
+            Err(ClientError::Unsupported("GetOriginationLimits"))
         }
 
         async fn get_export_status(
@@ -999,8 +1046,8 @@ mod tests {
             Ok(Box::pin(futures::stream::empty()))
         }
 
-        async fn add_peer(&mut self, _: AddPeerParams) -> Result<(), ClientError> {
-            Ok(())
+        async fn add_peer(&mut self, _: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
+            Ok(AddPeerOutcome::default())
         }
 
         async fn remove_peer(&mut self, _: IpAddr) -> Result<(), ClientError> {
@@ -1086,17 +1133,10 @@ mod tests {
         assert!(c.watch_routes(Some("10.0.0.1")).await.is_ok());
         assert!(c.watch_peers().await.is_ok());
         assert!(
-            c.add_peer(AddPeerParams {
-                address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                remote_as: 65001,
-                port: None,
-                import_default: None,
-                export_default: None,
-                md5_password: None,
-                originated_next_hop_v4: Default::default(),
-                originated_next_hop_v6: Default::default(),
-                advertisement_interval: None,
-            })
+            c.add_peer(AddPeerParams::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                65001
+            ))
             .await
             .is_ok()
         );
@@ -1193,11 +1233,19 @@ mod tests {
             Err(ClientError::Rpc(_))
         ));
         assert!(matches!(
+            c.withdraw_urgent_routes(vec!["1.2.3.4/32".into()]).await,
+            Err(ClientError::Rpc(_))
+        ));
+        assert!(matches!(
             c.list_originated_routes().await,
             Err(ClientError::Rpc(_))
         ));
         assert!(matches!(
             DaemonClient::originated_routes_page(&mut c, NonZeroU32::MIN, None).await,
+            Err(ClientError::Rpc(_))
+        ));
+        assert!(matches!(
+            DaemonClient::origination_limits(&mut c).await,
             Err(ClientError::Rpc(_))
         ));
         assert!(matches!(
@@ -1220,17 +1268,10 @@ mod tests {
         ));
         assert!(matches!(c.watch_peers().await, Err(ClientError::Rpc(_))));
         assert!(matches!(
-            c.add_peer(AddPeerParams {
-                address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                remote_as: 65001,
-                port: None,
-                import_default: None,
-                export_default: None,
-                md5_password: None,
-                originated_next_hop_v4: Default::default(),
-                originated_next_hop_v6: Default::default(),
-                advertisement_interval: None,
-            })
+            c.add_peer(AddPeerParams::new(
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                65001
+            ))
             .await,
             Err(ClientError::Rpc(_))
         ));
@@ -1310,6 +1351,8 @@ mod tests {
             async fn set_export_default(&mut self, _: &str, _: bool) -> Result<(), ClientError> {
                 Ok(())
             }
+            fn expect_daemon_instance(&mut self, _: Option<DaemonInstanceId>) {}
+
             async fn originate_route(
                 &mut self,
                 _: OriginateRouteParams,
@@ -1333,6 +1376,15 @@ mod tests {
             ) -> Result<u32, ClientError> {
                 Ok(u32::try_from(p.len()).unwrap_or(u32::MAX))
             }
+            async fn originate_urgent_routes(
+                &mut self,
+                routes: Vec<OriginateRouteParams>,
+            ) -> Result<OriginateRoutesOutcome, ClientError> {
+                self.originate_routes(routes).await
+            }
+            async fn withdraw_urgent_routes(&mut self, p: Vec<String>) -> Result<u32, ClientError> {
+                self.withdraw_originated_routes(p).await
+            }
             async fn complete_replay(
                 &mut self,
                 _: &DaemonInstanceId,
@@ -1349,6 +1401,9 @@ mod tests {
                     routes: vec![],
                     next_page_token: None,
                 })
+            }
+            async fn origination_limits(&mut self) -> Result<OriginationLimits, ClientError> {
+                Err(ClientError::Unsupported("GetOriginationLimits"))
             }
             async fn get_export_status(
                 &mut self,
@@ -1378,8 +1433,8 @@ mod tests {
             async fn watch_peers(&mut self) -> Result<BoxStream<PeerEvent>, ClientError> {
                 Ok(Box::pin(futures::stream::empty()))
             }
-            async fn add_peer(&mut self, _: AddPeerParams) -> Result<(), ClientError> {
-                Ok(())
+            async fn add_peer(&mut self, _: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
+                Ok(AddPeerOutcome::default())
             }
             async fn remove_peer(&mut self, _: IpAddr) -> Result<(), ClientError> {
                 Ok(())
@@ -1469,17 +1524,10 @@ mod tests {
         assert!(client.watch_peers().await.is_ok());
         assert!(
             client
-                .add_peer(AddPeerParams {
-                    address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                    remote_as: 65001,
-                    port: None,
-                    import_default: None,
-                    export_default: None,
-                    md5_password: None,
-                    originated_next_hop_v4: Default::default(),
-                    originated_next_hop_v6: Default::default(),
-                    advertisement_interval: None,
-                })
+                .add_peer(AddPeerParams::new(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                    65001
+                ))
                 .await
                 .is_ok()
         );

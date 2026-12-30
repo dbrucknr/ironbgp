@@ -215,9 +215,9 @@ async fn local_pref_survives_relay_from_confed_member() {
 }
 
 /// RFC 5065 §5.2: MED is not stripped when relaying to a fellow
-/// `ConfedMember` peer, unlike the `External` case (RFC 4271 doesn't
-/// mandate stripping MED, but ironbgpd's own convention does for
-/// `External` — see `outbound.rs`'s `strip_med` split). The external peer
+/// `ConfedMember` peer, unlike the `External` case (RFC 4271 §5.1.4: a MED
+/// received from a neighbouring AS "MUST NOT be propagated to other
+/// neighboring ASes" — see `outbound.rs`'s `egress_med`). The external peer
 /// announces a route carrying an explicit MED; it must reach FRR with that
 /// exact value preserved.
 #[tokio::test]

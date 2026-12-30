@@ -1,12 +1,11 @@
-use std::sync::Arc;
-
 use ipnetx::interfaces::IpAddress;
 use ironbgp_types::Nlri;
 
 use crate::{
     canonical::CanonicalNlri,
     peer::PeerId,
-    route::{Route, Staleness},
+    prefix_table::PrefixTable,
+    route_ref::{RouteRef, SharedRoute},
 };
 
 /// Per-peer inbound routing table — routes exactly as received, before policy.
@@ -50,9 +49,11 @@ use crate::{
 #[derive(Clone)]
 pub struct AdjRibIn<A: IpAddress> {
     peer: PeerId,
-    /// Shared with the Loc-RIB when import policy leaves a route as it was
-    /// (most routes), so one route is stored once; see [`insert`](Self::insert).
-    routes: crate::growing::GrowingMap<CanonicalNlri<A>, Arc<Route<A>>>,
+    /// Each entry is the prefix, whether the route is stale, and the record
+    /// of its attributes, which the routes of one UPDATE share, with each
+    /// other and with the Loc-RIB when import policy leaves them as they were
+    /// (most routes): 16 bytes an IPv4 route (ADR-113).
+    routes: PrefixTable<SharedRoute<A>>,
 }
 
 impl<A: IpAddress> AdjRibIn<A> {
@@ -61,7 +62,7 @@ impl<A: IpAddress> AdjRibIn<A> {
     pub fn new(peer: PeerId) -> Self {
         Self {
             peer,
-            routes: crate::growing::GrowingMap::new(),
+            routes: PrefixTable::default(),
         }
     }
 
@@ -92,71 +93,88 @@ impl<A: IpAddress> AdjRibIn<A> {
     /// assert!(old.is_none());
     /// ```
     ///
-    /// Takes a [`Route`] or an `Arc<Route>`: a caller that also gives the same
-    /// route to the [`LocRib`](crate::LocRib) passes one `Arc` to both, and
-    /// the route is stored once. Nothing here mutates a stored route in place
-    /// while it is shared ([`mark_all_stale`](Self::mark_all_stale) copies it
-    /// first).
-    pub fn insert(&mut self, route: impl Into<Arc<Route<A>>>) -> Option<Arc<Route<A>>> {
-        let mut route = route.into();
-        let key = CanonicalNlri::new(route.nlri);
-        if route.nlri != key.nlri() {
-            Arc::make_mut(&mut route).nlri = key.nlri();
+    /// Takes a [`Route`](crate::Route) or a [`SharedRoute`]: a caller that
+    /// also gives the same route to the [`LocRib`](crate::LocRib) passes a
+    /// clone of one `SharedRoute` to each, and its attributes are stored once.
+    /// Nothing done to one table's route changes the other's.
+    pub fn insert(&mut self, route: impl Into<SharedRoute<A>>) -> Option<SharedRoute<A>> {
+        let (_, route) = route.into().canonical();
+        #[cfg(test)]
+        if crate::mutants::active(crate::mutants::Mutant::RecordEditedInPlace)
+            && let Some(held) = self.routes.get(CanonicalNlri::new(route.nlri))
+            && held.record.defects().edit(route.record.attrs().clone())
+        {
+            return Some(held.clone());
         }
-        self.routes.insert(key, route)
+        self.routes.insert(route)
     }
 
     /// Removes the route for a prefix and returns it, if present.
     ///
     /// Called when the peer sends a WITHDRAW for this prefix.
-    pub fn withdraw(&mut self, nlri: &Nlri<A>) -> Option<Arc<Route<A>>> {
-        self.routes.remove(&CanonicalNlri::new(*nlri))
+    pub fn withdraw(&mut self, nlri: &Nlri<A>) -> Option<SharedRoute<A>> {
+        self.routes.remove(CanonicalNlri::new(*nlri))
     }
 
     /// Returns the route for a prefix, if present.
     #[must_use]
-    pub fn get(&self, nlri: &Nlri<A>) -> Option<&Route<A>> {
+    pub fn get(&self, nlri: &Nlri<A>) -> Option<RouteRef<'_, A>> {
         self.routes
-            .get(&CanonicalNlri::new(*nlri))
-            .map(AsRef::as_ref)
+            .get(CanonicalNlri::new(*nlri))
+            .map(SharedRoute::view)
     }
 
     /// The stored route for a prefix as the shared handle, for a caller that
     /// passes it on to the [`LocRib`](crate::LocRib) unchanged.
     #[must_use]
-    pub fn get_shared(&self, nlri: &Nlri<A>) -> Option<&Arc<Route<A>>> {
-        self.routes.get(&CanonicalNlri::new(*nlri))
+    pub fn get_shared(&self, nlri: &Nlri<A>) -> Option<&SharedRoute<A>> {
+        self.routes.get(CanonicalNlri::new(*nlri))
     }
 
     /// Iterates over all `(prefix, route)` pairs in this table.
-    pub fn routes(&self) -> impl Iterator<Item = (&Nlri<A>, &Route<A>)> {
-        self.routes
-            .iter()
-            .map(|(key, route)| (key.as_nlri(), route.as_ref()))
+    pub fn routes(&self) -> impl Iterator<Item = (&Nlri<A>, RouteRef<'_, A>)> {
+        self.shared_routes()
+            .map(|(nlri, route)| (nlri, route.view()))
     }
 
     /// [`routes`](Self::routes) as the shared handles, for a caller that
     /// passes routes on to the [`LocRib`](crate::LocRib) unchanged.
-    pub fn shared_routes(&self) -> impl Iterator<Item = (&Nlri<A>, &Arc<Route<A>>)> {
+    pub fn shared_routes(&self) -> impl Iterator<Item = (&Nlri<A>, &SharedRoute<A>)> {
+        self.routes.table.iter().map(|route| (&route.nlri, route))
+    }
+
+    /// The routes of the `n`th part of this table, or `None` past the last: a
+    /// walk of the table in steps, from part 0, with changes in between.
+    ///
+    /// A part is at most [`SEGMENT_ENTRIES`](crate::growing::SEGMENT_ENTRIES)
+    /// routes. The walk visits every prefix that has a route throughout, some
+    /// perhaps twice; one inserted meanwhile it may miss. A table that was
+    /// [cleared](Self::clear) meanwhile holds only such routes.
+    #[must_use]
+    pub fn part(
+        &self,
+        n: usize,
+    ) -> Option<impl ExactSizeIterator<Item = (&Nlri<A>, RouteRef<'_, A>)>> {
         self.routes
-            .iter()
-            .map(|(key, route)| (key.as_nlri(), route))
+            .table
+            .segment(n)
+            .map(|part| part.map(|route| (&route.nlri, route.view())))
     }
 
     /// Returns the number of prefixes in this table.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.routes.len()
+        self.routes.table.len()
     }
 
     /// Returns `true` if this table contains no routes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.routes.is_empty()
+        self.routes.table.is_empty()
     }
 
-    /// Marks all held routes [`Staleness::GrStale`] (RFC 4724 §4.2) in place and
-    /// returns how many were marked.
+    /// Marks all held routes [`Staleness::GrStale`](crate::Staleness::GrStale)
+    /// (RFC 4724 §4.2) in place and returns how many were marked.
     ///
     /// Called when a Graceful-Restart-capable peer's session ends while GR
     /// is in effect: the Receiving Speaker "MUST retain the routes received
@@ -177,12 +195,12 @@ impl<A: IpAddress> AdjRibIn<A> {
     /// route), by the End-of-RIB sweep, or by Restart Time expiry — all driven
     /// by the caller.
     pub fn mark_all_stale(&mut self) -> usize {
-        for (_, r) in self.routes.iter_mut() {
-            // Copy-on-write: the Loc-RIB may share this route, and its own
-            // candidate is replaced by re-classification, not by this mark.
-            Arc::make_mut(r).staleness = Staleness::GrStale;
+        // Written in this table's entries: a candidate the Loc-RIB made from
+        // one is replaced by re-classification, not by this mark.
+        for route in self.routes.table.iter_mut() {
+            route.mark_stale();
         }
-        self.routes.len()
+        self.routes.table.len()
     }
 
     /// Removes all routes from this table, and returns them for the caller to
@@ -200,6 +218,7 @@ impl<A: IpAddress> AdjRibIn<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Route, Staleness};
     use ironbgp_types::{AsPath, Asn, LocalPref, Origin};
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -247,7 +266,7 @@ mod tests {
                 .build(),
         );
         assert!(old.is_some());
-        assert_eq!(old.unwrap().local_pref, None); // replaced the one without LP
+        assert_eq!(old.unwrap().view().local_pref(), None); // replaced the one without LP
     }
 
     #[test]
@@ -286,6 +305,32 @@ mod tests {
     }
 
     #[test]
+    fn the_parts_are_the_table() {
+        let mut rib: AdjRibIn<Ipv4Addr> = AdjRibIn::new(peer());
+        for i in 0..5_000_u32 {
+            let n = Nlri::new(Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap();
+            rib.insert(crate::RouteBuilder::new(n, Origin::Igp, AsPath::new()).build());
+        }
+        let mut walked = Vec::new();
+        let mut n = 0;
+        while let Some(part) = rib.part(n) {
+            assert!(part.len() <= crate::growing::SEGMENT_ENTRIES);
+            walked.extend(part.map(|(nlri, route)| {
+                assert_eq!(*nlri, route.nlri());
+                *nlri
+            }));
+            n += 1;
+        }
+        assert!(n > 1, "one part");
+        walked.sort_unstable();
+        let mut all: Vec<_> = rib.routes().map(|(nlri, _)| *nlri).collect();
+        all.sort_unstable();
+        assert_eq!(walked, all);
+        drop(rib.clear());
+        assert!(rib.part(1).is_none());
+    }
+
+    #[test]
     fn test_adj_rib_in_clear() {
         let mut rib: AdjRibIn<Ipv4Addr> = AdjRibIn::new(peer());
         rib.insert(route("10.0.0.0/8"));
@@ -312,7 +357,7 @@ mod tests {
         // Still only one route — same prefix, second overwrites first
         assert_eq!(rib.len(), 1);
         assert_eq!(
-            rib.get(&n).unwrap().as_path.origin_as(Asn::new(65000)),
+            rib.get(&n).unwrap().as_path().origin_as(Asn::new(65000)),
             Some(Asn::new(65002))
         );
     }
@@ -330,10 +375,13 @@ mod tests {
         rib.insert(route("172.16.0.0/12"));
 
         assert_eq!(rib.mark_all_stale(), 2);
-        assert!(rib.routes().all(|(_, r)| r.staleness == Staleness::GrStale));
+        assert!(
+            rib.routes()
+                .all(|(_, r)| r.staleness() == Staleness::GrStale)
+        );
         let mut expected = preferred;
         expected.staleness = Staleness::GrStale;
-        assert_eq!(rib.get(&nlri("10.0.0.0/8")), Some(&expected));
+        assert_eq!(rib.get(&nlri("10.0.0.0/8")), Some(expected.view()));
     }
 
     /// RFC 4724 §4.2: "The Receiving Speaker MUST replace the stale routes by
@@ -346,9 +394,10 @@ mod tests {
         rib.mark_all_stale();
 
         let old = rib.insert(route("10.0.0.0/8")).expect("replaced");
-        assert_eq!(old.staleness, Staleness::GrStale);
+        assert_eq!(old.view().staleness(), Staleness::GrStale);
         assert_eq!(
-            rib.get(&nlri("10.0.0.0/8")).map(|r| r.staleness),
+            rib.get(&nlri("10.0.0.0/8"))
+                .map(super::super::route_ref::RouteRef::staleness),
             Some(Staleness::Fresh)
         );
     }
@@ -362,16 +411,16 @@ mod tests {
 
         let mut adj = AdjRibIn::new(PeerId::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
         let mut loc = LocRib::new();
-        let shared = Arc::new(route("10.0.0.0/8"));
-        adj.insert(Arc::clone(&shared));
+        let shared = SharedRoute::from(route("10.0.0.0/8"));
+        adj.insert(shared.clone());
         let _ = loc.insert(adj.peer(), shared, &AlwaysReachable);
         let n = nlri("10.0.0.0/8");
-        assert!(std::ptr::eq(adj.get(&n).unwrap(), loc.best(&n).unwrap()));
+        assert!(adj.get(&n).unwrap().ptr_eq(loc.best(&n).unwrap()));
 
         assert_eq!(adj.mark_all_stale(), 1);
-        assert_eq!(adj.get(&n).unwrap().staleness, Staleness::GrStale);
+        assert_eq!(adj.get(&n).unwrap().staleness(), Staleness::GrStale);
         assert_eq!(
-            loc.best(&n).unwrap().staleness,
+            loc.best(&n).unwrap().staleness(),
             Staleness::Fresh,
             "Loc-RIB unchanged"
         );
@@ -389,27 +438,30 @@ mod tests {
         let peer = PeerId::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         let mut adj = AdjRibIn::new(peer);
         let mut loc = LocRib::new();
-        let shared = Arc::new(route("10.0.0.0/8"));
-        adj.insert(Arc::clone(&shared));
+        let shared = SharedRoute::from(route("10.0.0.0/8"));
+        adj.insert(shared.clone());
         let _ = loc.insert(peer, shared, &AlwaysReachable);
 
         let (held_adj, held_loc) = (adj.clone(), loc.clone());
         let n = nlri("10.0.0.0/8");
 
-        let mut changed = loc.best(&n).unwrap().clone();
+        let mut changed = loc.best(&n).unwrap().to_route();
         changed.local_pref = Some(LocalPref::new(300));
         let _ = loc.insert(peer, changed, &AlwaysReachable);
         adj.mark_all_stale();
 
-        assert_eq!(loc.best(&n).unwrap().local_pref, Some(LocalPref::new(300)));
-        assert_eq!(adj.get(&n).unwrap().staleness, Staleness::GrStale);
         assert_eq!(
-            held_loc.best(&n).unwrap().local_pref,
+            loc.best(&n).unwrap().local_pref(),
+            Some(LocalPref::new(300))
+        );
+        assert_eq!(adj.get(&n).unwrap().staleness(), Staleness::GrStale);
+        assert_eq!(
+            held_loc.best(&n).unwrap().local_pref(),
             None,
             "held Loc-RIB unchanged"
         );
         assert_eq!(
-            held_adj.get(&n).unwrap().staleness,
+            held_adj.get(&n).unwrap().staleness(),
             Staleness::Fresh,
             "held Adj-RIB-In unchanged"
         );

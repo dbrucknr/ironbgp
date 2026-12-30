@@ -113,6 +113,7 @@ fn peer_config(port: u16) -> config::PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -174,7 +175,10 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
             replay_timeout: 0,
             forwarding_state_after_restart: false,
             forwarding_state_after_crash: crate::config::CrashForwarding::Off,
-            originated_route_store: None,
+            max_originated_routes_v4: None,
+            max_originated_routes_v6: None,
+            originated_routes_warn_percent: 90,
+            peer_down_after: crate::config::DEFAULT_PEER_DOWN_AFTER,
             planned_restart_record: None,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
@@ -183,11 +187,11 @@ fn config_with(static_peers: Vec<config::PeerConfig>) -> config::Config {
             shutdown_message: None,
         },
         peers: static_peers,
+        bmp_stations: vec![],
         sidecar_path: None,
         restored: Default::default(),
         planned_restart_record: None,
         previous_stop: Default::default(),
-        originated_store: Default::default(),
         restart_marker: None,
         restart_detection: Default::default(),
     }
@@ -249,7 +253,7 @@ impl Daemon {
     }
 
     async fn add(&self, peer: config::PeerConfig) {
-        self.send(DaemonCommand::AddPeer(peer)).await;
+        self.send(DaemonCommand::add_peer(peer)).await;
         wait_until(&self.state, |s| s.adj_ribs_in.contains_key(&PEER_IP)).await;
     }
 
@@ -488,7 +492,7 @@ async fn address_stays_taken_until_the_removed_session_is_retired() {
     event_tx
         .send((
             PEER_IP,
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();
@@ -499,7 +503,7 @@ async fn address_stays_taken_until_the_removed_session_is_retired() {
         assert!(s.pending_removal.contains(&PEER_IP));
     }
 
-    p.send(DaemonCommand::AddPeer(peer_config(179))).await;
+    p.send(DaemonCommand::add_peer(peer_config(179))).await;
     drop(p.commands);
     p.task.await.expect("AddPeer was not ignored");
 
@@ -614,7 +618,7 @@ async fn dead_session_is_retired_after_the_events_it_left_behind() {
         None,
     ));
     commands
-        .send(DaemonCommand::AddPeer(peer_config(179)))
+        .send(DaemonCommand::add_peer(peer_config(179)))
         .await
         .ok()
         .unwrap();

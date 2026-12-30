@@ -13,18 +13,35 @@ use crate::message::{NotificationMessage, ShutdownCommunication};
 /// receiving systems in a way to make them appear as additional syslog
 /// messages". §4: a malformed one is reported, "MAY be logged in a hexdump
 /// format", and is not read as text. Nothing is sent back for either.
-pub(super) fn log_shutdown_communication(peer: SocketAddr, notification: &NotificationMessage) {
+///
+/// Not `in_full`, it is at DEBUG: the peer has had its lines (`RefusalLog`).
+pub(super) fn log_shutdown_communication(
+    peer: SocketAddr,
+    notification: &NotificationMessage,
+    in_full: bool,
+) {
     let Some(communication) = notification.shutdown_communication() else {
         return;
     };
     let error = &notification.error;
     match communication {
         ShutdownCommunication::Absent => {}
+        _ if !in_full => {
+            tracing::debug!(
+                target: super::SESSION_LOG_TARGET,
+                %peer,
+                error = ?error,
+                notification = %notification.names(),
+                communication = ?communication,
+                "the peer sent a shutdown communication"
+            );
+        }
         ShutdownCommunication::Text(text) => {
             tracing::info!(
                 target: super::SESSION_LOG_TARGET,
                 %peer,
                 error = ?error,
+                notification = %notification.names(),
                 communication = ?text,
                 "the peer sent a shutdown communication"
             );
@@ -37,6 +54,7 @@ pub(super) fn log_shutdown_communication(peer: SocketAddr, notification: &Notifi
                 target: super::SESSION_LOG_TARGET,
                 %peer,
                 error = ?error,
+                notification = %notification.names(),
                 declared,
                 data = %hex(available),
                 "the peer's shutdown communication is shorter than its length says"
@@ -47,6 +65,7 @@ pub(super) fn log_shutdown_communication(peer: SocketAddr, notification: &Notifi
                 target: super::SESSION_LOG_TARGET,
                 %peer,
                 error = ?error,
+                notification = %notification.names(),
                 data = %hex(octets),
                 "the peer's shutdown communication is not valid UTF-8"
             );

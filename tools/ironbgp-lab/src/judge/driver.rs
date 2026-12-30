@@ -11,7 +11,10 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-use ironbgp_client::types::{LargeCommunity, NextHopRequirement, OriginateRouteParams};
+use ironbgp_client::types::{
+    DaemonInstanceId, EndOfRibStatus, ExpectedScope, ExportDelivery, ExportReadback,
+    LargeCommunity, NextHopRequirement, OriginateRouteParams,
+};
 use ironbgp_client::{DaemonClient, IronbgpClient};
 use serde::Serialize;
 
@@ -79,6 +82,17 @@ pub enum Mutant {
     /// withdrawn in the outage stay stale at the router. Under
     /// `speaker-outage`: `judge.gr.eor`. `no-complete-replay:1`.
     NoCompleteReplay(u64),
+    /// `--graceful-restart`, under `withdraw-stop`: the speaker stops with
+    /// `shutdown_mode = "retain"` where the scenario has `withdraw`, so the
+    /// router keeps, stale, the routes it must remove at the stop:
+    /// `judge.gr.retained`. `gr-retain-stop:1`.
+    GrRetainStop(u64),
+    /// `--graceful-restart`, under `retain-no-f`: the speaker with
+    /// `forwarding_state_after_crash = "replay"` where the scenario has it
+    /// off, so its first OPEN after a restart sets the Forwarding State bit
+    /// that, by the scenario's configuration, it may not (RFC 4724 §4.1):
+    /// `judge.gr.open`. `gr-unexpected-f:1`.
+    GrUnexpectedF(u64),
     /// Not the driver's: `host-loss` creates the speaker's new container
     /// with a new, empty state directory, as if the restart marker were
     /// kept on storage that does not outlive the host. The new process
@@ -99,6 +113,37 @@ pub enum Mutant {
     /// none, so nothing dials the corrected router:
     /// `judge.corrected_peer.recovered`.
     StopRestarts(u64),
+    /// Every withdrawal of every Nth prefix (per family) is recorded and
+    /// never sent, so the router ends with routes nobody wants:
+    /// `judge.rib.set.<family>`. `keep:N`.
+    Keep(u64),
+    /// Not the driver's: the final read of vJunos-router's tables comes back
+    /// short (`junos::shorten`): `short-read:1` cut in half, `short-read:2`
+    /// well-formed JSON with a route taken out. The read must not count as
+    /// the router's table: `harness.router_read`.
+    ShortRead(u64),
+    /// Not the driver's: the router in a limit scenario has no limit
+    /// (`router-limit:1`), or ends the session at it whatever the scenario
+    /// asks for (`router-limit:2`): `judge.limit.router`.
+    RouterLimit(u64),
+    /// Not the driver's: `limit-own` with ironbgpd's own limits left out of
+    /// its configuration: `judge.limit.own`. `no-own-limit:1`.
+    NoOwnLimit(u64),
+    /// The controller never goes back below the router's limit, though it
+    /// means to: `judge.limit.recovery`. `limit-no-withdraw:1`.
+    LimitNoWithdraw(u64),
+}
+
+/// The answer to a call that may pass ironbgpd's limit on originated routes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Try {
+    Accepted,
+    /// The status code, and the IPv4 limit in the refusal's
+    /// `OriginationLimitExceeded` detail, if it had one.
+    Refused {
+        code: String,
+        limit: Option<u64>,
+    },
 }
 
 impl Mutant {
@@ -129,9 +174,16 @@ impl Mutant {
             "gr-no-crash-f" => Mutant::GrNoCrashF(n),
             "gr-withdraw-stop" => Mutant::GrWithdrawStop(n),
             "no-complete-replay" => Mutant::NoCompleteReplay(n),
+            "gr-retain-stop" => Mutant::GrRetainStop(n),
+            "gr-unexpected-f" => Mutant::GrUnexpectedF(n),
             "host-loss-fresh-state" => Mutant::HostLossFreshState(n),
             "host-loss-noisy" => Mutant::HostLossNoisy(n),
             "stop-restarts" => Mutant::StopRestarts(n),
+            "keep" => Mutant::Keep(n),
+            "short-read" if n <= 2 => Mutant::ShortRead(n),
+            "router-limit" if n <= 2 => Mutant::RouterLimit(n),
+            "no-own-limit" => Mutant::NoOwnLimit(n),
+            "limit-no-withdraw" => Mutant::LimitNoWithdraw(n),
             _ => return Err(format!("mutant {s:?}: unknown kind")),
         })
     }
@@ -140,19 +192,24 @@ impl Mutant {
     #[must_use]
     pub fn must_fail(self) -> &'static str {
         match self {
-            Mutant::Drop(_) => "judge.rib.set",
+            Mutant::Drop(_) | Mutant::Keep(_) => "judge.rib.set",
+            Mutant::ShortRead(_) => super::run::id::ROUTER_READ,
             Mutant::Community(_) => "judge.rib.attrs",
             Mutant::Delay(_) | Mutant::DropWithdrawals(_) => "judge.latency.wire",
             Mutant::DuplicateUpdates(_) => "judge.churn",
             Mutant::LostSession(_) | Mutant::PartitionOverrun(_) => "judge.sessions",
             Mutant::PartitionNoop(_) => "judge.partition",
-            Mutant::GrForceR(_) | Mutant::GrNoCrashF(_) | Mutant::HostLossFreshState(_) => {
-                "judge.gr.open"
-            }
+            Mutant::GrForceR(_)
+            | Mutant::GrNoCrashF(_)
+            | Mutant::GrUnexpectedF(_)
+            | Mutant::HostLossFreshState(_) => "judge.gr.open",
             Mutant::HostLossNoisy(_) => "judge.host_loss",
             Mutant::StopRestarts(_) => super::corrected::RECOVERED,
-            Mutant::GrWithdrawStop(_) => "judge.gr.retained",
+            Mutant::GrWithdrawStop(_) | Mutant::GrRetainStop(_) => "judge.gr.retained",
             Mutant::NoCompleteReplay(_) => "judge.gr.eor",
+            Mutant::RouterLimit(_) => super::limit::ROUTER,
+            Mutant::NoOwnLimit(_) => super::limit::OWN,
+            Mutant::LimitNoWithdraw(_) => super::limit::RECOVERY,
         }
     }
 
@@ -166,9 +223,14 @@ impl Mutant {
                 | Mutant::PartitionOverrun(_)
                 | Mutant::GrForceR(_)
                 | Mutant::GrNoCrashF(_)
+                | Mutant::GrUnexpectedF(_)
                 | Mutant::HostLossFreshState(_)
                 | Mutant::HostLossNoisy(_)
                 | Mutant::StopRestarts(_)
+                | Mutant::ShortRead(_)
+                | Mutant::RouterLimit(_)
+                | Mutant::NoOwnLimit(_)
+                | Mutant::LimitNoWithdraw(_)
         )
     }
 
@@ -179,6 +241,8 @@ impl Mutant {
         match self {
             Mutant::GrForceR(_) => &[("restarting", "true")],
             Mutant::GrNoCrashF(_) => &[("forwarding_state_after_crash", "false")],
+            Mutant::GrUnexpectedF(_) => &[("forwarding_state_after_crash", "\"replay\"")],
+            Mutant::GrRetainStop(_) => &[("shutdown_mode", "\"retain\"")],
             Mutant::GrWithdrawStop(_) => &[
                 ("shutdown_mode", "\"withdraw\""),
                 ("forwarding_state_after_crash", "false"),
@@ -256,6 +320,109 @@ pub struct Driver {
 }
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The most prefixes one `GetExportStatus` takes.
+const STATUS_PAGE: usize = 1024;
+
+/// What one `GetExportStatus` answer says about the table's way out.
+#[derive(Debug, PartialEq, Eq)]
+enum Sending {
+    Done,
+    /// This page is all handed over; ask for the next at once.
+    NextPage,
+    /// Something is still owed: ask again later.
+    Waiting(String),
+}
+
+/// Whether ironbgpd has handed one session the whole table, from
+/// `GetExportStatus` answers: every prefix of it owed nothing, End-of-RIB
+/// sent in both families, and the session's queue empty.
+///
+/// The prefixes are read, all of them, because the scope alone does not
+/// show what is owed. End-of-RIB belongs to the session's first table: the
+/// judge's first session is Established before `bulk` asks for anything, so
+/// it is `Sent` from the start. And `session_queue_depth` counts only what
+/// was handed over, not what waits for MRAI, coalescing or room.
+struct TableSent {
+    prefixes: Vec<String>,
+    /// The first prefix not yet seen handed over.
+    next: usize,
+    session: Option<(DaemonInstanceId, u64)>,
+    /// The `no-complete-replay` mutant: End-of-RIB never goes, so waiting
+    /// only for `CompleteReplay` is as far as the session gets.
+    no_complete_replay: bool,
+}
+
+impl TableSent {
+    fn new(prefixes: Vec<String>, no_complete_replay: bool) -> Self {
+        Self {
+            prefixes,
+            next: 0,
+            session: None,
+            no_complete_replay,
+        }
+    }
+
+    /// The prefixes to ask for: never none, which the call refuses.
+    fn page(&self) -> Vec<String> {
+        let from = self.next.min(self.prefixes.len().saturating_sub(1));
+        let page: Vec<String> = self.prefixes[from..]
+            .iter()
+            .take(STATUS_PAGE)
+            .cloned()
+            .collect();
+        if page.is_empty() {
+            return vec!["192.0.2.0/24".to_owned()];
+        }
+        page
+    }
+
+    /// Takes the answer for the last [`Self::page`].
+    fn observe(&mut self, r: &ExportReadback) -> Sending {
+        let s = &r.scope;
+        if !s.established {
+            return Sending::Waiting("no Established session".into());
+        }
+        let session = (s.daemon_instance_id.clone(), s.session_generation);
+        if self.session.as_ref().is_some_and(|x| *x != session) {
+            // What the last session was handed says nothing about this one.
+            self.next = 0;
+            self.session = Some(session);
+            return Sending::Waiting("a new session".into());
+        }
+        self.session = Some(session);
+        let mut owed = r.statuses.iter().filter(|x| {
+            !matches!(
+                x.delivery,
+                ExportDelivery::Sent | ExportDelivery::NotAdvertised
+            )
+        });
+        if let Some(first) = owed.next() {
+            return Sending::Waiting(format!(
+                "{} of {} prefixes asked about still owed, e.g. {} {:?}",
+                1 + owed.count(),
+                r.statuses.len(),
+                first.prefix,
+                first.delivery
+            ));
+        }
+        self.next = (self.next + r.statuses.len()).min(self.prefixes.len());
+        if self.next < self.prefixes.len() {
+            return Sending::NextPage;
+        }
+        let done = |e: EndOfRibStatus| {
+            e == EndOfRibStatus::Sent
+                || (e == EndOfRibStatus::AwaitingReplay && self.no_complete_replay)
+        };
+        if s.session_queue_depth == 0 && done(s.ipv4.end_of_rib) && done(s.ipv6.end_of_rib) {
+            return Sending::Done;
+        }
+        Sending::Waiting(format!(
+            "End-of-RIB {:?}/{:?}, {} UPDATEs queued",
+            s.ipv4.end_of_rib, s.ipv6.end_of_rib, s.session_queue_depth
+        ))
+    }
+}
 
 async fn rpc<T, E: std::fmt::Display>(
     f: impl std::future::Future<Output = Result<T, E>>,
@@ -481,6 +648,23 @@ impl Driver {
         Ok(seq)
     }
 
+    /// Records the answer to an RPC that carried the entries `seqs`
+    /// (`What::Answered`), at the current time.
+    fn answered(&mut self, phase: &str, seqs: &[u64], ok: bool) -> Result<(), String> {
+        if seqs.is_empty() {
+            return Ok(());
+        }
+        let mut ranges: Vec<[u64; 2]> = Vec::new();
+        for &s in seqs {
+            match ranges.last_mut() {
+                Some(r) if r[1] + 1 == s => r[1] = s,
+                _ => ranges.push([s, s]),
+            }
+        }
+        self.record(now(), phase, What::Answered { seqs: ranges, ok })?;
+        self.flush()
+    }
+
     /// Flushes the ledger to disk.
     ///
     /// # Errors
@@ -578,6 +762,49 @@ impl Driver {
         }
     }
 
+    /// Waits until ironbgpd says it has handed the router's session the
+    /// whole wanted table (`TableSent`). A pacing step, not a verdict: a
+    /// scenario that stops ironbgpd before then cuts the table short, and
+    /// the next session's verdicts judge a table that was never whole.
+    /// Returns the seconds it took.
+    ///
+    /// # Errors
+    ///
+    /// When it does not within `timeout` seconds.
+    pub async fn wait_table_sent(&mut self, timeout: f64) -> Result<f64, String> {
+        let start = now();
+        let peer: std::net::IpAddr = ROUTER_V4.parse().map_err(|e| format!("{e}"))?;
+        let mut table = TableSent::new(
+            self.wanted.keys().map(ToString::to_string).collect(),
+            matches!(self.mutant, Some(Mutant::NoCompleteReplay(_))),
+        );
+        loop {
+            let page = table.page();
+            let last =
+                match rpc(self
+                    .client
+                    .get_export_status(peer, page, ExpectedScope::default()))
+                .await
+                {
+                    Ok(r) => match table.observe(&r) {
+                        Sending::Done => return Ok(now() - start),
+                        Sending::NextPage => None,
+                        Sending::Waiting(why) => Some(why),
+                    },
+                    Err(e) => Some(e),
+                };
+            if now() - start > timeout {
+                return Err(format!(
+                    "ironbgpd had not sent the router its table within {timeout} s: {}",
+                    last.unwrap_or_else(|| "still reading the prefixes' export status".into())
+                ));
+            }
+            if last.is_some() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
     /// What the mutant does to `req`: `None` to drop it, `Some(Ok(req))` to
     /// send it (perhaps changed), `Some(Err(()))` to delay it.
     fn mutate(&mut self, req: &Req) -> Option<Result<Req, ()>> {
@@ -599,6 +826,10 @@ impl Driver {
         match (m, req) {
             (Mutant::Drop(n), Req::Announce(p, _)) if hit(n) => {
                 self.mutated.push(format!("dropped announce {p}"));
+                None
+            }
+            (Mutant::Keep(n), Req::Withdraw(p)) if hit(n) => {
+                self.mutated.push(format!("dropped withdraw {p}"));
                 None
             }
             (Mutant::Community(n), Req::Announce(p, a)) if hit(n) => {
@@ -643,20 +874,143 @@ impl Driver {
         Ok(())
     }
 
+    /// As `apply`, but one RPC per route: `OriginateRoute` and
+    /// `WithdrawOriginatedRoute`, the single calls whose changes go ahead
+    /// of a pending batch (ADR-082). Announcements first, each answered
+    /// before the next is sent, then withdrawals.
+    ///
+    /// # Errors
+    ///
+    /// When an RPC fails or the ledger cannot be written.
+    pub async fn apply_singly(&mut self, phase: &str, reqs: Vec<Req>) -> Result<(), String> {
+        let (ann, wd): (Vec<Req>, Vec<Req>) = reqs
+            .into_iter()
+            .partition(|r| matches!(r, Req::Announce(..)));
+        for r in ann.into_iter().chain(wd) {
+            let t = now();
+            let (what, op) = match &r {
+                Req::Announce(p, a) => (
+                    What::Announce {
+                        prefix: *p,
+                        attrs: a.clone(),
+                    },
+                    "originate_route",
+                ),
+                Req::Withdraw(p) => (What::Withdraw { prefix: *p }, "withdraw_originated_route"),
+            };
+            let seq = self.record(t, phase, what)?;
+            self.flush()?;
+            let result = match &r {
+                Req::Announce(p, a) => {
+                    self.wanted.insert(*p, a.clone());
+                    rpc(self.client.originate_route(params(p, a)))
+                        .await
+                        .map(|_| ())
+                }
+                Req::Withdraw(p) => {
+                    self.wanted.remove(p);
+                    rpc(self.client.withdraw_originated_route(&p.to_string())).await
+                }
+            };
+            self.sent.insert(r.prefix(), seq);
+            self.rpcs.push(Rpc {
+                phase: phase.to_owned(),
+                op,
+                routes: 1,
+                t,
+                seconds: now() - t,
+                error: result.as_ref().err().cloned(),
+            });
+            self.answered(phase, &[seq], result.is_ok())?;
+            result.map_err(|e| format!("{phase}: {}: {e}", r.prefix()))?;
+        }
+        Ok(())
+    }
+
+    /// Asks for `reqs` (announcements) in one RPC that may pass ironbgpd's
+    /// own limit on originated routes. Refused, nothing of it enters the
+    /// ledger but a note: the controller was told it is not in place, so the
+    /// router must not have it either. Accepted, it is recorded with the time
+    /// before the call, as every request.
+    ///
+    /// # Errors
+    ///
+    /// When the call fails otherwise, or the ledger cannot be written.
+    pub async fn try_announce(&mut self, phase: &str, reqs: Vec<Req>) -> Result<Try, String> {
+        use ironbgp_client::error::ClientError;
+        let t = now();
+        let ps: Vec<_> = reqs
+            .iter()
+            .filter_map(|r| match r {
+                Req::Announce(p, a) => Some(params(p, a)),
+                Req::Withdraw(_) => None,
+            })
+            .collect();
+        let answer = tokio::time::timeout(RPC_TIMEOUT, self.client.originate_routes(ps))
+            .await
+            .map_err(|_| format!("{phase}: no answer"))?;
+        match answer {
+            Ok(_) => {
+                let mut seqs = Vec::new();
+                for r in reqs {
+                    let Req::Announce(p, a) = r else { continue };
+                    seqs.push(self.record(
+                        t,
+                        phase,
+                        What::Announce {
+                            prefix: p,
+                            attrs: a.clone(),
+                        },
+                    )?);
+                    self.wanted.insert(p, a);
+                }
+                self.answered(phase, &seqs, true)?;
+                Ok(Try::Accepted)
+            }
+            Err(ClientError::Rpc(s)) if format!("{:?}", s.code()) != "Unavailable" => {
+                let code = format!("{:?}", s.code());
+                self.note(phase, &format!("refused, {code}: {}", s.message()))?;
+                let limit = ClientError::Rpc(s)
+                    .origination_limit_exceeded()
+                    .and_then(|d| d.ipv4)
+                    .map(|l| l.max_routes);
+                Ok(Try::Refused { code, limit })
+            }
+            Err(e) => Err(format!("{phase}: {e}")),
+        }
+    }
+
+    /// Whether ironbgpd originates exactly the prefixes the controller wants.
+    ///
+    /// # Errors
+    ///
+    /// When the table cannot be read.
+    pub async fn originated_exact(&mut self) -> Result<bool, String> {
+        let held: std::collections::BTreeSet<String> = rpc(self.client.list_originated_routes())
+            .await?
+            .into_iter()
+            .map(|r| r.prefix.to_string())
+            .collect();
+        Ok(held == self.wanted.keys().map(ToString::to_string).collect())
+    }
+
     /// Records a change of the controller's desired set that it cannot send:
     /// the daemon is down. Nothing is sent; the next `replay` carries the
     /// result, as a controller's replay after a restart does. From the time
     /// recorded the router must come to that state (with Graceful Restart,
-    /// a withdrawal is taken at the next End-of-RIB, RFC 4724 §4.2).
+    /// a withdrawal is taken at the next End-of-RIB, RFC 4724 §4.2). A
+    /// `What::Untold` entry after them says so to the judge.
     ///
     /// # Errors
     ///
     /// When the ledger cannot be written.
     pub fn decide(&mut self, phase: &str, reqs: Vec<Req>) -> Result<(), String> {
         let t = now();
+        let mut seqs: Vec<[u64; 2]> = Vec::new();
         for r in reqs {
-            match &r {
+            let seq = match &r {
                 Req::Announce(p, a) => {
+                    self.wanted.insert(*p, a.clone());
                     self.record(
                         t,
                         phase,
@@ -664,14 +1018,20 @@ impl Driver {
                             prefix: *p,
                             attrs: a.clone(),
                         },
-                    )?;
-                    self.wanted.insert(*p, a.clone());
+                    )?
                 }
                 Req::Withdraw(p) => {
-                    self.record(t, phase, What::Withdraw { prefix: *p })?;
                     self.wanted.remove(p);
+                    self.record(t, phase, What::Withdraw { prefix: *p })?
                 }
+            };
+            match seqs.last_mut() {
+                Some(r) if r[1] + 1 == seq => r[1] = seq,
+                _ => seqs.push([seq, seq]),
             }
+        }
+        if !seqs.is_empty() {
+            self.record(t, phase, What::Untold { seqs })?;
         }
         self.flush()
     }
@@ -685,9 +1045,11 @@ impl Driver {
         phase: &str,
         reqs: Vec<Req>,
         cut: Option<CutAt>,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Vec<u64>), String> {
         let t = now();
         let mut out = Vec::new();
+        let mut recorded = Vec::new();
+        let mut sent = Vec::new();
         for r in reqs {
             let seq = self.record(
                 t,
@@ -713,12 +1075,16 @@ impl Driver {
                 Some(Err(())) => self.late.push((t + self.latency_limit + 5.0, seq, r)),
                 Some(Ok(m)) => {
                     self.sent.insert(m.prefix(), seq);
+                    sent.push(seq);
                     out.push(m);
                 }
             }
+            recorded.push(seq);
         }
         self.flush()?;
-        self.rpc(phase, out, cut).await
+        let result = self.rpc(phase, out, cut).await;
+        self.answered(phase, &sent, matches!(result, Ok(true)))?;
+        result.map(|finished| (finished, recorded))
     }
 
     /// One RPC for `reqs` (all of one kind). `Ok(false)` if it was cancelled.
@@ -869,7 +1235,7 @@ impl Driver {
         } else {
             CutAt::At(before.saturating_sub(reqs.len()))
         };
-        let finished = self.send(phase, reqs, Some(at)).await?;
+        let (finished, seqs) = self.send(phase, reqs, Some(at)).await?;
         self.reconnect()?;
         // What the daemon holds after the disconnect, before the resend: how
         // far the cancelled batch got.
@@ -890,9 +1256,12 @@ impl Driver {
             ),
         )?;
         // The same requests again: not new intents, so not recorded again.
-        for chunk in again.chunks(self.batch.max(1)) {
-            self.rpc(&format!("{phase}-resend"), chunk.to_vec(), None)
-                .await?;
+        let size = self.batch.max(1);
+        for (chunk, seqs) in again.chunks(size).zip(seqs.chunks(size)) {
+            let resend = format!("{phase}-resend");
+            let result = self.rpc(&resend, chunk.to_vec(), None).await;
+            self.answered(&resend, seqs, result.is_ok())?;
+            result?;
         }
         Ok(cut)
     }
@@ -918,9 +1287,10 @@ impl Driver {
     /// When the RPC fails.
     pub async fn set_export(&mut self, phase: &str, accept: bool) -> Result<(), String> {
         let t = now();
-        self.record(t, phase, What::ExportPolicy { accept })?;
+        let seq = self.record(t, phase, What::ExportPolicy { accept })?;
         self.flush()?;
         let r = rpc(self.client.set_export_default(ROUTER_V4, accept)).await;
+        self.answered(phase, &[seq], r.is_ok())?;
         self.rpcs.push(Rpc {
             phase: phase.to_owned(),
             op: "set_export_default",
@@ -965,7 +1335,9 @@ impl Driver {
                 tokio::time::sleep(Duration::from_secs_f64(wait)).await;
             }
             self.sent.insert(r.prefix(), seq);
-            self.rpc("delayed", vec![r], None).await?;
+            let result = self.rpc("delayed", vec![r], None).await;
+            self.answered("delayed", &[seq], result.is_ok())?;
+            result?;
         }
         Ok(())
     }
@@ -980,6 +1352,125 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ironbgpd's answer for `page` on session `generation`, End-of-RIB sent
+    /// and the session's queue empty: the state of a session that was
+    /// Established before the table was asked for. `owed` are the prefixes
+    /// still held back.
+    fn readback(
+        page: &[String],
+        generation: u64,
+        owed: &std::collections::BTreeSet<String>,
+    ) -> ExportReadback {
+        use ironbgp_client::types::{
+            ExportAction, ExportEligibility, ExportFamilyScope, ExportQueue, ExportScope,
+            ExportStatus,
+        };
+        let family = ExportFamilyScope {
+            negotiated: true,
+            selection_deferred: false,
+            end_of_rib: EndOfRibStatus::Sent,
+        };
+        ExportReadback {
+            scope: ExportScope {
+                peer: ROUTER_V4.parse().unwrap(),
+                daemon_instance_id: DaemonInstanceId("a".into()),
+                config_generation: 1,
+                established: true,
+                session_generation: generation,
+                ipv4: family,
+                ipv6: family,
+                session_queue_depth: 0,
+            },
+            statuses: page
+                .iter()
+                .map(|p| ExportStatus {
+                    prefix: p.parse().unwrap(),
+                    selected: None,
+                    selected_next_hop: None,
+                    originated: None,
+                    eligibility: ExportEligibility::Eligible,
+                    export_next_hop: None,
+                    delivery: if owed.contains(p) {
+                        ExportDelivery::Queued {
+                            queue: ExportQueue::Mrai,
+                            action: ExportAction::Announce,
+                            walk: None,
+                        }
+                    } else {
+                        ExportDelivery::Sent
+                    },
+                    outbound_next_hop: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn table(n: u128) -> Vec<String> {
+        let net = Net::parse("198.18.0.0/15").unwrap();
+        (0..n).map(|i| net.nth(32, i).to_string()).collect()
+    }
+
+    /// The first stop follows `bulk` on a session whose End-of-RIB went
+    /// before it: with nothing in the session's queue for a moment, one
+    /// prefix held by MRAI, on the last page, still keeps the table unsent.
+    #[test]
+    fn a_prefix_still_owed_keeps_the_table_unsent_after_end_of_rib() {
+        let prefixes = table(2500);
+        let mut t = TableSent::new(prefixes.clone(), false);
+        let owed = std::iter::once(prefixes[2499].clone()).collect();
+        for _ in 0..2 {
+            let page = t.page();
+            assert_eq!(page.len(), STATUS_PAGE);
+            assert_eq!(t.observe(&readback(&page, 1, &owed)), Sending::NextPage);
+        }
+        let page = t.page();
+        assert_eq!(page, prefixes[2048..]);
+        let r = t.observe(&readback(&page, 1, &owed));
+        assert!(
+            matches!(&r, Sending::Waiting(w) if w.contains("1 of 452")),
+            "{r:?}"
+        );
+        let page = t.page();
+        assert_eq!(page, prefixes[2048..], "asked about again");
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(t.observe(&readback(&page, 1, &none)), Sending::Done);
+    }
+
+    /// Pages seen handed to one session count for nothing on the next.
+    #[test]
+    fn a_new_session_starts_the_table_again() {
+        let none = std::collections::BTreeSet::new();
+        let mut t = TableSent::new(table(1500), false);
+        let page = t.page();
+        assert_eq!(t.observe(&readback(&page, 1, &none)), Sending::NextPage);
+        let page = t.page();
+        let r = t.observe(&readback(&page, 2, &none));
+        assert!(matches!(r, Sending::Waiting(_)), "{r:?}");
+        assert_eq!(t.page(), table(1024));
+    }
+
+    /// The scope still counts: End-of-RIB owed, or UPDATEs in the queue.
+    #[test]
+    fn end_of_rib_and_the_session_queue_keep_the_table_unsent() {
+        let none = std::collections::BTreeSet::new();
+        let see = |mutant: bool, f: &dyn Fn(&mut ExportReadback)| {
+            let mut t = TableSent::new(table(3), mutant);
+            let mut r = readback(&t.page(), 1, &none);
+            f(&mut r);
+            t.observe(&r) == Sending::Done
+        };
+        assert!(see(false, &|_| ()));
+        assert!(!see(false, &|r| r.scope.session_queue_depth = 1));
+        assert!(!see(false, &|r| r.scope.established = false));
+        let awaiting = |r: &mut ExportReadback| {
+            r.scope.ipv6.end_of_rib = EndOfRibStatus::AwaitingReplay;
+        };
+        assert!(!see(false, &awaiting));
+        assert!(see(true, &awaiting));
+        // Nothing wanted: the call still needs a prefix.
+        assert_eq!(TableSent::new(vec![], false).page().len(), 1);
+    }
 
     /// A victim is a prefix, so a later request for it cannot repair the
     /// defect: the control's verdict does not depend on the scenario.
@@ -1134,6 +1625,28 @@ mod tests {
         assert_eq!(Mutant::PartitionNoop(1).must_fail(), "judge.partition");
         assert_eq!(Mutant::PartitionOverrun(1).must_fail(), "judge.sessions");
         assert!(!Mutant::PartitionOverrun(1).per_family());
+        assert_eq!(
+            Mutant::parse("gr-retain-stop:1"),
+            Ok(Mutant::GrRetainStop(1))
+        );
+        assert_eq!(Mutant::GrRetainStop(1).must_fail(), "judge.gr.retained");
+        assert!(Mutant::GrRetainStop(1).per_family());
+        assert_eq!(
+            Mutant::parse("gr-unexpected-f:1"),
+            Ok(Mutant::GrUnexpectedF(1))
+        );
+        assert_eq!(Mutant::GrUnexpectedF(1).must_fail(), "judge.gr.open");
+        assert!(!Mutant::GrUnexpectedF(1).per_family());
+        assert_eq!(Mutant::parse("keep:2"), Ok(Mutant::Keep(2)));
+        assert_eq!(Mutant::Keep(2).must_fail(), "judge.rib.set");
+        assert_eq!(Mutant::parse("short-read:2"), Ok(Mutant::ShortRead(2)));
+        assert!(Mutant::parse("short-read:3").is_err());
+        assert_eq!(Mutant::ShortRead(1).must_fail(), "harness.router_read");
+        assert!(!Mutant::ShortRead(1).per_family());
+        assert_eq!(Mutant::parse("router-limit:2"), Ok(Mutant::RouterLimit(2)));
+        assert!(Mutant::parse("router-limit:3").is_err());
+        assert_eq!(Mutant::NoOwnLimit(1).must_fail(), "judge.limit.own");
+        assert!(!Mutant::LimitNoWithdraw(1).per_family());
         assert!(Mutant::parse("drop:0").is_err());
         assert!(Mutant::parse("drop").is_err());
         assert!(Mutant::parse("teleport:2").is_err());

@@ -22,9 +22,13 @@
 #   docker build --target ironbgpd -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t ironbgp-e2e:latest .
 #   docker build --target mock-rtr -f tools/ironbgp-e2e/Dockerfile.ironbgpd -t ironbgp-mock-rtr-test:latest .
 
+# Both base images are pinned by digest, each in one place (#239). Dependabot
+# proposes new digests (.github/dependabot.yml); by hand, take the `Digest:` of
+# `docker buildx imagetools inspect <image>:<tag>`.
+
 # ── Stage 1: compile (shared by every stage below) ────────────────────────────
 
-FROM rust:1.88-slim-bookworm AS builder
+FROM rust:1.88-slim-bookworm@sha256:38bc5a86d998772d4aec2348656ed21438d20fcdce2795b56ca434cf21430d89 AS builder
 
 # protoc is required by prost-build's code-generation step.
 # mold speeds up the final link step of the cargo build below (CI-only,
@@ -43,6 +47,13 @@ ARG CARGO_PROFILE=debug
 # CARGO_FEATURES: empty (default) for every published and e2e image. The lab
 # judge's controls build one image with `ironbgpd/lab-mutants` (#287).
 ARG CARGO_FEATURES=""
+
+# A release build embeds the list of crates it was built from (cargo auditable),
+# which is how the SBOM and the vulnerability scan of the published image see
+# them (.github/workflows/publish.yml). Before the sources, to stay cached.
+RUN if [ "$CARGO_PROFILE" = "release" ]; then \
+        cargo install cargo-auditable --version 0.7.8 --locked; \
+    fi
 
 # Copy workspace manifest and lock file first so dependency fetching is
 # cached as a separate layer — only invalidated when Cargo.lock changes.
@@ -72,16 +83,20 @@ COPY proto/               proto/
 # (ironbgpd's own bin target doesn't share any of those names, and cargo
 # does not error when a --bin name simply doesn't apply to a given package).
 RUN if [ "$CARGO_PROFILE" = "release" ]; then \
-        cargo build --release -p ironbgpd -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
-            --bin ironbgpd --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
+        cargo auditable build --release -p ironbgpd -p ironbgp -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
+            --bin ironbgpd --bin ironbgp --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
             --bin mock_bgp_fault_peer --bin mock_bgp_collision_peer --bin mock_bgp_gr_peer \
             --bin mock_bgp_attr_peer --bin mock_bgp_as4path_peer; \
     else \
-        cargo build -p ironbgpd -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
-            --bin ironbgpd --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
+        cargo build -p ironbgpd -p ironbgp -p ironbgp-e2e ${CARGO_FEATURES:+--features $CARGO_FEATURES} \
+            --bin ironbgpd --bin ironbgp --bin mock_rtr_server --bin mock_bgp_peer --bin mock_bgp_dialer \
             --bin mock_bgp_fault_peer --bin mock_bgp_collision_peer --bin mock_bgp_gr_peer \
             --bin mock_bgp_attr_peer --bin mock_bgp_as4path_peer; \
     fi
+
+# ── The runtime stages' base image ────────────────────────────────────────────
+
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-base
 
 # ── mock-rtr runtime ───────────────────────────────────────────────────────────
 #
@@ -91,7 +106,7 @@ RUN if [ "$CARGO_PROFILE" = "release" ]; then \
 # this test proves ironbgp-rpki's *decoder* against bytes it didn't
 # produce itself. See src/bin/mock_rtr_server.rs for the exact scenario.
 
-FROM debian:bookworm-slim AS mock-rtr
+FROM runtime-base AS mock-rtr
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends netcat-openbsd \
@@ -118,7 +133,7 @@ ENTRYPOINT ["mock_rtr_server"]
 # ironbgp-session's encoder here is the right call (unlike mock-rtr,
 # which hand-rolls its wire format for decoder-independence reasons).
 
-FROM debian:bookworm-slim AS mock-bgp-peer
+FROM runtime-base AS mock-bgp-peer
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends netcat-openbsd \
@@ -149,7 +164,7 @@ ENTRYPOINT ["mock_bgp_peer"]
 # the test drives synchronization by polling ironbgpd's own gRPC state
 # instead of a container healthcheck.
 
-FROM debian:bookworm-slim AS mock-bgp-dialer
+FROM runtime-base AS mock-bgp-dialer
 
 ARG CARGO_PROFILE=debug
 COPY --from=builder /workspace/target/${CARGO_PROFILE}/mock_bgp_dialer /usr/local/bin/mock_bgp_dialer
@@ -158,14 +173,14 @@ ENTRYPOINT ["mock_bgp_dialer"]
 
 # ── mock-bgp-fault-peer runtime ─────────────────────────────────────────────────
 #
-# Adversarial BGP peer for the ironbgp-e2e fault-injection tests
-# (TODO.md Tier 3 #11). Listens like mock-bgp-peer, but on each connection
+# Adversarial BGP peer for the ironbgp-e2e fault-injection tests.
+# Listens like mock-bgp-peer, but on each connection
 # replays one of several corrupt-byte/malformed-message scenarios selected by
 # its CLI argument (see src/bin/mock_bgp_fault_peer.rs). The scenario name is
 # passed at container-start time via `.with_cmd([scenario])`, mirroring how
 # mock-bgp-dialer already receives its dial target as a CLI arg.
 
-FROM debian:bookworm-slim AS mock-bgp-fault-peer
+FROM runtime-base AS mock-bgp-fault-peer
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends netcat-openbsd \
@@ -196,7 +211,7 @@ ENTRYPOINT ["mock_bgp_fault_peer"]
 # container-start time via `.with_cmd([scenario])`, mirroring
 # mock-bgp-fault-peer.
 
-FROM debian:bookworm-slim AS mock-bgp-gr-peer
+FROM runtime-base AS mock-bgp-gr-peer
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends netcat-openbsd \
@@ -231,7 +246,7 @@ ENTRYPOINT ["mock_bgp_gr_peer"]
 # src/bin/mock_bgp_attr_peer.rs). The role is passed at container-start time
 # via `.with_cmd([role])`, mirroring mock-bgp-gr-peer.
 
-FROM debian:bookworm-slim AS mock-bgp-attr-peer
+FROM runtime-base AS mock-bgp-attr-peer
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends netcat-openbsd \
@@ -263,7 +278,7 @@ ENTRYPOINT ["mock_bgp_attr_peer"]
 # see src/bin/mock_bgp_as4path_peer.rs). The role is passed at
 # container-start time via `.with_cmd([role])`, mirroring mock-bgp-attr-peer.
 
-FROM debian:bookworm-slim AS mock-bgp-as4path-peer
+FROM runtime-base AS mock-bgp-as4path-peer
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends netcat-openbsd \
@@ -294,7 +309,7 @@ ENTRYPOINT ["mock_bgp_as4path_peer"]
 # src/bin/mock_bgp_collision_peer.rs), passed at container-start time via
 # `.with_cmd([...])`.
 
-FROM debian:bookworm-slim AS mock-bgp-collision-peer
+FROM runtime-base AS mock-bgp-collision-peer
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends netcat-openbsd \
@@ -316,49 +331,67 @@ ENTRYPOINT ["mock_bgp_collision_peer"]
 
 # ── ironbgpd runtime (default stage — see the note at the top of this file) ─
 
-FROM debian:bookworm-slim AS ironbgpd
+FROM runtime-base AS ironbgpd
 
-# netcat-openbsd: nc for the HEALTHCHECK's /readyz request.
+# netcat-openbsd: nc for the HEALTHCHECK's requests.
 # iproute2: ss(8) for the HEALTHCHECK, and ip-route(8) for FIB e2e tests
 # (verify RTPROT_BGP routes installed).
+# upgrade: Debian's security fixes since the base image was built. publish.yml
+# builds this stage without its cache, so a published image has them all.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends netcat-openbsd iproute2 \
     && rm -rf /var/lib/apt/lists/*
 
 ARG CARGO_PROFILE=debug
 COPY --from=builder /workspace/target/${CARGO_PROFILE}/ironbgpd /usr/local/bin/ironbgpd
+# The client, so that `docker exec <container> ironbgp ...` works without a Rust
+# toolchain; `just demo` relies on it.
+COPY --from=builder /workspace/target/${CARGO_PROFILE}/ironbgp /usr/local/bin/ironbgp
+COPY --chmod=755 tools/ironbgp-e2e/ironbgpd-healthcheck.sh /usr/local/bin/ironbgpd-healthcheck
 
-# 51200 — gRPC management API (mapped to a dynamic host port by testcontainers)
-EXPOSE 51200
+# Not root (#239): a fixed numeric user and group, so that a volume's owner
+# can be set before the container first starts and `runAsUser` and
+# `runAsNonRoot` checks have a number to compare. The daemon writes its state
+# beside its configuration file unless told otherwise (`fib_journal`,
+# `planned_restart_record`, and the sidecar of dynamic peers, which has no
+# setting), so the user owns /etc/ironbgpd, where
+# a configuration file mounted on its own then keeps that state, and
+# /var/lib/ironbgpd, for state that must outlive the container
+# (`restart_marker`).
+#
+# Capabilities: CAP_NET_BIND_SERVICE to listen on 179, CAP_NET_ADMIN to write
+# kernel routes. A process that is not root gets none from the runtime's
+# --cap-add or cap_add (they reach only its bounding set), so the binary
+# carries them as file capabilities, permitted but not effective (`=p`), and
+# raises them itself at startup (ironbgp_sys::capabilities). With the
+# effective bit (`=ep`) instead, the kernel would refuse to start it in any
+# container whose bounding set lacks NET_ADMIN, which a daemon with
+# `fib_install = false` does not need. The runtime still decides: only what
+# it leaves in the bounding set can be raised. setcap comes from libcap2-bin,
+# which iproute2 depends on.
+RUN groupadd --system --gid 10179 ironbgpd \
+    && useradd --system --uid 10179 --gid ironbgpd \
+        --home-dir /var/lib/ironbgpd --no-create-home --shell /usr/sbin/nologin ironbgpd \
+    && install -d -o ironbgpd -g ironbgpd -m 0750 /etc/ironbgpd /var/lib/ironbgpd \
+    && setcap cap_net_admin,cap_net_bind_service=p /usr/local/bin/ironbgpd
+USER 10179:10179
+WORKDIR /var/lib/ironbgpd
 
-# The port the HEALTHCHECK asks for /readyz on. Set `[daemon] health_port` to
-# it, or override it to match, e.g. `docker run -e IRONBGP_HEALTH_PORT=...`.
+# 50051 — the gRPC management API, at ironbgpd's default `grpc_port`. It listens
+# on loopback inside the container unless `[daemon.management] address` says
+# otherwise, and refuses any other address without mutual TLS or an explicit
+# `allow_insecure`.
+EXPOSE 50051
+
+# The port the HEALTHCHECK looks for the health listener on. Set `[daemon]
+# health_port` to it, or override it to match, e.g.
+# `docker run -e IRONBGP_HEALTH_PORT=...`. With no health listener the check asks
+# the management API, whose port IRONBGP_GRPC_PORT names when it is not the
+# default. Healthy means started and answering; `-e IRONBGP_HEALTHCHECK=ready`
+# also requires ready. The script says why that is not the default.
 ENV IRONBGP_HEALTH_PORT=9180
 
-# With a health listener on that port, healthy means ready: /readyz answers
-# 200. Without one (health_port not configured), only that something listens on
-# the gRPC port 51200, which says little. `ss` tells the two apart without
-# connecting, so a daemon too stuck to answer is not mistaken for one with no
-# health listener. The listener is bound before anything else at startup, and
-# the daemon exits if it cannot be bound or is lost. The fallback uses `ss` too
-# because `[daemon.management] address` need not include 127.0.0.1.
-#
-# /readyz is asked at the address `ss` shows, because `[daemon] health_address`
-# may be any address of the container. A wildcard is asked over loopback of its
-# family: `0.0.0.0` and the dual-stack `*` at 127.0.0.1, an IPv6-only `::` at ::1.
-HEALTHCHECK --interval=1s --timeout=3s --retries=30 \
-    CMD listen=$(ss -Hltn "sport = :$IRONBGP_HEALTH_PORT" | awk 'NR == 1 { print $4 }'); \
-        if [ -n "$listen" ]; then \
-            host=$(printf '%s' "${listen%:*}" | tr -d '[]'); \
-            case $host in \
-                '*' | 0.0.0.0) host=127.0.0.1 ;; \
-                ::) host=::1 ;; \
-            esac; \
-            printf 'GET /readyz HTTP/1.0\r\n\r\n' \
-                | nc -w 2 "$host" "$IRONBGP_HEALTH_PORT" \
-                | head -n 1 | grep -q ' 200 ' || exit 1; \
-        else \
-            ss -Hltn "sport = :51200" | grep -q . || exit 1; \
-        fi
+HEALTHCHECK --interval=1s --timeout=3s --retries=30 CMD ["ironbgpd-healthcheck"]
 
 ENTRYPOINT ["ironbgpd"]

@@ -12,7 +12,8 @@
 //!
 //! One line per change: `+` a route about to be held, `~` one about to be
 //! removed, `-` one no longer held. The file is rewritten when it has grown
-//! well past what it holds.
+//! well past what it holds. A journal in another format version is refused and
+//! left as it is (ADR-116).
 //!
 //! # When it cannot be written
 //!
@@ -37,7 +38,7 @@ use ironbgp_sys::{
     fib::{ImmediateNextHop, InterfaceIndex},
 };
 
-/// What every journal of this format begins with.
+/// What every journal of this format begins with, before the scope.
 const MAGIC: &str = "ironbgp-fib-journal 1";
 
 /// Rewrite once the file has this many lines and four times what it holds.
@@ -263,8 +264,42 @@ fn same_file(path: &Path, file: &File) -> bool {
     }
 }
 
+/// Whether `path` holds a journal of this format, whatever follows its header.
 fn is_ours(path: &Path) -> bool {
-    fs::read(path).is_ok_and(|bytes| bytes.starts_with(MAGIC.as_bytes()))
+    fs::read(path).is_ok_and(|bytes| {
+        let header = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+        check_format(&String::from_utf8_lossy(header)).is_ok()
+    })
+}
+
+/// Whether a start could use the journal at `path`, for `ironbgpd check`.
+/// Changes nothing.
+///
+/// # Errors
+///
+/// As [`FibJournal::open`] fails on what the file holds.
+pub(crate) fn check(path: &Path, scope: &str) -> io::Result<()> {
+    read(path, &format!("{MAGIC} {scope}")).map(|_| ())
+}
+
+/// Refuses a first line that is not this format's. The version is compared
+/// whole: version 10 also begins with [`MAGIC`], and taken for a journal of
+/// another scope it would be replaced, and its routes forgotten.
+fn check_format(first: &str) -> io::Result<()> {
+    let version_of = |line: &str| {
+        let mut words = line.split(' ');
+        (words.next() == MAGIC.split(' ').next())
+            .then(|| words.next()?.parse::<u64>().ok())
+            .flatten()
+    };
+    let why = match (version_of(first), version_of(MAGIC)) {
+        (Some(found), Some(ours)) if found == ours => return Ok(()),
+        (Some(found), Some(ours)) => {
+            format!("it is in format version {found}, and this ironbgpd reads version {ours}")
+        }
+        _ => "the file is not a route journal".to_owned(),
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidData, why))
 }
 
 /// The routes recorded at `path`; none if there is no file yet.
@@ -320,8 +355,8 @@ fn rewrite<'a>(
 ///
 /// # Errors
 ///
-/// [`io::ErrorKind::InvalidData`] if `text` is not a journal, or a complete
-/// line cannot be read.
+/// [`io::ErrorKind::InvalidData`] if `text` is not a journal of this format's
+/// version, or a complete line cannot be read.
 fn replay(text: &str, header: &str) -> io::Result<HashSet<OwnedRoute>> {
     let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let mut held = HashSet::new();
@@ -330,9 +365,7 @@ fn replay(text: &str, header: &str) -> io::Result<HashSet<OwnedRoute>> {
     }
     let mut lines = text.split_inclusive('\n');
     let first = lines.next().unwrap_or_default().trim_end();
-    if !first.starts_with(MAGIC) {
-        return Err(invalid("the file is not a route journal".to_owned()));
-    }
+    check_format(first)?;
     if first != header {
         return Ok(held);
     }
@@ -540,6 +573,97 @@ mod tests {
         journal.record(&[null("192.0.2.0")], &[]).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().next(), Some("ironbgp-fib-journal 1 boot ns"));
+    }
+
+    /// `tests/formats/fib-journal-v1`, a journal an ironbgpd wrote (ADR-116),
+    /// and what it records.
+    const COMMITTED: &str = include_str!("../../tests/formats/fib-journal-v1");
+    const COMMITTED_SCOPE: &str = "00000000-0000-4000-8000-000000000000 net:[4026531840]";
+
+    fn committed_routes() -> [OwnedRoute; 3] {
+        [
+            route("192.0.2.0", via("10.0.0.1", 3, true)),
+            OwnedRoute {
+                destination: "2001:db8::".parse().unwrap(),
+                prefix_len: 48,
+                table: 254,
+                metric: 1024,
+                forwarding: via("fe80::1", 0, false),
+            },
+            null("198.51.100.0"),
+        ]
+    }
+
+    /// The committed journal names the same routes as ever, and the same
+    /// changes are still written as the same bytes, so that the version that
+    /// wrote it could read them back after a rollback.
+    #[test]
+    fn the_committed_journal_reads_and_writes_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let [unicast, unicast_v6, blackhole] = committed_routes();
+        let withdrawn = null("203.0.113.0");
+
+        fs::write(&path, COMMITTED).unwrap();
+        check(&path, COMMITTED_SCOPE).unwrap();
+        let (_, left) = FibJournal::open(&path, COMMITTED_SCOPE).unwrap();
+        assert_eq!(
+            left.into_iter().collect::<HashSet<_>>(),
+            HashSet::from([unicast, unicast_v6, blackhole])
+        );
+
+        fs::remove_file(&path).unwrap();
+        let (journal, _) = FibJournal::open(&path, COMMITTED_SCOPE).unwrap();
+        journal
+            .record(&[unicast, unicast_v6, blackhole, withdrawn], &[])
+            .unwrap();
+        journal.record(&[], &[withdrawn]).unwrap();
+        journal.removed(&withdrawn);
+        assert_eq!(fs::read_to_string(&path).unwrap(), COMMITTED);
+    }
+
+    /// Another version's journal names routes that are still in the kernel. It
+    /// is refused and left as it is, by `check` and by a start: taken for a
+    /// journal of another boot, which holds nothing, it would be replaced and
+    /// those routes forgotten. Version 10 also begins with version 1's text.
+    #[test]
+    fn a_journal_of_another_version_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        for version in ["2", "10", "0"] {
+            let text = COMMITTED.replacen("journal 1", &format!("journal {version}"), 1);
+            fs::write(&path, &text).unwrap();
+            for error in [
+                check(&path, COMMITTED_SCOPE).unwrap_err(),
+                FibJournal::open(&path, COMMITTED_SCOPE)
+                    .map(|_| ())
+                    .unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{version}");
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("version {version}, and")),
+                    "{error}"
+                );
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), text, "{version}");
+        }
+    }
+
+    /// The same while running: a journal of another version put in this one's
+    /// place is not overwritten by the recovery.
+    #[test]
+    fn recovery_does_not_replace_a_journal_of_another_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let (journal, _) = open(&path);
+        let other = COMMITTED.replacen("journal 1", "journal 10", 1);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &other).unwrap();
+        assert!(journal.failure().is_some());
+        assert!(journal.recover(&[null("192.0.2.0")]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), other);
     }
 
     #[test]

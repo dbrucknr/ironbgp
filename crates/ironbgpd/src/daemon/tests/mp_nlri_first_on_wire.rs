@@ -46,7 +46,7 @@ fn wire_type_codes(message: &[u8]) -> Vec<u8> {
 
 /// Every UPDATE queued for `peer`, each paired with its wire attribute order
 /// at `width`.
-fn drain_on_wire(
+pub(super) fn drain_on_wire(
     rxs: &mut HashMap<IpAddr, mpsc::Receiver<UpdateMessage>>,
     peer: Ipv4Addr,
     width: AsnWidth,

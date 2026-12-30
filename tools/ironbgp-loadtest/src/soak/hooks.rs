@@ -126,7 +126,8 @@ impl Requirements {
 /// The verdict and exit status of a `--reproduce` run.
 ///
 /// 0: as recorded (or, once required, working). 3: no longer fails, so it can
-/// be promoted. 2: cannot be run here. 1: anything else.
+/// be promoted. 2: cannot be run here, or did not reach the state it is for.
+/// 1: anything else.
 #[must_use]
 pub fn judge_reproduction(
     outcome: Option<&HookOutcome>,
@@ -135,6 +136,7 @@ pub fn judge_reproduction(
 ) -> (&'static str, u8) {
     match outcome {
         _ if broke => ("FAIL", 1),
+        Some(HookOutcome::NotMet(_)) => ("PRECONDITION NOT MET", 2),
         Some(HookOutcome::Xpass(_)) if required => ("PASS", 0),
         _ if required => ("FAIL", 1),
         Some(HookOutcome::Xfail(_)) => ("REPRODUCED", 0),
@@ -203,6 +205,14 @@ mod tests {
         assert_eq!(judge(&xfail, true), 1);
         assert_eq!(judge(&HookOutcome::Fail(String::new()), false), 1);
         assert_eq!(judge(&HookOutcome::Skipped(String::new()), false), 2);
+        // Not reaching the state is neither a pass nor the daemon's failure.
+        let not_met = HookOutcome::NotMet(String::new());
+        for required in [false, true] {
+            assert_eq!(
+                judge_reproduction(Some(&not_met), required, false),
+                ("PRECONDITION NOT MET", 2)
+            );
+        }
         assert_eq!(judge_reproduction(None, false, false).1, 1);
         assert_eq!(judge_reproduction(Some(&xfail), false, true).1, 1);
     }

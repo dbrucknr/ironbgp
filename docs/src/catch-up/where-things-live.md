@@ -19,15 +19,14 @@ does not copy them, so they stay the single source of truth.
 | Can it be deployed, and what still blocks it? | [PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md): the current assessment, blocking gates, and evidence recorded against each gate |
 | Which RFCs are implemented, by which crate, and how completely? | [RFC_REQUIREMENTS.md](https://github.com/dbrucknr/ironbgp/blob/main/RFC_REQUIREMENTS.md), one line per RFC, linking to each crate's `RFC.md` |
 | What did the clause-by-clause audit find? | [RFC_AUDIT.md](https://github.com/dbrucknr/ironbgp/blob/main/RFC_AUDIT.md) |
-| What is deferred or planned? | [TODO.md](https://github.com/dbrucknr/ironbgp/blob/main/TODO.md), [plans/](https://github.com/dbrucknr/ironbgp/blob/main/plans/README.md), and open [issues](https://github.com/dbrucknr/ironbgp/issues) |
+| What is deferred or planned? | Open [issues](https://github.com/dbrucknr/ironbgp/issues) |
 | What changed recently? | [changelog.d/](https://github.com/dbrucknr/ironbgp/tree/main/changelog.d) (not yet collected) and [CHANGELOG.md](https://github.com/dbrucknr/ironbgp/blob/main/CHANGELOG.md) |
 
 ## The route-origination deployment
 
 | Question | Document |
 |---|---|
-| What shape of deployment is being prepared, and its failure policy and latency targets? | [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md) |
-| How is the pilot run beside the existing daemon, and rolled back? | [PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md) |
+| How is a deployment described, and the pilot run beside the existing daemon and rolled back? | [Pilot](../deploy/pilot.md) |
 
 ## Testing and release
 

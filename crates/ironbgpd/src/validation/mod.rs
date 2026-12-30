@@ -19,7 +19,9 @@
 //! warning, not an error.
 
 mod asn;
+mod bmp;
 mod daemon;
+mod graceful_restart;
 mod host;
 mod listeners;
 mod peer;
@@ -27,7 +29,7 @@ mod report;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use host::{Host, OsHost, Paths, Replaced, check_paths};
+pub(crate) use host::{Host, OsHost, Paths, Replaced, check_paths, removed_store};
 pub(crate) use peer::{PeerContext, validate_peer};
 pub(crate) use report::{Report, Subject};
 
@@ -35,7 +37,8 @@ use crate::config::Config;
 
 impl Config {
     /// Checks everything that can be checked without touching the host, and
-    /// returns every problem found.
+    /// returns every problem found. The one thing it asks the host is whether
+    /// IPv6 sockets accept IPv4, which decides whether two listeners clash.
     ///
     /// Call it on the complete configuration — the file together with the
     /// peers restored from the sidecar — before anything is bound, spawned or
@@ -52,6 +55,8 @@ impl Config {
         }
         peer::check_unique(&self.peers, &mut report);
         listeners::check(&self.daemon, &mut report);
+        bmp::check(&self.bmp_stations, &mut report);
+        graceful_restart::check(self, &mut report);
         report
     }
 }

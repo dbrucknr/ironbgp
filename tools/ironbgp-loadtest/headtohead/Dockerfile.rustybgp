@@ -1,0 +1,22 @@
+# RustyBGP release binary, for the head-to-head benchmark
+# (tools/ironbgp-loadtest/HEADTOHEAD.md). RustyBGP implements GoBGP's gRPC
+# API and reads GoBGP's configuration format, so GoBGP's own CLI (the release
+# GoBGP image in this benchmark uses) queries it. Both tarballs are pinned by
+# version and SHA-256 (RustyBGP publishes no checksums; this one was taken on
+# 2026-12-22 from the v0.2.0 release asset).
+FROM debian:bookworm-slim AS fetch
+ARG RUSTYBGP_VERSION=0.2.0
+ARG RUSTYBGP_SHA256=fafc05cf933b5406eb5751ededc076f1eadf96df60f472e326b53d10eb682a7e
+ARG GOBGP_VERSION=4.12.0
+ARG GOBGP_SHA256=d8c13378acab82f2c962b1dc865b431f0c3f111cd027099f3b8da3f0a5ec6e8c
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates wget \
+ && rm -rf /var/lib/apt/lists/*
+RUN wget -q "https://github.com/osrg/rustybgp/releases/download/v${RUSTYBGP_VERSION}/rustybgp-v${RUSTYBGP_VERSION}-linux-x86_64.tar.gz" \
+ && echo "${RUSTYBGP_SHA256}  rustybgp-v${RUSTYBGP_VERSION}-linux-x86_64.tar.gz" | sha256sum -c - \
+ && tar xf "rustybgp-v${RUSTYBGP_VERSION}-linux-x86_64.tar.gz" \
+ && wget -q "https://github.com/osrg/gobgp/releases/download/v${GOBGP_VERSION}/gobgp_${GOBGP_VERSION}_linux_amd64.tar.gz" \
+ && echo "${GOBGP_SHA256}  gobgp_${GOBGP_VERSION}_linux_amd64.tar.gz" | sha256sum -c - \
+ && tar xf "gobgp_${GOBGP_VERSION}_linux_amd64.tar.gz" gobgp
+FROM debian:bookworm-slim
+COPY --from=fetch /rustybgpd /gobgp /usr/local/bin/
+CMD ["rustybgpd", "-f", "/etc/gobgp/gobgpd.conf"]

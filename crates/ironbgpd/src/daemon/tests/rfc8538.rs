@@ -70,6 +70,7 @@ fn make_state() -> DaemonState {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -306,7 +307,11 @@ fn operator_stop_always_flushes() {
         "unexpected CEASE on route announce"
     );
 
-    state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, false);
+    state.on_terminated(
+        IpAddr::V4(PEER_IP),
+        TerminationReason::OperatorStop(None),
+        false,
+    );
 
     let adj_len = state
         .adj_ribs_in
@@ -455,6 +460,7 @@ fn notification_flushes_when_local_daemon_has_no_gr() {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,

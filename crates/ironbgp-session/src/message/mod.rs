@@ -7,6 +7,10 @@ mod asn_width_tests;
 mod attr_frame;
 #[cfg(test)]
 mod attribute_flags_encode_tests;
+#[cfg(test)]
+mod attribute_order_tests;
+#[cfg(test)]
+mod attribute_wire_values_tests;
 mod decode_failure;
 mod error;
 mod header;
@@ -18,7 +22,10 @@ mod open;
 #[cfg(test)]
 mod outbound_bounds_tests;
 #[cfg(test)]
+mod partial_bit_tests;
+#[cfg(test)]
 mod prop_tests;
+mod reason;
 #[cfg(test)]
 mod rfc7606_attribute_tests;
 #[cfg(test)]
@@ -35,6 +42,7 @@ mod update;
 pub use asn_width::AsnWidth;
 pub use decode_failure::{DecodeFailure, DecodeFailureClass};
 pub use error::CodecError;
+pub(crate) use header::MARKER;
 pub use header::{MAX_LEN, MAX_LEN_EXTENDED, MessageType};
 pub use notification::{
     CeaseError, MsgHeaderError, NotificationError, NotificationMessage, OpenMsgError,
@@ -42,6 +50,7 @@ pub use notification::{
 };
 pub(crate) use open::encode_capability_value;
 pub use open::{Capability, GracefulRestartFamily, OpenMessage};
+pub use reason::{NotificationNames, PrefixLimit};
 pub use route_refresh::{RouteRefreshMessage, RouteRefreshSubtype};
 pub use shutdown::ShutdownCommunication;
 pub use size::{EncodeError, MessageSizeLimit};
@@ -88,6 +97,11 @@ impl<'a> Cursor<'a> {
         let v = self.data[self.pos];
         self.pos += 1;
         Ok(v)
+    }
+
+    /// The next octet, without consuming it.
+    fn peek_u8(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
     }
 
     fn read_u16(&mut self) -> Result<u16, CodecError> {
@@ -206,6 +220,8 @@ pub struct MalformedUpdate {
     /// duplicated `MP_REACH_NLRI`/`MP_UNREACH_NLRI`). Takes priority over
     /// `treat_as_withdraw` per §3(h)'s "strongest action" rule.
     pub session_reset: bool,
+    /// The message as received, header included, for diagnosis (RFC 7606 §6).
+    pub wire: Vec<u8>,
 }
 
 /// A decoded BGP message.
@@ -227,7 +243,15 @@ pub enum BgpMessage {
     /// [`FsmInput::MalformedUpdate`](crate::fsm::FsmInput::MalformedUpdate), which
     /// applies the RFC 4271 §8.2.2 state rules before any RFC 7606 recovery
     /// (treat-as-withdraw, attribute discard, or session reset).
-    MalformedUpdate(MalformedUpdate),
+    ///
+    /// Boxed: it is rare, and would otherwise make every message larger.
+    MalformedUpdate(Box<MalformedUpdate>),
+}
+
+impl From<MalformedUpdate> for BgpMessage {
+    fn from(m: MalformedUpdate) -> Self {
+        Self::MalformedUpdate(Box::new(m))
+    }
 }
 
 impl BgpMessage {
@@ -325,11 +349,12 @@ impl BgpMessage {
                     errors,
                     treat_as_withdraw,
                     session_reset,
-                } => Ok(Self::MalformedUpdate(MalformedUpdate {
+                } => Ok(Self::from(MalformedUpdate {
                     update,
                     errors,
                     treat_as_withdraw,
                     session_reset,
+                    wire: buf.to_vec(),
                 })),
             },
             MsgType::Notification => Ok(Self::Notification(NotificationMessage::decode(&mut cur)?)),
@@ -819,7 +844,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "MalformedUpdate is a decode-only variant")]
     fn test_malformed_update_encode_panics() {
-        let msg = BgpMessage::MalformedUpdate(MalformedUpdate {
+        let msg = BgpMessage::from(MalformedUpdate {
             update: UpdateMessage {
                 withdrawn: vec![],
                 attributes: vec![],
@@ -828,6 +853,7 @@ mod tests {
             errors: vec![],
             treat_as_withdraw: false,
             session_reset: false,
+            wire: vec![],
         });
         let _ = msg.encode();
     }

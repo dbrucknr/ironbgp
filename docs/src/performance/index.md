@@ -7,7 +7,10 @@
 
 **In short.** On one machine, over loopback, to one or two receiving routers,
 ironbgpd has been measured originating 1M to 3M IPv4 or IPv6 routes and sending
-them as a full table, while a controller blocked and unblocked single prefixes. Several
+them as a full table, while a controller blocked and unblocked single prefixes. It
+has been compared with six other open-source daemons taking full tables in from
+1 to 8 peers and sending up to 1M routes, and with GoBGP originating and sending
+3M. Several
 things a production deployment depends on have **not** been measured yet; they
 are listed below, and nothing on this page should be read as covering them.
 
@@ -17,16 +20,42 @@ below are copied by the build, not by hand.
 
 ## Measured
 
-### Re-measured on current `main` (2026-12-11)
+### Compared with other open-source daemons (2026-12-24)
 
-From [the 2026-12-11 report](../gen/results/2026-12-11-remeasure.md):
-`main` at `c6866d0`, the same harnesses, receivers and settings as the earlier
-reports, on the same machine, but confined to its 16 P-core threads on a host
-shared with other work. Each "before" is the latest published figure for the
-same scenario. That report also lists what got worse and what could not be
-compared.
+From [HEADTOHEAD.md](../gen/results/headtohead.md), which has the full tables,
+the method and the earlier results:
 
-{{#include ../gen/extract/capacity-2026-12-11-headline.md}}
+{{#include ../gen/extract/headtohead-findings.md}}
+
+Caveats, as recorded with the results:
+
+{{#include ../gen/extract/headtohead-caveats.md}}
+
+More: [Full-table inbound processing](inbound.md) (ironbgpd before and after
+its route-storage rework) and the older [synthetic stress test](stress.md).
+
+### Compared with GoBGP sending 3M routes (2026-12-22)
+
+From [the 2026-12-22 report](../gen/results/2026-12-22-remeasure.md#compared-with-other-open-source-daemons):
+ironbgpd at `5c71cc0` against BIRD, FRR and GoBGP taking full tables in, and
+against GoBGP originating and sending. Its figures for taking tables in are
+superseded by those above.
+
+{{#include ../gen/extract/comparison-2026-12-22.md}}
+
+### Re-measured on current `main` (2026-12-22)
+
+From [the 2026-12-22 report](../gen/results/2026-12-22-remeasure.md):
+`main` at `5c71cc0`, the same harnesses, receivers, settings and placement as
+2026-12-11 (the machine's 16 P-core threads), on a quiet host. Each "before"
+is the 2026-12-11 figure for the same scenario. 2026-12-11's host was busy, so
+part of each gain belongs to the host. That report also lists what got worse
+and what could not be compared.
+
+{{#include ../gen/extract/capacity-2026-12-22-headline.md}}
+
+The previous re-measure, on a busier host:
+[the 2026-12-11 report](../gen/results/2026-12-11-remeasure.md).
 
 ### Origination and sending a full table (2026-12-04)
 
@@ -51,26 +80,11 @@ flight. A sustained change rate has not been measured (see below).
 ### Every recorded capacity run
 
 The full `capacity.csv`, grouped by date, commit and machine, is rendered on
-[Capacity data](../gen/capacity.md). The earliest rows (2026-12-02) include
-GoBGP 4.12 as a second origination daemon, with the caveats in
-[that report](../gen/results/2026-12-02-capacity-3m.md); the later rows compare
-ironbgpd builds with each other.
-
-### Inbound against BIRD, FRR and GoBGP
-
-From [HEADTOHEAD.md](../gen/results/headtohead.md), measured 2026-12-11 on the
-same machine (first measured 2026-12-02; those results are kept there): the
-same full-table workload taken **in** from 1, 4 and 8 peers. It does not
-measure sending.
-
-{{#include ../gen/extract/headtohead-results.md}}
-
-Caveats, as recorded with the results:
-
-{{#include ../gen/extract/headtohead-caveats.md}}
-
-More: [Full-table inbound processing](inbound.md) (ironbgpd before and after
-its route-storage rework) and the older [synthetic stress test](stress.md).
+[Capacity data](../gen/capacity.md). The 2026-12-02 rows, and the `A2` rows
+of 2026-12-11 and 2026-12-22, include GoBGP 4.12 as a second origination
+daemon, with the caveats in
+[the 2026-12-02 report](../gen/results/2026-12-02-capacity-3m.md); the other
+rows compare ironbgpd builds with each other.
 
 ## Not yet measured
 
@@ -80,16 +94,17 @@ figures above.
 | Not measured | Why it matters | Where it is tracked |
 |---|---|---|
 | **Sustained change rate.** Millions of individual changes per second, or any sustained rate above the cadence above | A controller that changes many prefixes continuously needs a per-change rate, not a bulk load time | A planned limits sweep; see [PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md) |
-| **More than two receiving peers at scale** | Two receivers were measured at 1M, 2.9M and 3M on 2026-12-11; more were not, and receivers that drain at different speeds were not | [capacity.csv](../gen/capacity.md) (`Receivers` column) |
+| **More than two receiving peers at scale** | Two receivers were measured at 1M, 2.9M and 3M on 2026-12-11 and 2026-12-22; more were not, and receivers that drain at different speeds were not | [capacity.csv](../gen/capacity.md) (`Receivers` column) |
 | **Real router hardware** | The receiver was BIRD on the same host; the target router software may accept routes at a different pace. [`lab/xrd`](https://github.com/dbrucknr/ironbgp/blob/main/lab/xrd/README.md#results) measures Cisco XRd vRouter's control plane for anyone with an XRd licence (figures not published); on the release tested, routes sent during a full-table load reached its FIB only after the whole table | [#287](https://github.com/dbrucknr/ironbgp/issues/287) |
 | **Network delay and loss** | Loopback has none | The 2026-12-04 report's caveats |
-| **Soak** (hours to days) | The runs lasted about two minutes each | [#236](https://github.com/dbrucknr/ironbgp/issues/236), [#286](https://github.com/dbrucknr/ironbgp/issues/286); harness: `just soak` |
-| **Outbound head-to-head** against BIRD, FRR and GoBGP with the current code | HEADTOHEAD.md measures inbound only | [HEADTOHEAD.md](../gen/results/headtohead.md) |
+| **Soak** (hours to days) | The capacity runs lasted 1 to 7 minutes each | [#236](https://github.com/dbrucknr/ironbgp/issues/236), [#286](https://github.com/dbrucknr/ironbgp/issues/286); harness: `just soak` |
+| **Holo with a full table** | holod 0.9.0 panicked in every full-table run, so it has no result | [HEADTOHEAD.md](../gen/results/headtohead.md) |
+| **OpenBGPD and ExaBGP sending 1M routes** | Neither finished within 15 minutes with the way the harness loads them | [HEADTOHEAD.md](../gen/results/headtohead.md) |
 
 Whether the measured envelope is enough for a deployment is decided in
 [PRODUCTION_READINESS.md](https://github.com/dbrucknr/ironbgp/blob/main/PRODUCTION_READINESS.md);
 the latency targets come from
-[ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md#latency-targets).
+[Pilot, Parameters](../deploy/pilot.md#parameters).
 
 ## Method
 
@@ -111,5 +126,4 @@ build.
 - [Results index](../gen/results/index.md) and every dated report under it
 - [Capacity data](../gen/capacity.md)
 - [Head-to-head (inbound)](../gen/results/headtohead.md)
-- Historical: [ironbgp-stress baseline](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary),
-  [plans/performance-history.md](https://github.com/dbrucknr/ironbgp/blob/main/plans/performance-history.md)
+- Historical: [ironbgp-stress baseline](https://github.com/dbrucknr/ironbgp/blob/main/tools/ironbgp-stress/README.md#baseline-results-2026-06-17-apple-m2-max-release-binary)

@@ -110,6 +110,16 @@
 //! whichever sibling the multipath hash picks, and only for the slot that wins
 //! a full policy lookup, so it cannot target a given slot or sibling.)
 //!
+//! # The host's own addresses
+//!
+//! RFC 4271 §5.1.3: "A BGP speaker SHALL NOT install a route with itself as
+//! the next hop." The kernel keeps a `RTN_LOCAL` route for every address
+//! assigned to the host, in table `local` (`fib_add_ifaddr` in
+//! `net/ipv4/fib_frontend.c`, `addrconf_f6i_alloc` in `net/ipv6/route.c`), or in
+//! the VRF's table for an interface in one, and notifies its addition and
+//! removal like any other route's. So they are mirrored too, and
+//! [`RouteMirror::local_slots`] lists them. They never resolve anything.
+//!
 //! # Negative routes
 //!
 //! A lookup selects a route **before** it decides whether the destination is
@@ -529,6 +539,7 @@ const RTPROT_RA: u8 = 9;
 // ── Route types ───────────────────────────────────────────────────────────────
 
 /// `RTN_*` values from `<linux/rtnetlink.h>` (`RTN_UNICAST` is above).
+pub(super) const RTN_LOCAL: u8 = 2;
 const RTN_BLACKHOLE: u8 = 6;
 const RTN_UNREACHABLE: u8 = 7;
 const RTN_PROHIBIT: u8 = 8;
@@ -666,7 +677,7 @@ impl<'a, R> FibLookup<'a, R> {
 /// decision process. Negative routes must be used: a lookup selects the route
 /// before it looks at its type, so a negative route beneath a covering
 /// unicast route makes the covered destinations unreachable (issue #57).
-const fn tracked_kind(kind: u8, protocol: u8) -> Option<RouteKind> {
+pub(super) const fn tracked_kind(kind: u8, protocol: u8) -> Option<RouteKind> {
     if protocol == RTPROT_BGP {
         None
     } else {
@@ -867,6 +878,9 @@ pub(crate) trait MirroredRoute: Clone + PartialEq {
     /// The route's kind if lookups may use it at all, else `None`.
     fn tracked_kind(&self) -> Option<RouteKind>;
 
+    /// Whether the route delivers to this host (`RTN_LOCAL`).
+    fn is_local(&self) -> bool;
+
     /// Rank among the tracked routes of one slot; higher wins. Always medium
     /// for IPv4, which has no such ranking.
     fn preference(&self) -> RoutePreference;
@@ -883,6 +897,15 @@ pub(crate) trait MirroredRoute: Clone + PartialEq {
     /// match routes in `slot`.
     fn slot_matches(slot: &Self::Slot, addr: Self::Addr) -> bool;
 
+    /// Whether the order of a slot's routes is compared by
+    /// [`RouteMirror::differing`]. Not for IPv6: a dump lists an ECMP set as
+    /// one message, whatever other routes of its metric stand between the
+    /// siblings.
+    const ORDERED: bool;
+
+    /// The destination of a slot.
+    fn destination(slot: &Self::Slot) -> (IpAddr, u8);
+
     /// Lookup preference of a slot; smaller wins. Longest prefix first, then
     /// lowest priority, then lowest table ID so that ties are deterministic.
     fn slot_rank(slot: &Self::Slot) -> (Reverse<u8>, u32, u32);
@@ -898,6 +921,11 @@ fn hash_of(value: &impl Hash) -> u64 {
 impl MirroredRoute for KernelRouteV4 {
     type Slot = RouteSlotV4;
     type Addr = Ipv4Addr;
+    const ORDERED: bool = true;
+
+    fn destination(slot: &RouteSlotV4) -> (IpAddr, u8) {
+        (slot.dst.addr().into(), slot.dst.prefix_len())
+    }
 
     fn slot(&self) -> &RouteSlotV4 {
         &self.slot
@@ -919,6 +947,10 @@ impl MirroredRoute for KernelRouteV4 {
 
     fn tracked_kind(&self) -> Option<RouteKind> {
         tracked_kind(self.kind, self.protocol)
+    }
+
+    fn is_local(&self) -> bool {
+        self.kind == RTN_LOCAL
     }
 
     fn preference(&self) -> RoutePreference {
@@ -949,6 +981,11 @@ impl MirroredRoute for KernelRouteV4 {
 impl MirroredRoute for KernelRouteV6 {
     type Slot = RouteSlotV6;
     type Addr = Ipv6Addr;
+    const ORDERED: bool = false;
+
+    fn destination(slot: &RouteSlotV6) -> (IpAddr, u8) {
+        (slot.dst.addr().into(), slot.dst.prefix_len())
+    }
 
     fn slot(&self) -> &RouteSlotV6 {
         &self.slot
@@ -964,6 +1001,10 @@ impl MirroredRoute for KernelRouteV6 {
 
     fn tracked_kind(&self) -> Option<RouteKind> {
         tracked_kind(self.kind, self.protocol)
+    }
+
+    fn is_local(&self) -> bool {
+        self.kind == RTN_LOCAL
     }
 
     fn preference(&self) -> RoutePreference {
@@ -1008,6 +1049,8 @@ enum Entry<R> {
     Untracked {
         identity: u64,
         ecmp: bool,
+        /// One of the host's own addresses.
+        local: bool,
     },
 }
 
@@ -1024,6 +1067,7 @@ impl<R: MirroredRoute> Entry<R> {
             Self::Untracked {
                 identity: route.identity(),
                 ecmp: route.ecmp(),
+                local: route.is_local(),
             }
         }
     }
@@ -1035,8 +1079,30 @@ impl<R: MirroredRoute> Entry<R> {
         }
     }
 
+    fn identity(&self) -> u64 {
+        match self {
+            Self::Tracked { route: r, .. } | Self::Unconfirmed(r) => r.identity(),
+            Self::Untracked { identity, .. } => *identity,
+        }
+    }
+
+    /// What a lookup sees of the route beyond its identity; `None` if it does
+    /// not use it.
+    fn role(&self) -> Option<(RouteKind, RoutePreference)> {
+        self.tracked()
+            .map(|(route, kind)| (kind, route.preference()))
+    }
+
     fn is_tracked(&self) -> bool {
         matches!(self, Self::Tracked { .. })
+    }
+
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Unconfirmed(route) => route.is_local(),
+            Self::Untracked { local, .. } => *local,
+            Self::Tracked { .. } => false,
+        }
     }
 
     fn ecmp(&self) -> bool {
@@ -1089,8 +1155,8 @@ pub(crate) enum Position {
 /// slot's real order: a replacement displaces "the first alias", whatever it
 /// is. Lookups only visit slots that hold a tracked route.
 ///
-/// Every mutation returns `true` only when the tracked routes changed, so BGP
-/// route churn never signals a change.
+/// Every mutation returns `true` only when the tracked routes or the host's own
+/// addresses changed, so BGP route churn never signals a change.
 ///
 /// Two mirrors are equal when every slot holds the same routes in the same
 /// order, untracked identities included.
@@ -1099,6 +1165,8 @@ pub(crate) struct RouteMirror<R: MirroredRoute> {
     slots: HashMap<R::Slot, Group<R>>,
     /// Slots holding at least one tracked route.
     tracked: HashSet<R::Slot>,
+    /// Slots holding at least one route to the host itself (`RTN_LOCAL`).
+    local: HashSet<R::Slot>,
 }
 
 impl<R: MirroredRoute> Default for RouteMirror<R> {
@@ -1106,6 +1174,7 @@ impl<R: MirroredRoute> Default for RouteMirror<R> {
         Self {
             slots: HashMap::new(),
             tracked: HashSet::new(),
+            local: HashSet::new(),
         }
     }
 }
@@ -1131,25 +1200,63 @@ impl<R: MirroredRoute> RouteMirror<R> {
     #[cfg(test)]
     pub fn slot_order(&self, slot: &R::Slot) -> Vec<(u64, bool)> {
         self.slots.get(slot).map_or_else(Vec::new, |g| {
-            g.iter()
-                .map(|e| match e {
-                    Entry::Tracked { route, .. } => (route.identity(), true),
-                    Entry::Unconfirmed(r) => (r.identity(), false),
-                    Entry::Untracked { identity, .. } => (*identity, false),
-                })
-                .collect()
+            g.iter().map(|e| (e.identity(), e.is_tracked())).collect()
         })
     }
 
     /// Whether both mirrors hold the same tracked routes, slot by slot in
-    /// kernel order. Untracked routes (BGP, non-unicast) are ignored, as they
-    /// are by every lookup.
+    /// kernel order, and the same own addresses. Other untracked routes (BGP,
+    /// non-unicast) are ignored, as they are by every lookup.
     pub fn same_tracked(&self, other: &Self) -> bool {
         self.tracked == other.tracked
+            && self.local == other.local
             && self
                 .tracked
                 .iter()
                 .all(|slot| self.tracked_in(slot) == other.tracked_in(slot))
+    }
+
+    /// The slots in which this mirror gives a lookup, or the list of own
+    /// addresses, something other than `dumped` does: how many, and the
+    /// destination of one.
+    ///
+    /// `dumped` is a dump of the kernel that may leave out routes that no
+    /// lookup uses. Those are not compared, and neither is what a dump does
+    /// not say: the protocol of an IPv6 ECMP sibling
+    /// ([`KernelRouteV6::protocol_inferred`]), so whether it is tracked.
+    pub fn differing(&self, dumped: &Self) -> (usize, Option<(IpAddr, u8)>) {
+        let slots: HashSet<&R::Slot> = [self, dumped]
+            .into_iter()
+            .flat_map(|m| m.tracked.iter().chain(&m.local))
+            .collect();
+        let mut differing = slots.into_iter().filter(|slot| {
+            self.local.contains(*slot) != dumped.local.contains(*slot)
+                || !self.slot_agrees(dumped, slot)
+        });
+        let example = differing.next().map(R::destination);
+        (usize::from(example.is_some()) + differing.count(), example)
+    }
+
+    fn slot_agrees(&self, dumped: &Self, slot: &R::Slot) -> bool {
+        let entries = |m: &'_ Self| m.slots.get(slot).cloned().unwrap_or_default();
+        let (mut ours, mut theirs) = (entries(self), entries(dumped));
+        // The dump says that these exist, not what they are.
+        let unsaid: Vec<u64> = theirs
+            .iter()
+            .filter(|e| e.inferred().is_some())
+            .map(Entry::identity)
+            .collect();
+        ours.retain(|e| e.is_tracked() || unsaid.contains(&e.identity()));
+        theirs.retain(|e| e.is_tracked() || e.inferred().is_some());
+        if !R::ORDERED {
+            ours.sort_by_key(Entry::identity);
+            theirs.sort_by_key(Entry::identity);
+        }
+        ours.len() == theirs.len()
+            && ours.iter().zip(&theirs).all(|(our, their)| {
+                our.identity() == their.identity()
+                    && (their.inferred().is_some() || our.role() == their.role())
+            })
     }
 
     /// Tracked routes; within a slot in kernel order.
@@ -1158,6 +1265,11 @@ impl<R: MirroredRoute> RouteMirror<R> {
             .iter()
             .filter_map(|s| self.slots.get(s))
             .flat_map(|g| g.iter().filter_map(Entry::route))
+    }
+
+    /// The slots of the routes to the host itself, in no particular order.
+    pub fn local_slots(&self) -> impl Iterator<Item = &R::Slot> {
+        self.local.iter()
     }
 
     /// Returns `true` if the same kernel route is mirrored, tracked or not.
@@ -1227,8 +1339,23 @@ impl<R: MirroredRoute> RouteMirror<R> {
         })
     }
 
-    /// Recomputes `slot`'s tracked flag and drops it if empty.
+    /// What a caller is told of when it changes: the slot's tracked routes, and
+    /// whether it holds one of the host's own addresses.
+    fn visible_in(&self, slot: &R::Slot) -> (Vec<R>, bool) {
+        (self.tracked_in(slot), self.local.contains(slot))
+    }
+
+    /// Recomputes `slot`'s tracked and local flags and drops it if empty.
     fn settle(&mut self, slot: R::Slot) {
+        if self
+            .slots
+            .get(&slot)
+            .is_some_and(|g| g.iter().any(Entry::is_local))
+        {
+            self.local.insert(slot);
+        } else {
+            self.local.remove(&slot);
+        }
         match self.slots.get(&slot) {
             Some(g) if g.is_empty() => {
                 self.slots.remove(&slot);
@@ -1259,8 +1386,9 @@ impl<R: MirroredRoute> RouteMirror<R> {
         }
         let tracked = route.tracked_kind().is_some();
         let slot = *route.slot();
+        let was_local = self.local.contains(&slot);
         self.insert_entry(slot, Entry::new(route), at);
-        tracked
+        tracked || self.local.contains(&slot) != was_local
     }
 
     /// Adds `route`, or updates it in place if already mirrored. Used when the
@@ -1274,16 +1402,17 @@ impl<R: MirroredRoute> RouteMirror<R> {
         else {
             return self.insert(route, at);
         };
-        let before = self.tracked_in(&slot);
+        let before = self.visible_in(&slot);
         let group = self.slots.get_mut(&slot).expect("slot exists");
         group[i] = Entry::new(route);
         self.settle(slot);
-        self.tracked_in(&slot) != before
+        self.visible_in(&slot) != before
     }
 
     /// Removes exactly the kernel route `route`; other routes of the slot stay.
     pub fn remove(&mut self, route: &R) -> bool {
         let slot = *route.slot();
+        let was_local = self.local.contains(&slot);
         let Some(group) = self.slots.get_mut(&slot) else {
             return false;
         };
@@ -1292,7 +1421,7 @@ impl<R: MirroredRoute> RouteMirror<R> {
         };
         let removed = group.remove(i);
         self.settle(slot);
-        removed.is_tracked()
+        removed.is_tracked() || self.local.contains(&slot) != was_local
     }
 }
 
@@ -1312,10 +1441,10 @@ impl RouteMirror<KernelRouteV4> {
         if group.iter().any(|e| e.is(&new)) {
             return false;
         }
-        let before = self.tracked_in(&slot);
+        let before = self.visible_in(&slot);
         self.slots.get_mut(&slot).expect("slot exists")[0] = Entry::new(new);
         self.settle(slot);
-        self.tracked_in(&slot) != before
+        self.visible_in(&slot) != before
     }
 }
 
@@ -1344,7 +1473,7 @@ impl RouteMirror<KernelRouteV6> {
                 .iter()
                 .enumerate()
                 .any(|(i, e)| i != victim && e.ecmp());
-        let before = self.tracked_in(&slot);
+        let before = self.visible_in(&slot);
         let group = self.slots.get_mut(&slot).expect("slot exists");
         if had_siblings {
             // Siblings follow the victim (it is the group's first ECMP route),
@@ -1358,7 +1487,7 @@ impl RouteMirror<KernelRouteV6> {
         }
         group[victim] = Entry::new(new);
         self.settle(slot);
-        self.tracked_in(&slot) != before
+        self.visible_in(&slot) != before
     }
 
     /// Applies a fresh kernel description of one sibling set, read back from
@@ -1386,7 +1515,7 @@ impl RouteMirror<KernelRouteV6> {
             return false;
         };
         let slot = described.slot;
-        let before = self.tracked_in(&slot);
+        let before = self.visible_in(&slot);
         let Some(group) = self.slots.get_mut(&slot) else {
             return false;
         };
@@ -1415,7 +1544,7 @@ impl RouteMirror<KernelRouteV6> {
             }
         }
         self.settle(slot);
-        self.tracked_in(&slot) != before
+        self.visible_in(&slot) != before
     }
 }
 

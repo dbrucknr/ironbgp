@@ -164,6 +164,7 @@ fn request(prefix: &str, next_hop: &str, requirement: NextHopRequirement) -> Ori
         local_pref: None,
         med: None,
         next_hop_requirement: requirement as i32,
+        expect_daemon_instance_id: None,
     }
 }
 
@@ -570,6 +571,7 @@ async fn a_batch_with_an_unmet_exact_entry_originates_nothing() {
                 request("203.0.113.0/24", "10.99.0.1", POLICY),
                 request(PREFIX_V4, THIRD_PARTY_V4, EXACT),
             ],
+            expect_daemon_instance_id: None,
         }))
         .await
         .expect_err("the second entry cannot be honoured toward the rewriting peer");
@@ -622,7 +624,10 @@ async fn batch(
     routes: Vec<OriginateRouteRequest>,
 ) -> Result<proto::OriginateRoutesResponse, tonic::Status> {
     origination_service(Arc::clone(state))
-        .originate_routes(Request::new(OriginateRoutesRequest { routes }))
+        .originate_routes(Request::new(OriginateRoutesRequest {
+            routes,
+            expect_daemon_instance_id: None,
+        }))
         .await
         .map(tonic::Response::into_inner)
 }
@@ -784,6 +789,7 @@ async fn a_batch_is_answered_with_its_count_and_listed_per_peer() {
                 request(PREFIX_V6, THIRD_PARTY_V6, POLICY),
                 request(PREFIX_V4, THIRD_PARTY_V4, POLICY),
             ],
+            expect_daemon_instance_id: None,
         }))
         .await
         .unwrap()

@@ -282,6 +282,9 @@ async fn a_refused_change_removes_the_superseded_route() {
 /// knows, and is on record.
 fn check_all_ours_are_known(writer: &Ownership, kernel: &Kernel, record: &Record) {
     let known = writer.held_routes();
+    // Every destination here is IPv4.
+    let count = writer.held_count();
+    assert_eq!((count.v4, count.v6), (known.len(), 0));
     for (&(destination, prefix_len), slot) in kernel.slots.lock().unwrap().iter() {
         for entry in slot.iter().filter(|e| !e.stranger) {
             let same = |r: &OwnedRoute| {
@@ -632,6 +635,46 @@ fn step() -> impl Strategy<Value = Step> {
         (0usize..3, 0usize..4).prop_map(|(skip, fail)| Step::FailDeletes(skip, fail)),
         Just(Step::Cleanup),
     ]
+}
+
+/// The count is of the routes in the kernel, each family's own: a route is
+/// counted once however often it is written, and one that could not be deleted
+/// is counted until it is.
+#[tokio::test]
+async fn the_routes_held_are_counted_by_family() {
+    let count = |writer: &Ownership| {
+        let count = writer.held_count();
+        (count.v4, count.v6)
+    };
+    let v6: IpAddr = "2001:db8::".parse().unwrap();
+    let kernel = Kernel::default();
+    let (writer, _) = writer();
+    for to in [via(1), via(1), via(2), Forwarding::Blackhole] {
+        writer.set(&kernel, dst(1), 24, to).await.unwrap();
+        assert_eq!(count(&writer), (1, 0), "{to:?}");
+    }
+    writer
+        .set(&kernel, v6, 48, Forwarding::Blackhole)
+        .await
+        .unwrap();
+    assert_eq!(count(&writer), (1, 1));
+
+    // Another source's, and nothing: not held, so not counted.
+    kernel.put(dst(2), via(9));
+    writer.set(&kernel, dst(2), 24, via(1)).await.unwrap_err();
+    writer.remove(&kernel, dst(2), 24).await.unwrap();
+    writer.remove(&kernel, dst(3), 24).await.unwrap();
+    assert_eq!(count(&writer), (1, 1));
+
+    // A replacement and a withdrawal that cannot delete the old route.
+    *kernel.failing_deletes.lock().unwrap() = (0, usize::MAX);
+    writer.set(&kernel, dst(1), 24, via(3)).await.unwrap_err();
+    assert_eq!(kernel.slot(dst(1)).len(), 2);
+    writer.remove(&kernel, v6, 48).await.unwrap_err();
+    assert_eq!(count(&writer), (2, 1));
+    *kernel.failing_deletes.lock().unwrap() = (0, 0);
+    writer.cleanup(&kernel).await.unwrap();
+    assert_eq!(count(&writer), (0, 0));
 }
 
 proptest! {

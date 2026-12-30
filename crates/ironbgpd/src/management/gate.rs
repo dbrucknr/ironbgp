@@ -2,33 +2,77 @@
 //! any service sees it.
 
 use std::{
+    fmt,
     sync::Arc,
     task::{Context, Poll},
 };
 
 use futures::future::{Either, Ready, ready};
 use rustls::pki_types::CertificateDer;
-use tonic::{
-    Status,
-    body::Body,
-    transport::server::{TcpConnectInfo, TlsConnectInfo},
-};
+use tonic::{Status, body::Body};
 use tower_layer::Layer;
 use tower_service::Service;
 
 use super::{
     Lifecycle,
     access::{AccessPolicy, ClientIdentity, Denial, RpcAccess, required_access},
+    connections::Client,
 };
+use crate::supervision::log_limit::LogLimit;
 
 /// `None` lets every request through: the plaintext listener, which is only
 /// reachable from this host unless the operator opted out.
 #[derive(Clone)]
-pub(crate) struct AccessGate(Option<Arc<AccessPolicy>>, Lifecycle);
+pub(crate) struct AccessGate(Option<Arc<AccessPolicy>>, Lifecycle, Arc<DenialLog>);
 
 impl AccessGate {
     pub(crate) fn new(policy: Option<Arc<AccessPolicy>>, lifecycle: Lifecycle) -> Self {
-        Self(policy, lifecycle)
+        Self(policy, lifecycle, Arc::default())
+    }
+}
+
+/// Bounds the lines of denied requests, which a client can repeat at will: one
+/// limiter for each reason, so that one kind does not hide another (#651).
+#[derive(Default)]
+struct DenialLog {
+    no_certificate: LogLimit,
+    unknown_client: LogLimit,
+    read_only: LogLimit,
+}
+
+impl DenialLog {
+    /// Counts a denial, and logs it if its limiter lets it.
+    fn report(&self, denial: &Denial, method: &str, identities: Option<&[ClientIdentity]>) {
+        let (label, limit) = match denial {
+            Denial::NoCertificate => ("no_certificate", &self.no_certificate),
+            Denial::UnknownClient => ("unknown_client", &self.unknown_client),
+            Denial::ReadOnly => ("read_only", &self.read_only),
+        };
+        crate::metrics::on_management_request_denied(label);
+        let names = Names(identities.unwrap_or_default());
+        if let Some(denied) = limit.event() {
+            tracing::warn!(
+                method,
+                client = ?names,
+                reason = ?denial,
+                denied,
+                "management request denied"
+            );
+        } else {
+            // As many as a client sends: DEBUG (ADR-079).
+            tracing::debug!(method, client = ?names, reason = ?denial, "management request denied");
+        }
+    }
+}
+
+/// The names of a client, as a list, written only if the line is.
+struct Names<'a>(&'a [ClientIdentity]);
+
+impl fmt::Debug for Names<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(ToString::to_string))
+            .finish()
     }
 }
 
@@ -75,17 +119,11 @@ where
             return Either::Left(self.inner.call(request));
         };
         let path = request.uri().path();
-        let certificates = request
+        let identities = request
             .extensions()
-            .get::<TlsConnectInfo<TcpConnectInfo>>()
-            .and_then(TlsConnectInfo::peer_certs);
-        // The first certificate is the client's own; TLS has already verified
-        // that it chains to `client_ca`.
-        let identities = certificates
-            .as_deref()
-            .and_then(|chain| chain.first())
-            .map(certificate_identities);
-        let verdict = match &identities {
+            .get::<Client>()
+            .and_then(|client| client.identities.as_deref());
+        let verdict = match identities {
             None => Err(Denial::NoCertificate),
             Some(identities) => policy.authorize(identities, required_access(path)),
         };
@@ -93,17 +131,7 @@ where
             return Either::Left(self.inner.call(request));
         };
 
-        let names: Vec<String> = identities
-            .iter()
-            .flatten()
-            .map(ToString::to_string)
-            .collect();
-        tracing::warn!(
-            method = path,
-            client = ?names,
-            reason = ?denial,
-            "management request denied"
-        );
+        self.gate.2.report(&denial, path, identities);
         let status = match denial {
             Denial::NoCertificate => Status::unauthenticated("a client certificate is required"),
             Denial::UnknownClient => {
@@ -129,3 +157,7 @@ pub(crate) fn certificate_identities(certificate: &CertificateDer<'_>) -> Vec<Cl
         .chain(parsed.valid_uri_names().map(ClientIdentity::uri))
         .collect()
 }
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod tests;

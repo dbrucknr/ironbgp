@@ -17,6 +17,7 @@ its peers.
 - [Holding sessions until the controller has replayed](#holding-sessions-until-the-controller-has-replayed)
 - [The sidecar](#the-sidecar)
 - [Back up and restore](#back-up-and-restore)
+- [Compatibility between versions](#compatibility-between-versions)
 
 ## Persistence matrix
 
@@ -26,7 +27,7 @@ Every mutating RPC, what its response reports in `persistence`, and what the nex
 
 | RPC | Reports | After a restart | Restart test |
 |---|---|---|---|
-| `AddPeer`, address not in the config file | `DURABLE` (not confirmed) | the peer is back, with the settings `AddPeer` gave | `dynamic_peer_changes_survive_a_restart` |
+| `AddPeer`, address not in the config file | `DURABLE` (saved before the reply) | the peer is back, with the settings `AddPeer` gave | `dynamic_peer_changes_survive_a_restart` |
 | `AddPeer`, address in the config file | `EPHEMERAL` | the config file's settings apply | same |
 | `RemovePeer`, dynamic peer | `DURABLE` (not confirmed) | stays removed, and its stored policy changes are gone | same |
 | `RemovePeer`, peer in the config file | `EPHEMERAL` | **the peer returns**, with its stored policy changes | same, and `removing_a_static_peer_keeps_its_stored_restriction` |
@@ -36,7 +37,7 @@ Every mutating RPC, what its response reports in `persistence`, and what the nex
 | `SoftReset` | `NONE` | nothing to keep | |
 | `StartPeer` | `EPHEMERAL` | the release of a held-down session | A restarted daemon starts every session anyway |
 | `CompleteReplay` | `EPHEMERAL` | sessions are held again (with `replay_timeout`) | `a_replay_completed_for_an_earlier_process_releases_nothing` ([`tests/replay_gate.rs`](tests/replay_gate.rs)) |
-| `OriginateRoute` | `EPHEMERAL` | **not originated** (with `forwarding_state_after_crash`, written to the originated-route store first, as evidence for the F bit only: see below) | `originated_routes_are_lost_and_the_instance_id_changes` |
+| `OriginateRoute` | `EPHEMERAL` | **not originated** | `originated_routes_are_lost_and_the_instance_id_changes` |
 | `OriginateRoutes` | `EPHEMERAL` | **not originated** | same |
 | `WithdrawOriginatedRoute` | `EPHEMERAL` | nothing is originated either way | same |
 | `WithdrawOriginatedRoutes` | `EPHEMERAL` | nothing is originated either way | same |
@@ -45,11 +46,16 @@ Not RPCs, but runtime state an operator may rely on: a peer held down by a maxim
 **not** held after a restart (`a_max_prefix_latch_is_cleared_by_a_restart`). Received routes,
 counters and sessions are rebuilt from the peers.
 
-**`AddPeer` and `RemovePeer` are not confirmed.** They answer before the daemon has applied them
-([#182](https://github.com/dbrucknr/ironbgp/issues/182)). If the sidecar then cannot be
-written, the change is in effect but will be undone by a restart. The only signs are an `ERROR`
+**`AddPeer` is confirmed.** The peer is saved, then added, and only then answered. If it cannot be
+saved the call fails with `INTERNAL` and nothing is added, so in a directory the daemon cannot write
+no peer can be added at runtime. The exception is an address the config file names: the reply says
+`EPHEMERAL` and the next start uses the file's entry whatever was saved, so a failed write is only
+logged and counted.
+
+**`RemovePeer` is not confirmed.** It answers before the daemon has applied it. If the sidecar then
+cannot be written, the peer is gone but returns at the next restart. The only signs are an `ERROR`
 log line naming the peer and the counter `ironbgpd_sidecar_write_failures_total`. Alert on that
-counter. Policy changes are different: the call fails if they cannot be saved.
+counter.
 
 **Removing a peer the config file names does not last, by design.** The config file remains the
 record of those peers. The response says `EPHEMERAL` and the daemon logs a warning. To remove such
@@ -69,8 +75,8 @@ and are in force before any session starts.
   The client cannot tell which happened: read `ListStoredPolicies` before assuming either.
 - **The listing never shows half a change.** `ListStoredPolicies` waits for a write in progress,
   then lists what the sidecar holds and the daemon uses; a write that fails changes neither. It can
-  therefore take as long as the writes ahead of it. `RemovePeer` answers before it is applied
-  ([#182](https://github.com/dbrucknr/ironbgp/issues/182)), so a dynamic peer's entries leave
+  therefore take as long as the writes ahead of it. `RemovePeer` answers before it is applied,
+  so a dynamic peer's entries leave
   the listing only once its removal has been saved, which can be after `ListPeers` has stopped
   showing the peer: poll the listing itself.
 - **A stored change overrides the peer's definition**: its entry in the config file or, for a peer
@@ -136,6 +142,12 @@ Run a pass periodically and after any error:
    call `CompleteReplay` with that `daemon_instance_id`. It is safe after every completed pass.
    `FAILED_PRECONDITION` means the daemon has restarted since: start again.
 
+Send the `daemon_instance_id` from step 1 with every change as `expect_daemon_instance_id`
+(ADR-100). A daemon that has restarted since then refuses it, with `FAILED_PRECONDITION` and the
+detail `WrongDaemonInstance`, and applies nothing: start again at once. Without it the change
+succeeds on the new process, and the loss of every other route shows only in step 3 or in the
+next pass.
+
 After a timeout or a lost connection, **assume nothing**: the change may or may not have been made,
 and a late request may still be applied. Read again; convergence comes from repeating the loop.
 
@@ -167,10 +179,34 @@ why the loop compares the inventory.
 **The inventory and a successful call are not evidence that a peer has the routes.** On Linux a
 route whose next hop does not resolve in
 [`next_hop_table`](README.md#kernel-routing-tables) is held and listed, but not advertised.
-Check at the peers, and allow for the daemon's pacing: a *replacement* of a route already advertised to an
-external peer can wait up to 30 seconds (MinRouteAdvertisementInterval, RFC 4271 §9.2.1.1).
-Withdrawals are not delayed. ironbgpd also sends no `MULTI_EXIT_DISC` to external peers,
-whatever was set.
+Check at the peers, and allow for pacing where you configured it: to a peer with an
+`advertisement_interval` (none by default, ADR-091), a *replacement* of a route advertised to it
+less than that long ago waits until the interval ends. Withdrawals are not delayed.
+
+**At the limit** (`max_originated_routes_v4`/`_v6`, ADR-093) an origination that would pass it
+is refused whole with `RESOURCE_EXHAUSTED`, and nothing of it is applied; withdrawals are always
+accepted, so withdraw before originating. The limit is compared with what this process has
+originated, which is nothing at a start, so a limit lowered below the previous table does not stop
+a start, but the part of a replay that passes it is refused. Those blocks are not in place. Don't
+call `CompleteReplay` while part of the set is refused, unless the peers are meant to drop it:
+End-of-RIB removes what was not replayed.
+
+**Replacing a block by others that overlap it** (a /24 by its halves, or the reverse): originate
+the new routes, wait for the answer, then withdraw the old. The daemon sends a peer the withdrawal
+after the new routes, so no address is uncovered on the way, however far behind the peer is
+([ADR-101](../../DECISIONS.md#adr-101--overlapping-routes-an-address-stays-covered-while-one-route-replaces-another)).
+In the other order the gap is yours, and is sent as you made it. Two limits have to leave room,
+because the old and the new routes are there together for a while:
+
+- **the router's maximum-prefix limit.** A router over it may close the session, and then drops
+  everything ([operator guide](../../docs/src/operator-guide.md#the-api-driven-origination-profile)).
+  Leave room for the larger of the two tables plus the routes being replaced: 256 more
+  for a /24 split into /32s, as many again as the table if you replace all of it at once. Smaller
+  batches need less, but only if the router has read one before you make the next;
+- **the daemon's own** (above), as both are originated until you withdraw the old ones.
+
+A more specific route that *exempts* an address from the block around it is not covered: the block
+can arrive first, and the exemption can leave first.
 
 **Also replay what else is not saved**, and check `ListPeers` for dynamic peers you added, since a
 failed write for those is not reported to the caller.
@@ -181,33 +217,23 @@ and a restart in the middle of a pass.
 
 ## Graceful Restart does not preserve originated routes
 
-**Do not rely on Graceful Restart to carry originated routes across a daemon restart.** With
-`graceful_restart_time > 0` a peer holds them as stale while the daemon is down, for at most that
-long, and what happens when the session returns depends on the peer:
+A new process starts with none of the routes the old one originated, whatever Graceful Restart
+does; the controller sends them again. What Graceful Restart can do is have the *router* keep its
+copy meanwhile. By default it does not: how to set it up is in
+[Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md), and why, step by step, in
+[Restart and persistence](../../docs/src/how/restart.md).
 
-1. The new process's first OPEN to each peer has the Forwarding State (F) bit **clear**, because
-   startup removes the kernel routes of the previous run, and a stop on SIGTERM removed them
-   already unless `shutdown_mode = "retain"`. The exception is opt-in:
-   [`forwarding_state_after_restart`](#setting-the-f-bit-after-a-planned-restart-opt-in), after a
-   planned restart, and [`forwarding_state_after_crash`](#setting-the-f-bit-after-a-crash-opt-in),
-   after any restart with an intact originated-route store (`"store"`) or whose controller
-   completed its replay before any session (`"replay"`).
-2. [RFC 4724 §4.2](https://www.rfc-editor.org/rfc/rfc4724#section-4.2) then has the peer
-   "immediately remove all the stale routes" as soon as the session is re-established. RFC 8538 §4
-   relies on the same rule: with the bit clear "the relevant routes will be flushed".
-3. ironbgpd sends its initial update, which holds no originated routes yet, and End-of-RIB
-   (required even when there is nothing to send).
-4. The controller replays, and the peers learn the routes again.
-
-Observed:
+With the Forwarding State bit clear (the default), a peer following RFC 4724 §4.2 removes what it
+kept as the session returns. Observed:
 
 | Peer | Session re-established, End-of-RIB held back | How |
 |---|---|---|
 | BIRD 2.0.12 | routes removed **at once** | by hand, one run, `selection_deferral_time = 15` |
 | GoBGP 4.5.0 | routes **kept** until End-of-RIB; it does not read the F bit | `gobgp_keeps_retained_routes_until_end_of_rib` |
 
-FRR and hardware routers were not observed. In both runs the peer retained the routes while the
-daemon was down.
+In both runs the peer retained the routes while the daemon was down. FRR and an IOS-XR virtual
+router were observed later, in [`lab/frr-judge`](../../lab/frr-judge/README.md) and
+[`lab/xrd-restart`](https://github.com/dbrucknr/ironbgp/blob/66dc78f314324601b81850afa0ba6c6941ba7433/lab/xrd-restart/README.md#results) (since retired); no hardware router has been.
 
 So **holding End-of-RIB back does not preserve routes** with a peer that follows RFC 4724, though
 it happens to with GoBGP 4.5.0. `selection_deferral_time` is not a way to wait for a controller: it
@@ -294,35 +320,13 @@ Details:
 
 ### What it does for a Graceful Restart peer
 
-It **preserves no forwarding state and claims none**: the Graceful Restart capability is the same
-as without it, with the F bit clear on the first OPEN, unless
-[`forwarding_state_after_restart`](#setting-the-f-bit-after-a-planned-restart-opt-in) is on and
-the restart was planned. What changes is the order of events at a
-peer that retained the routes:
+It **preserves no forwarding state and claims none** by itself: the F bit stays clear on the first
+OPEN unless one of the two settings below is on. It changes the order of events: there is no session
+until the replay is in, so the peer keeps what it retained, and the first update then carries the
+whole replay. With F clear there is still a removal, as short as that update takes.
 
-1. While the daemon is down **and while it holds**, there is no session, so the peer keeps what it
-   retained.
-2. The session returns. A peer following RFC 4724 §4.2 removes the stale routes, and the first
-   update, which follows at once, brings back what was replayed. **There is still a removal**; it
-   is as short as the first update takes, not as long as the replay. If the timeout started the
-   session, what was not yet replayed stays missing until the controller sends it.
-3. With F set (a planned restart with the setting below), the peer instead keeps the stale routes
-   until our End-of-RIB, which waits for `CompleteReplay` even after a timeout, so a slow replay
-   lifts no block the controller then replays.
-
-**The Restart Time still runs while the daemon holds.** RFC 4724 §4.2: "If the session does not get
-re-established within the "Restart Time" that the peer advertised previously, the Receiving Speaker
-MUST delete all the stale routes from the peer that it is retaining." That value is the
-`graceful_restart_time` of the process that stopped. So the routes are retained only if
-
-> time down + time held + time to establish < `graceful_restart_time`
-
-where time held is at most `replay_timeout`. Choose `replay_timeout` well below
-`graceful_restart_time` less the longest downtime you expect. ironbgpd warns at startup if
-`replay_timeout` is not even less than `graceful_restart_time`; it cannot know the downtime.
-`graceful_restart_time` is at most 4095. A peer may bound retention further with its own timers.
-With `graceful_restart_time = 0` nothing is retained, and holding only avoids advertising a
-partial set.
+**The Restart Time still runs while the daemon holds**, so the hold must fit the
+[time budget](../../docs/src/deploy/graceful-restart.md#the-time-budget).
 
 ### What it costs
 
@@ -364,7 +368,7 @@ gone) and a hold outlasting the Restart Time (routes gone while still held).
 [`tests/replay_gate.rs`](tests/replay_gate.rs) checks what a peer is sent, including a replay paced
 to outlast the timeout and no End-of-RIB without `CompleteReplay`;
 [`tests/forwarding_state_after_restart.rs`](tests/forwarding_state_after_restart.rs) checks it
-with F set after a planned restart. FRR and hardware routers were not observed. GoBGP 4.12.0
+with F set after a planned restart. GoBGP 4.12.0
 (the version the e2e image pins) removes retained routes at the OPEN when F is clear, as RFC 4724
 §4.2 says, unlike the 4.5.0 recorded above.
 
@@ -373,31 +377,13 @@ with F set after a planned restart. FRR and hardware routers were not observed. 
 Off by default. ADR-027 in [`DECISIONS.md`](../../DECISIONS.md) has the RFC reasoning, its
 weaknesses, and the open questions.
 
-```toml
-[daemon]
-fib_install                    = false
-graceful_restart_time          = 300
-restart_marker                 = "/var/lib/ironbgpd/restart-marker"
-replay_timeout                 = 60
-shutdown_mode                  = "retain"
-forwarding_state_after_restart = true
-```
-
-With it, the first OPEN to each peer after a **planned restart** sets the Forwarding State bit for
-IPv4 and IPv6 unicast. A router following RFC 4724 §4.2 then keeps the blocks it retained until
-our End-of-RIB, instead of removing them as the session returns, and the replay hold makes
-End-of-RIB follow the replayed set:
-
-1. SIGTERM with `shutdown_mode = "retain"`: the router keeps our blocks stale (with "N" exchanged,
-   through the Cease; without, because no NOTIFICATION is sent). The stop writes the record:
-   `[daemon] planned_restart_record`, by default `<config file>.planned-restart`.
-2. The next start removes that file before any session exists, and holds the sessions.
-3. The controller replays and calls `CompleteReplay`. The session's first OPEN has F set; the
-   router keeps the stale blocks, replaces each as its UPDATE arrives, and at End-of-RIB removes
-   those still stale: the blocks the controller did not replay. If the replay outlasts
-   `replay_timeout`, the session starts at the timeout with what was replayed, and End-of-RIB
-   still waits for `CompleteReplay` (ADR-062): the router keeps the rest stale meanwhile, up to
-   its stale timer.
+`forwarding_state_after_restart = true` needs the same settings as
+[`"replay"`](../../docs/src/deploy/graceful-restart.md#the-ironbgpd-configuration), which covers planned
+restarts and crashes alike and needs no file. With it, the first OPEN to each peer after a
+**planned restart** sets the Forwarding State bit for IPv4 and IPv6 unicast, on the evidence of a
+record (`[daemon] planned_restart_record`, by default `<config file>.planned-restart`) that the
+stop writes and the next start removes before any session exists. What the router then does:
+[Planned restart](../../docs/src/how/restart.md#planned-restart-with-forwarding_state_after_restart).
 
 **What counts as planned.** Only a stop on SIGTERM or SIGINT that ran its shutdown with
 `retain` and the setting on. After a crash, a kill, a second signal, a `withdraw` stop or a stop
@@ -413,8 +399,8 @@ and what was done to the record. A record that a start could not remove is evide
 start, so that start taints it without needing the directory: it rewrites the file in place to
 `state = untrusted`, or failing that sets its modification time to the epoch. Reuse is
 prevented when either the removal or the taint succeeds. Only a record
-holding `state = planned` (written only by the stop) and no older than the advertised Restart Time
-is believed. Past that time the router has deleted the stale routes anyway (RFC 4724 §4.2).
+that says `state = planned` (written only by the stop) and nothing else, comments aside, and is no
+older than the advertised Restart Time is believed. Past that time the router has deleted the stale routes anyway (RFC 4724 §4.2).
 
 **Nothing at the record's path is followed, and its removal is flushed.** A symlink (or a
 directory, or anything that is not a regular file) at the record's path is not a record: it is
@@ -494,100 +480,43 @@ as the flush would have removed it. At 3M the difference is the dump, about 5 s 
 
 ### Setting the F bit after a crash (opt-in)
 
-Off by default. ADR-073 in [`DECISIONS.md`](../../DECISIONS.md) and its amendment have the RFC
-reasoning. Two modes, both refused without `graceful_restart_time > 0`, `replay_timeout > 0` and
-below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`.
+Off by default. ADR-073's amendments in [`DECISIONS.md`](../../DECISIONS.md) have the RFC
+reasoning. `forwarding_state_after_crash = "replay"` is refused without `graceful_restart_time > 0`,
+`replay_timeout > 0` and below the advertised Restart Time, `fib_install = false` and
+`shutdown_mode = "retain"`. Nothing is written to disk.
 
-#### `"replay"`: by configuration
-
-```toml
-[daemon]
-fib_install                  = false
-graceful_restart_time        = 300
-restart_marker               = "/var/lib/ironbgpd/restart-marker"
-replay_timeout               = 60
-shutdown_mode                = "retain"
-forwarding_state_after_crash = "replay"
-```
-
-RFC 4724 §4.1 lets configuration allow the bit ("Unless allowed via configuration"). With this
-mode the first OPEN to each peer sets F for IPv4 and IPv6 unicast after any restart, a crash
-included, provided the controller's `CompleteReplay` released the replay hold before any
-session started. Nothing is written to disk.
-
-What makes the claim safe is what a Graceful Restart peer relies on when it sees F = 1 (ADR-073's
-amendment):
-
-- **The complete set before End-of-RIB.** The sessions start only after `CompleteReplay`, so each
-  session's initial update is the whole replay, and its End-of-RIB follows it (ADR-062). The
-  peer's End-of-RIB sweep (RFC 4724 §4.2) removes exactly what the controller did not replay.
-- **The peer's stale timer,** which RFC 8538 §4.1 makes mandatory, if End-of-RIB never comes.
+How to set it: [Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md#the-ironbgpd-configuration).
+Why the claim is safe, and what the router does:
+[Restart and persistence](../../docs/src/how/restart.md#crash-with-forwarding_state_after_crash--replay).
 
 | How the replay hold ended | F of every first OPEN | End-of-RIB |
 |---|---|---|
 | `CompleteReplay` before the timeout | 1 | after the initial update |
 | The timeout (log: WARN `their first OPENs clear the Forwarding State bit`) | 0, for the life of the process, a peer added later included | withheld until a `CompleteReplay` (ADR-062) |
 
-**The worst case,** the same as an intact store's: a route the controller withdrew while the
-daemon was down stays at the peer until our End-of-RIB, or until the peer's stale timer if the
-controller never calls `CompleteReplay` (ADR-062 decision 4). RFC 8538 §4.1 lets a router
-disable its stale timer, so this mode is safe only where the receiving router's stale timer is
-enabled and finite: verify it, and record the value, for each deployment.
+**The worst case:** a route the controller withdrew while the daemon was down stays at the peer
+until our End-of-RIB, or until the peer's stale timer if the controller never calls
+`CompleteReplay` (ADR-062 decision 4). RFC 8538 §4.1 lets a router disable its stale timer, so this
+mode is safe only where the receiving router's stale timer is enabled and finite: verify it, and
+record the value, for each deployment.
 
-#### `"store"` (or `true`): on the evidence of a durable store
+#### Coming from a version with the originated-route store
 
-```toml
-[daemon]
-fib_install                 = false
-graceful_restart_time       = 300
-restart_marker              = "/var/lib/ironbgpd/restart-marker"
-replay_timeout              = 60
-shutdown_mode               = "retain"
-forwarding_state_after_crash = "store"
-# originated_route_store    = "/var/lib/ironbgpd/originated"   # default: <config>.originated
-```
+Earlier versions had a second mode, `"store"` (or `true`), which kept a copy of the originated
+routes on disk. It is gone (#569), and a configuration that asks for it is refused at startup and
+by `ironbgpd check`:
 
-ADR-073's amendment retires this mode once `"replay"` has been shown in the restart lab (#569).
-With it, every origination and withdrawal the API accepts is appended to the
-**originated-route store** and flushed to disk: an origination before it is applied, a
-withdrawal after, so the store never lacks a route the daemon originates. A start reads the store
-before any session; if every record is intact and the store is confirmed (below), the first
-OPEN to each peer sets F for IPv4 and IPv6 unicast, whether the previous process was stopped or
-killed. That is the evidence RFC 4724 §4.1 asks for: the routes this speaker had originated, all
-of them, survived the restart.
+- `forwarding_state_after_crash = "store"` or `true`: set `"replay"`. The difference: `"store"` set
+  F whether or not the controller finished its replay in time; `"replay"` clears F if
+  `replay_timeout` passes before `CompleteReplay`. Check that `replay_timeout` is long enough for
+  your whole table first.
+- `originated_route_store`: remove the line.
 
-**A new store is confirmed before it is believed** (#501). A start that finds no store, or one
-it cannot believe, begins a new one, which holds none of the routes a peer may still retain from
-an earlier process. The new store is marked unconfirmed, and becomes confirmed once every
-configured peer has had a session with this process: its first OPEN cleared F, so the peer
-removed what it retained (RFC 4724 §4.2). Log: INFO `the originated-route store is confirmed`.
-Until then, a crash or a start that fails (a port in use, say) leaves a store the next start
-does not believe. A session whose first OPEN set F because of a planned restart
-(`forwarding_state_after_restart`) tells the peer nothing, and does not confirm it. A configured
-peer that never comes up keeps it unconfirmed for the life of the process.
-
-What it does **not** do: the stored routes are not originated again and are not sent to any
-peer. The controller replays as always (the table is empty to it, `daemon_instance_id` changes,
-responses still say `EPHEMERAL`), and End-of-RIB waits for `CompleteReplay` (ADR-062). At a
-Graceful Restart router that kept our routes, the replay replaces them and End-of-RIB removes
-what the replay left out: a block withdrawn while the daemon was down lasts until then, or until
-the router's stale timer if `CompleteReplay` never comes.
-
-| At start | F | Log, `/readyz` |
-|---|---|---|
-| Store read intact and confirmed (a torn last record, an append a crash cut short, is dropped) | 1 | INFO `read intact` |
-| Store read intact, not confirmed: the start that began it ended before every peer had a session | 0 | WARN `did not believe the store before it` |
-| No store (first start, or one removed) | 0 | WARN `there is no originated-route store` |
-| A record damaged | 0 | ERROR; `originated_store_corrupt`; the file is kept at `<path>.corrupt` |
-| Unreadable, or not a regular file (a symlink is not followed) | 0 | ERROR; `originated_store_unusable` |
-| A write failed in the previous process (it invalidated the store) | 0 | as no store, plus the previous process's `originated_store_failed` |
-
-A failed write (a full disk) does not refuse the change: the store is invalidated, so the next
-start claims nothing, and stays off for this process. With any other value of the setting (off,
-or `"replay"`), each start removes a store at the path, so turning `"store"` on later cannot
-reuse a stale one. `CompleteReplay`
-compacts the store to the current routes; it is also compacted as it grows. Size its disk for
-about twice the originated table.
+The daemon never touches a store file an earlier version left. If one is at the old default path
+(`<config>.originated`), startup and `check` warn. **Delete it, and in any case before going back
+to that version**: it no longer matches what was originated, and the old version could set F
+because of it. Delete `<config>.originated.corrupt` too, if it is there. A store that
+`originated_route_store` put elsewhere is not looked for.
 
 ## The sidecar
 
@@ -615,14 +544,18 @@ base_ipv6 = "accept"
   and the directory is flushed. After a crash or power loss the file holds the old state or the
   new. A write reported as failed is undone. A leftover `dynamic_peers.tmp` from an interrupted
   write is ignored and replaced.
-- **Format versions.** Version 2 is current: it adds the peer key `advertisement_interval`
-  (ADR-091). A file is written as version 2 only when a dynamic peer sets that key, and as
-  version 1 otherwise, so a rollback to a build that reads only version 1 is refused (as
-  newer) only when it would lose the setting. The unversioned format of earlier releases is
-  still read and becomes version 1 or 2 at the next write.
-- **Going back to an earlier release loses stored policy.** Earlier releases ignore the `version`
-  key and `[[policy]]`, so they run **without the stored restrictions**, and their next write
-  deletes them. Put restrictions you cannot lose into the config file before a rollback.
+- **Format versions.** Version 4 is current. Version 2 added the peer key
+  `advertisement_interval` (ADR-091); version 3 adds `ebgp_multihop`, `ttl_security_hops`,
+  `idle_hold_time`, `max_idle_hold_time` and `automatic_retry_limit` (ADR-117); version 4 adds
+  `send_rate_limit` (ADR-123). A file is written
+  in the oldest version that has every key its peers set, so a rollback to a build that does not
+  read version 3 or 4 is refused (as newer) only when it would lose one of those settings. The other
+  settings `AddPeer` gained with ADR-117 have always been version 1 keys, and an older build that
+  reads the version applies them. The unversioned format of v0.1.0 is still read and gets a
+  version at the next write. What versions promise each other:
+  [Compatibility between versions](#compatibility-between-versions).
+- **Never go back to v0.1.0 with stored policy.** It ignores the `version` key and `[[policy]]`,
+  so it runs **without the stored restrictions**, and its next write deletes them.
 - **Startup fails** if the file exists but cannot be read, is not TOML, is empty or has no
   `peers` list, has a version newer than the daemon reads, has an unknown key, has an entry that
   is not a valid peer or policy, or has two entries for one thing. The file is left as it was, and
@@ -658,3 +591,77 @@ ironbgpd sidecar restore /etc/ironbgp/config.toml /var/backups/dynamic_peers.tom
 
 The commands read and write files only; there is no RPC for them, because the file holds
 passwords. Run them as the daemon's user, or `restore` leaves a sidecar the daemon cannot read.
+
+## Compatibility between versions
+
+The decision and its reasons: ADR-116 in [`DECISIONS.md`](../../DECISIONS.md). How to upgrade and go
+back with peers up:
+[the operator's guide](../../docs/src/operator-guide.md#upgrades-and-rollback).
+
+**The contract starts at the first release after v0.1.0**, and covers a move between one release and
+the next, in either direction. Nothing is promised to or from v0.1.0, across more than one release,
+or for a build that is not a release. Everywhere, a file this version cannot honour in full stops
+the start or is not believed; it is never half read.
+
+| | Upgrade | Rollback | Missing | Damaged |
+|---|---|---|---|---|
+| **Config file** | Every key and value the last release took is taken, or is refused by name with what to do instead, and the changelog says so. A default may change: read the changelog | **Refused** if it uses a key or value the older version lacks | Refused | Refused |
+| **Sidecar** | Read | Read, unless it holds a setting the older version lacks: then **refused** as newer | Nothing saved, and no warning | Refused |
+| **FIB journal** (`fib_install = true`) | Read: its routes are removed from the kernel | The same, or **refused** if its version number is another | Nothing recorded. BGP routes found in the table are warned about and left there | A bad line or header is refused. An empty file, or a header cut short after the version, counts as missing |
+| **Planned-restart record** | Believed if this version knows every line, else F = 0 | The same | F = 0 | F = 0 |
+| **Restart marker** | A restart, whatever it holds | The same | A first start | Not possible: only its existence counts |
+| **Management API** | An older client works unchanged | A newer client asks `GetFeatures` first, and refuses to send what the daemon lacks | | |
+| **Kernel routes** | Not adopted: removed at the start and installed again as they are learned | The same | | |
+
+"Refused" is exit status 1 before anything is bound, with the file left as it was, and
+`ironbgpd check` gives the same verdict. So the question "can this binary start on what is there
+now?" is answered by running **that** binary's `check`, before the running daemon is stopped.
+Metrics, log lines and the wording of messages are not covered.
+
+F = 0 is always allowed (RFC 4724 §4.1: the bit "can be set only if the forwarding state has indeed
+been preserved"). It costs the gap `forwarding_state_after_restart` exists to remove.
+`"replay"` reads no file, so it is unaffected by the version that ran before.
+
+### Changing a format
+
+The files in [`tests/formats/`](tests/formats) are what a release wrote or accepted. Tests read each
+one, and check that this version still writes the same.
+
+- **Never edit or delete a line there to make a test pass.** The failure means that a deployed
+  version's file is no longer read, or that it can no longer read ours.
+- **Config file:** add a new key to `config-every-key.toml` (a test asks for it). A renamed key
+  keeps its old spelling as an alias for at least one release; a removed one goes into
+  `REMOVED_KEYS` (`config.rs`), which says what to use instead, and its line in the fixture goes in
+  the same change.
+- **Sidecar:** a new key, or a new value of an old key, needs a new format version, written only
+  when it is used, and a new `dynamic_peers-v<N>.toml`.
+- **FIB journal:** any change to a line or the header needs a new version number. Go on reading the
+  last release's.
+- **Planned-restart record:** anything that limits what it claims must be a new line, not a comment.
+  Versions that do not know the line then clear F.
+- **Restart marker:** never give its contents a meaning.
+- **Until the next release is tagged** a format may still change without these rules, its file with
+  it: say so in the changelog.
+
+### Changing the management API
+
+- **Never remove, renumber, retype or rename** a field, an enum value or an RPC, and never reuse a
+  number. A field no longer wanted stays, documented as ignored. An incompatible API is a new package
+  (`ironbgp.v2`) served beside this one.
+- **Adding** a field, a message, an RPC or a `Feature` is always allowed.
+- **A new value of an enum that a response carries breaks older clients**: `ironbgp-client` fails the
+  whole call on a value it does not know, so that nothing is misreported. Add a field beside the old
+  one instead, or have the daemon send the value only for what a client asked for with a new field.
+- **A new scalar field in a request is `optional`** unless its zero value means exactly what its
+  absence does, so that the daemon can tell the two apart.
+- **A request field that asks for something needs a `Feature`.** proto3 lets an older daemon ignore
+  the field and answer `OK`. List it in `FEATURES` (`grpc.rs`), and have `ironbgp-client` ask before
+  sending. A listed feature is never taken out.
+- **An enum value a daemon does not know in a request is refused** with `INVALID_ARGUMENT`. One
+  place does not do so yet: the origination calls read an unknown `origin` as INCOMPLETE. Fix that
+  before adding a value to that enum.
+
+`the_api_still_has_everything_the_last_release_had` compares the compiled schema with
+`tests/formats/management-api.txt` on every CI run. It fails on a removal or a change and lets
+every addition pass, so the rules on additions are for the reviewer; additions become protected when the file is updated, which is a step of a release
+([RELEASING.md](../../RELEASING.md)).

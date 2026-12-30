@@ -122,10 +122,26 @@ impl CloseDrains {
         deadline: Instant,
     ) {
         let hold = self.hold.subscribe();
-        let expired = Arc::clone(&self.expired);
+        let expired = Expiry {
+            total: Arc::clone(&self.expired),
+            // Looked up now, before the session is reported Retired. Looked up
+            // when the drain expires, it could be the counter of a peer that
+            // was removed and added again meanwhile (#243).
+            of_peer: metrics::counter!(
+                "ironbgp_session_close_drain_expired_total",
+                "peer" => peer.ip().to_string()
+            ),
+        };
         self.tracker
             .spawn(drain(link, peer, deadline, hold, expired));
     }
+}
+
+/// What counts a drain that ran out of time.
+struct Expiry {
+    /// [`CloseDrains::expired`].
+    total: Arc<AtomicUsize>,
+    of_peer: metrics::Counter,
 }
 
 /// Reads and discards what the peer still sends on a connection whose sending
@@ -136,7 +152,7 @@ async fn drain<T: BgpTransport>(
     peer: SocketAddr,
     own: Instant,
     mut hold: watch::Receiver<Option<Instant>>,
-    expired: Arc<AtomicUsize>,
+    expired: Expiry,
 ) {
     let ended = {
         let reading = link.reader.discard_until_closed();
@@ -161,18 +177,14 @@ async fn drain<T: BgpTransport>(
         if ready_now(link.reader.discard_until_closed()).is_some() {
             return;
         }
-        expired.fetch_add(1, Ordering::SeqCst);
+        expired.total.fetch_add(1, Ordering::SeqCst);
         tracing::warn!(
             peer = %peer,
             "close drain expired, NOTIFICATION delivery not confirmed: the peer did not end \
              the connection within the close deadline, so it is closed unconfirmed, and \
              whatever the peer sends after the close has it reset"
         );
-        metrics::counter!(
-            "ironbgp_session_close_drain_expired_total",
-            "peer" => peer.ip().to_string()
-        )
-        .increment(1);
+        expired.of_peer.increment(1);
     }
 }
 

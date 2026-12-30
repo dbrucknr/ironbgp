@@ -48,6 +48,10 @@ topology:
     speaker:
       kind: linux
       image: ${IRONBGP_LAB_SPEAKER_IMAGE:=ironbgp-e2e:latest}
+      # For the entrypoint and the commands the lab runs in the container,
+      # which change its interfaces. The entrypoint starts ironbgpd as the
+      # image's own user (#239).
+      user: "0"
       network-mode: container:netns
       entrypoint: sh /lab/entrypoint.sh
       binds:

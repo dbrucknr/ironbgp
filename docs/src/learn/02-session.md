@@ -44,7 +44,7 @@ Connect │◀──────────────────────
 OpenSent│◀──────────── OPEN "AS 64497, hold 180, X, Y, Z" ──│
         │── KEEPALIVE "your hello is fine" ────────────────▶│
 OpenConf│◀────────────────────── KEEPALIVE "so is yours" ───│
-Estab.  │◀════════ UPDATEs, KEEPALIVEs every 30 s ═════════▶│
+Estab.  │◀════════ UPDATEs, KEEPALIVEs each ≤30 s ═════════▶│
         │                                                   │
         │── NOTIFICATION "Cease: shutting down" ───────────▶│  polite hang-up
         │                   or: silence for 90 s / TCP reset│  line goes dead
@@ -192,6 +192,14 @@ the session does **not** retry by itself. RFC 5492 §3 says such a peering
 "SHOULD NOT be re-established automatically", and `fn
 restarts_after_rejecting_open` encodes exactly that one exception.
 
+The peer can refuse *our* capabilities too. A speaker too old to know the
+Capabilities parameter answers with subcode 4, Unsupported Optional Parameter,
+and RFC 5492 §3 says to try again without it. ironbgp sends one such OPEN, unless
+the session would then lack something you configured, such as a BGP Role or
+Graceful Restart. A session it brings up carries IPv4 unicast only, and
+`ironbgp peer get` says so (`fn reason_to_keep_capabilities` in
+[`crates/ironbgp-session/src/fsm/open_retry.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/src/fsm/open_retry.rs)).
+
 Not every capability problem rejects the session. If the peer advertises at
 least one Multiprotocol capability but not IPv4 unicast, the session still
 comes up, and ironbgpd does not exchange IPv4 routes on it. A peer that
@@ -204,10 +212,15 @@ IPv4 unicast is negotiated with it (`fn negotiates_ipv4_unicast` in `capabilitie
 | Timer | Value in ironbgp | What it does |
 |---|---|---|
 | Hold timer | The smaller of the two proposals, or 0 if either proposed 0 (end of `fn validate_open`). Our proposal is `hold_time`, default 90 s (`fn default_hold_time` in `crates/ironbgpd/src/config.rs`) | If nothing arrives for this long, send NOTIFICATION code 4, Hold Timer Expired, and hang up |
-| Keepalive timer | A third of the hold time (`fn keepalive_interval`), as RFC 4271 §4.4 suggests | Send a KEEPALIVE |
-| Connect-retry timer | `connect_retry_time`, default 120 s (`DEFAULT_CONNECT_RETRY_TIME`), never below 1 s (`MIN_CONNECT_RETRY_TIME`) | Paces dialling in Connect and Active |
+| Keepalive timer | A third of the hold time (`fn keepalive_interval`), as RFC 4271 §4.4 suggests, less jitter, but at least 1 s | Send a KEEPALIVE |
+| Connect-retry timer | `connect_retry_time`, default 120 s (`DEFAULT_CONNECT_RETRY_TIME`), less jitter, never below 1 s (`MIN_CONNECT_RETRY_TIME`) | Paces dialling in Connect and Active |
 | Idle hold timer | 1 s, doubling for a peer that keeps failing, up to 60 s (`IdleHoldPolicy`, `fsm/idle_hold.rs`) | How long to stay in Idle before an automatic retry |
 | Send hold timer | The greater of 8 minutes and twice the hold time by default (`SendHoldTime`, RFC 9687) | If *we* cannot send anything to the peer for this long, give up: NOTIFICATION code 8 |
+
+Jitter keeps many sessions from sending or dialling at the same moment. Each
+time one of those two timers is set, its value is multiplied by a new random
+factor from 0.75 to 1.0 (RFC 4271 §10; `TimerJitter`, `transport/jitter.rs`),
+so with a hold time of 90 s a KEEPALIVE goes every 22.5 to 30 s.
 
 A hold time of 0 turns off both the hold and keepalive timers (`fn
 push_timer_actions`): a legal choice, but then only TCP notices a dead peer.
@@ -295,8 +308,10 @@ that equal identifiers are broken by the larger AS number. ironbgp's rule is
 Two details that are easy to get wrong, and that the code handles explicitly
 (`fn try_resolve_pending_candidate`):
 
-- In OpenSent we don't yet know the peer's identifier, so the decision is
-  deferred until its OPEN arrives, rather than guessed.
+- In OpenSent we don't yet know the peer's identifier on that connection, so
+  there is nothing to compare. If the second connection's OPEN comes first, the
+  session goes on over that one (`fn swap_with_candidate`). The first connection
+  waits for its own OPEN, and the rule is applied if it comes.
 - If the session is already Established and the peer negotiated Graceful
   Restart, a new incoming connection from the same identifier is taken as
   proof the old one died unseen, and replaces it with no NOTIFICATION
@@ -352,7 +367,8 @@ error: [daemon] hold_time: 2 is not allowed: the Hold Time MUST be zero or at le
 exit 1
 ```
 
-0 and 3 both print `ok (1 peer, 0 warnings)` and exit 0. 0 is legal: it turns
+0 and 3 both print `ok (1 peer, 2 warnings)` and exit 0 (the warnings are about
+settings a lab can leave out). 0 is legal: it turns
 the hold and keepalive timers off. The check is `fn check_hold_time`.
 
 </details>

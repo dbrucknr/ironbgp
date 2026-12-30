@@ -22,7 +22,7 @@ and decides which routes to install in the local routing table.
    it, it becomes the peer's candidate in Loc-RIB (the decision table); if policy rejects
    it, the peer's older candidate is withdrawn, because the new advertisement implicitly
    withdraws the old one (RFC 4271 §9). The same holds for an announcement dropped before
-   policy: an AS_PATH loop or our own address as NEXT_HOP leaves the peer with no candidate
+   policy: an AS_PATH loop or an address of this host as NEXT_HOP leaves the peer with no candidate
    (the ineligible route is kept in Adj-RIB-In), and AS 0 (RFC 7607), an `AS_SET` or
    `AS_CONFED_SET` (RFC 9774) or a syntactically invalid NEXT_HOP is treated as a
    withdrawal (RFC 7606), removing the older route outright. Neither AS 0 nor a set is
@@ -133,26 +133,28 @@ remote_as = 65001
 | `graceful_restart_time` | `u16` | `0` | Seconds peers should hold our routes after an unclean session loss (RFC 4724 §3). `0` lists no address family, so peers withdraw our routes immediately. See [Graceful Restart](#graceful-restart-rfc-4724) |
 | `replay_timeout` | `u16` | `0` | Hold every BGP session at startup until a controller calls `CompleteReplay`, or this many seconds pass. Either way End-of-RIB waits for `CompleteReplay` (ADR-062): the timeout starts the sessions, it does not complete the table. `0` starts sessions at once and waits for no replay. See [Holding sessions until a replay](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed) |
 | `forwarding_state_after_restart` | `bool` | `false` | Set the Forwarding State bit for IPv4 and IPv6 unicast in the first OPEN after a **planned** restart (a SIGTERM/SIGINT stop with `shutdown_mode = "retain"`), so a Graceful Restart peer keeps our routes until End-of-RIB instead of removing them at reconnection. Refused unless `graceful_restart_time > 0`, `replay_timeout` is above 0 and below the advertised Restart Time, `fib_install = false` and `shutdown_mode = "retain"`. Writes `planned_restart_record` at such a stop. See [ADR-027](../../DECISIONS.md) and [PERSISTENCE.md](PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in) |
-| `forwarding_state_after_crash` | `false`, `"store"` (or `true`), `"replay"` | `false` | Set the Forwarding State bit for IPv4 and IPv6 unicast in the first OPEN after **any** restart, a crash included. **`"replay"`**: by configuration alone (RFC 4724 §4.1, "Unless allowed via configuration"; ADR-073's amendment), when the controller's `CompleteReplay` released the replay hold before any session started; a hold the replay timeout released gives F = 0 for the life of the process, and End-of-RIB still waits for `CompleteReplay`. Nothing is written to disk. Worst case: a route the controller withdrew while the daemon was down stays at the peer until our End-of-RIB, or until the peer's stale timer (RFC 8538 §4.1) if `CompleteReplay` never comes; safe only where the router's stale timer is enabled and finite (verify per deployment). **`"store"`**: when the start read the originated-route store intact before any session. Every origination is then written to the store, and flushed, before it is applied, and every withdrawal after; the stored routes are never re-originated or advertised (the controller replays as always), and `CompleteReplay` drops the previous process's part. A missing, damaged or unreadable store, or one a failed write invalidated, gives F = 0 and an error (`originated_store_*` on `/readyz`). Either mode: same conditions as `forwarding_state_after_restart`, `replay_timeout > 0` among them. See [ADR-073](../../DECISIONS.md) and [PERSISTENCE.md](PERSISTENCE.md#setting-the-f-bit-after-a-crash-opt-in) |
-| `originated_route_store` | path | `<config>.originated` | Where `forwarding_state_after_crash = "store"` keeps the store. Its directory must be writable by the daemon's user, with room for about twice the originated table. With any other value, each start removes a store at this path |
+| `forwarding_state_after_crash` | `false` or `"replay"` | `false` | Set the Forwarding State bit for IPv4 and IPv6 unicast in the first OPEN after **any** restart, a crash included. `"replay"` sets it by configuration (RFC 4724 §4.1, "Unless allowed via configuration"; ADR-073's amendment), when the controller's `CompleteReplay` released the replay hold before any session started; a hold the replay timeout released gives F = 0 for the life of the process, and End-of-RIB still waits for `CompleteReplay`. Nothing is written to disk. Worst case: a route the controller withdrew while the daemon was down stays at the peer until our End-of-RIB, or until the peer's stale timer (RFC 8538 §4.1) if `CompleteReplay` never comes; safe only where the router's stale timer is enabled and finite (verify per deployment). Same conditions as `forwarding_state_after_restart`, `replay_timeout > 0` among them. `"store"` and `true`, which earlier versions took, are refused, and so is `originated_route_store` ([upgrading](PERSISTENCE.md#coming-from-a-version-with-the-originated-route-store)). See [ADR-073](../../DECISIONS.md) and [PERSISTENCE.md](PERSISTENCE.md#setting-the-f-bit-after-a-crash-opt-in) |
+| `max_originated_routes_v4`, `max_originated_routes_v6` | integer ≥ 1 | none | The most routes of each family the management API may have originated at once. A call that would pass it is refused whole with `RESOURCE_EXHAUSTED`, before anything is applied, and every route already originated stays; withdrawals, and changes to a prefix already originated, are always accepted. Set it below the receiving router's maximum-prefix limit and within this host's memory, both of which remove every route at once. Without it there is no limit, and `ironbgpd check` warns. Read at start only. ADR-093 |
+| `originated_routes_warn_percent` | 1–100 | `90` | `/readyz` reports `originated_routes_near_limit` (degraded, still ready) while a family has originated at least this percentage of its limit |
+| `peer_down_after` | integer 1–65535 | `60` | `/readyz` reports `peer_down` (degraded, still ready) for a configured peer that has had no session for this many seconds. Sessions held by `replay_timeout` count from their release. ADR-124 |
 | `planned_restart_record` | path | `<config>.planned-restart` | Where `forwarding_state_after_restart` records a planned restart. Its directory must be writable by the daemon's user; with the config in a root-owned directory, point this at a state directory. Unwritable while the setting is on: a startup warning and `planned_restart_record_unwritable` (degraded) on `/readyz`, and every restart clears the F bit. A record that exists and cannot be removed does not stop the daemon: that start clears the F bit and reports `planned_restart_record_stuck` (degraded), and taints the record so that a later start does not reuse it ("NOT tainted" in the reason if that fails: delete the record, see ADR-027). A symlink or other non-file at the path is never followed or changed: each start reports `planned_restart_record_not_a_file`, clears F, and `check` warns. Neither the path nor its temporary file may be the config file, sidecar or FIB journal, whatever the setting. |
 | `fib_table` | `u32` | `254` | Linux routing table BGP routes are installed into. See [Kernel routing tables](#kernel-routing-tables) |
 | `next_hop_table` | `u32` | `254` or `0`, as `fib_table` | Routing table `NEXT_HOP` is resolved against. **Required** when `fib_table` is neither `254` nor `0` |
 | `fib_metric` | `u32` | `20` | Metric of installed BGP routes |
-| `fib_install` | `bool` | `true` | Whether routes are installed into the kernel (Linux). `false` needs no journal, and cannot be combined with `fib_required = true` |
+| `fib_install` | `bool` | `true` | Whether learned routes are installed into the kernel. Linux only: elsewhere the daemon runs with a warning, installs nothing and reports `kernel_fib_unavailable`. Originated routes never are, in either family. `false` needs no journal, and cannot be combined with `fib_required = true` |
 | `fib_journal` | path | `<config file>.fib-journal` | Record of the kernel routes this daemon added. Must be writable and used by one daemon only. See [Routes the daemon did not add](#routes-the-daemon-did-not-add) |
 | `restarting` | `bool` | `false` | Forces the RFC 4724 Restart State (R) bit on the first OPEN to each peer on every start, a first start included (which §4.2 forbids). Normally left off: the daemon sets R after any restart from its restart marker, and clears it on a first start (#531). For a host whose state cannot survive a restart. It does not affect the Forwarding State bit. Ignored when `graceful_restart_time = 0` |
 | `restart_marker` | path | none; **required when `graceful_restart_time > 0`** | Says that an instance of this speaker has run before, for the R bit. Created (and flushed, with its directory) by the first start before any session, never removed. Must be on persistent storage the daemon's user can write, not `/run`. A configuration with `graceful_restart_time > 0` and no `restart_marker` is refused; `ironbgpd check` warns if its directory is missing or not writable. If it cannot be read, created or flushed, R is clear as a fallback, startup warns, and `/readyz` reports `restart_detection_unavailable`. See [Graceful Restart](#graceful-restart-rfc-4724) |
 | `shutdown_deadline` | `u16` | `5` | Seconds, 1 to 300, that stopping on SIGINT or SIGTERM may take in all. Sessions get half of it to write their NOTIFICATIONs; peers then get until 250 ms before the end to read them and end their side, while the kernel routes are handled. Raise it for a peer that is slow to read a Cease (a router busy with a large table), and keep the service manager's stop timeout above it. The default is below the ten seconds a container runtime waits. See [Stopping ironbgpd](#stopping-ironbgpd) |
 | `shutdown_mode` | `"withdraw"` \| `"retain"` | `"withdraw"` | What happens to the routes the daemon installed in the kernel when it stops: removed, or left. Also what a Graceful Restart peer is told, and so whether it keeps our routes. See [Stopping ironbgpd](#stopping-ironbgpd) |
 | `shutdown_message` | string | — | The reason sent to every peer without a `shutdown_message` of its own, at most 128 bytes, no control characters (RFC 9003 §2, §6). Omitted: none is sent |
-| `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux, IPv6 peer). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
+| `tcp_md5_enforcement` | `"required"` \| `"best-effort"` | `"required"` | What to do when a peer has `md5_password` but this host cannot enforce TCP MD5 (kernel without `CONFIG_TCP_MD5SIG`, non-Linux). `"required"` refuses to connect and closes the peer's inbound connections; `"best-effort"` connects and accepts **unauthenticated** and logs a warning. See [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385) |
 
 ### `[[peers]]` fields
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `address` | IP address | **required** | Peer's IPv4 or IPv6 address. Its family is the session's transport; which address families are exchanged is negotiated separately (RFC 4760) |
+| `address` | IP address | **required** | Peer's IPv4 or IPv6 address. Its family is the session's transport; which address families are exchanged is negotiated separately (RFC 4760). An IPv6 link-local address (`fe80::/10`) is accepted with a warning: there is no setting to name its interface, so ironbgpd cannot dial it, and the session comes up only if the peer connects. IPv4 link-local (`169.254.0.0/16`) has no such limit |
 | `remote_as` | `u32` | **required** | Expected remote AS number |
 | `port` | `u16` | `179` | TCP port to connect to |
 | `import_default` | `"accept"` \| `"reject"` | eBGP: `"reject"`, iBGP: `"accept"` | What to do with routes that don't match any import policy term. eBGP defaults to reject per RFC 8212 |
@@ -164,12 +166,25 @@ remote_as = 65001
 | `max_idle_hold_time` | `u16` | `60` | The longest the damped wait grows to, in seconds. At least `idle_hold_time` |
 | `automatic_retry_limit` | `u16` | `10` | RFC 4486 §4's bound on consecutive automatic restarts: after the peer refuses the session that many times in a row with a Cease (Administrative Shutdown, Peer De-configured, Connection Rejected or Out of Resources), or exceeds its prefix limit after that many `max_prefixes_restart` restarts, the session stays down until `StartPeer`. `0`: no bound. See [Automatic restarts](#automatic-restarts) |
 | `advertisement_interval` | `0`–`600` | `0` (none) | RFC 4271 §9.2.1.1 MinRouteAdvertisementInterval, in seconds: a changed route to a prefix announced to this peer less than this long ago is held and sent, as the last route selected, when the interval ends. A first announcement, a withdrawal and an announcement after a withdrawal are never held. None by default toward every peer, as in FRR; RFC 4271 §10 suggests 30 toward eBGP, the fixed value before ADR-091 ([ADR-091](../../DECISIONS.md#adr-091--minrouteadvertisementinterval-is-a-per-peer-setting-released-when-the-interval-ends)). `ironbgpd_bgp_mrai_held_total{peer}` counts what it holds |
+| `send_rate_limit` | `u32` | none | The most prefixes a second this peer is sent of whole tables, ordinary batches and changes from other peers, both families together ([ADR-123](../../DECISIONS.md#adr-123--a-peer-can-have-a-limit-on-how-many-prefixes-a-second-it-is-sent-and-changes-that-cannot-wait-pass-it)). Single changes, urgent ones and End-of-RIB never wait for it, but count: a quarter of the limit is always left for the rest. `0` is refused. For a router that takes routes faster than it installs them. Measure the number first: [Limit how fast a peer is sent routes](../../docs/src/deploy/send-rate-limit.md) |
 | `originated_next_hop_v4` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The NEXT_HOP of an IPv4 route this daemon originates (`OriginateRoute`) toward this peer. `rewrite`: an eBGP peer is sent the session's local address (RFC 4271 §5.1.3), an iBGP peer the next hop given. `preserve`: the next hop given, to this peer whatever its type. See [What a peer is sent](#services) |
 | `originated_next_hop_v6` | `"rewrite"` \| `"preserve"` | `"rewrite"` | The same for an IPv6 route; `rewrite` toward an eBGP peer sends the session's own IPv6 address, or `[daemon] local_ipv6` on a session over IPv4 (ADR-076) |
 | `md5_password` | `string` | — | TCP MD5SIG authentication password (RFC 2385), 1–80 bytes; an empty or longer value is a config error. Both sides must use the same password. Linux only; see note below |
 | `ebgp_multihop` | `1`–`255` | eBGP: `1`; iBGP: the OS default | eBGP multihop: the IP TTL (IPv6 hop limit) the session sends with, for a peer that many router hops away. **An eBGP peer more than one hop away needs it.** Refused on an iBGP peer and together with `ttl_security_hops`. Nothing is checked on receipt. See [Session TTL](#session-ttl-ebgp-multihop-and-gtsm) |
 | `ttl_security_hops` | `1`–`254` | off | RFC 5082 GTSM: send at TTL 255 and drop, in the kernel, what arrives from the peer below `256 − ttl_security_hops` (`1`: only 255, a directly connected peer). The peer must be configured for it too. Linux only; elsewhere the configuration is refused. See [Session TTL](#session-ttl-ebgp-multihop-and-gtsm) |
 | `blackhole_authorized_prefixes` | list of IPv4/IPv6 prefixes | — (**denied**) | RFC 7999 BLACKHOLE: setting this **is** the agreement to honor the BLACKHOLE community (65535:666) on this session, and the list is the scope the peer may blackhole (a `/32` or `/128` inside an authorized `/24` or `/48` is covered). Omitted: BLACKHOLE-tagged announcements are ignored — no null route, no Loc-RIB entry, nothing exported. See [BLACKHOLE](#blackhole-routes-rfc-7999) |
+
+### `[[bmp_station]]` fields
+
+One table for each monitoring station the daemon reports to over BMP
+([RFC 7854](https://www.rfc-editor.org/rfc/rfc7854)); see [BMP stations](#bmp-stations).
+
+| Field | Required | Default | Description |
+|---|---|---|---|
+| `address` | yes | — | The station's IP address. The daemon connects to it |
+| `port` | yes | — | The station's TCP port. BMP has no assigned port |
+| `system_name` | no | the host's name | The name the station is given for this router (sysName): 1 to 255 printable ASCII characters |
+| `views` | no | `[]` | The tables the station is sent: `"loc-rib"`, the best route of every prefix (RFC 9069). None by default, so the station hears of sessions only |
 
 ### Checking a configuration
 
@@ -225,14 +240,13 @@ file seems to say.
 | AS numbers | `local_as`, `confederation_id` and `remote_as` of `0` (RFC 7607 §2) or `23456`, `AS_TRANS` (RFC 6793 §3) | `local_as` of `65535` or `4294967295`, the "Last ASNs" (RFC 7300 §5: "MAY" warn, "SHOULD NOT" treat as an error); `confederation_id` equal to `local_as` |
 | BGP Identifier | `0.0.0.0` (RFC 6286 §2.1) | |
 | Timers | `hold_time` of `1` or `2`, daemon or peer (RFC 4271 §4.2); `connect_retry_time`, `idle_hold_time` or `max_idle_hold_time` of `0`, which the session would raise to 1 s; `max_idle_hold_time` below `idle_hold_time`; `idle_hold_time` not under `graceful_restart_time` (RFC 4724 §4.2) | `graceful_restart_time` over `4095`, which is clamped (RFC 4724 §3); `restarting = true` without a restart time; `replay_timeout` not shorter than the advertised (clamped) Restart Time |
-| Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit |
-| TCP MD5 | `md5_password` toward an IPv6 peer with `tcp_md5_enforcement = "required"` (RFC 5925 §8: the session could never connect) | the same under `"best-effort"`: it connects unauthenticated |
+| Peers | the same `address` twice; an address no peer can have (`0.0.0.0`, `::`, multicast, broadcast); `port = 0` | an IPv6 link-local address (`fe80::/10`), which ironbgpd cannot dial, so the peer must connect to it; `max_prefixes_*` of `0`; `max_prefixes_restart` without a limit |
 | Session TTL | `ebgp_multihop` outside 1–255, or on an iBGP peer; `ttl_security_hops` outside 1–254, or on a build other than Linux; the two together (RFC 5082 §3: GTSM sends at 255) | |
 | Role and peer type | `role` on an iBGP peer (RFC 9234 §4); `is_rr_client` on an eBGP peer (RFC 4456 §4); `confederation_member` without a `confederation_id`, or toward the same AS (RFC 5065 §4); a peer that is not a member whose `remote_as` is the `confederation_id` | |
-| Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; `metrics_port` is on `0.0.0.0`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
+| Ports | two listeners on one port where their addresses overlap (`bgp_port` takes every address; one at `::` takes IPv4 too, unless the host's `net.ipv6.bindv6only` is `1`); a `[daemon.rpki]` port of `0` | a listener port of `0`, which the OS picks and no peer or probe can know |
 | Graceful Restart | `forwarding_state_after_restart = true` without `graceful_restart_time > 0`, without `replay_timeout > 0`, with `replay_timeout` not below the advertised Restart Time, with `fib_install = true`, or without `shutdown_mode = "retain"`: one error each (RFC 4724 §§3, 4.1, 4.2; ADR-027). The same for `forwarding_state_after_crash`, in either mode (ADR-073 and its amendment) | |
 | Kernel tables | `fib_table` with no `next_hop_table` where one is required; `fib_required` with `fib_install = false` | `fib_table = 255`, the Linux `local` table |
-| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
+| Files | the management TLS files missing, unreadable or inconsistent; with `fib_install = true`, a `fib_journal` that cannot be read or replaced (its directory not writable, or an unwritable `<fib_journal>.new` left by an interrupted write), that is damaged or in another format version, or that is the config file or sidecar; a sidecar that is damaged or is not a file | a sidecar that could not be replaced (its directory not writable, or a non-file at its `.tmp` path), so changes over gRPC could not be saved |
 
 A peer that the file and the sidecar both name is **not** an error, and is reported as a
 warning: the file wins, as [`PERSISTENCE.md`](PERSISTENCE.md) describes, so it is one
@@ -270,7 +284,8 @@ next_hop_table = 254
 
 The daemon adds no `ip rule`; add the rule that makes the kernel consult table 100.
 
-What resolves a next hop, in `next_hop_table`:
+What resolves a next hop, in `next_hop_table`, whether or not routes are installed or can be
+(`fib_install = false`, or no route writer):
 
 - Connected, static and IGP routes do; policy routing rules are not followed, and only
   that one table is looked at ([#186](https://github.com/dbrucknr/ironbgp/issues/186)).
@@ -288,6 +303,19 @@ What resolves a next hop, in `next_hop_table`:
 A route whose `NEXT_HOP` does not resolve is not selected, installed or advertised. One
 that resolves but cannot be installed stays advertised (open, [#317](https://github.com/dbrucknr/ironbgp/issues/317)) and is
 counted in `ironbgpd_bgp_fib_routes_uninstalled`.
+
+A route whose `NEXT_HOP` is one of this host's addresses is never installed (RFC 4271
+§5.1.3). Received, it is not selected either. Originated here, it is selected and
+advertised as before. Addresses added and removed while the
+daemon runs are followed.
+
+A route originated here is never installed, in either family (ADR-109). While one is
+selected, the kernel route the daemon added for a learned route to the same prefix is
+removed, logged and counted in
+`ironbgpd_bgp_fib_displacement_removals_requested_total`. Another source's route is not
+touched. A host that forwards must therefore have a route of its own for what it
+originates: otherwise a less specific route applies, and a default route toward the router
+the prefix is advertised to makes packets loop.
 
 #### Upgrading a configuration with its own `fib_table`
 
@@ -341,11 +369,14 @@ that failed counts as not applied for readiness.
 **No kernel route is changed unless the change is on record first.** Each change is written
 and synced to `fib_journal` before the kernel is asked, one sync for a batch of changes. The
 record only has to outlive the process (the routes do not survive a reboot), so a tmpfs such
-as a directory under `/run` is enough and makes the sync free.
+as a directory under `/run` is enough and makes the sync free. On a disk, a change to a single
+route costs one sync: about 0.5 ms, measured on a Docker volume.
 
 **At startup**, with routes to be installed (Linux, `fib_install = true`, the default), the
 daemon exits with status 1 before dialling any peer if the journal cannot be read and
-rewritten, or the file at that path is not a journal (it is left as it is) or is damaged:
+rewritten, or the file at that path is not a journal, is in another
+[format version](PERSISTENCE.md#compatibility-between-versions) or is damaged (it is left as it
+is; `ironbgpd check` says so too):
 
 ```text
 cannot use the kernel route journal /etc/ironbgpd.toml.fib-journal: Read-only file system (os error 30). No route is installed that cannot be recorded. Make its directory writable, set [daemon] fib_journal to a writable path (a tmpfs is enough), or set [daemon] fib_install = false to run without installing routes
@@ -431,7 +462,7 @@ blackhole_authorized_prefixes = ["192.0.2.0/24", "2001:db8:100::/40"]
   4724 §4.2), re-judged by the same rules, and removed at End-of-RIB if not refreshed or when the
   Restart Time expires.
 - Must be a non-empty list of canonical prefixes (no host bits); an empty list or `192.0.2.5/24`
-  is a config error. Peers added over gRPC have no BLACKHOLE agreement.
+  is a config error.
 
 ### Full example
 
@@ -452,11 +483,13 @@ remote_as      = 65001
 port           = 179
 import_default = "accept"
 export_default = "accept"
+connect_retry_time = 5       # well below graceful_restart_time; default 120
 
 # iBGP peer — same AS, accept-by-default
 [[peers]]
 address   = "10.0.0.3"
 remote_as = 65002
+connect_retry_time = 5
 ```
 
 > **Note on `bgp_id`:** use a real interface address, not `127.0.0.1`. Run
@@ -513,12 +546,38 @@ The failure policy and every reason code are in
 nothing: run it under systemd (`Restart=on-failure`), a container restart policy or the
 like.
 
-**Container image.** Its `HEALTHCHECK` asks `/readyz` on port `9180`
-(`IRONBGP_HEALTH_PORT`), so set `health_port = 9180`. It asks at the address the
-health listener is bound to, so `health_address` may be any address of the container; a
-wildcard (`0.0.0.0`, `::`) is asked over loopback. With no health listener on that port,
-the check only asks whether something listens on gRPC port `51200`, on any
-`[daemon.management]` address, which shows only that the port is open.
+**Container image.** Its `HEALTHCHECK` reports whether the daemon has started and
+answers, **not whether it is ready**. What an unhealthy container leads to depends on what
+runs it:
+
+- **Docker and Compose** only mark the container. Their restart policies act when it exits.
+- **Docker Swarm**, and some tools that watch for unhealthy containers, replace or restart
+  it. That drops every session and withdraws every originated route, which a daemon that is
+  only not ready seldom deserves.
+- **Kubernetes** does not use an image's `HEALTHCHECK`; it has its own probes.
+
+So alert on `/readyz` or `ironbgpd_health_ready`, and let neither restart the daemon.
+
+| Configuration | What the check asks |
+|---|---|
+| `health_port = 9180` (recommended) | `/livez` must answer 200, with `starting` not among the reasons. If the daemon is not ready, the check still passes and its output says `healthy, but not ready: <reasons>` |
+| No health listener on `9180` (the default) | the management API must answer a new connection, with or without mutual TLS |
+
+- **Strict mode:** `IRONBGP_HEALTHCHECK=ready` also requires the daemon to be ready, as
+  `/readyz` defines it: not ready is unhealthy, and degraded is healthy. It needs
+  `health_port`, and fails without it. The default is `live`; any other value fails.
+- **The output** of the last checks is in
+  `docker inspect --format '{{json .State.Health}}' <container>`.
+
+- **Another `health_port`:** set `IRONBGP_HEALTH_PORT` to it (`docker run -e ...`).
+- **Another `grpc_port`, with no health listener:** set `IRONBGP_GRPC_PORT` to it. Without
+  the variable the check tries `50051`, the default, and `51200`, which the image used to
+  document. On any other port the container is reported unhealthy, and the output says
+  why.
+- Both are asked at the address the listener is bound to, so `health_address` and
+  `[daemon.management] address` may be any address of the container; a wildcard
+  (`0.0.0.0`, `::`) is asked over loopback. Neither needs to be wider than loopback for
+  the check, and no port needs to be published.
 
 ---
 
@@ -586,7 +645,7 @@ SIGTERM and SIGINT are the same request. The daemon does this, in this order, in
    costs more than a stale route for the seconds that the daemon is away.
 6. The process exits.
 
-**Did the peer read the NOTIFICATION?** Only the peer ending its side of the connection
+<a id="did-the-peer-read-the-notification"></a>**Did the peer read the NOTIFICATION?** Only the peer ending its side of the connection
 says so. Until then the daemon keeps reading the connection, for every peer at once and
 beside the kernel step, until 250 ms before `shutdown_deadline` (ADR-075). A connection
 closed while the peer can still send is reset by the first thing the peer sends next (RFC
@@ -620,15 +679,42 @@ holding its sessions for a replay (`replay_timeout`), a stop does not wait for e
 stale routes are not kept for a session that no longer exists, and a held session has nothing to
 close.
 
-**What this does not cover.** A daemon that exits because a task it cannot run without is lost
-(see [Health and supervision](#health-and-supervision)) stops at once, without a NOTIFICATION,
-and leaves its kernel routes for the next start ([#343](https://github.com/dbrucknr/ironbgp/issues/343)). So do SIGKILL and a crash. SIGHUP is not handled.
+**What this does not cover.** SIGKILL and a crash end the daemon at once, without a
+NOTIFICATION, and leave its kernel routes for the next start. SIGHUP is not handled.
 
-What a peer keeps across a `retain` stop is kept only until the new process's session comes up:
-its first OPEN has the Forwarding State bit clear, so a peer following RFC 4724 §4.2 removes the
-stale routes then, before the replay arrives
-([#282](https://github.com/dbrucknr/ironbgp/issues/282)); see
-[`PERSISTENCE.md`](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes).
+### If a required task is lost
+
+A daemon that loses a task it cannot run without (see
+[Health and supervision](#health-and-supervision)) exits with status `1`, and the last line of
+its log is `ironbgpd exiting` with the task and what happened to it. Nobody asked for this end
+and a service manager should start the daemon again, so **it is never a withdrawal, whatever
+`shutdown_mode` says** (ADR-120):
+
+- A Graceful Restart peer keeps our routes as stale, as after a crash. A peer without
+  Graceful Restart drops them.
+- The kernel routes stay, and the next start removes them. If the daemon is not started
+  again, they stay until something removes them.
+- No planned restart is recorded for `forwarding_state_after_restart`.
+
+After the loss of the management server, the health listener, the last BGP listener, the RPKI
+client or kernel route tracking, the daemon first closes its sessions, for at most 2 seconds (or
+`shutdown_deadline` if that is shorter). It refuses changes, applies the kernel changes still
+waiting, and sends:
+
+| Graceful Restart peer **with** "N" | Graceful Restart peer **without** "N" | Peer without Graceful Restart |
+|---|---|---|
+| Cease, subcode 0 (6/0) | No NOTIFICATION, the connection is closed | Cease 6/0 |
+
+`shutdown_message` is not sent: it explains a stop that somebody asked for. A SIGTERM or SIGINT
+during this time changes nothing.
+
+After the loss of any other required task the daemon exits at once and peers see only the
+connection close: the event loop, the command processor, a management handler and the RPKI
+re-evaluation may have left routes or peers half-changed, and only the route writer can finish the
+kernel routes. The log then says `exiting without closing the BGP sessions`, and `why`.
+
+What a peer keeps across a `retain` stop goes when the new process's session comes up, unless a
+Forwarding State setting is on: see [Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md).
 
 ---
 
@@ -658,6 +744,7 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `ironbgpd_bgp_session_up` | Gauge | `peer` | `1` while the session is Established; `0` otherwise |
+| `ironbgpd_bgp_session_without_capabilities` | Gauge | `peer` | `1` while the session is Established by an OPEN sent without capabilities, because the peer refused them (RFC 5492 §3): it carries IPv4 unicast only. `0` otherwise |
 | `ironbgpd_bgp_session_established_timestamp_seconds` | Gauge | `peer` | Unix timestamp of the most recent session establishment |
 | `ironbgpd_bgp_adj_rib_in_prefixes` | Gauge | `peer` | Routes received from this peer (Adj-RIB-In size, pre-policy) |
 | `ironbgpd_bgp_adj_rib_out_prefixes` | Gauge | `peer` | Routes currently advertised to this peer (Adj-RIB-Out size) |
@@ -667,26 +754,51 @@ on another host needs `metrics_address` set (see [Where `/metrics` listens](#whe
 | `ironbgpd_bgp_updates_received_total` | Counter | `peer` | BGP UPDATE messages received from this peer |
 | `ironbgpd_bgp_updates_sent_total` | Counter | `peer` | BGP UPDATE messages sent to this peer |
 | `ironbgpd_bgp_originated_routes` | Gauge | `afi` | Routes this daemon self-originates (bypasses import policy; `afi=ipv4` or `afi=ipv6`) |
-| `ironbgpd_bgp_fib_routes_installed` | Gauge | `afi` | Routes currently installed in the kernel FIB, per successful install/withdraw outcome |
-| `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or the install was refused. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes |
+| `ironbgpd_originated_route_limit` | Gauge | `afi` | `max_originated_routes_v4`/`_v6`. No series for a family without a limit |
+| `ironbgpd_originated_routes_refused_total` | Counter | `afi` | New routes not originated because their call would have passed the family's limit (ADR-093). The call is refused whole; its routes of a family that had room are not counted. A call sent again and refused again counts again |
+| `ironbgpd_bgp_fib_routes_installed` | Gauge | `afi` | Routes the daemon holds in the kernel, null routes included: what its writer installed and has not removed. One that could not be deleted counts until it is |
+| `ironbgpd_bgp_fib_routes_uninstalled` | Gauge | `afi` | Selected unicast routes the kernel does not hold: `NEXT_HOP` did not resolve, or is this host, or the install was refused. Originated routes are not counted: they are never installed. They are still advertised ([#317](https://github.com/dbrucknr/ironbgp/issues/317), open); each is logged and retried when the resolving table changes. No series if the route writer could not be opened (`kernel_fib_unavailable`): nothing is installed then, and nothing counts it |
+| `ironbgpd_bgp_fib_displacement_removals_requested_total` | Counter | `afi` | Learned routes the daemon asked the kernel to remove because an originated route, which is not installed, was selected over them (ADR-109). The request, not its outcome: a removal the kernel refuses is in `ironbgpd_bgp_fib_write_failures_total`. Not counted: a learned route its peer withdrew, or whose next hop stopped resolving |
 | `ironbgpd_bgp_fib_journal_failing` | Gauge | | 1 while no kernel route is changed because the change cannot be recorded |
-| `ironbgpd_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone |
+| `ironbgpd_bgp_fib_routes_blocked` | Gauge | `afi` | Of the uninstalled, routes another source's route stands in the way of. Retried until it has gone. No series without a route writer, as above |
 | `ironbgpd_bgp_fib_write_failures_total` | Counter | `afi`, `op` | Kernel FIB write failures, by operation (`install`, `blackhole`, `withdraw`, `withdraw_blackhole`) |
+| `ironbgpd_bgp_fib_failures_total` | Counter | `afi`, `reason` | Routes that could not be installed or removed, each when it starts to fail. `reason`: `blocked`, `refused`, `unresolved`, `this_host`, `blackhole`, `withdraw`, `withdraw_blackhole`, `shutdown`, `left_behind` |
+| `ironbgpd_fib_snapshot_losses_total` | Counter | | Times the kernel said route notifications were lost, or the connection that carries them was. The daemon's copy of the table next hops are resolved in is then read again. This and the next two have no series off Linux |
+| `ironbgpd_fib_snapshot_resyncs_total` | Counter | | Complete reads of that table, the first at startup included. Also after a link goes down or an address is removed |
+| `ironbgpd_fib_snapshot_checks_total` | Counter | `result` | Periodic comparisons of the copy with the kernel, one family every 5 minutes or longer (ADR-114). `result`: `matched`; `diverged`, they differed although no loss was reported, and the table is read again; `inconclusive`, the table was changing; `failed`, it could not be read |
 | `ironbgpd_bgp_import_policy_rejected_total` | Counter | `peer` | Routes rejected by import policy (`Decision::Reject`/`Next`); excludes RFC 7999 BLACKHOLE routes and transport-level drops |
 | `ironbgpd_bgp_unnegotiated_family_discarded_total` | Counter | `peer`, `family`, `kind` | Parts of received UPDATEs discarded because the session did not negotiate their address family (ADR-057): one per NLRI or Withdrawn Routes field, `MP_REACH_NLRI`, `MP_UNREACH_NLRI` or End-of-RIB. `family`: `ipv4_unicast`, `ipv6_unicast`, `ipv4_multicast`, `ipv6_multicast`, `other` (every other AFI/SAFI, including the families whose encodings are not implemented, such as EVPN and VPN); `kind`: `announcement`, `withdrawal`, `end_of_rib`. No series until the first discard |
+| `ironbgpd_bgp_nlri_ignored_total` | Counter | `peer`, `reason` | Announced prefixes ignored for what they are, IPv4 and IPv6 together (RFC 4271 §6.3). `reason`: `semantic`, a prefix inside 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved) or ff00::/8 (multicast). The rest of the UPDATE is used and the session stays up. No series until the first |
+| `ironbgpd_bgp_routes_refused_total` | Counter | `peer`, `reason` | Announced routes that an UPDATE's own content made unusable, IPv4 and IPv6 together, each route once. `reason`: `missing_attribute` (RFC 7606 §3(d)), `as_zero` (RFC 7607), `as_set` (RFC 9774), `as_loop`, `confed_as_path` (RFC 5065 §5), `next_hop_invalid`, `next_hop_own_address` (RFC 4271 §6.3), `blackhole_denied` (RFC 7999 §3.3). Excludes import policy, prefixes in `ironbgpd_bgp_nlri_ignored_total` and route-reflection loops (RFC 4456 §8). No series until the first |
+| `ironbgpd_bgp_routes_not_sent_total` | Counter | `peer`, `afi`, `reason` | Routes a rule kept from the peer, each time that is decided. `reason`: `as_zero` (RFC 7607), `as_set` (RFC 9774), `peers_own_address` (RFC 4271 §5.1.3), `next_hop_required`, `too_large` (RFC 4271 §9.2), `originator_unknown`. Excludes export policy. No series until the first |
+| `ironbgpd_bgp_route_refresh_requests_total` | Counter | `peer`, `family` | ROUTE-REFRESH requests answered (RFC 2918) |
+| `ironbgpd_bgp_end_of_rib_received_total` | Counter | `peer`, `family` | End-of-RIB markers received, repeats included |
 | `ironbgpd_bgp_gr_stale_routes_removed_total` | Counter | `peer`, `family`, `reason` | Graceful Restart stale routes deleted because the peer did not refresh them: `end_of_rib` (still stale at the family's End-of-RIB, RFC 4724 §4.2) or `stale_timer` (RFC 8538 §4.1). `family`: `ipv4_unicast`, `ipv6_unicast`. No series until the first removal |
 | `ironbgpd_sessions_held` | Gauge | — | `1` while BGP sessions are held for a controller's replay (`replay_timeout`). No series when that is off |
 | `ironbgpd_gr_restart_detection` | Gauge | `state` (`available`, `unavailable`) | Whether this start could tell a restart from a first start from its restart marker (#531): `1` for the state that holds, `0` for the other. `unavailable` means the marker could not be read, created or flushed, and the first OPENs have the Restart State bit clear as a fallback |
+| `ironbgpd_bmp_station_connections_ended_total` | Counter | `station`, `reason` | Connections to a [BMP station](#bmp-stations) that ended or could not be made. `reason`: `connect_failed`, `closed_by_station`, `failed`, `stalled` (it took no data for 5 minutes), `behind` (over 1 MiB waited for it) |
 | `ironbgpd_replay_timeouts_total` | Counter | — | Held sessions were started because no `CompleteReplay` came in time. Their End-of-RIB still waits for it |
 | `ironbgpd_replay_incomplete` | Gauge | — | `1` from the start until the controller calls `CompleteReplay`: End-of-RIB is withheld while it is `1`, also after the timeout has started the sessions (ADR-062). No series when `replay_timeout` is off |
 | `ironbgpd_replay_incomplete_seconds` | Gauge | — | How long the daemon has waited for `CompleteReplay`, from the start of the hold; `0` once it came. Refreshed each heartbeat |
 | `ironbgpd_rpki_answer_records` | Gauge | — | The most records one answer from the RTR cache has staged since the daemon started: each completed answer, and an unfinished one when it reached three quarters of `max_answer_records` or was refused (the bound + 1). Never falls; refreshed each heartbeat. No series without `[daemon.rpki]` (ADR-077) |
 | `ironbgpd_rpki_answer_records_limit` | Gauge | — | `[daemon.rpki] max_answer_records`: past it an answer is refused |
-| `ironbgpd_sidecar_write_failures_total` | Counter | — | `AddPeer` / `RemovePeer` changes that are in effect but could not be saved, so a restart undoes them. See [PERSISTENCE.md](PERSISTENCE.md) |
+| `ironbgpd_log_lines_dropped_total` | Counter | `reason` | Log lines that never reached standard output: `queue_full` (it was not read, or too slowly) or `write_failed` (closed pipe, full disk). The log says so too once it can be written. See [Logging](../../docs/src/deploy/logging.md#when-the-log-is-not-read) |
+| `ironbgpd_memory_allocated_bytes` | Gauge | — | Memory the daemon has allocated and not freed. Growth at rest, with the same routes, is a leak. Refreshed each heartbeat; no series in a `dhat-heap` build |
+| `ironbgpd_memory_resident_bytes` | Gauge | — | Physical memory the process holds (`VmRSS`): the above, freed memory the allocator has not given back, code and thread stacks. Growth in this alone is not a leak. Refreshed each heartbeat; Linux only |
+| `ironbgpd_bmp_station_connected` | Gauge | `station` | 1 while connected to that [BMP station](#bmp-stations) (its address and port), else 0 |
+| `ironbgpd_bmp_station_dump_complete` | Gauge | `station` | 1 once the station has been sent everything there was when it connected, End-of-RIB included. 0 while that goes on, and while it is not connected |
+| `ironbgpd_bmp_station_pending_prefixes` | Gauge | `station` | Prefixes that changed and have not been sent to the station yet. At most twice the table, however fast it changes |
+| `ironbgpd_log_queue_bytes` | Gauge | — | Log lines waiting to be written, at most 4 MiB waiting and as much being written. Near 0 unless standard output is not being read |
+| `ironbgpd_sidecar_write_failures_total` | Counter | — | `RemovePeer` changes, and `AddPeer` for an address the config file names, that are in effect but could not be saved. Any other `AddPeer` fails instead. See [PERSISTENCE.md](PERSISTENCE.md) |
 | `ironbgpd_health_ready` | Gauge | — | `1` while `/readyz` would answer 200 |
 | `ironbgpd_health_degraded` | Gauge | `reason` | `1` while that optional impairment holds |
+| `ironbgpd_peer_condition` | Gauge | `peer`, `condition` | `1` while that is wrong with the peer: `peer_down`, no session for `peer_down_after`; `peer_flapping`, three sessions ended within 15 minutes (ADR-124); `peer_not_taking_updates`, nothing it was sent acknowledged for 10 s (ADR-125, Linux); `peer_urgent_changes_waiting`, a single or urgent change not handed to its session for 5 s (ADR-126). Present for every configured peer |
 | `ironbgpd_health_unmet_requirement` | Gauge | `reason` | `1` while that requirement is unmet, so the daemon is not ready |
 | `ironbgpd_task_failures_total` | Counter | `task` | Long-lived tasks lost, including failures to bind. A required task's loss ends the process, so alert on the exit status as well |
+| `ironbgpd_bgp_listener_bind_failures_total` | Counter | `afi` | Failed attempts to bind the BGP listener again after a TCP MD5 key change, about ten a second until one succeeds. Meanwhile `ironbgpd_health_degraded{reason="bgp_listener_<afi>_down"}` is `1`, or `ironbgpd_health_unmet_requirement` when no other BGP listener accepts |
+| `ironbgpd_bgp_accept_errors_total` | Counter | `afi` | Failed accepts on a BGP listener that is up, for example at the process's descriptor limit |
+| `ironbgpd_session_command_queue_full_total` | Counter | `peer` | Commands from the daemon that found the queue of the peer's session full and wait for the session to take them. No other peer waits. More than a rare one means the session is stuck |
+| `ironbgpd_bgp_inbound_connections_dropped_total` | Counter | `peer` | Connections from the peer closed because that queue was full |
 | `ironbgpd_task_restarts_total` | Counter | `task` | Lost tasks replaced. Only a peer's session task is replaced, after a backoff (`task="peer_session"`, ADR-032); nothing else is restarted |
 
 ### Quick check
@@ -799,7 +911,7 @@ binds loopback by default.
 | `metrics_port` only | `127.0.0.1:<metrics_port>`: a scraper on the same host (an agent, a sidecar) |
 | `metrics_port` and `metrics_address = "192.0.2.10"` | that address only |
 | `metrics_port` and `metrics_address = "0.0.0.0"` | every IPv4 address of the host |
-| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults, so do not rely on it |
+| `metrics_port` and `metrics_address = "::"` | every IPv6 address of the host; whether IPv4 connections are accepted too (as IPv4-mapped addresses) depends on the platform's socket defaults (Linux: yes, unless `net.ipv6.bindv6only` is `1`), so do not rely on it. Where they are, no IPv4 listener can share the port, and `ironbgpd check` refuses one |
 | `metrics_address` only | nothing is served: `metrics_port` is what enables the endpoint |
 
 `metrics_address` takes one IP address, not a name. Any address that is not loopback, a
@@ -824,14 +936,63 @@ needs `metrics_address = "0.0.0.0"` (or the container's address), with the publi
 network policy doing the restricting. Publish it on a host address you mean to scrape from,
 e.g. `--publish 127.0.0.1:9179:9179` for a collector on the host.
 
+### BMP stations
+
+The daemon can report to monitoring stations such as pmacct's `pmbmpd`:
+
+```toml
+[[bmp_station]]
+address = "192.0.2.10"
+port    = 1790
+views   = ["loc-rib"]
+```
+
+**Sessions.** Every station is told of them: the daemon's name and version when it
+connects, every session that is Established with the OPEN each side sent, each session that starts
+or ends after that, with the reason and the NOTIFICATION if there was one, and the daemon's own
+orderly stop.
+
+**Routes.** With `views = ["loc-rib"]` it is also sent the Loc-RIB, the best route of every IPv4 and
+IPv6 unicast prefix, whether learned or originated (RFC 9069): the whole table, an End-of-RIB for
+each family, then each change. In the collector it is a peer of its own, of type 3, named `global`.
+
+- **A prefix that changes faster than the station reads** is sent once, as it is when its turn comes.
+  The station always ends with the table as it is, but does not see every state in between.
+- **Times.** A change has the time of the prefix's last change. A route in the first table has none:
+  the daemon does not keep when it was installed.
+- **A route originated without a next hop** shows `0.0.0.0` or `::`: each peer is sent the daemon's
+  own address toward it, and the Loc-RIB belongs to no peer.
+- **A route that needs more than 4,096 octets** is sent in a longer UPDATE (RFC 8654).
+
+What each peer was sent (Adj-RIB-Out), what it sent (Adj-RIB-In) and statistics are not reported yet
+([#335](https://github.com/dbrucknr/ironbgp/issues/335)).
+
+In operation:
+
+- **A station can't slow BGP.** Nothing in the daemon waits for one. If over 1 MiB of session starts
+  and ends waits for a station, or it takes no data for 5 minutes, its connection is closed and
+  logged, and it gets the current state when it is connected again. Being slow to read routes never closes
+  it.
+- **Retries** come after 30 s, then twice as long each time, up to 12 minutes. They start over at
+  30 s once a connection has lasted 12 minutes.
+- **A stop** ends the stream at once, and waits at most 1 s for the stations. The sessions that the
+  stop itself closes are not reported one by one.
+- **Changes** to `[[bmp_station]]` apply when the daemon restarts.
+- **BMP has no authentication and no encryption.** Anyone on the path can read it, and the daemon
+  can't tell who answers at the address. Keep stations on a trusted network.
+
+Two alerts are worth having: `ironbgpd_bmp_station_connected == 0`, and
+`ironbgpd_bmp_station_dump_complete == 0` for longer than the station takes to read the table, which
+also finds one that keeps being disconnected before it has. A station that can't be reached does not
+change the daemon's health.
+
 ### Cardinality note for dynamic peers
 
-Metric series are labeled by peer IP and are **zeroed, not removed**, when a peer is
-deconfigured via the `RemovePeer` gRPC call. For a static peer set — the common case for
-transit or blackhole upstreams — this has no practical effect. If you add and remove peers
-frequently at runtime via the dynamic-peer API, the Prometheus registry will accumulate one
-stale zeroed series per removed peer for the lifetime of the process. This is tracked as a
-follow-up in `TODO.md`; it is not expected to matter for typical deployments.
+Series are labeled by peer IP and exist while the peer is configured: when the removal of a
+peer (`RemovePeer`) completes, every series with its `peer` label is gone, counters and
+histograms included. A peer added again starts from zero, which `rate()` and `increase()` read
+as a counter reset. An alert that fires on a value (`ironbgpd_bgp_session_up == 0`) is
+therefore silent for a removed peer.
 
 ---
 
@@ -955,6 +1116,7 @@ grpc_port = 50051
 address        = "192.0.2.10"   # default "127.0.0.1"
 reflection     = false          # default
 allow_insecure = false          # default
+max_connections = 64            # default; see "Limits on connections and requests"
 
 [daemon.management.tls]
 certificate   = "tls/server.pem"      # server certificate, then any intermediates
@@ -980,15 +1142,70 @@ certificate from it can issue any listed name.
 
 **Read and write.** Writes are `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`,
 `CompleteReplay`, `SetImportDefault`, `SetExportDefault`, `ClearStoredPolicy`,
-`OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute` and
-`WithdrawOriginatedRoutes`.
+`OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`,
+`WithdrawOriginatedRoutes`, `OriginateUrgentRoutes` and `WithdrawUrgentRoutes`.
 Every other RPC, streams included, is a read. Reads are not harmless: they show peers and the
 routing table.
 
 A refused call returns `PERMISSION_DENIED` and is logged at `warn` with the
 method and the certificate's names. A client with no certificate or one from
-another CA fails during the TLS handshake instead; the daemon logs that only at
-debug level (`RUST_LOG=info,tonic=debug`).
+another CA fails during the TLS handshake instead; the daemon counts that in
+`ironbgpd_management_connections_refused_total{reason="start_failed"}` and logs
+it at `warn`, at most every 10 s, with the cause at debug level
+(`RUST_LOG=info,ironbgpd=debug`).
+
+#### Limits on connections and requests
+
+Each connection costs a file descriptor, and BGP and the log need
+descriptors too. So the daemon bounds what its listeners take
+([ADR-096](../../DECISIONS.md), [#624](https://github.com/dbrucknr/ironbgp/issues/624)):
+
+| What | Limit | Past it |
+|---|---|---|
+| Connections being served | `max_connections`, 64 | The new connection is closed, which its client reports as a transport failure (tonic: `UNKNOWN`); the open ones stay |
+| Connections starting: TLS, and the first octets of HTTP/2 | 32, 10 s each | The **oldest** of them is closed |
+| `OriginateRoutes`; `WithdrawOriginatedRoutes` | 4 each | `ABORTED` |
+| `OriginateUrgentRoutes`; `WithdrawUrgentRoutes` | 8 each | `ABORTED` |
+| `OriginateRoute`; `WithdrawOriginatedRoute` | 64 each | `ABORTED` |
+| Every other change | 16 | `ABORTED` |
+| Reads | 48 | `ABORTED` |
+| `WatchRoutes` | 8 streams | `ABORTED` |
+| `WatchPeers`, reflection | 16 streams | `ABORTED` |
+| Connections to the metrics port, and to the health port | 16 each | The new connection is closed |
+
+The request limits are for the whole daemon, not for each client. A request
+counts until its answer has been sent, so one whose client does not read the
+answer goes on counting; a withdrawal counts only until it is answered.
+**`ABORTED`
+means that nothing of the request was applied: send it again after a pause.** It
+is also the answer to a request whose message stops arriving for 60 s.
+
+*What this protects.* BGP sessions, existing and new, during a flood of any of
+these ports, if the process may open enough files (`LimitNOFILE`,
+[the systemd unit](../../docs/src/operator-guide.md#the-systemd-unit)). A controller that is
+connected: its connection is never closed to make room. A controller that has
+to reconnect while others hold connections open without a certificate, or
+without sending anything. Withdrawals, when originations are at their limit.
+
+*What it does not.*
+
+- A controller that has to reconnect while `max_connections` are open. Any
+  certificate from `client_ca` can take those places, listed or not; without
+  TLS, anyone who can reach the port can.
+- A controller that has to reconnect during a *fast* flood: more than 32 new
+  connections in the time its own handshake takes.
+- The CPU that TLS handshakes cost. There is no limit on their rate.
+- A withdrawal, if clients with write access fill the withdrawals' own places.
+- Any other kind of request, if clients hold all of its places by not reading
+  the answers. Reads can be held so by a client with read access only.
+- Scrapes and health probes during a flood of *their* ports.
+
+So the firewall rules below still matter.
+
+*Idle and lost connections.* A connection may be idle for as long as it likes.
+The kernel probes one that is quiet, and one whose host has vanished is closed
+after about 2 minutes (about 15 if data was on its way to it). A client that is
+only busy or stopped is not closed, because its kernel answers the probes.
 
 #### Creating certificates
 
@@ -1112,7 +1329,7 @@ ufw allow from 192.0.2.0/28 to any port 50051 proto tcp
 ```
 
 BGP (`bgp_port`, default 179) should likewise accept only your peers, and the
-unauthenticated [metrics endpoint](#security-note) only your Prometheus server.
+unauthenticated [metrics endpoint](#where-metrics-listens) only your Prometheus server.
 
 **Containers.** The loopback default is loopback *inside the container*, so a
 published port reaches nothing. Set `address = "0.0.0.0"` with mutual TLS. For
@@ -1139,7 +1356,7 @@ The management API used to listen on `0.0.0.0` with reflection on. Now:
 | `ironbgp.v1.PeerService` | `ListPeers`, `GetPeer`, `WatchPeers` (stream), `AddPeer`, `RemovePeer`, `SoftReset`, `StartPeer`, `CompleteReplay` |
 | `ironbgp.v1.RibService` | `GetBestRoute`, `ListRoutes`, `ListCandidates`, `WatchRoutes` (stream) |
 | `ironbgp.v1.PolicyService` | `SetImportDefault`, `SetExportDefault`, `ListStoredPolicies`, `ClearStoredPolicy` |
-| `ironbgp.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `ListOriginatedRoutes`, `GetExportStatus` |
+| `ironbgp.v1.OriginationService` | `OriginateRoute`, `OriginateRoutes`, `WithdrawOriginatedRoute`, `WithdrawOriginatedRoutes`, `OriginateUrgentRoutes`, `WithdrawUrgentRoutes`, `ListOriginatedRoutes`, `GetOriginationLimits`, `GetExportStatus` |
 | `ironbgp.v1.RpkiService` | `GetRpkiStatus`, `ValidateRoa` |
 | `ironbgp.v1.DaemonService` | `GetFeatures` (read-only: which request behaviours this daemon implements, so a client need not send a field an older daemon would silently ignore) |
 
@@ -1149,11 +1366,20 @@ There is no separate watch service: the two streams belong to `PeerService` and
 **Message size.** Every RPC takes a request of at most 4 MiB encoded. A larger
 one is refused with `OUT_OF_RANGE` before the method runs, so nothing is
 applied, and is counted in `ironbgpd_grpc_requests_too_large_total{method}`:
-split the batch. The daemon returns `OUT_OF_RANGE` for nothing else. An RPC
+split the batch. The daemon returns `OUT_OF_RANGE` for nothing else. How many
+requests are worked on at once is limited too
+([Limits on connections and requests](#limits-on-connections-and-requests)). An RPC
 that changes state answers in a few bytes whatever the size of the request
 (`OriginateRoute` lists one next hop per peer), so an accepted request is
-always answered within a client's default 4 MiB limit (ADR-061). Listings can
-be larger: use a page size.
+always answered within a client's default 4 MiB limit (ADR-061).
+
+**Listings.** `ListRoutes` and `ListOriginatedRoutes` list IPv4 prefixes, then
+IPv6, each in address order. Set `page_size` and follow `next_page_token` until
+it is empty: a page also ends before its routes pass 3 MiB encoded, so it can
+hold fewer than asked for, and a larger route comes alone (one originated close
+to the request limit lists as slightly more than 4 MiB). Without `page_size` the
+whole table comes in one response, or the call fails with
+`FAILED_PRECONDITION` if that is over 4 MiB. A table is never cut short without a sign.
 
 Address bits beyond the prefix length are ignored in every request (RFC 4271
 §4.3): originating `10.1.2.3/8` originates `10.0.0.0/8`, any spelling withdraws
@@ -1189,7 +1415,7 @@ see [Per-peer export readback](#per-peer-export-readback)).
   setting.
 - Set it in the config file (below), with `AddPeer`
   (`originated_next_hop_v4` / `_v6`) or `ironbgp peer add
-  --originated-next-hop-v4 preserve`. `GetPeer` and `peer show` report it. A
+  --originated-next-hop-v4 preserve`. `GetPeer` and `peer get` report it. A
   dynamic peer's setting is saved with it. There is no runtime change: edit the
   config and restart, or remove the dynamic peer and add it again.
 - **Asking for exactly this next hop.** `OriginateRoute` takes a
@@ -1208,6 +1434,15 @@ see [Per-peer export readback](#per-peer-export-readback)).
   route is selected, peers are sent that route, with its own next hop.
   A request that cannot be honoured under any setting (a peer's own address, an
   IPv6 `::` that is no address) is refused too.
+- <a id="urgent-changes"></a>**Urgent changes.** `OriginateUrgentRoutes` and
+  `WithdrawUrgentRoutes` take the same requests as the batch calls, of at most
+  1,024 entries, and change the same routes. What they differ in is when each
+  peer is sent the change: while a peer is owed urgent changes and others, it
+  gets 3 UPDATEs of urgent changes and then 1 of everything else (a batch's
+  backlog, a table being sent). A longer batch is refused whole with
+  `OUT_OF_RANGE`. See
+  [the operator guide](../../docs/src/operator-guide.md#the-grpc-api-for-a-controller)
+  for what a controller must keep to, and ADR-122.
 - **What success means.** A successful `OriginateRoute` or `OriginateRoutes`
   acknowledges **local acceptance only**: the daemon holds the route, subject to
   best-path selection and export policy. It does not mean any peer has received
@@ -1290,7 +1525,8 @@ succeeds and overrides the config file; see
 [stored policy changes](PERSISTENCE.md#stored-policy-changes) for what happens when the file
 changes later. [PERSISTENCE.md](PERSISTENCE.md) also has the full matrix, how a controller
 [reconciles its originated routes](PERSISTENCE.md#reconciling-originated-routes), and backup and
-restore.
+restore. A controller can name the process a change is for (`expect_daemon_instance_id`), so that a
+restarted daemon refuses it (ADR-100).
 
 The `ironbgp` CLI wraps all services with a human-friendly interface. `grpcurl` works
 for ad-hoc queries or scripting:
@@ -1369,25 +1605,55 @@ daemon. Other sessions are never interrupted.
 
 | Field | Required | Description |
 |---|---|---|
-| `address` | ✓ | IPv4 or IPv6 address of the new peer |
+| `address` | ✓ | IPv4 or IPv6 address of the new peer. An IPv6 link-local one is accepted, with a warning: ironbgpd cannot dial it |
 | `remote_as` | ✓ | Remote AS number. AS 0 and AS 23456 (AS_TRANS) are rejected. AS 0 is also refused in the config file (`local_as`, `confederation_id`, `remote_as`). |
 | `port` | — | TCP port; defaults to 179 |
 | `import_default` | — | `POLICY_ACTION_ACCEPT` or `POLICY_ACTION_REJECT`; defaults to RFC 8212 (reject for eBGP, accept for iBGP) |
 | `export_default` | — | Same semantics as `import_default` |
 | `originated_next_hop_v4`, `originated_next_hop_v6` | — | `ORIGINATED_NEXT_HOP_MODE_REWRITE` (also when unspecified) or `ORIGINATED_NEXT_HOP_MODE_PRESERVE`; see [what a peer is sent](#services). `GetPeer` returns them |
 | `advertisement_interval` | — | MinRouteAdvertisementInterval in seconds, 0–600 (more → `INVALID_ARGUMENT`); unset is the default (none), as for the config key. Listed in `GetFeatures` as `FEATURE_PEER_ADVERTISEMENT_INTERVAL` |
+| `send_rate_limit` | — | Prefixes a second, as for the config key; unset is no limit, `0` → `INVALID_ARGUMENT`. `GetPeer` returns it. Listed in `GetFeatures` as `FEATURE_PEER_SEND_RATE_LIMIT` |
+| `max_prefixes_v4`, `max_prefixes_v6` | — | The most prefixes of that family the peer may send; one more closes the session with Cease / Maximum Number of Prefixes Reached (RFC 4486 §4), as for the config keys. Unset: no limit; `0` is accepted with a logged warning. Listed in `GetFeatures` as `FEATURE_PEER_MAX_PREFIXES` |
+| `max_prefixes_restart` | — | Seconds after such a Cease at which the session starts again; unset or `0` keeps it down until `StartPeer`. Over 65535 → `INVALID_ARGUMENT` |
 | `md5_password` | — | RFC 2385 TCP MD5 authentication key, 1–80 bytes (longer → `INVALID_ARGUMENT`). Empty or omitted means no MD5, because proto3 cannot tell an empty string from an unset one; `ironbgp-client` takes an `Md5Password`, which cannot be empty, and the CLI rejects `--md5-password ""` |
+| `hold_time` | — | Hold Time for our OPEN, in seconds: `0` (no hold timer, no KEEPALIVEs) or 3–65535. Unset: `[daemon] hold_time`. Like every field below, `FEATURE_PEER_SETTINGS` in `GetFeatures` |
+| `connect_retry_time`, `idle_hold_time`, `max_idle_hold_time`, `automatic_retry_limit` | — | The reconnect settings, as the config keys. `automatic_retry_limit = 0` is no limit |
+| `stale_route_time` | — | RFC 8538 §4.1 stale timer in seconds; `0` turns it off, unset is 180 |
+| `role` | — | `BGP_ROLE_PROVIDER`, `_RS`, `_RS_CLIENT`, `_CUSTOMER` or `_PEER`: what **this daemon** is to the peer (RFC 9234 §4). eBGP only |
+| `confederation_member` | — | The peer is in another Member-AS of `[daemon] confederation_id`, which must be set |
+| `blackhole_authorized_prefixes` | — | The RFC 7999 agreement: the prefixes the peer may blackhole within. Empty: no agreement |
+| `ebgp_multihop`, `ttl_security_hops` | — | The TTL settings, as the config keys; not both |
+| `import_default_v6` | — | `import_default` for IPv6 alone; unset follows it |
+| `next_hop_self` | — | iBGP: send our own address as next hop |
+| `shutdown_message` | — | RFC 9003 text for this peer; `""` sends none, unset uses `[daemon] shutdown_message` |
 
 `AddPeer` is idempotent — calling it for an already-configured peer is a no-op.
+It takes nothing from the config file: a peer the file names, removed and added again,
+has only the settings the request gives until the next restart, and the defaults for the rest.
+Every peer setting of the config file is there except `is_rr_client`: which peers are route
+reflection clients is fixed at startup. The same rules apply as to the file, and the response's
+`warnings` say what `ironbgpd check` would warn about in the peer.
 `RemovePeer` returns `NOT_FOUND` if the address is not a configured peer.
-`AddPeer` returns `FAILED_PRECONDITION` if a `RemovePeer` for the same address is still
-in progress; poll `ListPeers` until the peer disappears before retrying.
+
+`AddPeer` answers once the peer is saved and in the routing state (`FEATURE_PEER_ADD_CONFIRMED`
+in `GetFeatures`; an older daemon answers first and only logs a failure). Otherwise it added
+nothing, and the status says why:
+
+| Status | Cause | What to do |
+|---|---|---|
+| `INVALID_ARGUMENT` | a bad address, AS or setting | correct the request |
+| `FAILED_PRECONDITION` | a `RemovePeer` for the address is still in progress | poll `ListPeers` until the peer disappears, then retry |
+| `INTERNAL` | the peer cannot be saved, or its TCP MD5 key cannot be put on the BGP listener (the message says which) | mend the host, then retry |
+| `UNAVAILABLE` | the daemon is shutting down | if it stopped with the call waiting, the peer may have been added: call again once it is back |
+
+A call that is given up on (a deadline, a lost connection) is still carried out whole; calling
+again tells whether it succeeded.
 
 **Persistence:** peers added via `AddPeer` are saved to `dynamic_peers.toml`, next to the
 config file, and loaded again at startup; `RemovePeer` takes them out of it. A peer that is
 also in the config file uses the config file's entry, so removing such a peer lasts only until
-the next restart. The response is sent before the file is written
-([#182](https://github.com/dbrucknr/ironbgp/issues/182)). See
+the next restart. `AddPeer` fails if the peer cannot be saved; `RemovePeer` answers before the
+file is written. See
 [PERSISTENCE.md](PERSISTENCE.md#the-sidecar) for the format and when startup
 refuses the file. The file holds any `md5_password` in clear text; see the sidecar notes under
 [TCP MD5 authentication](#tcp-md5-authentication-rfc-2385).
@@ -1815,7 +2081,12 @@ With `"best-effort"`, ironbgpd logs a warning at startup for every peer with
   without `CONFIG_TCP_MD5SIG`, so `setsockopt(TCP_MD5SIG)` returns `ENOPROTOOPT`.
   The session does not connect unless `tcp_md5_enforcement = "best-effort"`.
 - **macOS native:** no TCP MD5 support in ironbgpd; same as above.
-- **IPv6 peers:** not yet implemented; same as above.
+- **IPv6 peers:** enforced as for IPv4. A key for a link-local address (`fe80::/10`)
+  applies to that address on **every** link, because the kernel cannot tie a key to an
+  ordinary interface: a host with the same address on another link needs the key as well.
+  Write an IPv4 peer's address as IPv4. A key for its IPv4-mapped form
+  (`::ffff:192.0.2.1`) protects the connection ironbgpd dials, but the peer's own
+  connections come from `192.0.2.1`, which is then no configured peer, and are closed.
 
 **Dynamic-peer sidecar:** an entry in `dynamic_peers.toml` with an invalid
 `md5_password` (empty or over 80 bytes, which older versions accepted) stops ironbgpd at
@@ -1858,9 +2129,12 @@ separately.
   listener then replaces its socket: it closes the peer's queued connections, shuts the
   old socket down, and binds a new one at the same address with every key installed
   before it listens. During that (well under a millisecond) new handshakes get no answer
-  and are retried; connections from other peers already queued are kept. A connection
+  and are retried; connections from other peers already queued are kept. If the new socket
+  cannot be bound, nobody can connect over that address family until a retry (every 100 ms)
+  succeeds, and `/readyz` reports `bgp_listener_ipv4_down` (or `_ipv6_`). A connection
   accepted from the peer just before `AddPeer` is closed instead of being routed to the
-  new session.
+  new session. If the key cannot be installed, `AddPeer` fails with `INTERNAL` and adds
+  nothing (a static peer is kept, with its inbound connections refused).
 - **`RemovePeer`:** the peer stops being routed, then its key is removed from the
   listener.
 - **Rotation:** `RemovePeer`, wait for the removal to finish, then `AddPeer` with the new
@@ -1956,7 +2230,8 @@ When a session ends without being stopped on purpose (the peer closes it, sends 
 the hold timer expires, an OPEN is rejected), the session waits in Idle for `idle_hold_time`
 (1 s by default) and then dials the peer again (RFC 4271 §8.1.1 `IdleHoldTime`). It refuses the
 peer's own connections while it waits (§8.2.2). A dial that fails is retried every
-`connect_retry_time` (120 s by default), and a connection from the peer is accepted meanwhile.
+`connect_retry_time` (120 s by default), less up to a quarter at random (RFC 4271 §10 jitter), and
+a connection from the peer is accepted meanwhile.
 
 The wait is damped (`DampPeerOscillations`): each restart after a session that lasted under a
 minute, or never established, doubles it, up to `max_idle_hold_time` (60 s). A session that stays
@@ -1967,9 +2242,12 @@ recommends:
 
 - a peer that ends the session with a Cease of subcode Administrative Shutdown, Peer
   De-configured, Connection Rejected or Out of Resources, that many times in a row with no
-  session established in between;
+  session established in between. When both sides connect at once, an attempt has two
+  connections; it counts once however many of them the peer refuses, and not at all if the
+  session establishes over the other;
 - a peer that exceeds `max_prefixes_v4` or `max_prefixes_v6` after that many
-  `max_prefixes_restart` restarts in a row (a session ending for another reason starts the count
+  `max_prefixes_restart` restarts in a row (a session that stays up for an hour, or ends for another
+  reason, starts the count
   again).
 
 Past the bound the session stays down, neither dialling nor accepting, and an error is logged
@@ -1983,87 +2261,21 @@ not under it at all.
 
 ## Graceful Restart (RFC 4724)
 
-### What ironbgpd asks of its peers
+To have the router keep our routes while ironbgpd restarts or after it crashes, follow
+**[Set up Graceful Restart](../../docs/src/deploy/graceful-restart.md)**: the settings on both
+sides, the time budget, how to verify it, and symptoms. It is off by default
+(`graceful_restart_time = 0`), and peers then withdraw our routes at once on session loss.
 
-`graceful_restart_time` tells peers how long to hold your routes if the session is lost.
-The Restart State (R) bit says that ironbgpd has restarted (RFC 4724 §4.1), and is clear on a
-first start (§4.2). ironbgpd tells the two apart with a restart marker (`restart_marker`, **required whenever
-`graceful_restart_time > 0`**, with no default): the first start creates it, durably, before any
-session, and nothing removes it, so every later start, after a clean stop or a crash, sets R on
-the first OPEN to each peer. Keep the marker on persistent storage. If it cannot be read,
-created or flushed, restart detection is unavailable: startup warns, `/readyz` reports
-`restart_detection_unavailable` as degraded, `ironbgpd_gr_restart_detection{state="unavailable"}`
-is 1, and R is clear as a fallback, not as a claim that the start is a first one.
-`restarting = true` forces R on every start, a first start included; leave it off unless the
-host cannot keep the marker:
-
-```toml
-[daemon]
-local_as              = 65001
-bgp_id                = "10.0.0.1"
-graceful_restart_time = 120   # seconds
-restart_marker        = "/var/lib/ironbgpd/restart-marker"
-```
-
-R changes the peer's restart coordination: whether it waits for our End-of-RIB before sending
-us its routes (§3). It does not change what we advertise or the F bit.
-
-With `graceful_restart_time > 0`, every OPEN carries the GracefulRestart capability with that
-restart time and the IPv4 and IPv6 unicast families. Peers that support RFC 4724 (GoBGP,
-BIRD, FRR, most production routers) retain your routes as stale entries for up to that long
-instead of withdrawing them at once.
-
-Each family also has a Forwarding State (F) bit, which says that the kernel routes for it were
-preserved. RFC 4724 §4.1 allows it only if they were, so it depends on whether this process has
-already had an Established session with the peer:
-
-| OPEN sent to a peer | R bit | F bit | The peer, on re-establishment |
-|---|---|---|---|
-| before any session with it since ironbgpd started | set if the restart marker was found or `restarting = true` (above), however long the session takes | clear, unless `forwarding_state_after_restart` or `forwarding_state_after_crash` allows it | removes at once whatever it retained for us (RFC 4724 §4.2; GoBGP 4.5.0 waits for our End-of-RIB) |
-| after one (a reconnect, or `RemovePeer` then `AddPeer`) | clear | set | keeps the retained routes until our End-of-RIB |
-
-An attempt that fails before reaching Established changes nothing.
-
-**Recommended values:** 120–300 seconds. The RFC maximum is 4095; values above 4095 are
-silently clamped. Setting `graceful_restart_time = 0` (the default) lists no family: peers
-still receive the GracefulRestart capability (required for EOR signalling) but withdraw your
-routes immediately on session loss.
+What each OPEN carries (the Restart Time, and the R, F and N bits):
+[Graceful Restart and End-of-RIB](../../docs/src/bgp/graceful-restart.md#how-ironbgpd-uses-it).
+What a restart does, step by step: [Restart and persistence](../../docs/src/how/restart.md).
 
 ### Restarting ironbgpd
 
-Do **not** rely on graceful restart to carry your routes across a restart of ironbgpd:
-
-- On Linux, ironbgpd installs kernel routes with protocol tag `RTPROT_BGP`. They survive a
-  crash, and a stop with `shutdown_mode = "retain"`, and keep forwarding while the daemon is
-  down. A stop in the default `"withdraw"` mode removes them first
-  ([Stopping ironbgpd](#stopping-ironbgpd)).
-- When ironbgpd starts again, it removes them before the BGP event loop begins, so that
-  nothing stale persists after an unclean shutdown. The cleanup is logged:
-
-  ```
-  INFO removing stale BGP routes v4=42 v6=0
-  ```
-
-- Its first OPEN to each peer therefore has the F bit clear. A peer keeps your routes while
-  ironbgpd is down (up to the restart time). When the session re-establishes, a peer that
-  follows RFC 4724 removes them at once, and learns them again as ironbgpd advertises them.
-  Two opt-in settings, for `fib_install = false` only, set the F bit instead:
-  `forwarding_state_after_restart` after a planned stop, and `forwarding_state_after_crash`
-  after any restart that read the originated-route store intact (`"store"`) or whose
-  controller completed its replay before any session (`"replay"`) (see
-  [PERSISTENCE.md](PERSISTENCE.md#setting-the-f-bit-after-a-planned-restart-opt-in)).
-
-With `selection_deferral_time` set, that last gap lasts until ironbgpd's deferred
-route selection releases (ADR-089). [`replay_timeout`](PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)
-(off by default) holds sessions until a controller has replayed its routes, which shortens the
-gap but preserves no forwarding state. For **BGP blackhole advertisement** (RFC 7999), expect upstream peers to stop
-discarding the attacked prefix from re-establishment until the blackhole is advertised again;
-routes originated over gRPC must also be re-added after a restart. See
-[PERSISTENCE.md](PERSISTENCE.md#graceful-restart-does-not-preserve-originated-routes) for what
-two implementations were seen to do, and a proposed design.
-
-Keeping the kernel routes across a restart, which would allow the F bit with
-`fib_install = true`, is not implemented (see `TODO.md`).
+On Linux, startup removes the kernel routes an earlier run left, before any session
+([Routes the daemon did not add](#routes-the-daemon-did-not-add)), and originated routes must be
+sent again ([PERSISTENCE.md](PERSISTENCE.md)). Whether the router keeps its copy meanwhile is the
+page above's subject.
 
 ### When a peer's session is lost
 
@@ -2095,8 +2307,8 @@ restart keeps our routes until its own timers remove them.
 
 ironbgpd has no administrative reset operation, so it never sends Cease / Administrative
 Reset. Stopping the daemon with SIGTERM or SIGINT sends Cease / Administrative Shutdown (see
-[Stopping ironbgpd](#stopping-ironbgpd)); only a crash or SIGKILL sends no NOTIFICATION,
-and leaves peers to retain its routes as for any lost session.
+[Stopping ironbgpd](#stopping-ironbgpd)). A crash or SIGKILL sends no NOTIFICATION, nor does
+the loss of [some required tasks](#if-a-required-task-is-lost), and leaves peers to retain its routes as for any lost session.
 
 Without N, a peer lost again before its End-of-RIB also loses the routes it had not
 re-announced since the previous loss.
@@ -2189,8 +2401,9 @@ that were not sent again.
 | `ironbgpd_bgp_outbound_oldest_pending_seconds{peer,afi}` | Age of the oldest of them: a leading indicator of delivery delay. |
 | `ironbgpd_bgp_outbound_queue_full_total{peer}` | Times a pump found the session's queue full and waited for room. |
 | `ironbgpd_bgp_outbound_walk_prefixes_walked{peer,afi}`, `..._remaining{peer,afi}` | Progress of a whole-table walk under way. |
+| `ironbgpd_bgp_send_rate_limited_milliseconds_total{peer}` | Time routes for the peer waited only for its `send_rate_limit`. `rate(...[1m]) / 1000` is the part of the time: near 1 during a load, 0 otherwise. No series without the setting. |
 | `ironbgpd_bgp_initial_export_seconds{peer,afi}` | Established to End-of-RIB, per session. |
-| `ironbgpd_state_lock_hold_seconds{kind}`, `ironbgpd_state_lock_wait_seconds{kind}` | How long each kind of work held, or waited for, the daemon's state lock (`outbound_pump`, `event_batch`, `grpc_*`, ...). An `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is one sample per hold (`grpc_originate_batch`, `grpc_withdraw_batch`, and `grpc_originate_batch_check` for its read holds), each at most 4,096 entries or 2 ms of work (ADR-064). |
+| `ironbgpd_state_lock_hold_seconds{kind}`, `ironbgpd_state_lock_wait_seconds{kind}` | How long each kind of work held, or waited for, the daemon's state lock (`outbound_pump`, `event_batch`, `grpc_*`, ...). An `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is one sample per hold (`grpc_originate_batch`, `grpc_withdraw_batch`, and `grpc_originate_batch_check` for its read holds; an urgent one, `grpc_originate_urgent` and `grpc_withdraw_urgent`), each at most 4,096 entries or 2 ms of work (ADR-064). |
 | `ironbgpd_bgp_sessions_terminated_total{peer,reason}` | Sessions ended, by reason; a SendHoldTimer close is `reason="send_hold_timer_expired"`. |
 | `ironbgpd_bgp_session_up`, `GetPeer` / `ListPeers` / `WatchPeers` | Session state; compare `uptime_seconds` rather than the state alone, as a poller can miss a short outage. |
 
@@ -2214,7 +2427,7 @@ including what is still waiting to be sent.
 | `PERMISSION_DENIED` | The client certificate's name is not listed, or only in `read_clients` | Check the daemon's `management request denied` log line |
 | `h2 protocol error`, `operation was canceled` or `transport error` against a TLS daemon | Plaintext client, or a certificate one side does not trust | Use `https://` with `--tls-*`; `RUST_LOG=info,tonic=debug` on the daemon shows the handshake error |
 | MD5 session stuck in Active (Linux) | Key mismatch — kernel drops SYN | Verify both sides use the same `md5_password` / `auth-password` |
-| MD5 peer never connects; log says `TCP MD5 is required but cannot be enforced` | Kernel without `CONFIG_TCP_MD5SIG` (e.g. Docker Desktop), macOS, or IPv6 peer | Run on native Linux, or set `[daemon] tcp_md5_enforcement = "best-effort"` for development |
+| MD5 peer never connects; log says `TCP MD5 is required but cannot be enforced` | Kernel without `CONFIG_TCP_MD5SIG` (e.g. Docker Desktop), or macOS | Run on native Linux, or set `[daemon] tcp_md5_enforcement = "best-effort"` for development |
 | Log says `refusing inbound connections from <peer>` | The peer's key could not be installed on the BGP listener (same causes, or a `setsockopt` error); its inbound connections are closed | Fix the cause in the message; outbound connections are governed separately |
 | `rejecting inbound BGP connection: TCP MD5 key changed` right after `AddPeer` | Connections queued before the key was installed are discarded | None needed; the peer's next attempt is authenticated |
 

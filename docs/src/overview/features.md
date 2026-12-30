@@ -15,7 +15,7 @@ says what has and has not been shown.
 
 | Use | What you run | Read |
 |---|---|---|
-| **Route origination**: a controller adds and removes routes, ironbgpd announces them | `ironbgpd` and its gRPC API | [Start here](../start/index.md), [Management API](../dev/api.md), [ROUTE_ORIGINATION_PROFILE.md](https://github.com/dbrucknr/ironbgp/blob/main/ROUTE_ORIGINATION_PROFILE.md) |
+| **Route origination**: a controller adds and removes routes, ironbgpd announces them | `ironbgpd` and its gRPC API | [Start here](../start/index.md), [Management API](../dev/api.md), [Pilot](../deploy/pilot.md) |
 | **BGP daemon** on a Linux server: peer with routers, choose best paths, install them in the kernel | `ironbgpd` | [Deploying ironbgp](../deploy/index.md) |
 | **Embedded BGP speaker**, for example a load balancer announcing service addresses | `ironbgp-session` and `ironbgp-types` as libraries | [ironbgp-session](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgp-session/README.md) |
 | **BGP monitoring**: receive a router's BMP stream without taking part in routing | `ironbgp-bmp` as a library | [BMP](../dev/bmp.md) |
@@ -40,9 +40,25 @@ labels for each crate's maturity; the protocol coverage of each is its
 | `ironbgp-rpki`, `ironbgp-sys`, `ironbgp-credentials` | — | RTR client and ROA cache; Linux kernel routes and TCP MD5; secret types. See the [crate map](../how/crates.md) |
 
 Interoperability is tested in containers against GoBGP, BIRD and FRR
-([End-to-end tests](../commands/e2e.md)), and for BMP by replaying a GoBGP
-capture. It has not yet been tested against the target router software
+([End-to-end tests](../commands/e2e.md)), and for BMP by replaying GoBGP
+and FRR captures. It has not yet been tested against the target router software
 ([#287](https://github.com/dbrucknr/ironbgp/issues/287)).
+
+### Compared with other BGP daemons
+
+Two harnesses put ironbgpd beside BIRD, FRR and GoBGP. Both reports are on
+[one page](../gen/results/headtohead.md), with versions, method and caveats.
+
+- **Behaviour.** The same scripted events go to each daemon, and what it sends
+  on is compared with what the RFCs require, not with the other daemons.
+  On 2026-12-24 (ironbgpd `b25b0759`, 56 scenarios) ironbgpd matched 54
+  and could not run 2, which need export policy terms it does not have. BIRD
+  3.4.1 and FRR 10.7.1 matched all 56, and GoBGP 4.12.0 matched 49.
+  FRR and GoBGP needed settings to follow RFC 4271's tie-breakers.
+  Graceful Restart and iBGP are not covered.
+- **Speed.** Time, CPU and memory to take in full tables from 1, 4 and 8 peers,
+  and to send up to 1M routes:
+  [Performance](../performance/index.md#compared-with-other-open-source-daemons-2026-12-24).
 
 ## Foundations
 

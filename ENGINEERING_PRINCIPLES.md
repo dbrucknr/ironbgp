@@ -16,6 +16,35 @@ Use GoBGP, BIRD, and FRR for interoperability and differential testing. A
 disagreement requires investigation against the applicable specification;
 agreement between implementations is supporting evidence, not proof.
 
+## Keep the daemon independent of what drives it
+
+ironbgp is a general BGP system. Its design comes from the RFCs, from sound
+engineering, and from what a BGP operator can use. Programs that drive it
+through the management API have business logic of their own: where their routes
+come from, what a route means to them, which matters most, and when it should
+end. None of that belongs in the daemon, its API, its client or their defaults.
+
+- **A program that uses ironbgp may show that a problem matters. It never
+  defines the solution.** Restate the need in BGP terms first. If it cannot be
+  stated without that program's concepts, it belongs in that program.
+- **Every feature must make sense to an operator who has never heard of the
+  program that prompted it.** A caller may ask for something, such as that a
+  change goes ahead of others. Why it asks is not the daemon's to know or guess.
+- **No caller's priority outranks the protocol.** A feature never breaks an RFC
+  requirement, and never delays one without bound: End-of-RIB, session timers,
+  withdrawals and convergence hold under any load a caller can make, also one
+  that never pauses. Prove it with a test in which the load does not stop.
+- **Limits and defaults come from the protocol, the design or measurement of the
+  daemon,** not from one user's workload. A provisional value says so.
+- **Names, comments, errors and API text use BGP's words:** route, prefix,
+  announcement, withdrawal. A use case may appear as an example in guides that
+  are about it, and in deployment profiles, which are labelled as such.
+
+A priority rule shows why. Sending every newly urgent change before older ones
+is reasonable to a caller in a hurry. With changes that never pause it kept
+End-of-RIB from a peer for good. It was found in review, before it was merged
+([#816](https://github.com/dbrucknr/ironbgp/pull/816)).
+
 ## Give state changes a clear owner and contract
 
 For each mutation, identify who validates it, commits it, persists it, propagates
@@ -120,7 +149,7 @@ with integration tests for interactions such as persistence, cancellation,
 replay, queue pressure, and restart. Preserve enough logs and observations to
 explain a failed verdict.
 
-[TESTING_LESSONS.md](TESTING_LESSONS.md) records the concrete cases where these
+[TESTING.md](TESTING.md#lessons) records the concrete cases where these
 principles were broken, and the check that would have caught each one.
 
 ## Make confidence claims reproducible and scoped

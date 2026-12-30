@@ -53,6 +53,7 @@ fn make_state_with_limit(
         },
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -212,6 +213,7 @@ fn no_limit_when_unconfigured() {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -268,6 +270,7 @@ fn add_peer_populates_max_prefix_maps() {
         max_prefixes_restart: Some(30),
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -374,8 +377,12 @@ fn peer_established_info(peer_as: u32) -> SessionInfo {
         hold_time: 90,
         peer_capabilities: vec![],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
+        without_capabilities: false,
         updates: None,
+        connection: None,
     }
 }
 
@@ -423,6 +430,7 @@ fn make_state_for_loop(
         },
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -532,7 +540,7 @@ async fn over_limit_routes_flushed_after_termination() {
     event_tx
         .send((
             IpAddr::V4(peer_ip),
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();
@@ -586,7 +594,7 @@ async fn event_loop_idle_hold_blocks_reconnect() {
     event_tx
         .send((
             IpAddr::V4(peer_ip),
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();
@@ -737,7 +745,7 @@ async fn event_loop_idle_hold_blocks_reconnect_in_drain_loop() {
     event_tx
         .send((
             IpAddr::V4(peer_ip),
-            SessionEvent::Terminated(TerminationReason::OperatorStop),
+            SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
         ))
         .await
         .unwrap();
@@ -852,6 +860,7 @@ fn peer_cfg(address: IpAddr, remote_as: u32, v4_limit: Option<u32>) -> config::P
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -947,7 +956,11 @@ fn displaced_best_path_reverts_after_termination() {
     );
 
     // Step 3: Terminate Peer B. LocRib must revert fully to Peer A's world.
-    state.on_terminated(IpAddr::V4(PEER_B), TerminationReason::OperatorStop, true);
+    state.on_terminated(
+        IpAddr::V4(PEER_B),
+        TerminationReason::OperatorStop(None),
+        true,
+    );
 
     assert_eq!(
         state.rib.loc_rib.best_peer(&shared),
@@ -1000,6 +1013,7 @@ fn cease_when_v6_limit_exceeded() {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -1205,4 +1219,48 @@ async fn start_peer_is_ordered_after_a_coalesced_max_prefix_stop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_peer_is_ordered_after_rejecting_a_held_down_session() {
     start_peer_in_the_stop_gap(HoldDownStop::CoalescedHeldEstablished).await;
+}
+
+/// ADR-080, issue #623: a held-down peer's rejected session is logged with the
+/// state lock released, as a batch's first event and as a coalesced one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rejected_held_down_session_is_logged_with_the_lock_released() {
+    let peer = IpAddr::V4(PEER_IP);
+    let (state, stop_senders, mut stop_rx) = make_state_for_loop(peer, PEER_AS, 1, 0);
+    state.write().await.max_prefix_latched.insert(peer);
+    let (states, _guard) = crate::log_capture::capture_lock_state(&state);
+    let established = || SessionEvent::Established(peer_established_info(PEER_AS));
+    // Ignored, with the rejected session coalesced behind it.
+    let ignored = SessionEvent::RouteUpdate(announce(&["10.0.0.0/8"]));
+    for (first, queued, message) in [
+        (
+            established(),
+            None,
+            "held down after max-prefix — rejecting session",
+        ),
+        (
+            ignored,
+            Some(established()),
+            "held down after max-prefix — rejecting session (coalesced)",
+        ),
+    ] {
+        let (event_tx, mut event_rx) = mpsc::channel(4);
+        if let Some(queued) = queued {
+            event_tx.send((peer, queued)).await.unwrap();
+        }
+        crate::daemon::event_loop::batch::on_session_events(
+            peer,
+            first,
+            &mut event_rx,
+            &state,
+            &stop_senders,
+            crate::daemon::event_loop::batch::MAX_BATCH_HOLD,
+        )
+        .await;
+        states.assert_released(message);
+        assert!(matches!(
+            stop_rx.try_recv(),
+            Ok(SessionCommand::Notification(_))
+        ));
+    }
 }

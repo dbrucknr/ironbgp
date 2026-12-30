@@ -14,10 +14,10 @@ use std::time::Duration;
 use ironbgp_client::DaemonClient;
 use ironbgp_e2e::{
     FibHarness, IRONBGPD_HEALTH_PORT, assert_no_kernel_route_family, docker_output,
-    scrape_metrics_text, wait_for_kernel_blackhole_route, wait_for_kernel_blackhole_route_family,
-    wait_for_kernel_blackhole_route_withdrawn, wait_for_kernel_route,
-    wait_for_kernel_route_absent_family, wait_for_kernel_route_withdrawn, wait_for_metric,
-    wait_for_route, wait_for_route_withdrawn,
+    docker_output_as_root, scrape_metrics_text, wait_for_kernel_blackhole_route,
+    wait_for_kernel_blackhole_route_family, wait_for_kernel_blackhole_route_withdrawn,
+    wait_for_kernel_route, wait_for_kernel_route_absent_family, wait_for_kernel_route_withdrawn,
+    wait_for_metric, wait_for_route, wait_for_route_withdrawn,
 };
 
 /// The BLACKHOLE agreement every blackhole test below configures: the GoBGP
@@ -284,9 +284,8 @@ async fn authorized_ipv6_host_blackhole_is_installed_withdrawn_and_scoped() {
 
 /// `ironbgpd_bgp_fib_routes_installed{afi="ipv4"}` must increment after a
 /// real netlink install and decrement after a real netlink withdraw — proving
-/// `on_fib_write` is wired into `fib::process_batch`'s real success arms, not
-/// just correct in isolation (covered by `fib.rs`'s own unit tests against a
-/// `MockFibWriter`).
+/// the writer's count is published as it writes to a real kernel (each
+/// transition is covered by ironbgpd's `fib::kernel_tests`, by hand).
 #[tokio::test]
 async fn fib_routes_installed_gauge_tracks_real_kernel_install_and_withdraw() {
     let h = FibHarness::new_with_metrics().await;
@@ -356,7 +355,7 @@ async fn fib_routes_installed_gauge_counts_real_blackhole_install() {
 
 /// No FIB write failures are expected on the happy path — the
 /// `ironbgpd_bgp_fib_write_failures_total` series must not appear at all
-/// when every real netlink write has succeeded, matching `on_fib_write`'s
+/// when every real netlink write has succeeded, matching `on_fib_write_failed`'s
 /// documented "never move both" invariant (gauge moves on success, counter on
 /// failure, never both).
 #[tokio::test]
@@ -516,7 +515,7 @@ async fn a_blocked_route_fails_readyz_until_the_other_route_is_gone() {
     let other = [
         PREFIX, "via", &gateway, "table", "main", "proto", "static", "metric", "20",
     ];
-    let _ = docker_output(&daemon, &[&["ip", "route", "add"][..], &other].concat());
+    let _ = docker_output_as_root(&daemon, &[&["ip", "route", "add"][..], &other].concat());
     let blocker = docker_output(&daemon, &show);
     assert!(blocker.contains("proto static"), "{blocker}");
 
@@ -554,7 +553,7 @@ async fn a_blocked_route_fails_readyz_until_the_other_route_is_gone() {
     }
 
     // Deleted by every attribute it was added with, so nothing else matches.
-    let _ = docker_output(&daemon, &[&["ip", "route", "del"][..], &other].concat());
+    let _ = docker_output_as_root(&daemon, &[&["ip", "route", "del"][..], &other].concat());
 
     // Retries back off to 30 s apart.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);

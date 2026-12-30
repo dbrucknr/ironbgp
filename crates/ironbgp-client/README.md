@@ -113,6 +113,7 @@ async fn list_peers(client: &mut impl DaemonClient) -> Result<Vec<PeerState>, Cl
 | `list_candidates(prefix)` | All candidate routes for a prefix (all peers, not just best) |
 | `set_import_default(peer, accept)` | Change import policy default at runtime |
 | `set_export_default(peer, accept)` | Change export policy default at runtime |
+| `expect_daemon_instance(instance)` | Send every origination and withdrawal from now on to that daemon process only; see [noticing a restart](#noticing-a-daemon-restart). Sends nothing itself |
 | `originate_route(params)` | Inject a route from the daemon into the Loc-RIB |
 | `originate_routes(vec)` | Batch origination |
 | `withdraw_originated_route(prefix)` | Withdraw a previously originated route |
@@ -120,6 +121,7 @@ async fn list_peers(client: &mut impl DaemonClient) -> Result<Vec<PeerState>, Cl
 | `list_originated_routes()` | All currently originated routes |
 | `originated_routes()` | The same, plus `daemon_instance_id`; reads every page into one `Vec` |
 | `originated_routes_page(size, token)` | One page of the originated routes; see [`OriginatedPages`](#reading-a-large-originated-table) |
+| `origination_limits()` | Each family's limit on originated routes, the routes originated and the places held by requests in progress, with `daemon_instance_id` |
 | `get_export_status(peer, prefixes, expect)` | Per-peer export readback (ADR-066) for up to 1,024 prefixes |
 | `list_stored_policies()` | Saved policy changes and what is in force |
 | `clear_stored_policy(peer, direction)` | Delete a saved change |
@@ -174,6 +176,10 @@ streams `Announced` and `Withdrawn` events as the Loc-RIB changes. `watch_peers`
 the same shape, with `Changed` and `Removed` after `EndInitial`. Each variant carries its
 payload: a `Route`, the withdrawn `Prefix`, or a `PeerState`.
 
+Before the snapshot comes `Instance`, once: the daemon process that serves the stream. Another
+ID after a reconnect means that the daemon restarted and lost its originated routes. An older
+daemon does not say, and its stream begins with the snapshot.
+
 - **The peer filter applies to the snapshot only.** `watch_routes(Some(peer))` limits the
   `Current` events to routes that peer won (`"local"` selects originated routes); the
   live deltas after `EndInitial` are for every peer. Filter them yourself.
@@ -186,10 +192,13 @@ payload: a `Route`, the withdrawn `Prefix`, or a `PeerState`.
   from the new snapshot. The error is a `ClientError::Rpc` from the daemon or the
   connection, or a `ClientError::Convert` for a message that breaks the schema's rules
   (a missing or extra payload, a prefix that is not CIDR, an unknown enum value).
-- **A slow reader is not cut off by `watch_routes`.** It catches up with the table as it
-  reads: the daemon keeps, per subscriber, which prefixes it owes, never more than twice
-  the table. `watch_peers` keeps the last 1024 changes; a reader that falls further
-  behind gets one `ClientError::Rpc` with code `DATA_LOSS`.
+- **A slow reader is not cut off.** It catches up with the table as it reads: the daemon
+  keeps, per subscriber, which prefixes it owes, never more than twice the table. For
+  `watch_peers` it compares the peers with what the subscriber was last sent. A daemon from
+  before 2026-12-23 ended `watch_peers` with `DATA_LOSS` for a reader over 1024 signals
+  behind, and a route change was a signal.
+- **`watch_peers` sends a peer when it changed**: its session, its settings or a prefix
+  count. `uptime_seconds` alone is not a change, so count it on from the last event.
 - **A stream is not a durable log.** It cannot be resumed: after a reconnect or a daemon
   restart, start again from the new snapshot. `watch_peers` behaves the same way.
 
@@ -281,12 +290,85 @@ field and report success, so the client returns `ClientError::Unsupported` and s
 sent for an originated route; `PeerState` reports them, and `Route::advertised_next_hops` and
 `Route::next_hop_required` are filled by `originated_routes()`. See
 [the daemon README](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#services).
+The same check is made for an `AddPeer` that sets `max_prefixes_v4`, `max_prefixes_v6` or
+`max_prefixes_restart` (`FEATURE_PEER_MAX_PREFIXES`): an older daemon would add the peer with no
+limit at all. It is made for the settings from `hold_time` on in `AddPeerParams` too
+(`FEATURE_PEER_SETTINGS`).
 
 **Originated routes do not survive a daemon restart**, and a call that times out may or may not
 have taken effect. Keep them right with a loop that compares `originated_routes()` with what you
 want, as in
 [reconciling originated routes](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#reconciling-originated-routes).
 `daemon_instance_id` is different after every restart.
+
+### Noticing a daemon restart
+
+The connection comes back by itself, so after a restart the next write would succeed on a
+process that has none of your other routes. Name the process you mean, and that write is refused
+instead:
+
+```rust,no_run
+use ironbgp_client::{DaemonClient, IronbgpClient, types::OriginateRouteParams};
+
+/// Originates `routes`; after a daemon restart, `all` of them.
+async fn block(
+    client: &mut IronbgpClient,
+    routes: Vec<OriginateRouteParams>,
+    all: impl Fn() -> Vec<OriginateRouteParams>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Err(error) = client.originate_routes(routes).await else {
+        return Ok(());
+    };
+    // Nothing was applied, and this is the process that runs now.
+    let Some(instance) = error.wrong_daemon_instance() else {
+        return Err(error.into());
+    };
+    client.expect_daemon_instance(Some(instance.clone()));
+    client.originate_routes(all()).await?;
+    client.complete_replay(&instance).await?;
+    Ok(())
+}
+```
+
+Set it first from `originated_routes()` or from the `Instance` event of a watch stream. It holds
+for the four calls that originate and withdraw, on this client. Each then first asks the daemon
+whether it honours the expectation, and returns `ClientError::Unsupported` if it is too old to.
+
+### The limit on originated routes
+
+A daemon can have a limit for each family (`max_originated_routes_v4`/`_v6`). Read it when
+your controller starts, and again after a daemon restart. An origination that would pass it is
+refused whole, and the error says by how much:
+
+```rust,no_run
+use ironbgp_client::{DaemonClient, IronbgpClient, types::OriginateRouteParams};
+
+async fn block(
+    client: &mut IronbgpClient,
+    routes: Vec<OriginateRouteParams>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let limits = client.origination_limits().await?;
+    if limits.ipv4.max_routes.is_none() {
+        eprintln!("the daemon has no limit on IPv4 routes");
+    }
+    match client.originate_routes(routes).await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            // Nothing was applied, and sending it again will not help.
+            if let Some(over) = error.origination_limit_exceeded().and_then(|e| e.ipv4) {
+                let room = over
+                    .max_routes
+                    .saturating_sub(over.originated + over.in_progress);
+                eprintln!("{} routes do not fit in {room} places", over.would_add);
+            }
+            Err(error.into())
+        }
+    }
+}
+```
+
+`origination_limit_exceeded()` returns `None` for every other error. Use it rather than the code
+`RESOURCE_EXHAUSTED`, which the gRPC library can also produce by itself.
 
 ### Reading a large originated table
 
@@ -339,20 +421,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = IronbgpClient::connect("http://127.0.0.1:50051")?;
 
     // Add an eBGP peer — sessions starts immediately
-    client.add_peer(AddPeerParams {
-        address:        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)),
-        remote_as:      65003,
-        port:           None,           // defaults to 179
+    let added = client.add_peer(AddPeerParams {
         import_default: Some(true),     // accept all routes from this peer
         export_default: Some(true),     // advertise all best routes to this peer
-        md5_password:   None,           // no TCP MD5 (see below)
         // Send this peer originated routes with the next hop they were given.
         originated_next_hop_v4: OriginatedNextHop::Preserve,
-        originated_next_hop_v6: OriginatedNextHop::Rewrite,
-        advertisement_interval: None,
+        // RFC 4486 §4: one IPv4 prefix over 1,000 closes the session with a
+        // Cease, and it stays down until start_peer (no restart wait given).
+        max_prefixes_v4: Some(1_000),
+        hold_time:       Some(30),
+        // Everything else has its default.
+        ..AddPeerParams::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)), 65003)
     }).await?;
 
     println!("Peer added.");
+    for warning in &added.warnings {
+        println!("warning: {warning}"); // what `ironbgpd check` would say
+    }
 
     // Later: remove the peer — routes are withdrawn from the Loc-RIB first
     client.remove_peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3))).await?;
@@ -362,7 +447,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`add_peer` is idempotent — calling it for an existing peer is a no-op. `remove_peer`
+`add_peer` is idempotent — calling it for an existing peer is a no-op. It returns once the
+daemon has added and saved the peer, or an error naming why it added nothing. After
+`UNAVAILABLE` or a timeout the peer may have been added: call again. A daemon that does not
+list `FEATURE_PEER_ADD_CONFIRMED` answers `Ok` first and only logs a failure. `remove_peer`
 returns an error with `NOT_FOUND` if the address is not a configured peer.
 
 `import_default` / `export_default`:
@@ -445,7 +533,7 @@ The full re-propagation loop runs inside `on_terminated`, which holds the daemon
 event loop for the duration. For a peer with a large route table this is a
 multi-millisecond stall during which no other BGP events (including KEEPALIVE
 processing for other sessions) are handled. This is a known architectural constraint
-documented in TODO.md.
+(#666).
 
 ---
 
@@ -509,18 +597,31 @@ connection failure (the gRPC channel is lazy).
 - **Construct the client inside a Tokio runtime.** `connect` and `connect_tls` do not
   open a connection (the channel is lazy), but they start a background task, and they
   panic if no Tokio runtime is running. `#[tokio::main]` or `Runtime::enter` is enough.
+- **A dead connection** is noticed within 50 seconds while a call is open, which a watch
+  stream always is: after 30 s without a word from the daemon the client sends an HTTP/2 PING, and
+  if that is not answered for 20 s the call fails.
 - **Message size.** The daemon takes requests up to 4 MiB encoded; a larger one fails
   with `OUT_OF_RANGE` before the method runs, so nothing is applied. The client accepts
-  responses up to gRPC's default 4 MiB, and 8 MiB from the Origination service (one
+  responses up to gRPC's default 4 MiB, and 8 MiB from the services that list routes (one
   originated route can list as slightly more than the 4 MiB request that made it). A
   response over the client's limit also fails with `OUT_OF_RANGE`, not
   `RESOURCE_EXHAUSTED`: only read-only listings can be that large, so it changes
-  nothing. `list_routes(peer)` asks for the whole table in one response, which fails
-  that way for a large table ([#115](https://github.com/dbrucknr/ironbgp/issues/115));
-  `list_all_routes` asks for 5000 routes at a time. Each stream event is a separate
-  message.
+  nothing. An origination that fails with `RESOURCE_EXHAUSTED` was refused at the daemon's
+  `max_originated_routes_v4`/`_v6`, and none of it was applied, if
+  `ClientError::origination_limit_exceeded()` says so. A call that fails with
+  `ABORTED` was refused because too many of its kind were in progress, because its
+  message stopped arriving, or, for `soft_reset`, because the session's command queue is
+  full: nothing was applied, so send it again after a pause. Each
+  stream event is a separate message.
+- **Listings are whole or fail.** `list_routes` and `list_all_routes` are the same call: they
+  read the table in pages of at most 5000 routes, which the daemon ends before 3 MiB, and
+  return it only if every page arrived. A daemon from before #115 counts routes only; a page
+  over the client's limit is then asked for again in smaller ones, and fails with
+  `OUT_OF_RANGE` only if one route alone is over it. A daemon that names the same next page
+  twice fails the listing with `ConvertError::RepeatedPageToken`. For originated routes,
+  `OriginatedPages` gives a page at a time, so the table need not fit in memory.
 - **Pages are not a snapshot.** `list_all_routes` reads each page from the table as it is
-  then, ordered by prefix: a route that changes during the listing may be missed or
+  then, ordered by address, IPv4 first: a route that changes during the listing may be missed or
   shown in its later state, and a daemon restart between pages is not detected.
   `originated_routes` does detect a restart (it compares `daemon_instance_id` across
   pages and starts again), but changes made while it reads may or may not be included.

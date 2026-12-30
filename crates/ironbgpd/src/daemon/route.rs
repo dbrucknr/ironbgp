@@ -1,6 +1,9 @@
 // daemon/route.rs — Route processing: import/export, propagation, MRAI, process_update.
+use ironbgp_sys::fib::OwnAddresses;
+
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use ironbgp_rib::{RareAttrs, RareAttrsInterner};
 use ironbgp_types::IpAddress;
 
 impl DaemonState {
@@ -66,7 +69,7 @@ impl DaemonState {
     ///   which stays registered until its `Terminated`;
     /// - a peer being removed, which has been sent its stop.
     ///
-    /// [`on_established`]: DaemonState::on_established
+    /// [`on_established`]: DaemonState::on_session_established
     /// [`on_terminated`]: DaemonState::on_terminated
     fn update_peer_type(&self, peer_ip: IpAddr) -> Option<PeerType> {
         if self.closing.is_closing(peer_ip) || self.pending_removal.contains(&peer_ip) {
@@ -112,8 +115,8 @@ impl DaemonState {
             .then(|| family_gate::end_of_rib_family(&msg))
             .flatten();
         if eor == Some(AfiSafi::IPV4_UNICAST) {
-            tracing::info!(peer = %peer_ip, "received IPv4 End-of-RIB marker (RFC 4724 §2)");
-            Arc::make_mut(&mut self.rib).eor_received.insert(peer_ip);
+            let first = Arc::make_mut(&mut self.rib).eor_received.insert(peer_ip);
+            self.report_end_of_rib(peer_ip, AfiSafi::IPV4_UNICAST, first);
             // RFC 4724 §4.2: "Once the End-of-RIB marker for an address family
             // is received from the peer, it MUST immediately remove any routes
             // from the peer that are still marked as stale for that address
@@ -147,8 +150,8 @@ impl DaemonState {
         }
         // IPv6 EOR: UPDATE with only an empty MP_UNREACH_NLRI for IPv6 unicast.
         if eor == Some(AfiSafi::IPV6_UNICAST) {
-            tracing::info!(peer = %peer_ip, "received IPv6 unicast End-of-RIB marker (RFC 4724 §2)");
-            Arc::make_mut(&mut self.rib).eor_received_v6.insert(peer_ip);
+            let first = Arc::make_mut(&mut self.rib).eor_received_v6.insert(peer_ip);
+            self.report_end_of_rib(peer_ip, AfiSafi::IPV6_UNICAST, first);
             // RFC 4724 §4.2, as for IPv4 above.
             if let Some(awaited) = self.gr.stale_nlri_v6.remove(&peer_ip) {
                 let held = awaited.len();
@@ -200,24 +203,27 @@ impl DaemonState {
         // #308). Nothing of the looped route is kept, and the older route
         // leaves the Adj-RIB-In and the Loc-RIB.
         //
+        // The ORIGINATOR_ID check applies to every "router that recognizes the
+        // ORIGINATOR_ID attribute"; the CLUSTER_LIST check only to a
+        // reflector, the only speaker with a CLUSTER_ID (issue #356).
+        //
         // Only `Internal` peers: RFC 7606 §7.9 / §7.10 discard both
         // attributes from an external neighbor. Only an UPDATE that announces
         // a route: one that announces none has no route to ignore, so it is
         // processed as sent, and RFC 7606 §5.2 still judges its attributes.
-        let is_rr = !self.rib.rr_clients.is_empty();
+        let cluster_id = self.rib.reflector_cluster_id();
         let announces = !msg.announced.is_empty()
             || msg
                 .attributes
                 .iter()
                 .any(|a| matches!(a, PathAttribute::MpReachNlri(mp) if !mp.prefixes.is_empty()));
-        let msg = if is_rr && peer_type == PeerType::Internal && announces {
-            match ReflectionLoop::find(&msg.attributes, self.rib.local_bgp_id, self.rib.cluster_id)
-            {
+        let msg = if peer_type == PeerType::Internal && announces {
+            match ReflectionLoop::find(&msg.attributes, self.rib.local_bgp_id, cluster_id) {
                 Some(found) => {
                     tracing::debug!(
                         peer = %peer_ip,
-                        cluster_id = self.rib.cluster_id,
-                        "RR loop: {} — announcements treated as withdrawn",
+                        cluster_id,
+                        "route-reflection loop: {} — announcements treated as withdrawn",
                         found.describe()
                     );
                     treat_as_withdraw(msg)
@@ -356,10 +362,24 @@ impl DaemonState {
             rib.confederation_id,
             local_v4_addr,
             local_v6_addr,
+            self.own_addresses.current(),
             blackhole,
             &mut self.blackholes,
             wire,
+            &mut self.received_attrs,
         );
+        for ignored in &result.ignored_nlri {
+            ignored.report(&mut self.ignored_nlri_log, peer_ip, Instant::now());
+        }
+        if !result.refused.is_empty() {
+            let mut log = self
+                .refused_log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for refused in &result.refused {
+                refused.report(&mut log, peer_ip, Instant::now());
+            }
+        }
         if let Some(book) = live_book_v4 {
             self.blackholes.v4 = book;
             result.v4 = RibEffects::default();
@@ -418,7 +438,9 @@ impl DaemonState {
             );
             let restart = self.peer_max_prefixes_restart.get(&peer_ip).copied();
             if let Some(restart_secs) = restart
-                && self.prefix_restarts.allow(peer_ip)
+                && self
+                    .prefix_restarts
+                    .allow(peer_ip, tokio::time::Instant::now())
             {
                 let deadline =
                     Instant::now() + std::time::Duration::from_secs(u64::from(restart_secs));
@@ -489,11 +511,217 @@ impl DaemonState {
         // RCV/ADV counters.  `propagate_to_all_peers` already called
         // `sync_advertised`; the PeerEvent flushes that to the dashboard.
         self.emit_route_events(&affected);
+        self.emit_route_events_v6(&affected_v6);
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
+        // Last: the routes this UPDATE replaced or withdrew are gone from
+        // every table by now, the Adj-RIBs-Out included.
+        self.received_attrs.maybe_sweep();
         notification
+    }
+
+    /// The heartbeat's settle of the received-attribute interner (ADR-104):
+    /// frees the sets every table has let go of since the last sweep. In an
+    /// `invariants` build, then checks that every route in an Adj-RIB-In
+    /// points at the interned allocation for its value, so no two stored
+    /// allocations are equal and none was freed under a route.
+    pub(crate) fn settle_received_attrs(&mut self) {
+        self.received_attrs.settle();
+    }
+
+    /// The checks of an `invariants` build, for heartbeat `tick`
+    /// ([`invariants::tick`](ironbgp_rib::invariants::tick)): every
+    /// Adj-RIB-In route's attribute set is the interned one (ADR-104), and
+    /// each Loc-RIB's peer slots are consistent with its candidates
+    /// (ADR-105). Each tick checks a bounded slice; the whole walk runs when
+    /// [`invariants::full_due`](ironbgp_rib::invariants::full_due).
+    pub(crate) fn check_invariants(&self, tick: u64) {
+        let routes = self.adj_ribs_in.values().map(AdjRibIn::len).sum::<usize>()
+            + self
+                .adj_ribs_in_v6
+                .values()
+                .map(AdjRibIn::len)
+                .sum::<usize>();
+        if ironbgp_rib::invariants::full_due(tick, routes) {
+            self.check_received_attrs();
+        } else {
+            self.check_received_slice(tick);
+        }
+        self.check_loc_ribs(tick);
+    }
+
+    /// One Adj-RIB-In's slice: tick `tick` takes the tables in turn, IPv4
+    /// then IPv6, and each time round them the next slice of each.
+    pub(crate) fn check_received_slice(&self, tick: u64) {
+        use ironbgp_rib::invariants::{SLICE, slice_start};
+        let tables = (self.adj_ribs_in.len() + self.adj_ribs_in_v6.len()) as u64;
+        if tables == 0 {
+            return;
+        }
+        let which = usize::try_from(tick % tables).unwrap_or(0);
+        let round = tick / tables;
+        if let Some(rib) = self.adj_ribs_in.values().nth(which) {
+            let start = slice_start(round, rib.len());
+            for (nlri, route) in rib.routes().skip(start).take(SLICE) {
+                self.check_received_set(nlri, route.rare());
+            }
+        } else if let Some(rib) = self
+            .adj_ribs_in_v6
+            .values()
+            .nth(which - self.adj_ribs_in.len())
+        {
+            let start = slice_start(round, rib.len());
+            for (nlri, route) in rib.routes().skip(start).take(SLICE) {
+                self.check_received_set(nlri, route.rare());
+            }
+        }
+    }
+
+    /// See [`check_invariants`](Self::check_invariants). Logs a violation at
+    /// ERROR, then panics. A prefix is formatted only for a violation.
+    pub(crate) fn check_received_attrs(&self) {
+        for rib in self.adj_ribs_in.values() {
+            for (nlri, route) in rib.routes() {
+                self.check_received_set(nlri, route.rare());
+            }
+        }
+        for rib in self.adj_ribs_in_v6.values() {
+            for (nlri, route) in rib.routes() {
+                self.check_received_set(nlri, route.rare());
+            }
+        }
+    }
+
+    fn check_received_set(&self, nlri: &dyn std::fmt::Display, rare: Option<&Arc<RareAttrs>>) {
+        let Some(rare) = rare else {
+            return;
+        };
+        if !self.received_attrs.holds(rare) {
+            tracing::error!(prefix = %nlri, ?rare, "invariant violated: a received route's attribute set is not the interned one");
+            ironbgp_rib::invariants::check(false, || {
+                format!("{nlri}: received attribute set {rare:?} is not the interned allocation")
+            });
+        }
+    }
+
+    /// Checks each Loc-RIB's peer slots against a recount of the candidates
+    /// naming them, and its win counts against its winners (ADR-105), when
+    /// [`invariants::full_due`](ironbgp_rib::invariants::full_due); otherwise a
+    /// bounded slice of its candidates ([`LocRib::consistency_slice`]). Logs
+    /// a violation at ERROR, then panics.
+    pub(crate) fn check_loc_ribs(&self, tick: u64) {
+        use ironbgp_rib::invariants::full_due;
+        let audit = |len: usize,
+                     full: &dyn Fn() -> Result<(), String>,
+                     slice: &dyn Fn() -> Result<(), String>| {
+            if full_due(tick, len) { full() } else { slice() }
+        };
+        let v4 = &self.rib.loc_rib;
+        let v6 = &self.rib.loc_rib_v6;
+        for (afi, result) in [
+            (
+                "ipv4",
+                audit(v4.len(), &|| v4.consistency(), &|| {
+                    v4.consistency_slice(tick)
+                }),
+            ),
+            (
+                "ipv6",
+                audit(v6.len(), &|| v6.consistency(), &|| {
+                    v6.consistency_slice(tick)
+                }),
+            ),
+        ] {
+            if let Err(what) = &result {
+                tracing::error!(afi, %what, "invariant violated: the Loc-RIB's peer slots or win counts");
+                ironbgp_rib::invariants::check(false, || format!("{afi} Loc-RIB: {what}"));
+            }
+        }
+        self.check_originated_routes(tick);
+    }
+
+    /// The originated-route sets hold exactly the prefixes the local-origin
+    /// peer has a Loc-RIB candidate for (ADR-106): the sets are an ordered
+    /// index of those candidates, for the resumable listing. The counts are
+    /// compared each tick, O(1); each set entry's candidate is looked up
+    /// for the whole set when
+    /// [`invariants::full_due`](ironbgp_rib::invariants::full_due), and for
+    /// a bounded slice of it otherwise. The same candidates must read their
+    /// attributes from the record `originated_records` holds, which counts as
+    /// many routes as there are (ADR-113); on a full check, its records are
+    /// checked too. Logs a violation at ERROR, then panics.
+    pub(crate) fn check_originated_routes(&self, tick: u64) {
+        use ironbgp_rib::invariants::{SLICE, full_due, slice_start};
+        let local = PeerId::from(super::LOCAL_ORIGIN_PEER);
+        let v4 = &self.rib.originated_routes;
+        let v6 = &self.rib.originated_routes_v6;
+        let walk = |len: usize| {
+            if full_due(tick, len) {
+                (0, len)
+            } else {
+                (slice_start(tick, len), SLICE)
+            }
+        };
+        let (skip, take) = walk(v4.len());
+        let missing_v4 = v4
+            .iter()
+            .skip(skip)
+            .take(take)
+            .find(|n| {
+                self.rib
+                    .loc_rib
+                    .candidate_of(n, local)
+                    .is_none_or(|route| !self.originated_records.holds(route))
+            })
+            .map(ToString::to_string);
+        let (skip, take) = walk(v6.len());
+        let missing_v6 = v6
+            .iter()
+            .skip(skip)
+            .take(take)
+            .find(|n| {
+                self.rib
+                    .loc_rib_v6
+                    .candidate_of(n, local)
+                    .is_none_or(|route| !self.originated_records.holds(route))
+            })
+            .map(ToString::to_string);
+        let counts = (
+            v4.len(),
+            self.rib.loc_rib.candidate_count(&local),
+            v6.len(),
+            self.rib.loc_rib_v6.candidate_count(&local),
+        );
+        let records = if full_due(tick, self.originated_records.len()) {
+            self.originated_records.consistency()
+        } else {
+            Ok(())
+        };
+        let routes = self.originated_records.routes();
+        let holds = missing_v4.is_none()
+            && missing_v6.is_none()
+            && counts.0 == counts.1
+            && counts.2 == counts.3
+            && routes == counts.0 + counts.2
+            && records.is_ok();
+        if !holds {
+            tracing::error!(
+                ?missing_v4,
+                ?missing_v6,
+                ?counts,
+                routes,
+                ?records,
+                "invariant violated: the originated-route sets or records differ from the local-origin candidates"
+            );
+            ironbgp_rib::invariants::check(false, || {
+                format!(
+                    "originated sets vs local candidates: missing or not of the record held {missing_v4:?} {missing_v6:?}, counts (set, Loc-RIB) {counts:?}, routes by record {routes}, records {records:?}"
+                )
+            });
+        }
     }
 
     /// Propagates best-path decisions for `nlris` to every currently established
@@ -551,7 +779,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv4Addr>| {
-                        propagate_prefix_replacing(
+                        let (decision, replaced) = propagate_prefix_replacing(
                             nlri,
                             loc_rib,
                             adj,
@@ -564,7 +792,17 @@ impl DaemonState {
                             local_next_hop,
                             next_hop_treatment,
                             v4_deferred,
-                        )
+                        );
+                        // #703: the peer may hold it stale.
+                        let in_table = loc_rib.best(&nlri).is_some();
+                        let decision = stale_window::withdraw_if_stale(
+                            peer_ip,
+                            adj,
+                            decision,
+                            in_table,
+                            v4_deferred,
+                        );
+                        (decision, replaced)
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => {
@@ -591,6 +829,7 @@ impl DaemonState {
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
     }
 
@@ -636,7 +875,7 @@ impl DaemonState {
     /// [`next_mrai_release`](Self::next_mrai_release) then) moved the next
     /// release sooner: the loop may be asleep until the old moment, or with
     /// no MRAI wake-up at all.
-    fn wake_for_earlier_release(&self, before: Option<MraiInstant>) {
+    pub(super) fn wake_for_earlier_release(&self, before: Option<MraiInstant>) {
         #[cfg(test)]
         if super::mutants::active(super::mutants::Mutant::MraiLoopNotWoken) {
             return;
@@ -716,7 +955,7 @@ impl DaemonState {
                 .iter()
                 .map(|&nlri| {
                     let propagate = |adj: &mut AdjRibOut<Ipv6Addr>| {
-                        propagate_prefix_v6_replacing(
+                        let (decision, replaced) = propagate_prefix_v6_replacing(
                             nlri,
                             loc_rib_v6,
                             adj,
@@ -729,7 +968,17 @@ impl DaemonState {
                             local_ipv6,
                             next_hop_treatment,
                             v6_deferred,
-                        )
+                        );
+                        // #703: the peer may hold it stale.
+                        let in_table = loc_rib_v6.best(&nlri).is_some();
+                        let decision = stale_window::withdraw_if_stale(
+                            peer_ip,
+                            adj,
+                            decision,
+                            in_table,
+                            v6_deferred,
+                        );
+                        (decision, replaced)
                     };
                     match mrai.as_deref_mut() {
                         Some(mrai) => {
@@ -925,6 +1174,12 @@ pub(super) struct UpdateResult {
     pub(super) v4: RibEffects<Ipv4Addr>,
     pub(super) v6: RibEffects<Ipv6Addr>,
     pub(super) notification: Option<NotificationMessage>,
+    /// Prefixes ignored as semantically incorrect (RFC 4271 §6.3), at most
+    /// one entry per family, for the caller to log and count.
+    pub(super) ignored_nlri: Vec<IgnoredNlri>,
+    /// Routes refused for a fault of the UPDATE's, at most one entry for each
+    /// reason, for the caller to log and count.
+    pub(super) refused: Vec<Refused>,
 }
 
 /// Applies one UPDATE from `peer` to its Adj-RIBs-In and the Loc-RIBs, for
@@ -956,12 +1211,12 @@ pub(super) fn process_update(
     confederation_id: Option<u32>,
     local_v4_addr: Option<Ipv4Addr>,
     local_v6_addr: Option<Ipv6Addr>,
+    own_addresses: &Arc<OwnAddresses>,
     blackhole: &PeerBlackhole,
     books: &mut BlackholeBooks,
     wire: family_gate::WireShape,
+    received_attrs: &mut RareAttrsInterner,
 ) -> UpdateResult {
-    // One time for the UPDATE: all its routes are received with it (ADR-084).
-    let received = received_clock::Received::now();
     let mut fx: RibEffects<Ipv4Addr> = RibEffects::default();
     let mut fx_v6: RibEffects<Ipv6Addr> = RibEffects::default();
     let pipeline_v4 = ImportPipeline {
@@ -973,6 +1228,9 @@ pub(super) fn process_update(
         blackhole: &blackhole.v6,
     };
     let mut notification: Option<NotificationMessage> = None;
+    // Each route is in one entry at most: what refuses the whole UPDATE first
+    // leaves nothing for a later check, except `AsLoop`, which removes nothing.
+    let mut refused: Vec<Refused> = Vec::new();
     let withdrawn_count = msg.withdrawn.len();
 
     // ── Traditional IPv4 withdrawals (RFC 4271 §4.3) ──────────────────────
@@ -1011,6 +1269,7 @@ pub(super) fn process_update(
     let mut cluster_list: Vec<u32> = Vec::new();
     let mut otc: Option<Asn> = None;
     let mut unknown: Vec<UnknownAttribute> = Vec::new();
+    let mut partial = PartialBits::NONE;
     // (nlri, next_hop) pairs from MP_REACH_NLRI; next_hop is mandatory there.
     let mut mp_v4_announced: Vec<(Nlri<Ipv4Addr>, NextHop)> = Vec::new();
     let mut mp_v4_withdrawn: Vec<Nlri<Ipv4Addr>> = Vec::new();
@@ -1068,6 +1327,8 @@ pub(super) fn process_update(
                 cluster_list.clone_from(list);
             }
             PathAttribute::OnlyToCustomer(asn) => otc = Some(*asn),
+            // RFC 4271 §5: kept, to be passed on with the attributes it is of.
+            PathAttribute::PartialBits(bits) => partial = *bits,
             // RFC 4271 §5: "Paths with unrecognized transitive optional
             // attributes SHOULD be accepted [and] passed... to other BGP
             // peers with the Partial bit... set to 1. Unrecognized
@@ -1140,6 +1401,9 @@ pub(super) fn process_update(
     // them to be removed from the Adj-RIB-In" — so any prefix this UPDATE
     // would have announced is actively withdrawn (not merely left
     // un-inserted), and the session stays up with no NOTIFICATION sent.
+    // Routes this UPDATE announces, before any is turned into a withdrawal
+    // below: each counts toward the received-attribute interner's sweep.
+    let announced_count = msg.announced.len() + mp_v4_announced.len() + mp_v6_announced.len();
     let has_v4_announces = !msg.announced.is_empty() || !mp_v4_announced.is_empty();
     let has_any_announces = has_v4_announces || !mp_v6_announced.is_empty();
     // Whether the *wire message* encodes reachable NLRI at all, independent
@@ -1170,11 +1434,13 @@ pub(super) fn process_update(
             None
         };
         if let Some(attr_type) = missing_attr {
-            tracing::warn!(
-                peer = %peer,
-                attr_type,
-                "mandatory well-known attribute missing (RFC 7606 §3(d)) — treat-as-withdraw"
-            );
+            refused.push(Refused::whole_update(
+                refused_routes::Reason::MissingAttribute,
+                Cause::Missing(attr_type),
+                &msg.announced,
+                &mp_v4_announced,
+                &mp_v6_announced,
+            ));
             let treat_as_withdraw_v4: Vec<Nlri<Ipv4Addr>> = msg
                 .announced
                 .drain(..)
@@ -1275,27 +1541,21 @@ pub(super) fn process_update(
     // `IngressDrop::disposition` for which reasons remove the route from the
     // Adj-RIB-In (treat-as-withdraw) and which keep the ineligible
     // replacement there. Withdrawals in this UPDATE are unaffected.
-    let gate = IngressGate::new(local_as, confederation_id, local_v4_addr, local_v6_addr);
+    let gate = IngressGate::new(local_as, confederation_id, local_v4_addr, local_v6_addr)
+        .with_own_addresses(own_addresses);
     let as_path_drop = gate.check_as_path(&as_path);
     if let Some(drop) = as_path_drop
         && (!msg.announced.is_empty() || !mp_v4_announced.is_empty() || !mp_v6_announced.is_empty())
     {
-        if drop.disposition() == Disposition::TreatAsWithdraw {
-            tracing::warn!(
-                peer = %peer,
-                %as_path,
-                "{} — treat-as-withdraw (RFC 7606)",
-                drop.describe()
-            );
-        } else {
-            tracing::debug!(
-                peer = %peer,
-                local_as,
-                %as_path,
-                "{} — announcements are ineligible, older routes withdrawn",
-                drop.describe()
-            );
-        }
+        refused.extend(refused_routes::Reason::of(drop).map(|reason| {
+            Refused::whole_update(
+                reason,
+                Cause::AsPath(as_path.clone()),
+                &msg.announced,
+                &mp_v4_announced,
+                &mp_v6_announced,
+            )
+        }));
     }
 
     // ── RFC 5065 §5: malformed AS_PATH (confederation-relationship-aware) ──
@@ -1337,13 +1597,19 @@ pub(super) fn process_update(
             );
         if confed_segment_from_external || malformed_from_confed_member {
             if has_reachable_nlri_on_wire {
-                tracing::warn!(
-                    peer = %peer,
-                    %as_path,
-                    confed_segment_from_external,
-                    malformed_from_confed_member,
-                    "malformed AS_PATH (RFC 5065 §5) — treat-as-withdraw (RFC 7606 §3(e))"
-                );
+                // An AS_CONFED_SET, or a path that is an AS loop too, has an
+                // entry already. This one removes the routes; `AsLoop` only
+                // makes them ineligible.
+                refused.retain(|r| r.reason != refused_routes::Reason::AsLoop);
+                if refused.is_empty() {
+                    refused.push(Refused::whole_update(
+                        refused_routes::Reason::ConfedAsPath,
+                        Cause::AsPath(as_path.clone()),
+                        &msg.announced,
+                        &mp_v4_announced,
+                        &mp_v6_announced,
+                    ));
+                }
                 let treat_as_withdraw_v4: Vec<Nlri<Ipv4Addr>> = msg
                     .announced
                     .drain(..)
@@ -1416,12 +1682,16 @@ pub(super) fn process_update(
         && wire.classic_nlri
         && gate.check_next_hop(&nh) == Some(IngressDrop::NextHopSyntax)
     {
-        tracing::warn!(
-            peer = %peer,
-            next_hop = ?nh,
-            "{} — treat-as-withdraw of every announced NLRI (RFC 7606 §3(e))",
-            IngressDrop::NextHopSyntax.describe()
-        );
+        refused.retain(|r| r.reason != refused_routes::Reason::AsLoop);
+        if refused.is_empty() {
+            refused.push(Refused::whole_update(
+                refused_routes::Reason::NextHopInvalid,
+                Cause::NextHop(nh),
+                &msg.announced,
+                &mp_v4_announced,
+                &mp_v6_announced,
+            ));
+        }
         withdraw_all(
             peer,
             msg.announced
@@ -1470,12 +1740,9 @@ pub(super) fn process_update(
     // reports the sum of the ingress and policy rejections.
     let mut rejected = 0usize;
     let mut import_v4 = ImportTally::default();
+    let mut ignored_v4: Option<IgnoredNlri> = None;
 
-    // Wrap once; every route in this UPDATE shares the same Arc<AsPath>.
-    let shared_as_path = Arc::new(as_path);
-    // Likewise the rare attributes, for IPv4 and IPv6 routes alike: one
-    // allocation per UPDATE instead of one per prefix, kept shared as the
-    // route is copied into the Loc-RIB. ORIGINATOR_ID and CLUSTER_LIST are
+    // The rare attributes, for IPv4 and IPv6 routes alike. ORIGINATOR_ID and CLUSTER_LIST are
     // stored exactly as received: RFC 4456 §9 best-path step (f), the
     // CLUSTER_LIST step and RR loop prevention on re-advertisement read them
     // from the stored route.
@@ -1491,8 +1758,36 @@ pub(super) fn process_update(
         unknown,
         // Only a route this speaker originated can require its next hop.
         next_hop_required: false,
+        partial,
     }
     .into_shared();
+    // Shared with every stored route that carries an equal value, from any
+    // peer and of either family (ADR-025, ADR-104): communities repeat
+    // across UPDATEs and peers far more than whole attribute sets do.
+    #[cfg(test)]
+    let shared_rare = if super::mutants::active(super::mutants::Mutant::ReceivedNotInterned) {
+        shared_rare
+    } else if super::mutants::active(super::mutants::Mutant::ReceivedInternIgnoresLarge) {
+        merged_ignoring_large(received_attrs.intern(shared_rare))
+    } else {
+        received_attrs.intern(shared_rare)
+    };
+    #[cfg(not(test))]
+    let shared_rare = received_attrs.intern(shared_rare);
+
+    // Every route of this UPDATE with one next hop shares one stored record
+    // (ADR-113), and so do the routes import policy changes alike.
+    let mut stored = UpdateRecords::new(RouteAttrs {
+        origin,
+        as_path: Arc::new(as_path),
+        next_hop: None,
+        local_pref,
+        med,
+        peer_type,
+        peer_bgp_id,
+        rare: shared_rare,
+    });
+    let mut changed = RecordSet::new();
 
     let all_announced = msg
         .announced
@@ -1509,12 +1804,17 @@ pub(super) fn process_update(
         // route; the AS_PATH verdict was decided once above.
         let nh_drop = nh.as_ref().and_then(|nh| gate.check_next_hop(nh));
         if as_path_drop.is_none()
-            && let (Some(drop), Some(nh)) = (nh_drop, nh)
+            && let (Some(reason), Some(nh)) = (nh_drop.and_then(refused_routes::Reason::of), nh)
         {
-            tracing::warn!(peer = %peer, prefix = %nlri, next_hop = ?nh,
-                "dropping route: {}", drop.describe());
+            Refused::add_next_hop(&mut refused, reason, nh, Prefix::V4(nlri));
         }
-        let drop = IngressDrop::most_severe(as_path_drop, nh_drop);
+        // RFC 4271 §6.3: a multicast or reserved prefix is ignored.
+        let nlri_drop = IngressGate::check_nlri(&nlri);
+        if nlri_drop.is_some() {
+            IgnoredNlri::add(&mut ignored_v4, AfiSafi::IPV4_UNICAST, &nlri);
+        }
+        let drop =
+            IngressDrop::most_severe(as_path_drop, IngressDrop::most_severe(nh_drop, nlri_drop));
         if let Some(drop) = drop {
             rejected += 1;
             if drop.disposition() == Disposition::TreatAsWithdraw {
@@ -1530,33 +1830,13 @@ pub(super) fn process_update(
             }
         }
 
-        let mut builder = RouteBuilder::received_with_shared_as_path(
-            nlri,
-            origin,
-            Arc::clone(&shared_as_path),
-            received.stamp(),
-        )
-        .peer_type(peer_type);
-        if let Some(id) = peer_bgp_id {
-            builder = builder.peer_bgp_id(id);
-        }
-        if let Some(nh) = nh {
-            builder = builder.next_hop(nh);
-        }
-        if let Some(lp) = local_pref {
-            builder = builder.local_pref(lp);
-        }
-        if let Some(m) = med {
-            builder = builder.med(m);
-        }
-        builder = builder.shared_rare(shared_rare.clone());
+        let raw = SharedRoute::new(nlri, stored.with_next_hop(nh));
 
-        let raw = builder.build();
-
-        // An ineligible announcement (AS loop, own NEXT_HOP) replaces the
-        // peer's older route in the Adj-RIB-In and is not a Phase 2 input
-        // (RFC 4271 §9, §9.1.2). It is never honored as a blackhole either,
-        // and retires the null route the peer's older request held.
+        // An ineligible announcement (AS loop, own NEXT_HOP, a multicast or
+        // reserved prefix) replaces the peer's older route in the Adj-RIB-In
+        // and is not a Phase 2 input (RFC 4271 §9, §9.1.2). It is never
+        // honored as a blackhole either, and retires the null route the
+        // peer's older request held.
         if drop.is_some() {
             fx.push(import_ineligible(
                 peer,
@@ -1575,6 +1855,7 @@ pub(super) fn process_update(
         fx.push(import_announcement(
             peer,
             raw,
+            &mut changed,
             adj_rib_in,
             loc_rib,
             &mut books.v4,
@@ -1603,17 +1884,23 @@ pub(super) fn process_update(
     // Same split as `rejected` / `import_v4` above.
     let mut rejected_v6 = 0usize;
     let mut import_v6 = ImportTally::default();
+    let mut ignored_v6: Option<IgnoredNlri> = None;
     for (nlri, nh) in mp_v6_announced {
         // RFC 4271 §5.1.3 / §6.3, RFC 4291 §2.5 / §2.7, RFC 2545 §3: validate
         // the IPv6 next hop; the AS_PATH verdict was decided once above.
         let nh_drop = gate.check_next_hop(&nh);
         if as_path_drop.is_none()
-            && let Some(drop) = nh_drop
+            && let Some(reason) = nh_drop.and_then(refused_routes::Reason::of)
         {
-            tracing::warn!(peer = %peer, prefix = %nlri, next_hop = ?nh,
-                "dropping IPv6 route: {}", drop.describe());
+            Refused::add_next_hop(&mut refused, reason, nh, Prefix::V6(nlri));
         }
-        let drop = IngressDrop::most_severe(as_path_drop, nh_drop);
+        // RFC 4271 §6.3: a multicast or reserved prefix is ignored.
+        let nlri_drop = IngressGate::check_nlri(&nlri);
+        if nlri_drop.is_some() {
+            IgnoredNlri::add(&mut ignored_v6, AfiSafi::IPV6_UNICAST, &nlri);
+        }
+        let drop =
+            IngressDrop::most_severe(as_path_drop, IngressDrop::most_severe(nh_drop, nlri_drop));
         if let Some(drop) = drop {
             rejected_v6 += 1;
             if drop.disposition() == Disposition::TreatAsWithdraw {
@@ -1628,26 +1915,7 @@ pub(super) fn process_update(
                 continue;
             }
         }
-        let mut builder = RouteBuilder::received_with_shared_as_path(
-            nlri,
-            origin,
-            Arc::clone(&shared_as_path),
-            received.stamp(),
-        )
-        .peer_type(peer_type);
-        if let Some(id) = peer_bgp_id {
-            builder = builder.peer_bgp_id(id);
-        }
-        builder = builder.next_hop(nh);
-        if let Some(lp) = local_pref {
-            builder = builder.local_pref(lp);
-        }
-        if let Some(m) = med {
-            builder = builder.med(m);
-        }
-        builder = builder.shared_rare(shared_rare.clone());
-
-        let raw = builder.build();
+        let raw = SharedRoute::new(nlri, stored.with_next_hop(Some(nh)));
 
         // Same as IPv4: an ineligible announcement replaces the older route
         // and leaves the peer with no candidate and no blackhole claim.
@@ -1667,6 +1935,7 @@ pub(super) fn process_update(
         fx_v6.push(import_announcement(
             peer,
             raw,
+            &mut changed,
             adj_rib_in_v6,
             loc_rib_v6,
             &mut books.v6,
@@ -1676,6 +1945,14 @@ pub(super) fn process_update(
         ));
     }
 
+    // Every route this UPDATE named may have stopped using the set it held
+    // (withdrawn, or replaced): counted toward the next sweep. `intern`
+    // counted one already.
+    received_attrs.released(
+        (withdrawn_count + mp_withdrawn_count + mp_v6_withdrawn_count + announced_count)
+            .saturating_sub(1),
+    );
+
     crate::metrics::on_import_reject(peer.ip(), import_v4.rejected);
     crate::metrics::on_import_reject(peer.ip(), import_v6.rejected);
     // A refused BLACKHOLE request is silent on the wire and in the FIB, so say
@@ -1684,13 +1961,10 @@ pub(super) fn process_update(
     // BLACKHOLE-tagged route.
     let denied = import_v4.blackhole_denied + import_v6.blackhole_denied;
     if denied > 0 {
-        tracing::warn!(
-            peer = %peer,
+        refused.push(Refused::unnamed(
+            refused_routes::Reason::BlackholeDenied,
             denied,
-            "ignored BLACKHOLE announcement(s): session has no BLACKHOLE agreement, the prefix \
-             is outside `blackhole_authorized_prefixes`, or it is an RFC 9234 route leak \
-             (RFC 7999 §3.3)"
-        );
+        ));
     }
     // One per UPDATE: DEBUG, never INFO (ADR-079).
     tracing::debug!(
@@ -1714,7 +1988,71 @@ pub(super) fn process_update(
         v4: fx,
         v6: fx_v6,
         notification,
+        ignored_nlri: ignored_v4.into_iter().chain(ignored_v6).collect(),
+        refused,
     }
+}
+
+/// The stored attribute records of one UPDATE's routes (ADR-113): they differ
+/// in next hop at most, since classic NLRI and each `MP_REACH_NLRI` have their
+/// own (RFC 4271 §4.3, RFC 4760 §3).
+struct UpdateRecords {
+    /// What the routes have in common, until the first record takes it: most
+    /// UPDATEs need no second.
+    attrs: Option<RouteAttrs>,
+    /// The last record made. The routes of one next hop follow each other, so
+    /// there is no earlier one to find.
+    last: Option<AttrRecord>,
+}
+
+impl UpdateRecords {
+    fn new(attrs: RouteAttrs) -> Self {
+        Self {
+            attrs: Some(attrs),
+            last: None,
+        }
+    }
+
+    /// The record of the UPDATE's routes with `next_hop`, made for the first.
+    fn with_next_hop(&mut self, next_hop: Option<NextHop>) -> AttrRecord {
+        #[cfg(test)]
+        let whatever = super::mutants::active(super::mutants::Mutant::OneRecordPerUpdate);
+        #[cfg(not(test))]
+        let whatever = false;
+        if let Some(last) = &self.last
+            && (last.attrs().next_hop == next_hop || whatever)
+        {
+            return last.clone();
+        }
+        let common = match (self.attrs.take(), &self.last) {
+            (Some(attrs), _) => attrs,
+            (None, Some(last)) => last.attrs().clone(),
+            (None, None) => unreachable!("the first record keeps the attributes"),
+        };
+        let record = AttrRecord::new(RouteAttrs { next_hop, ..common });
+        self.last.insert(record).clone()
+    }
+}
+
+/// `Mutant::ReceivedInternIgnoresLarge`: the first set seen on this thread
+/// with the same standard communities stands in for `rare`.
+#[cfg(test)]
+fn merged_ignoring_large(
+    rare: Option<Arc<ironbgp_rib::RareAttrs>>,
+) -> Option<Arc<ironbgp_rib::RareAttrs>> {
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<Arc<ironbgp_rib::RareAttrs>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let rare = rare?;
+    SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if let Some(first) = seen.iter().find(|s| s.communities == rare.communities) {
+            return Some(Arc::clone(first));
+        }
+        seen.push(Arc::clone(&rare));
+        Some(rare)
+    })
 }
 
 /// [`process_update`] for a session with **no** BLACKHOLE agreement (the
@@ -1758,75 +2096,10 @@ pub(super) fn handle_update(
         confederation_id,
         local_v4_addr,
         local_v6_addr,
+        &Arc::default(),
         &PeerBlackhole::denied(),
         &mut BlackholeBooks::default(),
         wire,
+        &mut RareAttrsInterner::new(),
     )
-}
-
-/// The time an UPDATE's routes are received: Unix seconds, as
-/// `Route::received_at` holds them, read once per UPDATE. A test can set its
-/// own clock on its thread (`received_clock::set`, test builds only).
-pub(crate) mod received_clock {
-    /// A test's clock.
-    #[cfg(test)]
-    pub(crate) type Clock = std::sync::Arc<dyn Fn() -> u32 + Send + Sync>;
-
-    fn system() -> u32 {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        u32::try_from(secs).unwrap_or(u32::MAX)
-    }
-
-    #[cfg(test)]
-    thread_local! {
-        static TEST_CLOCK: std::cell::RefCell<Option<Clock>> = const { std::cell::RefCell::new(None) };
-    }
-
-    fn read() -> u32 {
-        #[cfg(test)]
-        if let Some(clock) = TEST_CLOCK.with(|c| c.borrow().clone()) {
-            return clock();
-        }
-        system()
-    }
-
-    /// One UPDATE's time of receipt.
-    pub(crate) struct Received(u32);
-
-    impl Received {
-        /// The clock, read now.
-        pub(crate) fn now() -> Self {
-            Self(read())
-        }
-
-        /// The time for one of the UPDATE's routes: the UPDATE's.
-        pub(crate) fn stamp(&self) -> u32 {
-            #[cfg(test)]
-            if super::super::mutants::active(super::super::mutants::Mutant::UpdateStampedPerRoute) {
-                return read();
-            }
-            self.0
-        }
-    }
-
-    /// Uses `clock` on this thread until the guard is dropped.
-    #[cfg(test)]
-    pub(crate) fn set(clock: Clock) -> Guard {
-        TEST_CLOCK.with(|c| *c.borrow_mut() = Some(clock));
-        Guard
-    }
-
-    /// See [`set`].
-    #[cfg(test)]
-    pub(crate) struct Guard;
-
-    #[cfg(test)]
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            TEST_CLOCK.with(|c| *c.borrow_mut() = None);
-        }
-    }
 }

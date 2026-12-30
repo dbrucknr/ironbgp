@@ -20,15 +20,8 @@ const KEY: &str = "hunter2-synthetic-key";
 
 fn params(md5_password: Option<Md5Password>) -> AddPeerParams {
     AddPeerParams {
-        address: "10.0.0.1".parse().unwrap(),
-        remote_as: 65001,
-        port: None,
-        import_default: None,
-        export_default: None,
         md5_password,
-        originated_next_hop_v4: Default::default(),
-        originated_next_hop_v6: Default::default(),
-        advertisement_interval: None,
+        ..AddPeerParams::new("10.0.0.1".parse().unwrap(), 65001)
     }
 }
 
@@ -92,7 +85,8 @@ proptest! {
 
 /// The generated server, to read the request exactly as the daemon would.
 mod proto {
-    #![allow(clippy::all, clippy::pedantic, unused_qualifications)]
+    // `dead_code`: a message that only a refusal carries is used by no RPC.
+    #![allow(clippy::all, dead_code, clippy::pedantic, unused_qualifications)]
     tonic::include_proto!("ironbgp.v1");
 }
 

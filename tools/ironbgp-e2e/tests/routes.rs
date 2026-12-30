@@ -1,6 +1,6 @@
 //! End-to-end tests for route import, withdrawal, and import policy.
 //!
-//! RFC 4271 §9.2 — route advertisement and withdrawal.
+//! RFC 4271 §9    — handling of received routes and withdrawals.
 //! RFC 8212        — eBGP import/export default reject.
 //! RFC 2918        — Route Refresh: soft reset triggers re-advertisement.
 //! Scenarios covered:
@@ -21,10 +21,11 @@ use ironbgp_client::{
     types::{Origin, PeerType},
 };
 use ironbgp_e2e::{
-    Harness, wait_for_route, wait_for_route_with_diagnostics, wait_for_route_withdrawn,
+    Harness, container_logs_plain, gobgp_messages, gobgp_neighbor, wait_for_gobgp_neighbor,
+    wait_for_route, wait_for_route_with_diagnostics, wait_for_route_withdrawn,
 };
 
-/// RFC 4271 §9.2 — a route announced by GoBGP must appear in the Loc-RIB and
+/// RFC 4271 §9, §9.1.2 — a route announced by GoBGP must appear in the Loc-RIB and
 /// be returned by get_best_route.
 #[tokio::test]
 async fn announced_route_appears_in_rib() {
@@ -41,7 +42,7 @@ async fn announced_route_appears_in_rib() {
     assert_eq!(route.origin, Origin::Igp);
 }
 
-/// RFC 4271 §9.3 — withdrawing a route must remove it from the Loc-RIB.
+/// RFC 4271 §9 — withdrawing a route must remove it from the Loc-RIB.
 #[tokio::test]
 async fn withdrawn_route_removed_from_rib() {
     let mut h = Harness::new().await;
@@ -58,6 +59,7 @@ async fn withdrawn_route_removed_from_rib() {
 }
 
 /// Multiple prefixes announced in sequence must all appear in the RIB.
+/// RFC 4271 §9 — each new route "SHALL be placed in the Adj-RIB-In"; §9.1.2 — the only route is selected.
 #[tokio::test]
 async fn multiple_routes_all_installed() {
     let mut h = Harness::new().await;
@@ -83,6 +85,7 @@ async fn multiple_routes_all_installed() {
 }
 
 /// Withdraw of one prefix must not disturb others.
+/// RFC 4271 §9 — only the destinations in WITHDRAWN ROUTES are removed from the Adj-RIB-In.
 #[tokio::test]
 async fn partial_withdrawal_leaves_others_intact() {
     let mut h = Harness::new().await;
@@ -111,6 +114,7 @@ async fn partial_withdrawal_leaves_others_intact() {
 
 /// list_candidates returns all candidate routes for a prefix (just the one
 /// peer in this topology, so length == 1).
+/// No RFC clause: this checks the management API.
 #[tokio::test]
 async fn list_candidates_returns_peer_route() {
     let mut h = Harness::new().await;
@@ -126,6 +130,7 @@ async fn list_candidates_returns_peer_route() {
 }
 
 /// get_best_route for an unknown prefix returns None.
+/// No RFC clause: this checks the management API.
 #[tokio::test]
 async fn unknown_prefix_returns_none() {
     let h = Harness::new().await;
@@ -143,7 +148,7 @@ async fn unknown_prefix_returns_none() {
 
 // ── IPv6 inbound ─────────────────────────────────────────────────────────────
 
-/// RFC 4760 — GoBGP announces an IPv6 prefix via MP_REACH_NLRI; ironbgpd
+/// RFC 4760 §3 — GoBGP announces an IPv6 prefix via MP_REACH_NLRI; ironbgpd
 /// must install it in LocRib_v6 and surface it through list_routes.
 #[tokio::test]
 async fn announced_v6_route_appears_in_rib() {
@@ -178,7 +183,7 @@ async fn announced_v6_route_appears_in_rib() {
     assert_eq!(route.peer_type, PeerType::External);
 }
 
-/// RFC 4760 — an IPv6 route withdrawn by GoBGP (MP_UNREACH_NLRI) must be
+/// RFC 4760 §4 — an IPv6 route withdrawn by GoBGP (MP_UNREACH_NLRI) must be
 /// removed from ironbgpd's LocRib_v6.
 #[tokio::test]
 async fn withdrawn_v6_route_removed_from_rib() {
@@ -206,32 +211,50 @@ async fn withdrawn_v6_route_removed_from_rib() {
     .expect("IPv6 route was not withdrawn from ironbgpd LocRib within 15 s");
 }
 
-/// RFC 2918 §4 — after a ROUTE-REFRESH, the peer re-advertises its routes and
-/// the session remains Established.
+/// RFC 2918 §4 — a speaker that gets a ROUTE-REFRESH "shall re-advertise to that
+/// peer the Adj-RIB-Out" of the family, and the session goes on.
 ///
-/// This is the end-to-end smoke test for `SoftReset`:
-///   1. GoBGP announces a prefix → wait for it in the Loc-RIB.
-///   2. Call `soft_reset` via gRPC → must succeed (proves `route_refresh_peers`
-///      was populated: both sides negotiated RFC 2918 on this session).
-///   3. The route is still present in the Loc-RIB after the refresh → GoBGP
-///      re-advertised in response to our ROUTE-REFRESH and the session did not
-///      drop.
+/// The route is in the Loc-RIB before and after, so it shows nothing. GoBGP's
+/// counts do: it received a ROUTE-REFRESH, and sent an UPDATE more than before.
+/// A second announcement then arrives, in the session that began the test.
 #[tokio::test]
 async fn soft_reset_triggers_readvertisement_and_session_survives() {
     let mut h = Harness::new().await;
+    let timeout = Duration::from_secs(10);
+    let daemon = h.ironbgpd_ip.into();
 
     h.gobgp_announce("10.99.0.0/16", "10.0.0.1");
-    wait_for_route(&mut h.client, "10.99.0.0/16", Duration::from_secs(10))
+    wait_for_route(&mut h.client, "10.99.0.0/16", timeout)
         .await
         .expect("10.99.0.0/16 did not appear in RIB before soft reset");
+    let before = gobgp_neighbor(&h.gobgpd_id, daemon);
+    let sent_before = gobgp_messages(&before, "sent", "update");
+    assert_eq!(gobgp_messages(&before, "received", "refresh"), 0);
 
     h.client
         .soft_reset(h.peer.into(), "ipv4")
         .await
         .expect("soft_reset must succeed when RFC 2918 was negotiated");
 
-    // Give GoBGP a moment to receive the ROUTE-REFRESH and re-send the UPDATE.
-    wait_for_route(&mut h.client, "10.99.0.0/16", Duration::from_secs(10))
-        .await
-        .expect("10.99.0.0/16 must still be in RIB after soft reset — GoBGP re-advertised");
+    wait_for_gobgp_neighbor(
+        &h.gobgpd_id,
+        daemon,
+        "a ROUTE-REFRESH received and an UPDATE sent for it",
+        timeout,
+        |seen| {
+            gobgp_messages(seen, "received", "refresh") == 1
+                && gobgp_messages(seen, "sent", "update") > sent_before
+        },
+    )
+    .await;
+    h.gobgp_announce("10.98.0.0/16", "10.0.0.1");
+    for prefix in ["10.98.0.0/16", "10.99.0.0/16"] {
+        wait_for_route(&mut h.client, prefix, timeout)
+            .await
+            .unwrap_or_else(|e| panic!("{prefix} after the refresh: {e}"));
+    }
+    let established = container_logs_plain(&h.ironbgpd_id)
+        .matches("session established")
+        .count();
+    assert_eq!(established, 1, "the session was reset");
 }

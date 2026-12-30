@@ -14,7 +14,7 @@
 //! §4.2): it parses the raw UPDATE bytes at two octets per ASN, so this also
 //! proves ironbgpd's real two-octet AS_PATH wire encoding (issue #95), not
 //! just the logical AS_TRANS/AS4_PATH decision. Interop with a third-party
-//! 2-byte-only implementation is still untested (see `TODO.md`).
+//! 2-byte-only implementation is still untested (#191).
 
 use std::time::Duration;
 

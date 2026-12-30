@@ -1,4 +1,4 @@
-//! End-to-end adversarial input / fault-injection tests (TODO.md Tier 3 #11).
+//! End-to-end adversarial input / fault-injection tests.
 //!
 //! Unit tests in `ironbgp-session` prove each piece of error handling in
 //! isolation: RFC 7606 attribute-error policy (`update.rs`, `transport.rs`),
@@ -15,7 +15,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use ironbgp_client::DaemonClient;
-use ironbgp_client::types::SessionState;
+use ironbgp_client::types::{ExpectedScope, SessionState};
 use ironbgp_e2e::{
     FaultInjectionHarness, Harness, wait_for_docker_log, wait_for_established, wait_for_route,
     wait_for_route_withdrawn,
@@ -28,6 +28,23 @@ async fn assert_control_peer_established(h: &mut FaultInjectionHarness) {
     wait_for_established(&mut h.client, control_peer, Duration::from_secs(30))
         .await
         .expect("control peer session did not reach/stay Established");
+}
+
+/// The generation of the fault peer's Established session: "a new value for
+/// every Established session of any peer, 0 with none" (`ExportScope`). Two
+/// equal readings are of one session, which `SessionState::Established` read
+/// twice does not show.
+async fn fault_peer_session(h: &mut FaultInjectionHarness) -> u64 {
+    h.client
+        .get_export_status(
+            h.fault_peer.into(),
+            vec!["10.99.0.0/24".to_owned()],
+            ExpectedScope::default(),
+        )
+        .await
+        .expect("get_export_status(fault_peer)")
+        .scope
+        .session_generation
 }
 
 /// RFC 4271 §6.1: a corrupted marker must not wedge the daemon — the control
@@ -213,8 +230,9 @@ async fn truncated_during_open_exchange_does_not_wedge_daemon() {
     assert_control_peer_established(&mut h).await;
 }
 
-/// RFC 7606: an UPDATE with an invalid ORIGIN value must be treated as a
-/// withdraw (session stays up) — over a real BGP session with the real wire
+/// RFC 7606 §7.1: "An UPDATE message with a malformed ORIGIN attribute SHALL be
+/// handled using the approach of 'treat-as-withdraw'", and the session stays
+/// up — over a real BGP session with the real wire
 /// codec on both ends, not just hand-built `UpdateMessage` structs in unit
 /// tests.
 #[tokio::test]
@@ -222,10 +240,20 @@ async fn malformed_update_origin_treated_as_withdraw_session_stays_up() {
     let mut h = FaultInjectionHarness::new("malformed-update-origin").await;
     assert_control_peer_established(&mut h).await;
 
+    // The fault peer's own session first: waiting for the route must not also
+    // cover the time that takes (#253).
+    let fault_peer = h.fault_peer;
+    wait_for_established(&mut h.client, fault_peer, Duration::from_secs(30))
+        .await
+        .expect("fault peer session did not reach Established within 30 s");
+    let session = fault_peer_session(&mut h).await;
+    assert_ne!(session, 0, "the fault peer's session ended by itself");
+
     // The first, clean UPDATE must land.
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second, malformed UPDATE (invalid ORIGIN) must be treated as a
     // withdraw per RFC 7606 — the route disappears, but the session and the
@@ -233,6 +261,13 @@ async fn malformed_update_origin_treated_as_withdraw_session_stays_up() {
     wait_for_route_withdrawn(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 was not withdrawn within 15 s after the malformed ORIGIN UPDATE");
+    // A session that ended would have withdrawn the route too.
+    assert_eq!(
+        fault_peer_session(&mut h).await,
+        session,
+        "RFC 7606 §7.1: the fault peer's session must stay up (0: it has none now; \
+         another value: it was reset and came back)"
+    );
 
     assert_control_peer_established(&mut h).await;
 }
@@ -255,6 +290,7 @@ async fn missing_mandatory_origin_treated_as_withdraw_session_stays_up() {
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (missing ORIGIN) must be treated as a withdraw per
     // RFC 7606 §3(d)/§2 — the route disappears, but the session and the
@@ -298,6 +334,7 @@ async fn attribute_flags_conflict_treated_as_withdraw_session_stays_up() {
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (ORIGIN with conflicting flags) must be treated as a
     // withdraw per RFC 7606 §3(c) — the route disappears, but the session
@@ -340,6 +377,7 @@ async fn malformed_otc_treated_as_withdraw_session_stays_up() {
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (3-byte OTC instead of 4) must be treated as a
     // withdraw per RFC 9234 §5 — the route disappears, but the session and
@@ -429,6 +467,7 @@ async fn duplicate_mp_reach_nlri_resets_session() {
     wait_for_established(&mut h.client, fault_peer, Duration::from_secs(15))
         .await
         .expect("fault peer session did not reach Established before the fault UPDATE");
+    h.send_fault();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
@@ -472,6 +511,7 @@ async fn unrecognized_well_known_attribute_resets_session() {
     wait_for_established(&mut h.client, fault_peer, Duration::from_secs(15))
         .await
         .expect("fault peer session did not reach Established before the fault UPDATE");
+    h.send_fault();
 
     wait_for_docker_log(
         &h.fault_peer_container_id,
@@ -527,6 +567,7 @@ async fn rfc5065_confed_segment_with_nlri_treated_as_withdraw_session_stays_up()
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (AS_CONFED_SEQUENCE from an External peer) must be
     // treated as a withdraw per RFC 5065 §5 / RFC 7606 §3(e) — the route
@@ -574,6 +615,7 @@ async fn rfc5065_confed_segment_no_nlri_resets_session() {
     wait_for_established(&mut h.client, fault_peer, Duration::from_secs(15))
         .await
         .expect("fault peer session did not reach Established before the fault UPDATE");
+    h.send_fault();
 
     wait_for_docker_log(
         &h.fault_peer_container_id,
@@ -630,6 +672,7 @@ async fn rfc5065_confed_member_wrong_first_segment_with_nlri_treated_as_withdraw
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     // The second UPDATE (AS_SEQUENCE-first AS_PATH from a confed-member
     // peer) must be treated as a withdraw per RFC 5065 §5 condition 2 / RFC
@@ -671,6 +714,7 @@ async fn rfc5065_confed_member_wrong_first_segment_no_nlri_resets_session() {
     wait_for_established(&mut h.client, fault_peer, Duration::from_secs(15))
         .await
         .expect("fault peer session did not reach Established before the fault UPDATE");
+    h.send_fault();
 
     wait_for_docker_log(
         &h.fault_peer_container_id,
@@ -810,6 +854,7 @@ async fn as_loop_replacement_withdraws_the_older_route_session_stays_up() {
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     wait_for_route_withdrawn(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
@@ -844,6 +889,7 @@ async fn invalid_next_hop_replacement_withdraws_the_older_route_session_stays_up
     wait_for_route(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await
         .expect("10.99.0.0/24 did not appear in Loc-RIB within 15 s");
+    h.send_fault();
 
     wait_for_route_withdrawn(&mut h.client, "10.99.0.0/24", Duration::from_secs(15))
         .await

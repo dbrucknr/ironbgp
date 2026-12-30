@@ -105,6 +105,14 @@ Accepted:   4 prefix(es)
 Advertised: 3 prefix(es)
 ```
 
+A session that came up without BGP capabilities, because the peer refused ours
+(RFC 5492 §3), has one more line under `State`; `peer list` marks it at the end
+of its row:
+
+```
+            no capabilities: IPv4 unicast only; the peer refused ours
+```
+
 Exits with an error if the address is not a configured peer.
 
 ---
@@ -113,6 +121,9 @@ Exits with an error if the address is not a configured peer.
 
 Add a new BGP peer at runtime. The session starts immediately; other established
 sessions are unaffected. Calling `peer add` for an already-configured peer is a no-op.
+It prints `Peer … added.` once the daemon has added and saved the peer. If the daemon refuses
+it (it cannot be saved, its TCP MD5 key cannot be installed, or the same address is still being
+removed) the command prints the reason, exits 1, and nothing is added.
 
 ```bash
 # Minimal — import/export policy defaults to RFC 8212 (reject for eBGP, accept for iBGP)
@@ -138,6 +149,16 @@ ironbgp peer add 10.0.0.3 --remote-as 65003 \
 | `--export-default` | — | `accept` or `reject`. Omit for RFC 8212 default. |
 | `--md5-password` | — | RFC 2385 TCP MD5 authentication password, 1–80 bytes |
 | `--originated-next-hop-v4`, `--originated-next-hop-v6` | — | `rewrite` (default) or `preserve`: the NEXT_HOP of an IPv4 or IPv6 route this daemon originates, toward this peer. See [`route originate`](#route-originate-prefix---next-hop-address---med-n---exact-next-hop) |
+| `--advertisement-interval`, `--max-prefixes-v4`, `--max-prefixes-v6`, `--max-prefixes-restart`, `--hold-time`, `--connect-retry-time`, `--stale-route-time`, `--ebgp-multihop`, `--ttl-security-hops`, `--idle-hold-time`, `--max-idle-hold-time`, `--automatic-retry-limit` | — | A number, as the config key of that name |
+| `--role` | — | `provider`, `rs`, `rs_client`, `customer` or `peer`: what this daemon is to the peer (RFC 9234) |
+| `--import-default-v6` | — | `accept` or `reject` for IPv6 alone. Omit to follow `--import-default` |
+| `--blackhole-authorized-prefixes` | — | The prefixes the peer may blackhole within (RFC 7999), separated by commas |
+| `--shutdown-message` | — | RFC 9003 text for an Administrative Shutdown |
+| `--confederation-member`, `--next-hop-self` | — | Flags, as the config keys |
+
+An option left out has its default, also when the config file has an entry for the address.
+What `ironbgpd check` would warn about is printed to stderr as `warning: …`; the peer is added
+and the exit status is 0.
 
 The peer is a positional argument because `--address` is the daemon's endpoint
 URL on every subcommand (see [Global options](#global-options)). `peer add --address 10.0.0.3`,
@@ -308,7 +329,8 @@ Events are printed as they arrive. The stream opens with `Current` events for ev
 already in the RIB, followed by an `EndInitial` marker, then `Announced` and `Withdrawn`
 events for subsequent changes.
 
-Both watch commands stop at the first error, including a daemon message that breaks the
+Both watch commands print the `daemon_instance_id` of the process they watch to standard error
+first. Both stop at the first error, including a daemon message that breaks the
 schema's rules.
 
 ---

@@ -187,13 +187,12 @@ fn daemon_config(mode: &str, replay_timeout: u16, peers: &[&str]) -> config::Con
     config::Config {
         daemon,
         peers: peers.iter().map(|a| peer(a)).collect(),
+        bmp_stations: vec![],
         sidecar_path: None,
         restored: Default::default(),
         planned_restart_record: None,
         // A crash: no planned-restart record.
         previous_stop: Default::default(),
-        // No store read (and none kept: `"replay"` keeps none).
-        originated_store: Default::default(),
         restart_marker: None,
         restart_detection: Default::default(),
     }
@@ -275,7 +274,7 @@ impl Daemon {
     /// would itself release End-of-RIB.
     async fn add_peer(&self, address: &str) {
         self.commands
-            .send(DaemonCommand::AddPeer(peer(address)))
+            .send(DaemonCommand::add_peer(peer(address)))
             .await
             .ok()
             .unwrap();
@@ -321,7 +320,7 @@ impl Daemon {
     }
 
     /// Lets the daemon's tasks run until `seen` holds: an observation, not a
-    /// count of yields (TESTING_LESSONS.md, entry 7). Time is paused, so the
+    /// count of yields (TESTING.md lesson 7). Time is paused, so the
     /// only way it does not come is that the daemon never does it.
     async fn wait_for(&self, what: &str, mut seen: impl FnMut(&mut HashMap<IpAddr, Told>) -> bool) {
         for _ in 0..100_000 {
@@ -379,7 +378,7 @@ async fn negative_control_the_replay_mode_claim_not_given() {
 /// Runs `check` with the active mutant and requires it to fail at the
 /// assertion whose message contains `expected`, not anywhere else. The mutant
 /// is thread-local: the test runtime is current-thread, so the spawned task
-/// runs on this thread (TESTING_LESSONS.md, entry 22).
+/// runs on this thread (TESTING.md lesson 22).
 async fn fails_at(check: impl Future<Output = ()> + Send + 'static, expected: &str) {
     let failed = tokio::spawn(check)
         .await
@@ -447,25 +446,22 @@ async fn negative_control_the_timeout_releasing_end_of_rib() {
     .await;
 }
 
-/// Without the setting, or in `"store"` mode with no store read, the same
-/// `CompleteReplay` before the sessions claims nothing, and the sessions are
-/// given nothing but `Start`, as before #569.
+/// Without the setting, the same `CompleteReplay` before the sessions claims
+/// nothing, and the sessions are given nothing but `Start`, as before #569.
 async fn without_the_replay_mode_the_replay_claims_nothing() {
-    for mode in ["false", "\"store\""] {
-        let daemon = Daemon::start(mode, 60, &[A]).await;
-        assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
-        assert_eq!(
-            daemon.first_open(A).as_deref(),
-            NOT_CLAIMED,
-            "{mode}: no claim without the replay mode"
-        );
-        daemon.add_peer(B).await;
-        assert_eq!(daemon.started(B).await, [false, false], "{mode}");
-        let mut sessions = daemon.sessions.lock().unwrap();
-        let told = sessions.get_mut(&ip(A)).unwrap();
-        told.take_sent();
-        assert_eq!(told.capabilities.len(), 1, "{mode}");
-    }
+    let daemon = Daemon::start("false", 60, &[A]).await;
+    assert_eq!(daemon.complete_replay().await, ReplayOutcome::Released);
+    assert_eq!(
+        daemon.first_open(A).as_deref(),
+        NOT_CLAIMED,
+        "no claim without the replay mode"
+    );
+    daemon.add_peer(B).await;
+    assert_eq!(daemon.started(B).await, [false, false]);
+    let mut sessions = daemon.sessions.lock().unwrap();
+    let told = sessions.get_mut(&ip(A)).unwrap();
+    told.take_sent();
+    assert_eq!(told.capabilities.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -478,7 +474,7 @@ async fn negative_control_a_claim_without_the_setting() {
     let _mutant = activate(Mutant::ClaimWithoutSetting);
     fails_at(
         without_the_replay_mode_the_replay_claims_nothing(),
-        "false: no claim without the replay mode",
+        "no claim without the replay mode",
     )
     .await;
 }
@@ -664,4 +660,25 @@ async fn negative_control_restart_when_detection_unavailable() {
         "Unavailable: no R",
     )
     .await;
+}
+
+/// The log says that the timeout costs the peers' retained routes when the
+/// replay would have kept them, and only then.
+#[tokio::test(start_paused = true)]
+async fn the_timeout_says_it_clears_the_forwarding_state_only_with_the_setting() {
+    for (mode, expected) in [("\"replay\"", 1), ("false", 0)] {
+        let (captured, _guard) = crate::log_capture::capture_all();
+        let daemon = Daemon::start(mode, 30, &[A]).await;
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        daemon.started(A).await;
+        let said = captured
+            .lines()
+            .iter()
+            .filter(|line| {
+                line.message
+                    .contains("first OPENs clear the Forwarding State bit")
+            })
+            .count();
+        assert_eq!(said, expected, "forwarding_state_after_crash = {mode}");
+    }
 }

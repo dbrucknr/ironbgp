@@ -119,7 +119,15 @@ enum Fake {
 
 impl crate::outbound::OutboundDecision for Fake {
     type Addr = Ipv4Addr;
-    const NO_CHANGE: Self = Fake::NoChange;
+    fn no_change(_: Nlri<Ipv4Addr>) -> Self {
+        Fake::NoChange
+    }
+    fn withdraw(_: Nlri<Ipv4Addr>) -> Self {
+        Fake::Withdraw
+    }
+    fn prefix(&self) -> Nlri<Ipv4Addr> {
+        unreachable!("the gate does not ask for it")
+    }
     fn kind(&self) -> crate::outbound::DecisionKind {
         match self {
             Fake::Announce => crate::outbound::DecisionKind::Announce,
@@ -132,6 +140,33 @@ impl crate::outbound::OutboundDecision for Fake {
     }
 }
 
+/// What propagating `d` for `n` does to the Adj-RIB-Out, and the route an
+/// announcement replaced there: the gate holds back only a change to a route
+/// the peer has.
+fn propagate(
+    rib: &mut AdjRibOut<Ipv4Addr>,
+    n: Nlri<Ipv4Addr>,
+    d: Fake,
+) -> (Fake, Option<ironbgp_rib::Route<Ipv4Addr>>) {
+    use ironbgp_types::{AsPath, Origin};
+    let replaced = rib.get(&n);
+    match d {
+        Fake::Announce => {
+            let _ =
+                rib.insert(ironbgp_rib::RouteBuilder::new(n, Origin::Igp, AsPath::new()).build());
+            (d, replaced)
+        }
+        Fake::Withdraw => {
+            let _ = rib.withdraw(&n);
+            (d, None)
+        }
+        Fake::NoChange => (d, None),
+    }
+}
+
+/// The gate's decision for `n` at `at`, and, for an announcement it passes,
+/// its UPDATE handed to the session at the same moment (`sent`): the stamp is
+/// taken there, not by the gate.
 fn gate(
     t: &mut MraiTracker<Ipv4Addr>,
     rib: &mut AdjRibOut<Ipv4Addr>,
@@ -139,10 +174,11 @@ fn gate(
     at: Instant,
     d: Fake,
 ) -> bool {
-    !matches!(
-        t.gate(PEER, MRAI, n, at, rib, |_| (d, None)),
-        Fake::NoChange
-    )
+    let decided = t.gate(PEER, MRAI, n, at, rib, |rib| propagate(rib, n, d));
+    if matches!(decided, Fake::Announce) {
+        t.sent(PEER, MRAI, n, at);
+    }
+    !matches!(decided, Fake::NoChange)
 }
 
 fn nth(i: u32) -> Nlri<Ipv4Addr> {
@@ -312,6 +348,11 @@ enum Event {
     Announce(u32, usize),
     /// Destination `n` is withdrawn toward peer `p`.
     Withdraw(u32, usize),
+    /// The route peer `p` was to be sent for `n` does not fit an UPDATE.
+    TooLarge(u32, usize),
+    /// An UPDATE announcing `n` is handed to peer `p`'s session, if its
+    /// Adj-RIB-Out has a route for it.
+    Sent(u32, usize),
     /// The event loop releases what is due.
     Release,
     /// Peer `p` goes away.
@@ -323,6 +364,8 @@ fn event() -> impl proptest::strategy::Strategy<Value = Event> {
     prop_oneof![
         4 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::Announce(n, p)),
         2 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::Withdraw(n, p)),
+        1 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::TooLarge(n, p)),
+        3 => (0..4_u32, 0..2_usize).prop_map(|(n, p)| Event::Sent(n, p)),
         2 => Just(Event::Release),
         1 => (0..2_usize).prop_map(Event::RemovePeer),
     ]
@@ -352,15 +395,27 @@ proptest::proptest! {
             now += Duration::from_millis(gap);
             match event {
                 Event::Announce(n, p) => {
-                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |_| (Fake::Announce, None));
+                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |rib| propagate(rib, nth(n), Fake::Announce));
                 }
                 Event::Withdraw(n, p) => {
-                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |_| (Fake::Withdraw, None));
+                    let _ = t.gate(PEERS[p], intervals[p], nth(n), now, &mut ribs[p], |rib| propagate(rib, nth(n), Fake::Withdraw));
                 }
                 Event::Release => {
                     let _ = t.take_ready(now);
                 }
-                Event::RemovePeer(p) => drop(t.remove_peer(PEERS[p])),
+                Event::Sent(n, p) => {
+                    if ribs[p].contains(&nth(n)) {
+                        t.sent(PEERS[p], intervals[p], nth(n), now);
+                    }
+                }
+                Event::TooLarge(n, p) => {
+                    let _ = ribs[p].withdraw(&nth(n));
+                    t.end_hold(PEERS[p], &nth(n), now);
+                }
+                Event::RemovePeer(p) => {
+                    drop(t.remove_peer(PEERS[p]));
+                    ribs[p] = AdjRibOut::new(PeerId::new(PEERS[p]), PeerType::External);
+                }
             }
             proptest::prop_assert_eq!(t.release_entries(), t.pending_count(), "after {:?}", event);
             proptest::prop_assert_eq!(t.next_release().is_some(), t.pending_count() > 0);

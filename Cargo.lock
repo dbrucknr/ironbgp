@@ -1797,6 +1797,7 @@ dependencies = [
  "ironbgp-rib",
  "ironbgp-session",
  "ironbgp-types",
+ "serde_json",
  "tokio",
  "tokio-util",
 ]
@@ -1820,6 +1821,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tonic-types",
 ]
 
 [[package]]
@@ -1858,6 +1860,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tonic",
 ]
 
 [[package]]
@@ -1871,10 +1874,17 @@ dependencies = [
  "ironbgp-rpki",
  "ironbgp-session",
  "ironbgp-types",
+ "nix 0.31.3",
+ "prost",
+ "prost-types",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-stream",
  "toml",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
 ]
 
 [[package]]
@@ -1927,6 +1937,7 @@ dependencies = [
  "ironbgp-types",
  "proptest",
  "routemap",
+ "socket2",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1957,8 +1968,11 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ironbgp-client",
+ "nix 0.31.3",
+ "proptest",
  "prost",
  "prost-types",
+ "socket2",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -1997,10 +2011,12 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "async-stream",
- "crc32fast",
+ "bytes",
  "dhat",
  "futures",
  "http",
+ "http-body",
+ "ironbgp-bmp",
  "ironbgp-client",
  "ironbgp-credentials",
  "ironbgp-policy",
@@ -2023,8 +2039,10 @@ dependencies = [
  "serde_json",
  "socket2",
  "tempfile",
+ "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "toml",
@@ -2032,6 +2050,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tonic-reflection",
+ "tonic-types",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -4222,6 +4241,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tikv-jemalloc-ctl"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a184c43b8ab2f41df2733b55556e3f5f632f4aeaa205b1bb018f574b7f5f142"
+dependencies = [
+ "libc",
+ "paste",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
 name = "tikv-jemalloc-sys"
 version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4492,6 +4522,17 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tonic-prost",
+]
+
+[[package]]
+name = "tonic-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73ab1b02061f83d519bba3caa167f88f261ef05720ab8ebc954ade70de3348e8"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
 ]
 
 [[package]]

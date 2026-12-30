@@ -177,6 +177,8 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn expect_daemon_instance(&mut self, _: Option<ironbgp_client::types::DaemonInstanceId>) {}
+
         async fn originate_route(
             &mut self,
             params: ironbgp_client::types::OriginateRouteParams,
@@ -222,6 +224,21 @@ pub(crate) mod tests {
             Ok(u32::try_from(prefixes.len()).unwrap_or(u32::MAX))
         }
 
+        async fn originate_urgent_routes(
+            &mut self,
+            routes: Vec<ironbgp_client::types::OriginateRouteParams>,
+        ) -> Result<ironbgp_client::types::OriginateRoutesOutcome, ironbgp_client::error::ClientError>
+        {
+            self.originate_routes(routes).await
+        }
+
+        async fn withdraw_urgent_routes(
+            &mut self,
+            prefixes: Vec<String>,
+        ) -> Result<u32, ironbgp_client::error::ClientError> {
+            self.withdraw_originated_routes(prefixes).await
+        }
+
         async fn complete_replay(
             &mut self,
             _instance: &ironbgp_client::types::DaemonInstanceId,
@@ -245,6 +262,26 @@ pub(crate) mod tests {
                 daemon_instance_id: None,
                 routes: self.list_originated_routes().await?,
                 next_page_token: None,
+            })
+        }
+
+        async fn origination_limits(
+            &mut self,
+        ) -> Result<ironbgp_client::types::OriginationLimits, ClientError> {
+            if let Some(e) = self.check_error() {
+                return Err(e);
+            }
+            let limit = ironbgp_client::types::OriginationLimit {
+                max_routes: None,
+                originated: 0,
+                in_progress: 0,
+            };
+            Ok(ironbgp_client::types::OriginationLimits {
+                daemon_instance_id: ironbgp_client::types::DaemonInstanceId(
+                    "mock-instance".to_owned(),
+                ),
+                ipv4: limit,
+                ipv6: limit,
             })
         }
 
@@ -312,11 +349,12 @@ pub(crate) mod tests {
         async fn add_peer(
             &mut self,
             _params: ironbgp_client::types::AddPeerParams,
-        ) -> Result<(), ironbgp_client::error::ClientError> {
+        ) -> Result<ironbgp_client::types::AddPeerOutcome, ironbgp_client::error::ClientError>
+        {
             if let Some(e) = self.check_error() {
                 return Err(e);
             }
-            Ok(())
+            Ok(ironbgp_client::types::AddPeerOutcome::default())
         }
 
         async fn remove_peer(

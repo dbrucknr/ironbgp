@@ -16,7 +16,8 @@ use tokio::sync::{RwLock, mpsc};
 use super::{
     StopSenders,
     session_control::{
-        handle_session_retired, handle_session_terminated, hold_down, route_reset, send_to_session,
+        handle_session_established, handle_session_retired, handle_session_terminated, hold_down,
+        route_reset, send_to_session,
     },
 };
 use crate::daemon::DaemonState;
@@ -61,33 +62,22 @@ pub(in crate::daemon) async fn on_session_events(
             // `on_established` leaves the session unregistered, so
             // `on_route_update` ignores any UPDATE already queued.
             if s.is_max_prefix_held(peer_ip) {
-                tracing::info!(
-                    peer = %peer_ip,
-                    "held down after max-prefix — rejecting session"
-                );
                 // Queued before anything else may command the session
                 // (`unqueued_stops.rs`).
                 let _queued = s.unqueued_stops.begin(peer_ip);
                 drop(s);
+                tracing::info!(
+                    peer = %peer_ip,
+                    "held down after max-prefix — rejecting session"
+                );
                 send_to_session(
                     stop_senders,
                     peer_ip,
                     hold_down(CeaseError::ConnectionRejected),
-                )
-                .await;
+                );
                 return;
             }
-            s.adopt_update_queue(peer_ip, info.updates);
-            s.on_established(
-                peer_ip,
-                info.peer_bgp_id,
-                info.peer_type,
-                info.peer_as,
-                info.hold_time,
-                &info.peer_capabilities,
-                info.local_addr,
-            );
-            crate::metrics::on_session_established(peer_ip);
+            handle_session_established(&mut s, peer_ip, info);
         }
         SessionEvent::Terminated(termination_reason) => {
             handle_session_terminated(&mut s, peer_ip, termination_reason);
@@ -129,19 +119,22 @@ pub(in crate::daemon) async fn on_session_events(
                 // A maximum-prefix Cease keeps the session down: no `StartPeer`
                 // may queue its start ahead of it (`unqueued_stops.rs`).
                 let queued = s.unqueued_stops.begin(peer_ip);
+                let reset = route_reset(&s, peer_ip, err);
                 drop(s);
-                send_to_session(stop_senders, peer_ip, route_reset(err)).await;
+                if let Some(reset) = reset {
+                    send_to_session(stop_senders, peer_ip, reset);
+                }
                 drop(queued);
                 return;
             }
         }
     }
-    drain_and_flush(s, held_since, max_hold, event_rx, stop_senders).await;
+    drain_and_flush(s, held_since, max_hold, event_rx, stop_senders);
 }
 
 /// The rest of a batch, entered holding the write lock taken for its first
 /// event. Releases it before sending anything.
-async fn drain_and_flush(
+fn drain_and_flush(
     mut s: TimedWriteGuard<'_, DaemonState>,
     held_since: Instant,
     max_hold: Duration,
@@ -183,26 +176,10 @@ async fn drain_and_flush(
             SessionEvent::Established(info) => {
                 // Same max-prefix guard as the primary Established arm.
                 if s.is_max_prefix_held(extra_ip) {
-                    tracing::info!(
-                        peer = %extra_ip,
-                        "held down after max-prefix — rejecting session (coalesced)"
-                    );
                     idle_hold_rejected.push(extra_ip);
                     continue;
                 }
-                s.adopt_update_queue(extra_ip, info.updates);
-                s.on_established(
-                    extra_ip,
-                    info.peer_bgp_id,
-                    info.peer_type,
-                    info.peer_as,
-                    info.hold_time,
-                    &info.peer_capabilities,
-                    info.local_addr,
-                );
-                // Same hook as the first-event arm: coalescing must
-                // not change what gets recorded (GH #105).
-                crate::metrics::on_session_established(extra_ip);
+                handle_session_established(&mut s, extra_ip, info);
             }
             SessionEvent::Terminated(termination_reason) => {
                 handle_session_terminated(&mut s, extra_ip, termination_reason);
@@ -246,18 +223,22 @@ async fn drain_and_flush(
         .chain(idle_hold_rejected.iter().copied())
         .map(|peer| s.unqueued_stops.begin(peer))
         .collect();
+    let reset = notification.and_then(|(peer, err)| Some((peer, route_reset(&s, peer, err)?)));
     drop(s);
 
-    if let Some((peer, err)) = notification {
-        send_to_session(stop_senders, peer, route_reset(err)).await;
+    if let Some((peer, reset)) = reset {
+        send_to_session(stop_senders, peer, reset);
     }
 
     for peer in idle_hold_rejected {
+        tracing::info!(
+            %peer,
+            "held down after max-prefix — rejecting session (coalesced)"
+        );
         send_to_session(
             stop_senders,
             peer,
             hold_down(CeaseError::ConnectionRejected),
-        )
-        .await;
+        );
     }
 }

@@ -11,6 +11,9 @@ use super::{Cursor, Writer};
 pub(super) const BGP_VERSION: u8 = 4;
 /// Optional parameter type code for capabilities (RFC 3392).
 const OPT_PARAM_CAPABILITIES: u8 = 2;
+/// Not a parameter: in place of the first parameter's type it says that the
+/// OPEN uses the extended encoding of RFC 9072 §2, which is not supported.
+const OPT_PARAM_EXTENDED_LENGTH: u8 = 255;
 
 /// A BGP OPEN message (type 1).
 ///
@@ -46,6 +49,15 @@ impl OpenMessage {
         let hold_time = cur.read_u16()?;
         let bgp_id = cur.read_ipv4addr()?;
         let opt_len = cur.read_u8()? as usize;
+        // RFC 9072 §3: a speaker without the extended encoding answers it as
+        // an unrecognized parameter. This is decided before `opt_len` is
+        // used: §2 has it "ignored on receipt" in that encoding, and it is
+        // normally 255, whatever follows.
+        if opt_len != 0 && cur.peek_u8() == Some(OPT_PARAM_EXTENDED_LENGTH) {
+            return Err(CodecError::UnsupportedOptionalParameter {
+                param_type: OPT_PARAM_EXTENDED_LENGTH,
+            });
+        }
         let mut opt_cur = cur.fork(opt_len)?;
         let capabilities = decode_capabilities(&mut opt_cur)?;
         Ok(Self {
@@ -147,13 +159,27 @@ fn decode_capabilities(opt_cur: &mut Cursor<'_>) -> Result<Vec<Capability>, Code
     Ok(caps)
 }
 
+/// The Capability Length a capability's RFC defines, for one whose value has
+/// a fixed size: Multiprotocol 4 (RFC 4760 §8), Route Refresh 0 (RFC 2918
+/// §2), Extended Message 0 (RFC 8654 §3), BGP Role 1 (RFC 9234 §4.1) and
+/// Four-Octet AS 4 (RFC 6793 §3).
+fn fixed_length(code: u8) -> Option<usize> {
+    match code {
+        2 | 6 => Some(0),
+        9 => Some(1),
+        1 | 65 => Some(4),
+        _ => None,
+    }
+}
+
 fn decode_capability(code: u8, cur: &mut Cursor<'_>) -> Result<Capability, CodecError> {
+    // Longer is as malformed as shorter (RFC 4271 §6.2: subcode 0).
+    if fixed_length(code).is_some_and(|length| cur.remaining() != length) {
+        return Err(CodecError::InvalidCapability { code });
+    }
     match code {
         // Multi-Protocol (RFC 4760): AFI(2) + reserved(1) + SAFI(1)
         1 => {
-            if cur.remaining() < 4 {
-                return Err(CodecError::InvalidCapability { code });
-            }
             let afi = Afi::new(cur.read_u16()?);
             let _reserved = cur.read_u8()?;
             let safi = Safi::new(cur.read_u8()?);
@@ -167,9 +193,6 @@ fn decode_capability(code: u8, cur: &mut Cursor<'_>) -> Result<Capability, Codec
         // `Capability::received_role_value` reads both forms, and
         // `validate_open` refuses a value outside Table 2 (RFC 9234 §4.2).
         9 => {
-            if cur.remaining() < 1 {
-                return Err(CodecError::InvalidCapability { code });
-            }
             let value = cur.read_u8()?;
             match Role::from_wire_value(value) {
                 Some(role) => Ok(Capability::Role(role)),
@@ -182,12 +205,7 @@ fn decode_capability(code: u8, cur: &mut Cursor<'_>) -> Result<Capability, Codec
         // Extended Message (RFC 8654): no value
         6 => Ok(Capability::ExtendedMessage),
         // 4-byte ASN (RFC 6793): 4-byte AS number
-        65 => {
-            if cur.remaining() < 4 {
-                return Err(CodecError::InvalidCapability { code });
-            }
-            Ok(Capability::FourByteAsn(cur.read_u32()?))
-        }
+        65 => Ok(Capability::FourByteAsn(cur.read_u32()?)),
         // Graceful Restart (RFC 4724):
         // 2 bytes: restart flags (bit 15=R, bits 11-0=restart time)
         // then per-family: AFI(2) + SAFI(1) + flags(1)
@@ -289,6 +307,14 @@ pub enum Capability {
     ///
     /// Carries the sender's full 32-bit ASN. When both peers advertise this,
     /// `AS_PATH` uses 4-byte ASNs and `AS_TRANS` substitution is not needed.
+    ///
+    /// If an OPEN has several, the first is the sender's AS, and the others
+    /// are ignored unless one of them is 0, which is refused (RFC 7607 §2).
+    /// RFC 5492 §4 leaves repeats with different values to "the document
+    /// introducing the new capability", and RFC 6793 does not describe them.
+    /// They are no error here, as no RFC makes them one. An expected peer AS
+    /// ([`FsmConfig::peer_as`](crate::fsm::FsmConfig::peer_as)) is compared
+    /// with the first.
     FourByteAsn(u32),
 
     /// BGP Role (RFC 9234 §4, code 9).
@@ -553,6 +579,29 @@ mod tests {
             decode_open_body(&body),
             Err(CodecError::InvalidCapability { code: 65 })
         ));
+    }
+
+    /// Each fixed-size capability at every length around the one its RFC
+    /// defines (RFC 4760 §8, RFC 2918 §2, RFC 8654 §3, RFC 9234 §4.1, RFC
+    /// 6793 §3): only that one decodes.
+    #[test]
+    fn a_fixed_size_capability_has_exactly_its_defined_length() {
+        for (code, defined) in [(1_u8, 4_u8), (2, 0), (6, 0), (9, 1), (65, 4)] {
+            for length in 0..=8 {
+                let mut params = vec![OPT_PARAM_CAPABILITIES, 2 + length, code, length];
+                params.extend(std::iter::repeat_n(0, usize::from(length)));
+                let decoded = decode_open_body(&open_with_raw_opt_params(&params));
+                if length == defined {
+                    assert_eq!(decoded.unwrap().capabilities.len(), 1, "code {code}");
+                } else {
+                    assert_eq!(
+                        decoded,
+                        Err(CodecError::InvalidCapability { code }),
+                        "code {code}, length {length}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

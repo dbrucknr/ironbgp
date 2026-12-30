@@ -93,12 +93,6 @@ impl<'a> Cursor<'a> {
         octets.copy_from_slice(b);
         Ok(Ipv6Addr::from(octets))
     }
-
-    /// Returns all remaining bytes without advancing (used to skip an opaque
-    /// payload, e.g. Router Key, whose internal structure we don't parse).
-    fn remaining_bytes(&self) -> &'a [u8] {
-        &self.data[self.pos..]
-    }
 }
 
 struct Writer(Vec<u8>);
@@ -219,8 +213,8 @@ impl PrefixFlags {
 ///
 /// `RouterKey` carries no fields — Phase 1 doesn't act on `BGPsec` router keys,
 /// so its payload is validated for length only and otherwise discarded. This
-/// means a well-formed Router Key PDU from a real validator never causes a
-/// session error, even though we don't use its contents.
+/// means a well-formed Router Key PDU from a real validator never disturbs a
+/// transfer, even though we don't use its contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pdu {
     SerialNotify {
@@ -320,6 +314,11 @@ const LEN_IPV6_PREFIX: u32 = 32;
 const LEN_END_OF_DATA_V0: u32 = 12;
 const LEN_END_OF_DATA_V1: u32 = 24;
 const LEN_CACHE_RESET: u32 = 8;
+/// The shortest Router Key (RFC 8210 §5.10): the header, a 20-octet Subject
+/// Key Identifier, a 4-octet AS Number, and the Subject Public Key Info, "the
+/// full ASN.1 DER encoding ... including the ASN.1 tag and length values"
+/// (§5.1), so at least those two octets.
+const MIN_LEN_ROUTER_KEY: u32 = HEADER_LEN + 20 + 4 + 2;
 
 // ── Encode ────────────────────────────────────────────────────────────────
 
@@ -402,8 +401,10 @@ pub(crate) fn encode(version: RtrVersion, pdu: &Pdu) -> Vec<u8> {
         Pdu::RouterKey => {
             // We never originate Router Key PDUs (client-to-server direction
             // never sends this type); encode is provided for round-trip
-            // testing only, using the minimal valid (header-only) form.
-            write_header(&mut w, version, PduType::RouterKey, 0, HEADER_LEN);
+            // testing only, using the shortest valid form.
+            write_header(&mut w, version, PduType::RouterKey, 0, MIN_LEN_ROUTER_KEY);
+            w.put_slice(&[0; 24]); // Subject Key Identifier, AS Number
+            w.put_slice(&[0x30, 0x00]); // an empty SEQUENCE
         }
     }
     w.finish()
@@ -478,6 +479,10 @@ pub(crate) fn decode_header(buf: &[u8]) -> Result<(RtrVersion, PduType, u16, u32
     let mut cur = Cursor::new(buf);
     let version = RtrVersion::from_byte(cur.read_u8()?)?;
     let pdu_type = PduType::from_byte(cur.read_u8()?)?;
+    // RFC 8210 added Router Key; RFC 6810 §5 defines no type 9.
+    if (version, pdu_type) == (RtrVersion::V0, PduType::RouterKey) {
+        return Err(PduError::UnknownPduType(pdu_type.as_byte()));
+    }
     let field = cur.read_u16()?;
     let len = cur.read_u32()?;
     Ok((version, pdu_type, field, len))
@@ -545,7 +550,7 @@ pub(crate) fn decode_payload(
             Ok(Pdu::CacheReset)
         }
         PduType::ErrorReport => decode_error_report_body(&mut cur, pdu_type, field, len),
-        PduType::RouterKey => decode_router_key_body(&mut cur, pdu_type, len),
+        PduType::RouterKey => decode_router_key_body(pdu_type, len),
     }
 }
 
@@ -623,6 +628,13 @@ fn decode_error_report_body(
     let pdu_copy = cur.read_bytes(encap_len)?.to_vec();
     let text_len = cur.read_u32()? as usize;
     let text_bytes = cur.read_bytes(text_len)?;
+    // RFC 8210 §5.11: the text is the last field.
+    if cur.remaining() > 0 {
+        return Err(PduError::InvalidLength {
+            pdu_type: pdu_type.as_byte(),
+            len,
+        });
+    }
     let text = std::str::from_utf8(text_bytes)
         .map_err(PduError::Utf8)?
         .to_string();
@@ -633,20 +645,15 @@ fn decode_error_report_body(
     })
 }
 
-fn decode_router_key_body(
-    cur: &mut Cursor<'_>,
-    pdu_type: PduType,
-    len: u32,
-) -> Result<Pdu, PduError> {
-    // Opaque: validate the declared length is at least the header, then
-    // discard the rest without interpreting SKI/ASN/SPKI fields.
-    if len < HEADER_LEN {
+/// Opaque: only the length is validated; the SKI, ASN and SPKI are discarded
+/// without being interpreted.
+fn decode_router_key_body(pdu_type: PduType, len: u32) -> Result<Pdu, PduError> {
+    if len < MIN_LEN_ROUTER_KEY {
         return Err(PduError::InvalidLength {
             pdu_type: pdu_type.as_byte(),
             len,
         });
     }
-    let _ = cur.remaining_bytes();
     Ok(Pdu::RouterKey)
 }
 

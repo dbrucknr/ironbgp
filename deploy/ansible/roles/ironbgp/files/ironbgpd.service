@@ -1,0 +1,33 @@
+# /etc/systemd/system/ironbgpd.service
+[Unit]
+Description=ironbgpd BGP daemon
+Documentation=https://dbrucknr.github.io/ironbgp/operator-guide.html
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=ironbgpd
+Group=ironbgpd
+ExecStart=/usr/local/bin/ironbgpd /etc/ironbgpd/ironbgpd.toml
+# The daemon restarts nothing itself: a lost required task ends the process.
+Restart=on-failure
+RestartSec=5
+# More than 2 s above shutdown_deadline (20 s in the example), or the stop
+# can be cut short.
+TimeoutStopSec=30
+# Open file descriptors: above what the listeners and the peers can take.
+LimitNOFILE=8192
+# Port 179. Add CAP_NET_ADMIN to both lines only with fib_install = true.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# The sidecar is written beside the configuration file.
+ReadWritePaths=/etc/ironbgpd /var/lib/ironbgpd
+SyslogIdentifier=ironbgpd
+
+[Install]
+WantedBy=multi-user.target

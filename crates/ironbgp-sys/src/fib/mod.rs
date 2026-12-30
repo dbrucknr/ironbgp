@@ -38,8 +38,7 @@
 //!    another BGP route) is a distinct, explicitly opt-in feature not yet
 //!    implemented here.
 //!
-//! Recursive next-hop resolution (tracked in TODO.md) is explicitly not
-//! implemented — see TODO.md § "Recursive next-hop resolution".
+//! Recursive next-hop resolution is explicitly not implemented (#249).
 //!
 //! # Routes the writer did not add
 //!
@@ -60,7 +59,8 @@
 //!
 //! On non-Linux platforms (macOS, used for development) the module compiles but
 //! [`KernelFib::spawn`] is a no-op. The snapshot stays empty and the
-//! daemon falls back to `AlwaysReachable`.
+//! daemon falls back to `AlwaysReachable`. `FibWriter::new` fails with
+//! [`io::ErrorKind::Unsupported`], so no route is ever reported as installed.
 //!
 //! # Startup sequence
 //!
@@ -92,7 +92,9 @@
 //! - waits with [`ResyncBackoff`] delays (applying the notifications it still
 //!   receives), dumps both families again and swaps the result in with a
 //!   single move under the write lock;
-//! - reconnects with the same delays when the connection is gone.
+//! - reconnects with the same delays when the connection is gone;
+//! - compares the snapshot with a dump every [`CheckInterval`] while nothing
+//!   says it is stale, since a few divergences give no sign (ADR-114).
 //!
 //! While degraded, lookups answer from the last snapshot (stale but
 //! flagged); see [`SnapshotHealth`] for why they are not refused. The
@@ -111,8 +113,8 @@ use tokio::sync::watch;
 
 mod health;
 pub use health::{
-    DegradedCause, DumpTimeout, FibStatus, IoFailure, ResyncBackoff, ResyncBackoffError,
-    SnapshotHealth,
+    CheckInterval, DegradedCause, Divergence, DumpTimeout, FibStatus, IoFailure, ResyncBackoff,
+    ResyncBackoffError, SnapshotChecks, SnapshotHealth,
 };
 
 // Generic over the kernel port; on other platforms only the tests instantiate
@@ -123,11 +125,15 @@ mod supervisor;
 // ── Platform-specific FibWriter ───────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
+mod flush;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::FibWriter;
 
-#[cfg(not(target_os = "linux"))]
+// The tests cover it on every platform.
+#[cfg(any(not(target_os = "linux"), test))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod stub;
 #[cfg(not(target_os = "linux"))]
 pub use stub::FibWriter;
@@ -136,7 +142,7 @@ pub use stub::FibWriter;
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 mod owned;
 pub use owned::{
-    Change, Forwarding, OwnedRoute, RouteLedger, Unrecorded, is_unrecorded, unrecorded,
+    Change, Forwarding, OwnedRoute, RouteCount, RouteLedger, Unrecorded, is_unrecorded, unrecorded,
 };
 
 /// `(network, prefix_len)` pairs of `RTPROT_BGP` routes, by family. See
@@ -147,7 +153,7 @@ pub type BgpRoutes = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv6Addr, u8)>);
 
 /// Capability to write routes into the kernel FIB.
 ///
-/// Implemented by [`FibWriter`] on every supported platform. Callers that
+/// Implemented by [`FibWriter`], which can be opened only on Linux. Callers that
 /// accept `impl FibWrite` (or `W: FibWrite`) receive static dispatch —
 /// the compiler monomorphises the call site and the vtable is never needed.
 ///
@@ -214,6 +220,16 @@ pub trait FibWrite {
     /// A writer that does not track what it installs returns none.
     fn held_prefixes(&self) -> Vec<(IpAddr, u8)> {
         Vec::new()
+    }
+
+    /// How many routes the writer holds in the kernel, by family: every one it
+    /// installed, null routes included, until it is removed. One it has [still
+    /// to remove](Self::unfinished) counts.
+    ///
+    /// Cheap enough to ask after every write. A writer that does not track
+    /// what it installs returns none.
+    fn held_count(&self) -> RouteCount {
+        RouteCount::default()
     }
 
     /// Install or replace an IPv4 prefix route via `next_hop`.
@@ -283,6 +299,9 @@ pub trait FibWrite {
 
 // ── FibSnapshot ──────────────────────────────────────────────────────────────
 
+mod own;
+pub use own::{NoNextHop, OwnAddresses};
+
 mod route;
 pub use route::{
     FibLookup, ImmediateNextHop, InterfaceIndex, Ipv4Prefix, Ipv6Prefix, KernelRouteV4,
@@ -346,11 +365,23 @@ fn is_link_local_v6(addr: Ipv6Addr) -> bool {
 /// prefix once a negative route is selected. See the `route` module docs for
 /// the kernel source and for how `throw` is treated.
 ///
+/// # The host's own addresses
+///
+/// The kernel's routes to the host itself are mirrored from table `local` as
+/// well as from the tracked table ([`own_addresses`](Self::own_addresses)).
+/// They resolve nothing: a lookup answers for the tracked table alone, so an
+/// address of the host's inside a connected subnet is reachable through that
+/// subnet. Refusing it as a next hop is up to the caller.
+///
 /// Equality compares the routes only, not the [`generation`](Self::generation).
 #[derive(Debug, Default, Clone)]
 pub struct FibSnapshot {
     pub(crate) v4: RouteMirror<KernelRouteV4>,
     pub(crate) v6: RouteMirror<KernelRouteV6>,
+    /// Table `local`, where it is not the tracked table: for the host's own
+    /// addresses only, never for a lookup.
+    pub(crate) local_v4: RouteMirror<KernelRouteV4>,
+    pub(crate) local_v6: RouteMirror<KernelRouteV6>,
     /// Raised by every change that can alter a lookup, under the same write
     /// lock as the change itself.
     pub(crate) generation: u64,
@@ -358,7 +389,10 @@ pub struct FibSnapshot {
 
 impl PartialEq for FibSnapshot {
     fn eq(&self, other: &Self) -> bool {
-        self.v4 == other.v4 && self.v6 == other.v6
+        self.v4 == other.v4
+            && self.v6 == other.v6
+            && self.local_v4 == other.local_v4
+            && self.local_v6 == other.local_v6
     }
 }
 
@@ -369,7 +403,7 @@ impl FibSnapshot {
         Self::default()
     }
 
-    /// How many changes to tracked routes this snapshot has seen: raised,
+    /// How many changes to tracked routes or own addresses this snapshot has seen: raised,
     /// under the write lock, by every change that is then signalled on the
     /// change channel, and never lowered. A lookup made at one generation
     /// answers as every other lookup made at it does.
@@ -378,15 +412,45 @@ impl FibSnapshot {
         self.generation
     }
 
-    /// Records a change to tracked routes.
+    /// Records a change to tracked routes or own addresses.
     pub(crate) fn bump(&mut self) {
         self.generation += 1;
     }
 
-    /// Whether both snapshots hold the same tracked routes, so every lookup
-    /// gives the same answer. Untracked routes are ignored.
+    /// Whether both snapshots hold the same tracked routes and own addresses,
+    /// so every query gives the same answer. Other routes are ignored.
     pub(crate) fn same_tracked(&self, other: &Self) -> bool {
-        self.v4.same_tracked(&other.v4) && self.v6.same_tracked(&other.v6)
+        self.v4.same_tracked(&other.v4)
+            && self.v6.same_tracked(&other.v6)
+            && self.local_v4.same_tracked(&other.local_v4)
+            && self.local_v6.same_tracked(&other.local_v6)
+    }
+
+    fn own_v4(&self) -> impl Iterator<Item = Ipv4Prefix> {
+        let slots = self.v4.local_slots().chain(self.local_v4.local_slots());
+        slots.map(|slot| slot.dst)
+    }
+
+    fn own_v6(&self) -> impl Iterator<Item = Ipv6Prefix> {
+        let slots = self.v6.local_slots().chain(self.local_v6.local_slots());
+        slots.map(|slot| slot.dst)
+    }
+
+    /// The addresses that are this host's own, as they are now.
+    #[must_use]
+    pub fn own_addresses(&self) -> OwnAddresses {
+        OwnAddresses::new(self.own_v4(), self.own_v6())
+    }
+
+    /// [`OwnAddresses::contains`] on [`own_addresses`](Self::own_addresses),
+    /// without collecting them.
+    #[must_use]
+    pub fn is_own_address(&self, addr: IpAddr) -> bool {
+        own::identifies_one_host(addr)
+            && match addr {
+                IpAddr::V4(a) => self.own_v4().any(|p| p.contains(a)),
+                IpAddr::V6(a) => self.own_v6().any(|p| p.contains(a)),
+            }
     }
 
     /// Every tracked IPv4 route, in kernel order within each slot (slots in no
@@ -542,6 +606,47 @@ impl FibSnapshot {
             (NextHopV6::Object(_), _) => as_is(false),
         })
     }
+
+    /// [`resolve_v4`](Self::resolve_v4) for a route to be installed, which may
+    /// not have this host as its next hop.
+    ///
+    /// RFC 4271 §5.1.3: "A BGP speaker SHALL NOT install a route with itself as
+    /// the next hop." That holds for `addr`, and for the gateway a resolving
+    /// route names, which is the next hop the installed route would have.
+    /// Linux refuses such a gateway for an IPv6 route and accepts it for an
+    /// IPv4 one, since it looks the gateway up in the route's own table, where
+    /// it is in a connected subnet (`fib_check_nh_v4_gw`).
+    ///
+    /// # Errors
+    ///
+    /// Why no route can be installed through `addr`.
+    pub fn next_hop_v4(&self, addr: Ipv4Addr) -> Result<Resolution, NoNextHop> {
+        self.not_this_host(addr.into(), self.resolve_v4(addr))
+    }
+
+    /// IPv6 counterpart of [`next_hop_v4`](Self::next_hop_v4).
+    ///
+    /// # Errors
+    ///
+    /// Why no route can be installed through `addr`.
+    pub fn next_hop_v6(&self, addr: Ipv6Addr) -> Result<Resolution, NoNextHop> {
+        self.not_this_host(addr.into(), self.resolve_v6(addr))
+    }
+
+    fn not_this_host(
+        &self,
+        addr: IpAddr,
+        resolution: Option<Resolution>,
+    ) -> Result<Resolution, NoNextHop> {
+        if self.is_own_address(addr) {
+            return Err(NoNextHop::ThisHost);
+        }
+        let resolution = resolution.ok_or(NoNextHop::Unresolved)?;
+        if self.is_own_address(resolution.next_hop.gateway) {
+            return Err(NoNextHop::ThisHost);
+        }
+        Ok(resolution)
+    }
 }
 
 // ── KernelOracle ─────────────────────────────────────────────────────────────
@@ -641,6 +746,52 @@ impl KernelOracle {
             .generation()
     }
 
+    /// [`FibSnapshot::own_addresses`] of the live snapshot. A change of them
+    /// is signalled like a change of the routes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `FibSnapshot` `RwLock` is poisoned.
+    #[must_use]
+    pub fn own_addresses(&self) -> OwnAddresses {
+        self.snapshot
+            .read()
+            .expect("FibSnapshot RwLock poisoned")
+            .own_addresses()
+    }
+
+    /// [`FibSnapshot::next_hop_v4`] on the live snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Why no route can be installed through `addr`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `FibSnapshot` `RwLock` is poisoned.
+    pub fn next_hop_v4(&self, addr: Ipv4Addr) -> Result<Resolution, NoNextHop> {
+        self.snapshot
+            .read()
+            .expect("FibSnapshot RwLock poisoned")
+            .next_hop_v4(addr)
+    }
+
+    /// [`FibSnapshot::next_hop_v6`] on the live snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Why no route can be installed through `addr`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `FibSnapshot` `RwLock` is poisoned.
+    pub fn next_hop_v6(&self, addr: Ipv6Addr) -> Result<Resolution, NoNextHop> {
+        self.snapshot
+            .read()
+            .expect("FibSnapshot RwLock poisoned")
+            .next_hop_v6(addr)
+    }
+
     /// [`FibSnapshot::resolve_v4`] on the live snapshot.
     ///
     /// # Panics
@@ -678,6 +829,10 @@ impl KernelOracle {
 /// To either, `0` means all tables.
 pub const RT_TABLE_MAIN: u32 = 254;
 
+/// The kernel's own table of the host's addresses.
+#[cfg(target_os = "linux")]
+pub(crate) const RT_TABLE_LOCAL: u32 = 255;
+
 /// Background subscriber that keeps a [`FibSnapshot`] current via netlink.
 ///
 /// # Usage
@@ -696,6 +851,7 @@ pub struct KernelFib {
     pub(crate) table: u32,
     pub(crate) backoff: ResyncBackoff,
     pub(crate) dump_timeout: DumpTimeout,
+    pub(crate) check_interval: CheckInterval,
     pub(crate) receive_buffer: Option<NonZeroU32>,
 }
 
@@ -721,6 +877,7 @@ impl KernelFib {
             table,
             backoff: ResyncBackoff::DEFAULT,
             dump_timeout: DumpTimeout::DEFAULT,
+            check_interval: CheckInterval::DEFAULT,
             receive_buffer: None,
         }
     }
@@ -748,6 +905,59 @@ impl KernelFib {
     #[must_use]
     pub fn snapshot(&self) -> Arc<RwLock<FibSnapshot>> {
         self.shared.snapshot.clone()
+    }
+
+    /// Loads a table of attached subnets as the first complete read of the
+    /// kernel's would, for a test that has no kernel table to rely on.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a prefix length is out of range.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn load_attached(&self, v4: &[(Ipv4Addr, u8)], v6: &[(Ipv6Addr, u8)]) {
+        const RTPROT_KERNEL: u8 = 2;
+        const RT_SCOPE_LINK: u8 = 253;
+        let path = NextHopPath {
+            gateway: None,
+            oif: NonZeroU32::new(1),
+            onlink: false,
+        };
+        let table = TableId::new(self.table).unwrap_or(TableId::MAIN);
+        let mut fresh = FibSnapshot::new();
+        for &(addr, len) in v4 {
+            let route = KernelRouteV4 {
+                slot: RouteSlotV4 {
+                    table,
+                    dst: Ipv4Prefix::new(addr, len).expect("prefix length"),
+                    tos: 0,
+                    priority: 0,
+                },
+                kind: RTN_UNICAST,
+                protocol: RTPROT_KERNEL,
+                scope: RT_SCOPE_LINK,
+                prefsrc: None,
+                next_hop: NextHopV4::Path(path),
+            };
+            fresh.v4.insert(route, Position::Back);
+        }
+        for &(addr, len) in v6 {
+            let route = KernelRouteV6 {
+                slot: RouteSlotV6 {
+                    table,
+                    dst: Ipv6Prefix::new(addr, len).expect("prefix length"),
+                    src: Ipv6Prefix::new(Ipv6Addr::UNSPECIFIED, 0).expect("::/0"),
+                    priority: 256,
+                },
+                kind: RTN_UNICAST,
+                protocol: RTPROT_KERNEL,
+                protocol_inferred: false,
+                preference: RoutePreference::default(),
+                next_hop: NextHopV6::Path(path),
+            };
+            fresh.v6.insert(route, Position::Back);
+        }
+        self.shared.install(fresh);
+        self.shared.ready();
     }
 
     /// Runs the supervised netlink event loop. Drop or abort the future to
@@ -781,6 +991,7 @@ impl KernelFib {
             let pacing = supervisor::Pacing {
                 backoff: self.backoff,
                 dump_timeout: self.dump_timeout,
+                check_interval: self.check_interval,
             };
             Err(supervisor::supervise(source, self.shared, pacing).await)
         }
@@ -791,6 +1002,7 @@ impl KernelFib {
                 self.table,
                 self.backoff,
                 self.dump_timeout,
+                self.check_interval,
                 self.receive_buffer,
             );
             Ok(())
@@ -805,6 +1017,7 @@ pub struct KernelFibBuilder {
     table: u32,
     backoff: ResyncBackoff,
     dump_timeout: DumpTimeout,
+    check_interval: CheckInterval,
     receive_buffer: Option<NonZeroU32>,
 }
 
@@ -820,6 +1033,13 @@ impl KernelFibBuilder {
     /// replaced. Defaults to [`DumpTimeout::DEFAULT`].
     pub fn dump_timeout(mut self, timeout: DumpTimeout) -> Self {
         self.dump_timeout = timeout;
+        self
+    }
+
+    /// How often the snapshot is compared with the kernel's table while
+    /// nothing says it is stale. Defaults to [`CheckInterval::DEFAULT`].
+    pub fn check_interval(mut self, interval: CheckInterval) -> Self {
+        self.check_interval = interval;
         self
     }
 
@@ -847,6 +1067,7 @@ impl KernelFibBuilder {
                 table: self.table,
                 backoff: self.backoff,
                 dump_timeout: self.dump_timeout,
+                check_interval: self.check_interval,
                 receive_buffer: self.receive_buffer,
             },
             change_rx,
@@ -1045,6 +1266,79 @@ mod tests {
                 route: Some(in_main(0)),
             })
         );
+    }
+
+    /// §5.1.3: "A BGP speaker SHALL NOT install a route with itself as the next
+    /// hop." In both families, for `NEXT_HOP` itself (inside a connected
+    /// subnet, or on a loopback interface and covered by a default route) and
+    /// for the gateway its route goes through; and only while the address is
+    /// the host's.
+    #[test]
+    fn this_host_is_never_a_next_hop_to_install() {
+        const LOCAL: u8 = 2; // RTN_LOCAL
+        let table = TableId::new(255).unwrap();
+        let mut snap = snapshot_with_paths(&[
+            ("10.0.0.0", 24, through(None, 3)),
+            ("0.0.0.0", 0, through(Some("10.0.0.2"), 3)),
+            ("198.51.100.0", 24, through(Some("10.0.0.1"), 3)),
+        ]);
+        for (network, len, gateway) in [
+            ("2001:db8::", 64, None),
+            ("::", 0, Some("2001:db8::2")),
+            ("2001:db8:9::", 48, Some("2001:db8::1")),
+        ] {
+            let mut route = r6(network, len, 0);
+            route.next_hop = NextHopV6::Path(through(gateway, 3));
+            snap.v6.insert(route, Position::Back);
+        }
+        let v4 = |s: &FibSnapshot, a: &str| s.next_hop_v4(a.parse().unwrap());
+        let v6 = |s: &FibSnapshot, a: &str| s.next_hop_v6(a.parse().unwrap());
+        // The connected address, the loopback one, one behind the connected.
+        let own = [
+            ("10.0.0.1", "2001:db8::1"),
+            ("203.0.113.1", "2001:db8:f::1"),
+            ("198.51.100.9", "2001:db8:9::9"),
+        ];
+        for (a4, a6) in own {
+            assert!(v4(&snap, a4).is_ok(), "control: {a4}");
+            assert!(v6(&snap, a6).is_ok(), "control: {a6}");
+        }
+        let mut assigned = (Vec::new(), Vec::new());
+        for (a4, a6) in &own[..2] {
+            let mut a = r4(a4, 32, 0);
+            (a.kind, a.slot.table) = (LOCAL, table);
+            snap.local_v4.insert(a.clone(), Position::Back);
+            assigned.0.push(a);
+            let mut a = r6(a6, 128, 0);
+            (a.kind, a.slot.table) = (LOCAL, table);
+            snap.local_v6.insert(a.clone(), Position::Back);
+            assigned.1.push(a);
+        }
+        for (a4, a6) in own {
+            assert_eq!(v4(&snap, a4), Err(NoNextHop::ThisHost));
+            assert_eq!(v6(&snap, a6), Err(NoNextHop::ThisHost));
+        }
+        // A neighbour in the same subnets is what it was.
+        assert_eq!(
+            v4(&snap, "10.0.0.2").unwrap().next_hop,
+            immediate("10.0.0.2", 3)
+        );
+        assert_eq!(
+            v6(&snap, "2001:db8::2").unwrap().next_hop,
+            immediate("2001:db8::2", 3)
+        );
+        assert_eq!(
+            v4(&FibSnapshot::new(), "10.0.0.1"),
+            Err(NoNextHop::Unresolved)
+        );
+
+        for (a, b) in assigned.0.iter().zip(&assigned.1) {
+            assert!(snap.local_v4.remove(a) && snap.local_v6.remove(b));
+        }
+        for (a4, a6) in own {
+            assert!(v4(&snap, a4).is_ok(), "removed: {a4}");
+            assert!(v6(&snap, a6).is_ok(), "removed: {a6}");
+        }
     }
 
     #[test]

@@ -37,8 +37,8 @@ import_default = "accept"   # opt in: accept routes from this peer
 export_default = "accept"   # opt in: advertise our routes to this peer
 ```
 
-`ironbgpd check config.toml` reports `ok (1 peer, 0 warnings)` for this
-file. Every field is described in the
+`ironbgpd check config.toml` reports `ok (1 peer, 1 warning)` for this
+file: nothing limits how many routes the API may originate. Every field is described in the
 [configuration reference](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#configuration);
 [Deploying: configuration](../deploy/configuration.md) says which ones to decide
 before a real deployment.

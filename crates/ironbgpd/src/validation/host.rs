@@ -109,9 +109,9 @@ pub(crate) struct Paths<'a> {
     pub(crate) forwarding_state_after_restart: bool,
     /// The restart marker (#531), if configured.
     pub(crate) restart_marker: Option<&'a Path>,
-    /// The originated-route store (ADR-073): every start reads it, or
-    /// removes it with the setting off, whatever the setting.
-    pub(crate) originated_store: Option<&'a Path>,
+    /// Where an earlier version kept its originated-route store by default
+    /// ([`removed_store`]).
+    pub(crate) removed_store: Option<&'a Path>,
 }
 
 /// A file the daemon reads and then replaces: it writes the new contents to
@@ -167,6 +167,14 @@ fn parent_of(path: &Path) -> PathBuf {
     }
 }
 
+/// The default path of the originated-route store of the versions that had one
+/// (#569): the configuration file's with `.originated` appended.
+pub(crate) fn removed_store(config: &Path) -> PathBuf {
+    let mut path = std::ffi::OsString::from(config);
+    path.push(".originated");
+    path.into()
+}
+
 fn subject(what: &str, path: &Path) -> Subject {
     Subject::Other(format!("{what} {}", path.display()))
 }
@@ -205,6 +213,18 @@ pub(crate) fn check_paths(paths: &Paths<'_>, host: &dyn Host, report: &mut Repor
 
     if let Some(marker) = paths.restart_marker {
         check_restart_marker(paths, marker, host, report);
+    }
+
+    if let Some(store) = paths.removed_store
+        && host.state(store) != PathState::Missing
+    {
+        report.warning(
+            subject("the originated-route store", store),
+            "was left by an earlier version. This version does not read, write or remove it \
+             (forwarding_state_after_crash = \"replay\" needs no file). Delete it, and in any \
+             case before going back to that version: it no longer matches the routes \
+             originated, and that version could set the Forwarding State bit because of it",
+        );
     }
 
     let at = subject("the sidecar", paths.sidecar.path);
@@ -359,17 +379,6 @@ fn check_restart_marker(paths: &Paths<'_>, marker: &Path, host: &dyn Host, repor
         others.push((
             "the planned-restart record's temporary file",
             record.temporary.clone(),
-        ));
-    }
-    if let Some(store) = paths.originated_store {
-        others.push(("the originated-route store", store.to_owned()));
-        others.push((
-            "the originated-route store's compaction file",
-            crate::originated_store::compacting_path(store),
-        ));
-        others.push((
-            "the originated-route store's damaged copy",
-            crate::originated_store::corrupt_path(store),
         ));
     }
     #[cfg(test)]
@@ -528,7 +537,7 @@ mod tests {
                 planned_restart_record: None,
                 forwarding_state_after_restart: false,
                 restart_marker: None,
-                originated_store: None,
+                removed_store: None,
             },
             fake,
             &mut report,
@@ -664,7 +673,7 @@ mod tests {
                 planned_restart_record: Some(Replaced::planned_restart_record(Path::new(record))),
                 forwarding_state_after_restart: setting,
                 restart_marker: None,
-                originated_store: None,
+                removed_store: None,
             },
             host,
             &mut report,
@@ -900,7 +909,7 @@ mod tests {
                     planned_restart_record: None,
                     forwarding_state_after_restart: false,
                     restart_marker: None,
-                    originated_store: None,
+                    removed_store: None,
                 },
                 &OsHost,
                 &mut report,
@@ -971,7 +980,7 @@ mod tests {
                 planned_restart_record: None,
                 forwarding_state_after_restart: false,
                 restart_marker: Some(Path::new(marker)),
-                originated_store: None,
+                removed_store: None,
             },
             fake,
             &mut report,
@@ -1030,7 +1039,7 @@ mod tests {
                 ))),
                 forwarding_state_after_restart: false,
                 restart_marker: Some(marker),
-                originated_store: Some(Path::new("/var/lib/ironbgp/originated")),
+                removed_store: None,
             },
             fake,
             &mut report,
@@ -1040,8 +1049,8 @@ mod tests {
 
     /// Codex review on #600: the marker must be no other file the daemon
     /// reads, writes or removes. Every start removes the planned-restart
-    /// record right after reading the marker, and the originated-route store
-    /// is replaced or removed, so a shared path would consume the marker.
+    /// record right after reading the marker, so a shared path would consume
+    /// the marker.
     /// One error per collision, naming the other file; a path of its own is
     /// fine.
     #[test]
@@ -1068,18 +1077,6 @@ mod tests {
             (
                 "/var/lib/ironbgp/planned-restart.tmp",
                 "the planned-restart record's temporary file",
-            ),
-            (
-                "/var/lib/ironbgp/originated",
-                "the originated-route store (",
-            ),
-            (
-                "/var/lib/ironbgp/originated.compacting",
-                "the originated-route store's compaction file",
-            ),
-            (
-                "/var/lib/ironbgp/originated.corrupt",
-                "the originated-route store's damaged copy",
             ),
         ] {
             let report = run_with_everything(&fake, Path::new(path));
@@ -1113,7 +1110,7 @@ mod tests {
                 planned_restart_record: Some(Replaced::planned_restart_record(&record)),
                 forwarding_state_after_restart: false,
                 restart_marker: Some(&link.join("planned-restart")),
-                originated_store: None,
+                removed_store: None,
             },
             &OsHost,
             &mut report,

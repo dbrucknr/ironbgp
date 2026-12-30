@@ -824,3 +824,261 @@ async fn a_gtsm_peer_completes_its_handshake_with_the_listener() {
         .unwrap();
     assert_eq!(inbound.peer(), connected.local_addr().unwrap());
 }
+
+/// Draining the socket being replaced (`take_queued`): its queue is discarded
+/// once the drain ends, so a transient accept error must not end it. accept(2)
+/// reports `ECONNABORTED` for a queued connection that was reset and `EINTR`
+/// for a signal; neither empties the queue. An empty queue (`EAGAIN`) ends the
+/// drain, and a hard error ends it with a warning.
+#[test]
+fn a_transient_accept_error_does_not_end_the_drain_of_a_replaced_socket() {
+    use io::ErrorKind::{ConnectionAborted, Interrupted, InvalidInput, Other, WouldBlock};
+    assert_eq!(QueuedAccept::after_error(WouldBlock), QueuedAccept::Drained);
+    for kind in [ConnectionAborted, Interrupted] {
+        assert_eq!(
+            QueuedAccept::after_error(kind),
+            QueuedAccept::Retry,
+            "{kind:?}"
+        );
+    }
+    // EINVAL: the socket is not listening.
+    for kind in [InvalidInput, Other] {
+        assert_eq!(
+            QueuedAccept::after_error(kind),
+            QueuedAccept::Failed,
+            "{kind:?}"
+        );
+    }
+}
+
+/// `MAX_QUEUED` is the most connections a queue can hold, so a drain of that
+/// many empties it before the socket is replaced. Linux refuses a new
+/// connection only once the queue holds *more* than the backlog
+/// (`sk_acceptq_is_full`: `sk_ack_backlog > sk_max_ack_backlog`), so a full
+/// queue holds the backlog plus one.
+#[test]
+fn a_drain_takes_as_many_connections_as_a_full_queue_holds() {
+    assert_eq!(MAX_QUEUED, usize::try_from(LISTEN_BACKLOG).unwrap() + 1);
+}
+
+// ── what a flood of connections writes (issue #651) ──────────────────────────
+
+/// What a listener did with a flood of connections.
+#[derive(Debug, PartialEq, Eq)]
+struct Flood {
+    /// Connections handed over.
+    accepted: u64,
+    /// The counters, by name.
+    counted: Vec<(String, u64)>,
+    /// WARN lines about one connection each.
+    in_full: u64,
+    /// Connections the summaries tell of.
+    summarised: u64,
+}
+
+/// Queues `n` connections and has the listener deal with them all, then
+/// leaves it alone for two hours on a paused clock, so that its summary falls
+/// due.
+async fn flood(l: &mut BgpListener<FakePort>, n: usize) -> Flood {
+    use crate::transport::tests::failed_connection_log::Lines;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut lines = Lines::capture_paused();
+    let addr = l.local_addr();
+    let clients: Vec<_> = (0..n)
+        .map(|_| std::net::TcpStream::connect(addr).unwrap())
+        .collect();
+    // As in `queued_connection`, for the last of them.
+    std::thread::sleep(Duration::from_millis(50));
+    let mut accepted = 0;
+    while let Ok(inbound) = tokio::time::timeout(Duration::from_secs(7200), l.accept()).await {
+        inbound.unwrap();
+        accepted += 1;
+    }
+    drop(clients);
+
+    let counted = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .map(|(key, _, _, value)| {
+            let DebugValue::Counter(n) = value else {
+                panic!("no counter")
+            };
+            let peer = key.key().labels().find(|l| l.key() == "peer").unwrap();
+            assert_eq!(peer.value(), "127.0.0.1");
+            (key.key().name().to_owned(), n)
+        })
+        .collect();
+    let (mut in_full, mut summarised) = (0, 0);
+    for line in lines.taken() {
+        if line.level != tracing::Level::WARN {
+            continue;
+        }
+        if line.message().starts_with("more inbound BGP connections") {
+            assert_eq!(line.fields["peer"], "127.0.0.1");
+            summarised += line.fields["count"].parse::<u64>().unwrap();
+        } else {
+            assert!(line.fields["peer"].starts_with("127.0.0.1:"), "{line:?}");
+            in_full += 1;
+        }
+    }
+    Flood {
+        accepted,
+        counted,
+        in_full,
+        summarised,
+    }
+}
+
+const REFUSED: &str = "ironbgp_session_connections_refused_total";
+
+/// A listener whose peer has a key that cannot be installed.
+fn refusing() -> BgpListener<FakePort> {
+    let keys = keys(Outcome::Unsupported);
+    let l = bind(&keys);
+    keys.set_peer(LOOPBACK, required("k")).unwrap_err();
+    l
+}
+
+/// Every rejected connection is counted, and is in one line: the first five
+/// in full, the rest in a summary that comes though the flood has stopped.
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_rejected_connections_is_counted_and_its_lines_are_bounded() {
+    let seen = flood(&mut refusing(), 100).await;
+    let expected = Flood {
+        accepted: 0,
+        counted: vec![(REFUSED.to_owned(), 100)],
+        in_full: 5,
+        summarised: 95,
+    };
+    assert_eq!(seen, expected);
+}
+
+/// The same for connections accepted unauthenticated, all of which are still
+/// handed over.
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_unauthenticated_connections_is_counted_and_its_lines_are_bounded() {
+    let keys = keys(Outcome::Unsupported);
+    let mut l = bind(&keys);
+    let _ = keys.set_peer(LOOPBACK, best_effort("k")).unwrap();
+    let seen = flood(&mut l, 100).await;
+    let expected = Flood {
+        accepted: 100,
+        counted: vec![(
+            "ironbgp_session_unauthenticated_connections_total".to_owned(),
+            100,
+        )],
+        in_full: 5,
+        summarised: 95,
+    };
+    assert_eq!(seen, expected);
+}
+
+/// A host that is no configured peer writes no WARN line and adds no series,
+/// however often it connects: the caller is handed the connection and closes
+/// it.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_is_no_peer_is_neither_counted_nor_warned_about() {
+    let seen = flood(&mut bind(&keys(Outcome::Ok)), 100).await;
+    let expected = Flood {
+        accepted: 100,
+        counted: vec![],
+        in_full: 0,
+        summarised: 0,
+    };
+    assert_eq!(seen, expected);
+}
+
+/// The checks above fail without what they check.
+#[tokio::test(start_paused = true)]
+async fn flood_negative_controls_fail_their_checks() {
+    use crate::mutants::{Mutant, activate};
+
+    {
+        let _mutant = activate(Mutant::LinesUnbounded);
+        assert_eq!(flood(&mut refusing(), 20).await.in_full, 20);
+    }
+    let _mutant = activate(Mutant::RefusalUncounted);
+    assert_eq!(flood(&mut refusing(), 20).await.counted, vec![]);
+}
+
+// ── a replacement that cannot be bound (issue #312) ──────────────────────────
+
+/// A listener, and a socket beside it that keeps its address from being bound
+/// again. Linux lets the two share an address while both have `SO_REUSEADDR`
+/// and only one listens (`inet_csk_bind_conflict`); once this one no longer
+/// has the option, it conflicts with any later bind.
+#[cfg(target_os = "linux")]
+fn bind_blocked(keys: &Arc<ListenerKeys<FakePort>>) -> (BgpListener<FakePort>, Socket) {
+    let blocker = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    blocker.set_reuse_address(true).unwrap();
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    blocker.bind(&any.into()).unwrap();
+    let addr = blocker.local_addr().unwrap().as_socket().unwrap();
+    let listener = BgpListener::bind(addr, Arc::clone(keys)).unwrap();
+    blocker.set_reuse_address(false).unwrap();
+    (listener, blocker)
+}
+
+/// What the listener's observer has been told.
+#[cfg(target_os = "linux")]
+fn observed(l: &mut BgpListener<FakePort>) -> impl Fn() -> Vec<Result<(), io::ErrorKind>> + use<> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&seen);
+    l.on_replacement(move |outcome| {
+        writer
+            .lock()
+            .unwrap()
+            .push(outcome.map_err(io::Error::kind));
+    });
+    move || seen.lock().unwrap().clone()
+}
+
+/// Every failed attempt is reported, and the success as soon as it happens,
+/// not when somebody next connects.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn each_failed_replacement_and_the_recovery_are_reported() {
+    const IN_USE: Result<(), io::ErrorKind> = Err(io::ErrorKind::AddrInUse);
+    let keys = keys(Outcome::Ok);
+    let (mut l, blocker) = bind_blocked(&keys);
+    let seen = observed(&mut l);
+    assert!(l.is_listening());
+
+    let _ = keys.set_peer(OTHER_V4, required("k")).unwrap();
+    for attempts in 1..=2 {
+        let error = l.accept().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(!l.is_listening());
+        assert_eq!(seen(), vec![IN_USE; attempts]);
+    }
+
+    drop(blocker);
+    // One poll: it binds, then waits for a connection.
+    let accepted = tokio::time::timeout(Duration::ZERO, l.accept()).await;
+    assert!(accepted.is_err(), "nobody connected");
+    assert!(l.is_listening());
+    assert_eq!(seen(), [IN_USE, IN_USE, Ok(())]);
+    assert_eq!(keys.admission(OTHER_V4), Admission::Authenticated);
+}
+
+/// A connection taken off the old socket is handed over although the new one
+/// could not be bound, so `accept` succeeds: the failure is reported anyway.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_failed_replacement_is_reported_though_accept_succeeds() {
+    let keys = keys(Outcome::Ok);
+    let (mut l, _blocker) = bind_blocked(&keys);
+    let seen = observed(&mut l);
+    let client = queued_connection(l.local_addr()).await;
+    let _ = keys.set_peer(OTHER_V4, required("k")).unwrap();
+
+    let inbound = l.accept().await.expect("the queued connection");
+    assert_eq!(inbound.peer(), client.local_addr().unwrap());
+    assert_eq!(seen(), [Err(io::ErrorKind::AddrInUse)]);
+    assert!(!l.is_listening());
+}

@@ -1,0 +1,810 @@
+{
+  "uid": "ironbgp-soak",
+  "title": "ironbgp soak: daemon and host",
+  "description": "lab/soak: ironbgpd and its procmon sidecar, scraped at 1 s.",
+  "tags": [
+    "ironbgp",
+    "lab"
+  ],
+  "timezone": "utc",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "1s",
+      "5s",
+      "10s",
+      "30s",
+      "1m"
+    ]
+  },
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "type": "row",
+      "title": "ironbgpd (scraped at 1 s)",
+      "id": 4,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Outbound pending prefixes and oldest pending",
+      "description": "ironbgpd_bgp_outbound_pending_prefixes: prefixes owed to an Established session, not yet handed to its UPDATE queue. Right axis: how long the oldest of them has waited.",
+      "id": 5,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_outbound_pending_prefixes",
+          "legendFormat": "pending {{peer}} {{afi}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_outbound_oldest_pending_seconds",
+          "legendFormat": "oldest {{peer}} {{afi}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "oldest.*"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "UPDATEs per second",
+      "description": "rate over 5 s of ironbgpd_bgp_updates_sent_total (End-of-RIB excluded) and updates_received_total, per peer.",
+      "id": 6,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum by (peer) (rate(ironbgpd_bgp_updates_sent_total[5s]))",
+          "legendFormat": "sent {{peer}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum by (peer) (rate(ironbgpd_bgp_updates_received_total[5s]))",
+          "legendFormat": "received {{peer}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "State lock wait, p99 over 10 s, by call site",
+      "description": "ironbgpd_state_lock_wait_seconds: time queued for the DaemonState lock.",
+      "id": 7,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_wait_seconds_bucket[10s]))) > 0",
+          "legendFormat": "{{kind}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "State lock hold, p99 over 10 s, by call site",
+      "description": "ironbgpd_state_lock_hold_seconds: time the guard was held.",
+      "id": 8,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "histogram_quantile(0.99, sum by (le, kind) (rate(ironbgpd_state_lock_hold_seconds_bucket[10s]))) > 0",
+          "legendFormat": "{{kind}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "ironbgpd CPU (cores) and RSS",
+      "description": "From /proc of the host (procmon sidecar): user and system CPU over 5 s; resident set size on the right axis.",
+      "id": 9,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 17
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum by (mode) (rate(ironbgp_lab_process_cpu_seconds_total{comm=\"ironbgpd\"}[5s]))",
+          "legendFormat": "cpu {{mode}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgp_lab_process_resident_bytes{comm=\"ironbgpd\"}",
+          "legendFormat": "RSS",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "RSS"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "ironbgpd CPU by thread name (cores)",
+      "description": "Per-thread CPU over 5 s, summed by thread name (the tokio workers share one).",
+      "id": 10,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 17
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum by (thread) (rate(ironbgp_lab_thread_cpu_seconds_total{comm=\"ironbgpd\"}[5s])) > 0",
+          "legendFormat": "{{thread}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 20,
+            "stacking": {
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Routes: originated, advertised",
+      "description": "ironbgpd_bgp_originated_routes (Loc-RIB, per family) and adj_rib_out_prefixes (per peer).",
+      "id": 11,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 17
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_originated_routes",
+          "legendFormat": "originated {{afi}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_adj_rib_out_prefixes",
+          "legendFormat": "Adj-RIB-Out {{peer}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "BGP socket queues",
+      "description": "`ss -tmi` on the speaker's BGP socket: Send-Q (unacked plus unsent bytes), notsent, Recv-Q (received, not yet read by the process).",
+      "id": 12,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 25
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgp_lab_tcp_send_queue_bytes",
+          "legendFormat": "send-q {{node}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgp_lab_tcp_notsent_bytes",
+          "legendFormat": "notsent {{node}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgp_lab_tcp_recv_queue_bytes",
+          "legendFormat": "recv-q {{node}}",
+          "refId": "C",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "state-timeline",
+      "title": "Session up (ironbgpd's view)",
+      "description": "ironbgpd_bgp_session_up per peer.",
+      "id": 13,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 25
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgpd_bgp_session_up",
+          "legendFormat": "ironbgpd {{peer}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {},
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "down",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "up",
+                  "color": "green"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "showValue": "auto",
+        "mergeValues": true,
+        "rowHeight": 0.8,
+        "legend": {
+          "showLegend": false
+        }
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Host: CPU busy (cores) and load",
+      "description": "The host every container shares: CPU not idle or iowait, over 5 s; 1-minute load average on the right axis. A busy host distorts every latency above.",
+      "id": 20,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 33
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "sum(rate(ironbgp_lab_host_cpu_seconds_total{node=\"speaker\",mode!~\"idle|iowait\"}[5s]))",
+          "legendFormat": "busy cores",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "ironbgp_lab_host_load{node=\"speaker\",window=\"1m\"}",
+          "legendFormat": "load 1m",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "load.*"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "type": "row",
+      "title": "Collection health",
+      "id": 21,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 41
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Scrape targets up, and scrape duration",
+      "description": "Prometheus's own up and scrape_duration_seconds per job and node.",
+      "id": 22,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ironbgp-soak-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "up",
+          "legendFormat": "up {{job}} {{node}}",
+          "refId": "A",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ironbgp-soak-prometheus"
+          },
+          "expr": "scrape_duration_seconds",
+          "legendFormat": "duration {{job}} {{node}}",
+          "refId": "B",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineInterpolation": "linear",
+            "showPoints": "never",
+            "spanNulls": false,
+            "fillOpacity": 0
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "duration.*"
+            },
+            "properties": [
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    }
+  ]
+}

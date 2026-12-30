@@ -60,23 +60,25 @@ impl Fsm {
     }
 
     /// Whether our OPEN on this connection advertised `afi_safi`.
-    ///
-    /// A Multiprotocol Extensions capability (RFC 4760 §8) names it; an OPEN
-    /// with none carries IPv4 unicast only, the family of base BGP-4
-    /// (RFC 4271).
     fn advertised_family(&self, afi_safi: AfiSafi) -> bool {
-        let mut families = self
-            .config
-            .capabilities
-            .iter()
-            .filter_map(|c| match c {
-                Capability::MultiProtocol(f) => Some(*f),
-                _ => None,
-            })
-            .peekable();
-        if families.peek().is_none() {
-            return afi_safi == AfiSafi::IPV4_UNICAST;
-        }
-        families.any(|f| f == afi_safi)
+        offers_family(self.local_capabilities(), afi_safi)
     }
+}
+
+/// Whether an OPEN with `capabilities` advertises `afi_safi`.
+///
+/// A Multiprotocol Extensions capability (RFC 4760 §8) names it; an OPEN with
+/// none carries IPv4 unicast only, the family of base BGP-4 (RFC 4271).
+pub(super) fn offers_family(capabilities: &[Capability], afi_safi: AfiSafi) -> bool {
+    let mut families = capabilities
+        .iter()
+        .filter_map(|c| match c {
+            Capability::MultiProtocol(f) => Some(*f),
+            _ => None,
+        })
+        .peekable();
+    if families.peek().is_none() {
+        return afi_safi == AfiSafi::IPV4_UNICAST;
+    }
+    families.any(|f| f == afi_safi)
 }

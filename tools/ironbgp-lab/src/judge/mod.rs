@@ -9,8 +9,12 @@
 pub mod bmp;
 pub mod checks;
 pub mod corrected;
+pub mod coverage;
 pub mod driver;
+pub mod junos;
+pub mod limit;
 pub mod model;
+pub mod outage;
 pub mod recovery;
 pub mod rib;
 pub mod router;

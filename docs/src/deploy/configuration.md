@@ -14,9 +14,9 @@ Every field, its default and its rules are in
 [crates/ironbgpd/README.md, Configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#configuration).
 This page is the short list of what to decide for a deployment; the
 [Operator's guide](../operator-guide.md#3-configure) walks through a complete,
-annotated configuration for the origination profile. The pilot's
-own walk through each setting, with the question to ask for each, is
-[PILOT_RUNBOOK.md, Configuration review](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
+annotated configuration for the origination profile. What a
+pilot sets differently, and why:
+[Pilot, Configure for the pilot](pilot.md#configure-for-the-pilot).
 
 ## Minimal
 
@@ -50,6 +50,8 @@ shutdown_mode     = "withdraw"
 shutdown_deadline = 20
 shutdown_message  = "ironbgpd: planned stop"
 fib_install       = false               # only if this host forwards nothing itself
+max_originated_routes_v4 = 1000000      # below the router's maximum-prefix limit
+max_originated_routes_v6 = 200000
 
 [[peers]]
 address         = "192.0.2.1"           # the router
@@ -60,25 +62,27 @@ max_prefixes_v4 = 100                   # we expect few or no routes from this p
 max_prefixes_v6 = 100
 ```
 
-Every value is illustrative. Both examples on this page pass
-`ironbgpd check`. A fuller example, with mutual TLS and Graceful Restart,
-is in
-[PILOT_RUNBOOK.md](https://github.com/dbrucknr/ironbgp/blob/main/PILOT_RUNBOOK.md#2-configuration-review).
+Every value is illustrative. `ironbgpd check` accepts both examples on this
+page, with warnings: for this one, that Graceful Restart is off, so the router
+drops every route at each stop and crash
+([how to set it up](graceful-restart.md)). A fuller example, with Graceful Restart,
+is in the
+[operator's guide](../operator-guide.md#the-api-driven-origination-profile).
 
 ## What to decide
 
 | Decision | Setting | Default | Why it matters |
 |---|---|---|---|
-| Who we are | `local_as`, `bgp_id` | required | `bgp_id = "0.0.0.0"` is refused. Some peers refuse a loopback identifier |
+| Who we are | `local_as`, `bgp_id` | required | `bgp_id = "0.0.0.0"` is refused. Some peers refuse a loopback identifier. It is never sent as a next hop: IPv4 routes that need our address go only over sessions with an IPv4 local address (`ironbgpd_bgp_ipv4_next_hop_missing{peer}` is 1 for one without) |
 | IPv6 next hop | `local_ipv6` | none | Needed for IPv6 routes over an IPv4 session: a session over IPv6 is sent its own local address. Without it, **an IPv4 session is sent no IPv6 route to an eBGP peer**, and `ironbgpd_bgp_ipv6_next_hop_missing{peer}` is 1 |
 | What we accept | `import_default` per peer | eBGP `reject`, iBGP `accept` | RFC 8212: an eBGP peer's routes are dropped unless policy accepts them |
 | What we send | `export_default` per peer | eBGP `reject`, iBGP `accept` | RFC 8212: an eBGP peer is sent **nothing** unless policy allows it. The most common reason a new deployment advertises nothing |
 | Next hop of originated routes | `originated_next_hop_v4` / `_v6` per peer | `rewrite` | `rewrite` sends an eBGP peer the session's own address (RFC 4271 §5.1.3); `preserve` sends the next hop the controller asked for ([ADR-018](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-018--originated-routes-ebgp-next-hop-rewriting-stays-the-default-preservation-is-explicit)) |
 | How soon a changed route goes | `advertisement_interval` per peer | none (`0`) | RFC 4271 §9.2.1.1 MRAI: with a value set, a change to a route announced to the peer less than this long ago waits for the rest of the interval. Leave it unset toward the routers of an API-driven deployment. **Changed:** before ADR-091 eBGP peers had a fixed 30 s; `30` restores it ([ADR-091](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-091--minrouteadvertisementinterval-is-a-per-peer-setting-released-when-the-interval-ends)) |
+| How fast the peer is sent routes | `send_rate_limit` per peer | none | For a router that takes routes faster than it installs them. Leave it unset until you have measured it: [Limit how fast a peer is sent routes](send-rate-limit.md) |
 | Kernel routes | `fib_install`, `fib_required`, `fib_table`, `next_hop_table`, `fib_journal` | install into table 254; not required | Whether this host forwards on the routes; the journal must be writable ([Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#kernel-routing-tables)) |
 | Stopping | `shutdown_mode`, `shutdown_deadline`, `shutdown_message` | `withdraw`, 5 s, none | Whether kernel routes, and a Graceful Restart peer's copy of ours, survive a stop ([Health and monitoring](health.md#stopping)) |
-| Restarts | `graceful_restart_time`, `replay_timeout`, `forwarding_state_after_restart`, `forwarding_state_after_crash` | `0`, `0`, `false`, `false` | Whether peers keep our routes while we restart, and whether sessions wait for the controller to replay ([PERSISTENCE.md](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#holding-sessions-until-the-controller-has-replayed)) |
-| Restart detection | `restart_marker` | none; **required when `graceful_restart_time > 0`** | Where the marker that tells a restart from a first start is kept, for the Restart State bit (RFC 4724 §4.1, #531). Persistent storage the daemon's user can write, such as `/var/lib/ironbgpd/restart-marker`; not `/run`. `ironbgpd check` warns if its directory is missing or not writable |
+| Restarts and crashes | `graceful_restart_time`, `restart_marker`, `shutdown_mode`, `replay_timeout`, `forwarding_state_after_crash` | off | **With the defaults the router drops every route we originated at each stop and crash**: [Set up Graceful Restart](graceful-restart.md) |
 | Reconnection | `idle_hold_time`, `connect_retry_time`, `automatic_retry_limit` per peer | 1 s, 120 s, 10 | How fast a lost session comes back, and when automatic restarts stop ([Automatic restarts](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#automatic-restarts)) |
 | Authentication | `md5_password` per peer, `tcp_md5_enforcement` | none, `required` | See [Requirements](index.md#operating-system-and-kernel) |
 | Distance to the peer | `ebgp_multihop` or `ttl_security_hops` per peer | eBGP: TTL 1; iBGP: the OS default; GTSM off | **An eBGP peer more than one router hop away never connects without `ebgp_multihop`.** `ttl_security_hops` is RFC 5082 GTSM (TTL 255, low-TTL segments dropped; Linux only). The two cannot be combined ([Session TTL](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#session-ttl-ebgp-multihop-and-gtsm)) |
@@ -95,7 +99,7 @@ Adj-RIB-In before policy. Set a limit:
 |---|---|
 | `max_prefixes_v4`, `max_prefixes_v6` | Checked against that family's Adj-RIB-In after each UPDATE. When exceeded, the session is closed with a Cease / Maximum Number of Prefixes Reached [NOTIFICATION](../glossary.md#notification) (RFC 4486 §4). The two are independent |
 | `max_prefixes_restart` | Seconds after such a Cease before the session is started again. Absent or `0`: the session **stays down**, even if the peer connects, until `StartPeer` or a daemon restart |
-| `automatic_retry_limit` | After that many consecutive limit restarts the session stays down until `StartPeer` |
+| `automatic_retry_limit` | After that many consecutive limit restarts the session stays down until `StartPeer`. A session that stays up for an hour starts the count again |
 
 `ironbgpd check` warns about a limit of `0` (the first prefix of that
 family tears the session down) and about `max_prefixes_restart` without a
@@ -132,6 +136,11 @@ write_clients = ["dns:controller.example"]
 read_clients  = ["dns:monitor.example"]
 ```
 
+`[daemon.management] max_connections` (default 64) is the most connections
+served at once; one more is closed. The process's limit on open files
+(`LimitNOFILE`) has to leave room for BGP beside them
+([The systemd unit](../operator-guide.md#the-systemd-unit)).
+
 The files must exist and agree, or `check` and startup fail; relative paths
 are from the configuration file's directory. Creating certificates, rotating
 them and firewalling the port:
@@ -147,7 +156,8 @@ ironbgpd check /etc/ironbgpd/config.toml
 
 Exit status 0 means the configuration may be started; warnings, if any, are
 on stderr. Exit status 1 lists every error found. The check reads the saved
-peers in the sidecar too, since the daemon runs both together. It cannot know
+peers in the sidecar too, since the daemon runs both together, and the route
+journal if there is one. It cannot know
 whether the kernel supports TCP MD5 or route writes, or whether the daemon's
 user may bind port 179; those show up at startup
 ([Checking a configuration](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#checking-a-configuration)).
@@ -163,8 +173,9 @@ controller reconciles its routes:
 The sidecar (`dynamic_peers.toml`) and, by default, the route journal
 (`<config>.fib-journal`) live beside the configuration file, and are replaced
 by writing a new file and renaming it, so it is the **directory** that must be
-writable. If the sidecar cannot be replaced, `check` warns and API changes are
-not saved (`ironbgpd_sidecar_write_failures_total`). With
+writable. If the sidecar cannot be replaced, `check` warns, `AddPeer` and
+policy changes are refused, and a `RemovePeer` lasts only until the next start
+(`ironbgpd_sidecar_write_failures_total`). With
 `fib_install = true` an unusable journal stops the start; point `fib_journal`
 at a writable path (a tmpfs such as a directory under `/run` is enough), for
 example when the configuration is mounted read-only.

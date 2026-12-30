@@ -158,7 +158,12 @@ async fn stop_for_restart(
             _ => {}
         }
     }
-    assert_eq!(terminated, Some(TerminationReason::OperatorStop));
+    // What a monitoring station is told (RFC 7854 §4.9) is what the peer read.
+    let sent = read.iter().find_map(|message| match message {
+        BgpMessage::Notification(n) => Some(n.clone()),
+        _ => None,
+    });
+    assert_eq!(terminated, Some(TerminationReason::OperatorStop(sent)));
     assert!(
         tokio::time::timeout(QUIET, listener.accept())
             .await

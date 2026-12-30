@@ -470,6 +470,11 @@ fn replacement_after_session_loss_carries_the_new_originator() {
 
 /// The Adj-RIB-Out holds the route as advertised, so selecting it again sends
 /// nothing and never prepends the CLUSTER_ID twice.
+///
+/// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible BGP
+/// route from its Adj-RIB-Out if it would produce an UPDATE message containing
+/// the same BGP route as was previously advertised." No table keeps when a
+/// route was received (ADR-113), so a repeat is the same whenever it arrives.
 #[test]
 fn repeating_an_announcement_does_not_re_advertise_the_reflected_route() {
     for family in FAMILIES {
@@ -484,37 +489,51 @@ fn repeating_an_announcement_does_not_re_advertise_the_reflected_route() {
     }
 }
 
-/// RFC 4271 §9.2: "A BGP speaker SHOULD NOT advertise a given feasible BGP
-/// route from its Adj-RIB-Out if it would produce an UPDATE message containing
-/// the same BGP route as was previously advertised." When a route was received
-/// is not part of the UPDATE, so a repeat received in a later second sends
-/// nothing either. The previous test met this only when both announcements
-/// fell in the same second of the clock, which made it fail about once in a
-/// thousand runs.
+/// RFC 4271 §9.2 again (#77): `ORIGINATOR_ID` and `CLUSTER_LIST` stay in the
+/// AS (RFC 4456 §8), so a change in them alone is an UPDATE for the other
+/// client and none for an external peer. A change the external peer can see
+/// follows at once, so nothing but the comparison held the first one back.
 #[test]
-fn a_repeat_received_in_a_later_second_is_not_re_advertised() {
+fn a_change_only_internal_peers_can_see_is_not_sent_to_an_external_one() {
+    let external = Ipv4Addr::new(10, 0, 0, 5);
+    let reflected = |hops: &[u32], community: u16| {
+        [
+            PathAttribute::OriginatorId(Ipv4Addr::new(9, 9, 9, 9)),
+            PathAttribute::ClusterList(hops.to_vec()),
+            PathAttribute::Communities(vec![ironbgp_types::Community::from_parts(
+                65100, community,
+            )]),
+        ]
+    };
     for family in FAMILIES {
-        let (mut state, mut rxs) = rr_setup();
-        state.on_route_update(IpAddr::V4(CLIENT), announce(family));
+        let (mut state, mut rxs) =
+            make_rr_state(LOCAL_AS, CLUSTER_ID, &[CLIENT, CLIENT_2], &[external]);
+        Arc::make_mut(&mut state.rib).local_ipv6 = Some("2001:db8::ff".parse().unwrap());
+        establish(&mut state, CLIENT, CLIENT_ID, PeerType::Internal);
+        establish(&mut state, CLIENT_2, CLIENT_2_ID, PeerType::Internal);
+        establish(&mut state, external, NON_CLIENT_ID, PeerType::External);
+        drain(&mut state, &mut rxs);
+
+        let announce = |state: &mut DaemonState, hops: &[u32], community| {
+            let update = announce_with(family, &reflected(hops, community));
+            state.on_route_update(IpAddr::V4(CLIENT), update);
+        };
+        announce(&mut state, &[7], 1);
+        advertised_to(&mut state, &mut rxs, external, family);
         advertised_to(&mut state, &mut rxs, CLIENT_2, family);
-        // As if the first announcement had arrived a second before the repeat.
-        let peer = IpAddr::V4(CLIENT_2);
-        if family == Family::V6 {
-            let adj = state.adj_ribs_out_v6.get_mut(&peer).unwrap();
-            let mut route = adj.get(&n6()).unwrap().clone();
-            route.received_at -= 1;
-            adj.insert(route);
-        } else {
-            let adj = state.adj_ribs_out.get_mut(&peer).unwrap();
-            let mut route = adj.get(&n4()).unwrap().clone();
-            route.received_at -= 1;
-            adj.insert(route);
-        }
 
-        state.on_route_update(IpAddr::V4(CLIENT), announce(family));
-
-        let msgs = sent_to(&mut state, &mut rxs, CLIENT_2);
+        announce(&mut state, &[7, 8], 1);
+        let msgs = sent_to(&mut state, &mut rxs, external);
         assert!(msgs.is_empty(), "{family:?}: {msgs:?}");
+        let msg = advertised_to(&mut state, &mut rxs, CLIENT_2, family);
+        assert_eq!(
+            rr_attrs_of(&msg).1,
+            Some(vec![CLUSTER_ID, 7, 8]),
+            "{family:?}"
+        );
+
+        announce(&mut state, &[7, 8], 2);
+        advertised_to(&mut state, &mut rxs, external, family);
     }
 }
 
@@ -587,6 +606,87 @@ fn a_route_with_no_known_originator_is_not_reflected() {
         state.on_route_update(IpAddr::V4(CLIENT), announce(family));
         assert!(is_installed(&state, CLIENT, family));
         let msgs = sent_to(&mut state, &mut rxs, CLIENT_2);
+        assert!(msgs.is_empty(), "{family:?}: {msgs:?}");
+    }
+}
+
+/// The daemon as a configuration file makes it: `[daemon]` with `extra_daemon`
+/// added, and one iBGP peer with `extra_peer`.
+fn state_from_config(extra_daemon: &str, extra_peer: &str) -> DaemonState {
+    let text = format!(
+        "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"10.0.0.1\"\n{extra_daemon}\n\n\
+         [[peers]]\naddress = \"10.0.0.2\"\nremote_as = {LOCAL_AS}\n{extra_peer}\n"
+    );
+    let cfg: crate::config::Config = toml::from_str(&text).unwrap();
+    DaemonState::new(
+        cfg.daemon.local_as,
+        cfg.daemon.bgp_id,
+        cfg.daemon.local_ipv6,
+        cfg.daemon.cluster_id,
+        cfg.daemon.confederation_id,
+        &cfg.peers,
+        HashMap::new(),
+        vec![],
+    )
+}
+
+/// RFC 4456 §11: "The BGP protocol provides no way for a Client to identify
+/// itself dynamically as a Client of an RR. The simplest way to achieve this
+/// is by manual configuration." So a peer is a client only when configured as
+/// one (`is_rr_client` defaults to `false`), and with no client this speaker
+/// reflects nothing: it has no `CLUSTER_ID` to reflect with.
+///
+/// RFC 4456 §7: "Usually, a cluster of clients will have a single RR. In that
+/// case, the cluster will be identified by the BGP Identifier of the RR.
+/// However ... all RRs in the same cluster can be configured with a 4-byte
+/// CLUSTER_ID". So with a client the `CLUSTER_ID` is the BGP Identifier
+/// unless `cluster_id` is configured, and then it is that.
+#[test]
+fn a_peer_is_a_client_only_if_configured_and_the_cluster_id_defaults_to_the_bgp_id() {
+    let cfg: crate::config::Config = toml::from_str(&format!(
+        "[daemon]\nlocal_as = {LOCAL_AS}\nbgp_id = \"10.0.0.1\"\n\n\
+         [[peers]]\naddress = \"10.0.0.2\"\nremote_as = {LOCAL_AS}\n"
+    ))
+    .unwrap();
+    assert!(!cfg.peers[0].is_rr_client);
+    assert_eq!(cfg.daemon.cluster_id, None);
+
+    for (daemon, peer, expected) in [
+        ("", "", None),
+        ("cluster_id = 7", "", None),
+        ("", "is_rr_client = false", None),
+        // 10.0.0.1 as a 32-bit number.
+        ("", "is_rr_client = true", Some(0x0A00_0001)),
+        ("cluster_id = 7", "is_rr_client = true", Some(7)),
+    ] {
+        let state = state_from_config(daemon, peer);
+        assert_eq!(
+            state.rib.reflector_cluster_id(),
+            expected,
+            "[{daemon}] [{peer}]"
+        );
+    }
+}
+
+/// The same through what is sent: with no peer configured as a client, a route
+/// from one iBGP peer is not passed to another, so neither ORIGINATOR_ID nor
+/// CLUSTER_LIST is ever added. RFC 4271 §9.2: "When a BGP speaker receives an
+/// UPDATE message from an internal peer, the receiving BGP speaker SHALL NOT
+/// re-distribute the routing information contained in that UPDATE message to
+/// other internal peers (unless the speaker acts as a BGP Route Reflector
+/// [RFC2796])." The peer named `CLIENT` is configured as a non-client here.
+#[test]
+fn without_a_configured_client_no_route_is_reflected() {
+    let (mut state, mut rxs) = make_rr_state(LOCAL_AS, CLUSTER_ID, &[], &[CLIENT, NON_CLIENT]);
+    for (ip, id) in [(CLIENT, CLIENT_ID), (NON_CLIENT, NON_CLIENT_ID)] {
+        establish(&mut state, ip, id, PeerType::Internal);
+    }
+    drain(&mut state, &mut rxs);
+    assert_eq!(state.rib.reflector_cluster_id(), None);
+    for family in FAMILIES {
+        state.on_route_update(IpAddr::V4(CLIENT), announce(family));
+        assert!(is_installed(&state, CLIENT, family));
+        let msgs = sent_to(&mut state, &mut rxs, NON_CLIENT);
         assert!(msgs.is_empty(), "{family:?}: {msgs:?}");
     }
 }

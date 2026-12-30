@@ -38,16 +38,16 @@ use ironbgp_client::{
     DaemonClient as _, IronbgpClient,
     error::ClientError,
     types::{
-        AddPeerParams, AdvertisedNextHop, NextHopRequirement, Origin, OriginateRouteParams,
-        OriginatedNextHop, Route,
+        AddPeerParams, AdvertisedNextHop, NextHopRequirement, Origin, OriginateRouteParams, Route,
     },
 };
 use tempfile::NamedTempFile;
 
 use crate::{
-    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, IRONBGPD_GRPC_PORT, IRONBGPD_IMAGE,
-    MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_grpc_port, alloc_test_id,
-    image_reference, wait_container_healthy, wait_for_established,
+    BIRD_IMAGE, ContainerGuard, DockerNetwork, FRR_IMAGE, IMAGE_CONFIG_PATH, IRONBGPD_GRPC_PORT,
+    IRONBGPD_IMAGE, MANAGEMENT_OVER_MAPPED_PORT, Subnet, SubnetPool, alloc_test_id,
+    daemon_config_file, docker_run, image_reference, management_url, publish_argument,
+    wait_container_healthy, wait_for_established,
 };
 
 /// Names the ironbgpd image (`name` or `name:tag`) to run instead of
@@ -115,14 +115,16 @@ pub enum Admission {
     Reject,
 }
 
-/// What a router stored as the route's next hop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a router stored of a route.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
     /// The `NEXT_HOP`, or for IPv6 the global address of the `MP_REACH_NLRI`
     /// next hop (RFC 2545 §3).
     pub next_hop: IpAddr,
     /// The link-local address that RFC 2545 §3 lets follow the global one.
     pub link_local: Option<Ipv6Addr>,
+    /// COMMUNITIES (RFC 1997), as `(AS, value)`; empty without the attribute.
+    pub communities: Vec<(u16, u16)>,
 }
 
 /// One receiving router.
@@ -222,9 +224,15 @@ impl Receiver {
             }
         }
         let next_hop = next_hop.unwrap_or_else(|| panic!("{prefix}: no next hop in:\n{text}"));
+        // `"community": {"string": "64496:666 ..."}`, absent without any.
+        let communities = path["community"]["string"].as_str().unwrap_or_default();
         Some(Received {
             next_hop,
             link_local,
+            communities: communities
+                .split_whitespace()
+                .map(|community| parse_community(community, ':'))
+                .collect(),
         })
     }
 
@@ -268,9 +276,20 @@ impl Receiver {
             addresses.next().is_none(),
             "{prefix}: too many next hops:\n{text}"
         );
+        // `bgp_community: (64496,666) ...` (BIRD 3) or `BGP.community:`
+        // (BIRD 2), absent without any.
+        let communities = text.lines().map(str::trim).find_map(|line| {
+            line.strip_prefix("bgp_community:")
+                .or_else(|| line.strip_prefix("BGP.community:"))
+        });
         Some(Received {
             next_hop,
             link_local,
+            communities: communities
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(|community| parse_community(community.trim_matches(|c| "()".contains(c)), ','))
+                .collect(),
         })
     }
 
@@ -380,7 +399,6 @@ impl NextHopHarness {
         let late = with_late_router.then(|| receiver("late", LATE_HOST, 64603));
 
         let config = daemon_config(family, daemon, &preserving, &rewriting_router, rewriting);
-        let grpc_port = alloc_grpc_port();
         let daemon_image = image_reference(IRONBGPD_IMAGE);
         let container = run(&RunSpec {
             name: &format!("ironbgpd-next-hop-{test_id}"),
@@ -389,13 +407,13 @@ impl NextHopHarness {
             address: daemon,
             privileged: false,
             config: &config,
-            mount_at: "/etc/ironbgpd.toml",
-            publish: Some(grpc_port),
-            argument: Some("/etc/ironbgpd.toml"),
+            mount_at: IMAGE_CONFIG_PATH,
+            publish: Some(IRONBGPD_GRPC_PORT),
+            argument: Some(IMAGE_CONFIG_PATH),
             log: true,
         });
-        let mut client = IronbgpClient::connect(format!("http://127.0.0.1:{grpc_port}"))
-            .expect("IronbgpClient::connect");
+        let mut client =
+            IronbgpClient::connect(management_url(&container.0)).expect("IronbgpClient::connect");
         for router in [&preserving, &rewriting_router] {
             if let Err(e) =
                 wait_for_established(&mut client, router.address, Duration::from_secs(30)).await
@@ -423,7 +441,7 @@ impl NextHopHarness {
         }
     }
 
-    /// Originates `prefix` with `next_hop`.
+    /// Originates `prefix` with `next_hop` and no communities.
     ///
     /// # Errors
     ///
@@ -434,12 +452,31 @@ impl NextHopHarness {
         next_hop: IpAddr,
         requirement: NextHopRequirement,
     ) -> Result<Vec<AdvertisedNextHop>, ClientError> {
+        self.originate_with(prefix, next_hop, requirement, &[])
+            .await
+    }
+
+    /// Originates `prefix` with `next_hop` and `communities`.
+    ///
+    /// # Errors
+    ///
+    /// As [`IronbgpClient::originate_route`].
+    pub async fn originate_with(
+        &mut self,
+        prefix: &str,
+        next_hop: IpAddr,
+        requirement: NextHopRequirement,
+        communities: &[(u16, u16)],
+    ) -> Result<Vec<AdvertisedNextHop>, ClientError> {
         self.client
             .originate_route(OriginateRouteParams {
                 prefix: prefix.to_owned(),
                 next_hop: next_hop.to_string(),
                 origin: Origin::Igp,
-                communities: vec![],
+                communities: communities
+                    .iter()
+                    .map(|&(asn, value)| u32::from(asn) << 16 | u32::from(value))
+                    .collect(),
                 large_communities: vec![],
                 extended_communities: vec![],
                 local_pref: None,
@@ -488,15 +525,9 @@ impl NextHopHarness {
         let (address, asn) = (late.address, late.asn);
         self.client
             .add_peer(AddPeerParams {
-                address,
-                remote_as: asn,
-                port: None,
                 import_default: Some(false),
                 export_default: Some(true),
-                md5_password: None,
-                originated_next_hop_v4: OriginatedNextHop::Rewrite,
-                originated_next_hop_v6: OriginatedNextHop::Rewrite,
-                advertisement_interval: None,
+                ..AddPeerParams::new(address, asn)
             })
             .await
             .expect("add_peer");
@@ -510,6 +541,12 @@ impl NextHopHarness {
 #[must_use]
 pub fn is_failed_precondition(error: &ClientError) -> bool {
     matches!(error, ClientError::Rpc(status) if status.code() == tonic::Code::FailedPrecondition)
+}
+
+fn parse_community(text: &str, separator: char) -> (u16, u16) {
+    text.split_once(separator)
+        .and_then(|(asn, value)| Some((asn.parse().ok()?, value.parse().ok()?)))
+        .unwrap_or_else(|| panic!("unreadable community {text:?}"))
 }
 
 fn router_id(address: IpAddr) -> String {
@@ -576,7 +613,7 @@ fn daemon_config(
     rewriting: &Receiver,
     admission: Admission,
 ) -> NamedTempFile {
-    let mut f = NamedTempFile::new().expect("create ironbgpd config");
+    let mut f = daemon_config_file();
     let local_ipv6 = match daemon {
         IpAddr::V6(v6) => format!("local_ipv6 = \"{v6}\""),
         IpAddr::V4(_) => String::new(),
@@ -630,6 +667,7 @@ struct RunSpec<'a> {
     privileged: bool,
     config: &'a NamedTempFile,
     mount_at: &'a str,
+    /// A port of the container to publish ([`publish_argument`]).
     publish: Option<u16>,
     argument: Option<&'a str>,
     log: bool,
@@ -639,8 +677,6 @@ struct RunSpec<'a> {
 fn run(spec: &RunSpec<'_>) -> ContainerGuard {
     let config = spec.config.path().to_str().expect("UTF-8 config path");
     let mut args = vec![
-        "run".to_owned(),
-        "--detach".to_owned(),
         format!("--name={}", spec.name),
         format!("--network={}", spec.network.name()),
         match spec.address {
@@ -655,22 +691,10 @@ fn run(spec: &RunSpec<'_>) -> ContainerGuard {
     if spec.log {
         args.push("--env=RUST_LOG=info".to_owned());
     }
-    if let Some(port) = spec.publish {
-        args.push(format!("--publish={port}:{IRONBGPD_GRPC_PORT}"));
-    }
+    args.extend(spec.publish.map(publish_argument));
     args.push(spec.image.to_owned());
     args.extend(spec.argument.map(str::to_owned));
-    let output = Command::new("docker")
-        .args(&args)
-        .output()
-        .expect("docker run");
-    assert!(
-        output.status.success(),
-        "docker run {} failed: {}",
-        spec.image,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    ContainerGuard(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    docker_run(&args)
 }
 
 /// Waits until `container`'s `eth0` has an IPv6 link-local address and no

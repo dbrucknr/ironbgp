@@ -29,9 +29,11 @@ use ironbgp_session::{
 };
 use ironbgp_types::{AsPath, Asn, NextHop, Origin, PeerType};
 use tokio::sync::{RwLock, mpsc};
-use tonic::{Code, transport::server::TcpIncoming};
+use tonic::Code;
 
-use super::{ManagementError, ManagementListener};
+mod limits;
+
+use super::{ManagementError, ManagementListener, request_limits::Lane};
 use crate::{DaemonState, config, daemon::DaemonCommand, grpc, persistence::DynamicPeerStore};
 
 const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
@@ -105,12 +107,21 @@ fn load_error(toml: &str, base: &Path) -> ManagementError {
     }
 }
 
+/// A listener on a free port of loopback.
+fn bind() -> tokio::net::TcpListener {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    tokio::net::TcpListener::from_std(socket).unwrap()
+}
+
 // ── A daemon with something to mutate ───────────────────────────────────────
 
 struct Daemon {
     url: String,
     state: Arc<RwLock<DaemonState>>,
-    commands: mpsc::Receiver<DaemonCommand>,
+    commands: mpsc::UnboundedReceiver<DaemonCommand>,
+    /// Orders a look at `commands` behind what the RPCs have sent.
+    processor: mpsc::Sender<DaemonCommand>,
     session_commands: mpsc::Receiver<SessionCommand>,
     updates: mpsc::Receiver<UpdateMessage>,
     /// Holds the sidecar, so that policy changes are stored (#237).
@@ -210,14 +221,15 @@ export_default = "reject"
         let state = Arc::new(RwLock::new(state));
 
         let listener = load(management, base).expect("management config loads");
-        let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let incoming = bind();
         let address = incoming.local_addr().unwrap();
         let scheme = if listener.tls.is_some() {
             "https"
         } else {
             "http"
         };
-        let (cmd_tx, commands) = mpsc::channel(64);
+        let (cmd_tx, commands) = crate::daemon::accepting_processor();
+        let processor = cmd_tx.clone();
         let stop_senders = Arc::new(Mutex::new(HashMap::from([(IpAddr::V4(PEER), stop_tx)])));
         tokio::spawn(grpc::serve_on(
             incoming,
@@ -234,6 +246,7 @@ export_default = "reject"
             url: format!("{scheme}://{address}"),
             state,
             commands,
+            processor,
             session_commands,
             updates,
             _saved: saved,
@@ -277,9 +290,15 @@ export_default = "reject"
         }
     }
 
-    fn emitted(&mut self) -> Emitted {
+    async fn emitted(&mut self) -> Emitted {
+        let (reply, reached) = tokio::sync::oneshot::channel();
+        self.processor
+            .send(DaemonCommand::Quiesce(reply))
+            .await
+            .unwrap();
+        reached.await.unwrap();
         Emitted {
-            peer_commands: drain(&mut self.commands),
+            peer_commands: std::iter::from_fn(|| self.commands.try_recv().ok()).count(),
             session_commands: drain(&mut self.session_commands),
             updates: drain(&mut self.updates),
         }
@@ -322,6 +341,20 @@ async fn every_mutation(client: &mut IronbgpClient) -> Outcomes {
                 .map(drop),
         ),
         (
+            "OriginateUrgentRoutes",
+            client
+                .originate_urgent_routes(vec![route("192.0.2.64/26")])
+                .await
+                .map(drop),
+        ),
+        (
+            "WithdrawUrgentRoutes",
+            client
+                .withdraw_urgent_routes(vec!["192.0.2.64/26".to_owned()])
+                .await
+                .map(drop),
+        ),
+        (
             "SetImportDefault",
             client.set_import_default(PEER_ADDRESS, false).await,
         ),
@@ -348,19 +381,10 @@ async fn every_mutation(client: &mut IronbgpClient) -> Outcomes {
             "AddPeer",
             DaemonClient::add_peer(
                 client,
-                AddPeerParams {
-                    address: "10.0.0.9".parse().unwrap(),
-                    remote_as: 65009,
-                    port: None,
-                    import_default: None,
-                    export_default: None,
-                    md5_password: None,
-                    originated_next_hop_v4: Default::default(),
-                    originated_next_hop_v6: Default::default(),
-                    advertisement_interval: None,
-                },
+                AddPeerParams::new("10.0.0.9".parse().unwrap(), 65009),
             )
-            .await,
+            .await
+            .map(drop),
         ),
         ("RemovePeer", client.remove_peer(IpAddr::V4(PEER)).await),
         // The batch first: the single withdrawal then repeats it harmlessly.
@@ -446,7 +470,7 @@ async fn assert_leaves_routing_alone(
     check(&outcomes);
     assert_eq!(daemon.routing().await, before, "routing state changed");
     assert_eq!(
-        daemon.emitted(),
+        daemon.emitted().await,
         Emitted::default(),
         "something left the daemon core"
     );
@@ -471,7 +495,7 @@ async fn permitted_mutations_are_visible() {
     assert_eq!(after.loc_rib, ["192.0.2.0/24", "192.0.2.128/25"]);
     assert_eq!(after.import_default, "Reject");
     assert_eq!(after.export_default, "Accept");
-    let emitted = daemon.emitted();
+    let emitted = daemon.emitted().await;
     // AddPeer and RemovePeer.
     assert_eq!(emitted.peer_commands, 2);
     // SoftReset and StartPeer.
@@ -510,7 +534,7 @@ async fn a_read_only_client_cannot_clear_a_stored_policy() {
     let restricted = daemon.routing().await;
     assert_eq!(restricted.import_default, "Reject");
     assert_eq!(restricted.stored.len(), 1, "{restricted:?}");
-    daemon.emitted();
+    daemon.emitted().await;
 
     assert_eq!(viewer.list_stored_policies().await.unwrap().len(), 1);
     let denied = viewer
@@ -518,7 +542,7 @@ async fn a_read_only_client_cannot_clear_a_stored_policy() {
         .await;
     assert_eq!(code(&denied), Some(Code::PermissionDenied), "{denied:?}");
     assert_eq!(daemon.routing().await, restricted, "state changed");
-    assert_eq!(daemon.emitted(), Emitted::default());
+    assert_eq!(daemon.emitted().await, Emitted::default());
 
     // The same call changes both when it is allowed.
     operator
@@ -647,6 +671,21 @@ async fn every_raw_mutation(
         "/ironbgp.v1.OriginationService/OriginateRoutes",
         OriginateRoutesRequest {
             routes: vec![originate("192.0.2.128/25")],
+            expect_daemon_instance_id: None
+        }
+    );
+    call!(
+        "/ironbgp.v1.OriginationService/OriginateUrgentRoutes",
+        OriginateRoutesRequest {
+            routes: vec![originate("192.0.2.64/26")],
+            expect_daemon_instance_id: None
+        }
+    );
+    call!(
+        "/ironbgp.v1.OriginationService/WithdrawUrgentRoutes",
+        WithdrawOriginatedRoutesRequest {
+            prefixes: vec!["192.0.2.64/26".into()],
+            expect_daemon_instance_id: None
         }
     );
     call!(
@@ -709,12 +748,14 @@ async fn every_raw_mutation(
         "/ironbgp.v1.OriginationService/WithdrawOriginatedRoutes",
         WithdrawOriginatedRoutesRequest {
             prefixes: vec![ORIGINATED.into()],
+            expect_daemon_instance_id: None
         }
     );
     call!(
         "/ironbgp.v1.OriginationService/WithdrawOriginatedRoute",
         WithdrawOriginatedRouteRequest {
             prefix: ORIGINATED.into(),
+            expect_daemon_instance_id: None
         }
     );
     outcomes
@@ -734,7 +775,7 @@ async fn a_client_without_a_certificate_cannot_mutate() {
         );
     }
     assert_eq!(daemon.routing().await, before);
-    assert_eq!(daemon.emitted(), Emitted::default());
+    assert_eq!(daemon.emitted().await, Emitted::default());
 
     // The same calls with a certificate do change things, so what stopped
     // them above was the missing certificate.
@@ -748,7 +789,7 @@ async fn a_client_without_a_certificate_cannot_mutate() {
         assert!(result.is_ok(), "{path}: {result:?}");
     }
     assert_ne!(daemon.routing().await, before);
-    assert_eq!(daemon.emitted().peer_commands, 2);
+    assert_eq!(daemon.emitted().await.peer_commands, 2);
 
     // Every write RPC in the table is among the calls above.
     let mut called: Vec<&str> = outcomes.iter().map(|&(path, _)| path).collect();
@@ -793,12 +834,60 @@ async fn plaintext_on_loopback_keeps_working() {
     let mut client = IronbgpClient::connect(daemon.url.clone()).unwrap();
     assert_all_succeed(&every_read(&mut client).await);
     assert_all_succeed(&every_mutation(&mut client).await);
-    assert_eq!(daemon.emitted().peer_commands, 2);
+    assert_eq!(daemon.emitted().await.peer_commands, 2);
+}
+
+/// Issue #532: a session that takes no commands does not use up the places of
+/// other changes. With its queue full, more refreshes at once than those
+/// places are each refused, `ABORTED` (which, by the API's contract, means
+/// that nothing was applied and the call can be repeated), and a change to
+/// something else is served. None of the refused ones reaches the session
+/// later, and once it takes commands again a refresh is accepted.
+#[tokio::test]
+async fn refreshes_for_a_stuck_session_are_refused_and_hold_up_nothing() {
+    let mut daemon = Daemon::start("", Path::new("."));
+    let client = IronbgpClient::connect(daemon.url.clone()).unwrap();
+    let peer = IpAddr::V4(PEER);
+    let room = daemon.session_commands.capacity();
+    let mut filling = client.clone();
+    for _ in 0..room {
+        filling.soft_reset(peer, "ipv4").await.unwrap();
+    }
+
+    let calls: Vec<_> = (0..Lane::OtherWrite.places() * 2)
+        .map(|_| {
+            let mut client = client.clone();
+            tokio::spawn(async move { client.soft_reset(peer, "ipv4").await })
+        })
+        .collect();
+    // While they are all under way, or answered.
+    let mut other = client.clone();
+    let mut refused_for_the_queue = 0;
+    let served = async {
+        for call in calls {
+            let ClientError::Rpc(status) = call.await.unwrap().unwrap_err() else {
+                panic!("not refused by the daemon");
+            };
+            assert_eq!(status.code(), Code::Aborted, "{status:?}");
+            // The rest found every place taken for a moment.
+            refused_for_the_queue += usize::from(status.message().contains("queue is full"));
+        }
+        other.remove_peer(peer).await
+    };
+    tokio::time::timeout(Duration::from_secs(20), served)
+        .await
+        .expect("calls for the stuck session hold up others")
+        .expect("another change is served");
+    assert!(refused_for_the_queue > 0);
+
+    assert_eq!(daemon.emitted().await.session_commands, room);
+    filling.soft_reset(peer, "ipv4").await.unwrap();
+    assert_eq!(daemon.emitted().await.session_commands, 1);
 }
 
 /// The served daemon lists the features a client checks for, so a current
-/// client sends it EXACT originations and PRESERVE peers instead of refusing
-/// them as it does for an older daemon. Read-only access is enough to ask.
+/// client sends it EXACT originations and PRESERVE or prefix-limited peers
+/// instead of refusing them as it does for an older daemon. Read-only access is enough to ask.
 #[tokio::test]
 async fn the_daemon_lists_the_features_the_client_checks_for() {
     let pki = Pki::new();
@@ -818,21 +907,19 @@ async fn the_daemon_lists_the_features_the_client_checks_for() {
     DaemonClient::add_peer(
         &mut client,
         AddPeerParams {
-            address: "10.0.0.9".parse().unwrap(),
-            remote_as: 65009,
-            port: None,
-            import_default: None,
-            export_default: None,
-            md5_password: None,
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::Preserve,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::Preserve,
-            advertisement_interval: None,
+            // Refused by the client unless FEATURE_PEER_MAX_PREFIXES is listed.
+            max_prefixes_v4: Some(1_000),
+            // And this one unless FEATURE_PEER_SETTINGS is.
+            hold_time: Some(30),
+            ..AddPeerParams::new("10.0.0.9".parse().unwrap(), 65009)
         },
     )
     .await
-    .expect("PRESERVE");
+    .expect("PRESERVE and a prefix limit");
     assert_eq!(
-        daemon.emitted().peer_commands,
+        daemon.emitted().await.peer_commands,
         1,
         "AddPeer reached the daemon"
     );
@@ -878,6 +965,18 @@ async fn reflection_is_served_only_when_enabled() {
 }
 
 // ── Startup validation ──────────────────────────────────────────────────────
+
+#[test]
+fn the_connection_cap_is_64_unless_set_and_never_0() {
+    let cap = |toml: &str| load(toml, Path::new("")).unwrap().max_connections;
+    assert_eq!(cap(""), 64);
+    assert_eq!(
+        usize::from(config::ManagementConfig::default().max_connections.get()),
+        64
+    );
+    assert_eq!(cap("max_connections = 200"), 200);
+    assert!(toml::from_str::<config::ManagementConfig>("max_connections = 0").is_err());
+}
 
 #[test]
 fn the_default_is_plaintext_on_loopback_without_reflection() {
@@ -1024,12 +1123,15 @@ fn gate_cost() {
     let policy = AccessPolicy::new([], ["dns:operator.example".parse().unwrap()]).unwrap();
     let rounds = 200_000;
     let start = std::time::Instant::now();
+    // Read once for each connection, when it starts.
+    let identities = super::gate::certificate_identities(&der);
     for _ in 0..rounds {
-        let identities = super::gate::certificate_identities(std::hint::black_box(&der));
         let access = required_access(std::hint::black_box(
             "/ironbgp.v1.OriginationService/OriginateRoute",
         ));
-        policy.authorize(&identities, access).unwrap();
+        policy
+            .authorize(std::hint::black_box(&identities), access)
+            .unwrap();
     }
     println!("gate: {:?} per request", start.elapsed() / rounds);
 }

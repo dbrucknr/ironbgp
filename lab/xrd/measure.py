@@ -61,12 +61,12 @@ BLOCK_RANGE = {"bulk": "198.18.0.0/16", "urgent": "198.19.0.0/16"}
 COMMUNITY = "64496:666"
 CLI = os.environ.get("IRONBGP_XRD_CLI", "ironbgp")
 
-# burst.py (the observe lab's loader) does the batched OriginateRoutes RPCs,
+# burst.py (lab/common/hosts, the labs' loader) does the batched OriginateRoutes RPCs,
 # splitting any request ironbgpd refuses as too large.
 os.environ.setdefault("IRONBGP_ADDRESS", API["bulk"])
 os.environ.setdefault("IRONBGP_OBS_MGMT_NET", "ironbgp-xrd-mgmt")
 sys.dont_write_bytecode = True  # no __pycache__ in the checkout
-_spec = importlib.util.spec_from_file_location("burst", os.path.join(HERE, "../observe/burst.py"))
+_spec = importlib.util.spec_from_file_location("burst", os.path.join(HERE, "../common/hosts/burst.py"))
 burst = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(burst)
 

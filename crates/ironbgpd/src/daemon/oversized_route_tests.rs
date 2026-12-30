@@ -27,6 +27,7 @@ use super::last_feasible_tests::{
     AS_A, AS_C, PEER_A, PEER_B, PEER_C, RESOLVABLE_V4, RESOLVABLE_V6, Receivers, drain,
     established, expire_mrai, n4, n6, sent_to,
 };
+use super::mutants::{self, Mutant};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Family {
@@ -229,4 +230,94 @@ fn a_route_that_shrinks_again_is_advertised_again() {
         );
         assert!(advertised(&state, PEER_B, family), "{family:?}");
     }
+}
+
+/// RFC 4271 §9.2.1.1 separates "two UPDATE messages sent". B was sent none for
+/// a route that did not fit, so `advertisement_interval` does not hold back
+/// the version that does. Returns the families in which it was held.
+fn held_after_a_route_too_large() -> Vec<Family> {
+    let mut held = vec![];
+    for family in FAMILIES {
+        let (mut state, mut rx) = fixture();
+        state.set_advertisement_interval(IpAddr::V4(PEER_B), 30);
+        learn(&mut state, announce(family, TOO_LARGE));
+        let first = told(&mut state, &mut rx, PEER_B, family, MAX_LEN);
+        assert!(!first.contains(&Said::Announced), "{family:?}: {first:?}");
+
+        learn(&mut state, announce(family, 1));
+        if told(&mut state, &mut rx, PEER_B, family, MAX_LEN) != [Said::Announced] {
+            held.push(family);
+        }
+    }
+    held
+}
+
+#[test]
+fn a_route_that_fits_is_not_held_behind_one_that_did_not() {
+    assert_eq!(held_after_a_route_too_large(), []);
+}
+
+/// The stamp trusted alone, as before #673 (when it was also taken at the
+/// decision, which the mutant puts back): the route too large leaves a stamp
+/// that holds the one that fits.
+#[test]
+fn control_a_trusted_stamp_holds_the_route_that_fits() {
+    let _trusted = mutants::activate(Mutant::MraiTrustsStamp);
+    assert_eq!(held_after_a_route_too_large(), FAMILIES);
+}
+
+/// The version that fits arrives before the one that does not is packed,
+/// inside an interval, so it is held: the peer is thought to be about to get
+/// the first. Once the first turns out too large, the hold is due, and the
+/// event loop is woken for it. Returns what went wrong.
+///
+/// With stamps taken at the send (#180) no path leaves an unsent route with
+/// a stamp inside its interval: a hold always keeps a route already sent. The
+/// stamp is set here directly, to keep the safeguard (`end_hold`) tested.
+async fn hold_behind_a_route_too_large() -> Vec<String> {
+    let mut wrong = vec![];
+    for family in FAMILIES {
+        let (mut state, mut rx) = fixture();
+        state.set_advertisement_interval(IpAddr::V4(PEER_B), 30);
+        learn(&mut state, announce(family, TOO_LARGE));
+        let now = crate::daemon::MraiInstant::now();
+        match family {
+            Family::V4 => state.mrai.set_last_sent(IpAddr::V4(PEER_B), n4(), now),
+            Family::V6 => state.mrai_v6.set_last_sent(IpAddr::V4(PEER_B), n6(), now),
+        }
+        learn(&mut state, announce(family, 1));
+        // The premise: it is held. (Making the hold woke the loop once.)
+        assert!(state.has_mrai_pending(), "{family:?}");
+        let wake = std::sync::Arc::clone(&state.mrai_wake);
+        wake.notified().await;
+
+        // Packs the first, which does not fit.
+        let first = told(&mut state, &mut rx, PEER_B, family, MAX_LEN);
+        assert!(!first.contains(&Said::Announced), "{family:?}: {first:?}");
+        if tokio::time::timeout(std::time::Duration::from_millis(1), wake.notified())
+            .await
+            .is_err()
+        {
+            wrong.push(format!("{family:?}: the event loop was not woken"));
+        }
+        // What the event loop then does.
+        state.flush_mrai_pending();
+        let then = told(&mut state, &mut rx, PEER_B, family, MAX_LEN);
+        if then != [Said::Announced] {
+            wrong.push(format!("{family:?}: {then:?}"));
+        }
+    }
+    wrong
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hold_ends_when_the_route_before_it_does_not_fit() {
+    let wrong = hold_behind_a_route_too_large().await;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_a_hold_that_outlives_the_route_before_it_is_caught() {
+    let _mutant = mutants::activate(Mutant::MraiHoldOutlivesWithheld);
+    assert_eq!(hold_behind_a_route_too_large().await.len(), 4);
 }

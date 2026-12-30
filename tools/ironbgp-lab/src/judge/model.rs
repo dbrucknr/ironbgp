@@ -92,7 +92,24 @@ impl Net {
         }
     }
 
-    fn masked(&self) -> IpAddr {
+    /// The first and last address of the prefix, as integers (IPv4 in the
+    /// low 32 bits).
+    #[must_use]
+    pub fn range(&self) -> (u128, u128) {
+        let width = if self.addr.is_ipv4() { 32 } else { 128 };
+        let host = width - u32::from(self.len);
+        let low = Self::bits(self.masked());
+        let span = if host >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << host) - 1
+        };
+        (low, low | span)
+    }
+
+    /// The address with its host bits clear.
+    #[must_use]
+    pub fn masked(&self) -> IpAddr {
         let width = if self.addr.is_ipv4() { 32 } else { 128 };
         let host = width - u32::from(self.len);
         let mask: u128 = if host >= 128 {
@@ -250,28 +267,12 @@ pub struct PeerRoute {
 ///   speaker's global address (`local_ipv6`, 2001:db8:100::2).
 /// - §5.1.5: "A BGP speaker MUST NOT include this attribute \[LOCAL_PREF\] in
 ///   UPDATE messages it sends to external peers".
-/// - §5.1.4: MULTI_EXIT_DISC is not sent. RFC 4271 would allow a locally set
-///   MED to go to an external peer, but ironbgpd strips every MED toward
-///   eBGP peers by design, and issue #530 (open) questions that choice. The
-///   judge holds the daemon to its documented behaviour; `--med-to-ebgp`
-///   (`MED_TO_EBGP`) switches to the RFC-permitted one if #530 changes it.
+/// - §5.1.4: MULTI_EXIT_DISC as asked. The clause bars only one "received from
+///   a neighboring AS" from being "propagated to other neighboring ASes", and
+///   every route here is originated by the speaker (#530).
 /// - RFC 1997 and RFC 8092: communities as asked (as sets).
 #[must_use]
 pub fn peer_route(family: Family, attrs: &Attrs) -> PeerRoute {
-    peer_route_with(
-        family,
-        attrs,
-        MED_TO_EBGP.load(std::sync::atomic::Ordering::Relaxed),
-    )
-}
-
-/// Whether the expected eBGP route carries the requested MED (see
-/// [`peer_route`]). False: ironbgpd's documented behaviour (#530).
-pub static MED_TO_EBGP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// [`peer_route`] with the MED rule given.
-#[must_use]
-pub fn peer_route_with(family: Family, attrs: &Attrs, med_to_ebgp: bool) -> PeerRoute {
     PeerRoute {
         origin: attrs.origin,
         as_path: SPEAKER_AS.to_string(),
@@ -279,7 +280,7 @@ pub fn peer_route_with(family: Family, attrs: &Attrs, med_to_ebgp: bool) -> Peer
             Family::Ipv4 => IpAddr::V4(SPEAKER_V4),
             Family::Ipv6 => IpAddr::V6(SPEAKER_V6),
         },
-        med: if med_to_ebgp { attrs.med } else { None },
+        med: attrs.med,
         local_pref: None,
         communities: attrs.communities.iter().copied().collect(),
         large: attrs.large.iter().copied().collect(),
@@ -329,6 +330,36 @@ pub enum What {
     Link {
         up: bool,
     },
+    /// The lab held the controller's replay from `since` to this entry's
+    /// time, to read the router's table while the session was down
+    /// (`run::reads_outage`). A real controller replays at once; the read
+    /// takes longer the larger the table (12 s at FRR with 625,000 routes),
+    /// so the judge does not count that time against the speaker
+    /// (`Expected::pauses`).
+    Paused {
+        since: f64,
+    },
+    /// The answer to the RPC that carried the entries `seqs` (inclusive
+    /// ranges), recorded once it came, with the host time then: `ok` when
+    /// the call succeeded, not when it failed or the driver cancelled it. A
+    /// request answered `ok` was in the daemon's table by `t`, so this is
+    /// what "acknowledged" means to `judge.wire.coverage` (`coverage.rs`).
+    /// Ledgers written before it have none; see `coverage::answers`.
+    Answered {
+        seqs: Vec<[u64; 2]>,
+        ok: bool,
+    },
+    /// The entries `seqs` (inclusive ranges) are decisions the controller
+    /// made without telling the daemon (`Driver::decide`): made while the
+    /// session was down, for a process that never held them. A replay tells
+    /// the new process the announcements among them; a withdrawal reaches
+    /// it only if the controller asks for it again. ADR-103 ("What a
+    /// controller that only replays gets"): until then the router keeps its
+    /// stale copy, and the next session's End-of-RIB removes it
+    /// (`Expected::untold`).
+    Untold {
+        seqs: Vec<[u64; 2]>,
+    },
 }
 
 /// What the router must hold for a prefix.
@@ -358,6 +389,11 @@ pub struct Expected {
     /// When the lab had cut the link: from each `Link { up: false }` to the
     /// next `Link { up: true }` (or forever, if it was never restored).
     pub outages: Vec<(f64, f64)>,
+    /// When the lab held the controller's replay (`What::Paused`).
+    pub pauses: Vec<(f64, f64)>,
+    /// The requests the controller decided without telling the daemon
+    /// (`What::Untold`), by `seq`.
+    pub untold: BTreeSet<u64>,
 }
 
 impl Expected {
@@ -424,7 +460,13 @@ impl Expected {
                         out.outages.push((c, e.t));
                     }
                 }
-                What::Note { .. } => {}
+                What::Paused { since } => out.pauses.push((*since, e.t)),
+                What::Untold { seqs } => {
+                    for [a, b] in seqs {
+                        out.untold.extend(*a..=*b);
+                    }
+                }
+                What::Note { .. } | What::Answered { .. } => {}
             }
         }
         if let Some(c) = cut {
@@ -547,8 +589,7 @@ mod tests {
         assert_eq!(r.as_path, "64496");
         assert_eq!(r.next_hop, IpAddr::V6(SPEAKER_V6));
         assert_eq!(r.local_pref, None, "RFC 4271 §5.1.5");
-        assert_eq!(r.med, None, "ironbgpd sends no MED to eBGP peers (#530)");
-        assert_eq!(peer_route_with(Family::Ipv6, &asked, true).med, Some(5));
+        assert_eq!(r.med, Some(5), "RFC 4271 §5.1.4: set here, so sent (#530)");
         assert_eq!(r.communities.len(), 2);
         assert_eq!(e.requests[&Family::Ipv4], 2);
     }

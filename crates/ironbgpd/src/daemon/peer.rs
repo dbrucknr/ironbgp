@@ -5,10 +5,13 @@ use super::peering::{
     base_export_policy, import_policy_pair, install_rov_export_term, retire_off_lock,
 };
 use super::replay;
+use super::session_queue::queue_commands;
 use super::startup_gate::ReplayOutcome;
 #[allow(clippy::wildcard_imports)]
 use super::*;
+use crate::supervision::{health::Health, log_limit::LogLimit};
 use ironbgp_session::transport::SESSION_LOG_TARGET;
+use tokio::sync::mpsc::error::TrySendError;
 
 impl DaemonState {
     pub(crate) fn add_peer(
@@ -54,6 +57,10 @@ impl DaemonState {
             Some(secs) => self.advertisement_intervals.insert(peer.address, secs),
             None => self.advertisement_intervals.remove(&peer.address),
         };
+        match peer.send_rate_limit.and_then(std::num::NonZeroU32::new) {
+            Some(limit) => self.rib_mut().send_rate_limits.insert(peer.address, limit),
+            None => self.rib_mut().send_rate_limits.remove(&peer.address),
+        };
         let (import_policy, import_policy_v6) =
             import_policy_pair(peer, local_as, resolved_role, self.rov_reject.as_ref());
         self.import_policies.insert(peer.address, import_policy);
@@ -78,6 +85,7 @@ impl DaemonState {
         }
         self.prefix_restarts.configure(peer);
         self.session_peers.insert(peer.address, peer.clone());
+        self.peer_conditions.added(peer.address);
         let rib = Arc::make_mut(&mut self.rib);
         rib.peer_remote_as.insert(peer.address, peer.remote_as);
         if peer.next_hop_self {
@@ -146,6 +154,7 @@ impl DaemonState {
         self.clear_dead_session(peer_ip);
         self.session_restarts.remove(peer_ip);
         self.session_peers.remove(&peer_ip);
+        self.peer_conditions.removed(peer_ip);
         self.adj_ribs_in.remove(&peer_ip);
         self.adj_ribs_in_v6.remove(&peer_ip);
         self.adj_ribs_out.remove(&peer_ip);
@@ -165,6 +174,9 @@ impl DaemonState {
         self.ipv4_capable_peers.remove(&peer_ip);
         self.ipv6_capable_peers.remove(&peer_ip);
         self.unnegotiated_log.forget(peer_ip);
+        self.displacements.forget(peer_ip);
+        self.ignored_nlri_log.forget(peer_ip);
+        super::refused_routes::log_summaries(self.refused_log().take_peer(peer_ip));
         #[cfg(test)]
         let keep = super::mutants::active(super::mutants::Mutant::RibGaugesKeptOnRemoval);
         #[cfg(not(test))]
@@ -206,13 +218,16 @@ impl DaemonState {
         rib.originated_next_hop.remove(&peer_ip);
         rib.peer_roles.remove(&peer_ip);
         rib.negotiated_roles.remove(&peer_ip);
+        rib.opened_without_capabilities.remove(&peer_ip);
+        rib.send_rate_limits.remove(&peer_ip);
         self.refresh_confederation_members();
         // RFC 4724 §4.1: a permanently-removed peer can no longer block
         // release — unlike ordinary disconnect-with-reconnect-expected
         // (`on_terminated`), this peer has left the configured set entirely.
         self.recompute_selection_deferral();
-        // Nor can it keep the originated-route store unconfirmed (#501).
-        self.confirm_store_if_every_peer_was_told();
+        // Last, under the state lock: whatever is recorded for the peer after
+        // this is dropped, and `AddPeer` waits for the lock.
+        crate::metrics::remove_peer(peer_ip);
         true
     }
 
@@ -306,43 +321,13 @@ impl DaemonState {
         }
     }
 
-    /// Confirms an originated-route store this start did not believe, once
-    /// every configured peer has had a session with this process (#501,
-    /// ADR-073).
-    ///
-    /// Such a store holds none of the routes an earlier process originated,
-    /// and a peer that has not had a session since may still retain them as
-    /// stale. A session with this process began with an OPEN whose F bit was
-    /// clear (`store_awaits_confirmation` is set only then), and RFC 4724
-    /// §4.2 has the peer, on such an OPEN, "immediately remove all the stale
-    /// routes from the peer that it is retaining". Established means the peer
-    /// answered that OPEN. Once every peer has, no peer holds a route from
-    /// before this process, and the store holds every route this process
-    /// originated: a later start may believe it.
-    ///
-    /// A peer being removed is not waited for; nor can a peer this process
-    /// was never configured with be. Either keeps what it retained for no
-    /// longer than the Restart Time it was given (RFC 4724 §4.2). So this is
-    /// checked again when a peer leaves the awaited set (`RemovePeer`, and
-    /// the removal at `Retired`), not only when one is Established.
-    pub(super) fn confirm_store_if_every_peer_was_told(&mut self) {
-        if !self.store_awaits_confirmation {
-            return;
-        }
-        let every_peer_told = self
-            .session_peers
-            .keys()
-            .filter(|peer| !self.pending_removal.contains(peer))
-            .all(|&peer| {
-                self.established_peers.history(peer) == SessionHistory::EstablishedSinceStart
-            });
-        if !every_peer_told {
-            return;
-        }
-        self.store_awaits_confirmation = false;
-        if let Some(store) = self.originated_store.clone() {
-            tokio::spawn(async move { store.confirm().await });
-        }
+    /// Whether our OPENs carry a Graceful Restart capability with a Restart
+    /// Time, so that a peer keeps our routes when the session is lost (RFC 4724
+    /// §4.2).
+    fn advertises_graceful_restart(&self) -> bool {
+        self.config_capabilities.iter().any(
+            |c| matches!(c, Capability::GracefulRestart { restart_time, .. } if *restart_time > 0),
+        )
     }
 
     /// Called when a BGP session reaches Established.
@@ -352,7 +337,7 @@ impl DaemonState {
     /// subject to export policy.
     #[allow(clippy::similar_names)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn on_established(
+    pub(crate) fn on_session_established(
         &mut self,
         peer_ip: IpAddr,
         peer_bgp_id: Ipv4Addr,
@@ -364,21 +349,25 @@ impl DaemonState {
     ) {
         let peer_id = PeerId::from(peer_ip);
         self.closing.forget(peer_ip);
+        // What this session's OPEN was built from (`SpawnConfig::capabilities`).
+        let history = self.established_peers.history(peer_ip);
         // From here on our OPENs to this peer may claim preserved forwarding.
         self.established_peers.record(peer_ip);
-        self.confirm_store_if_every_peer_was_told();
+        self.prefix_restarts
+            .established(peer_ip, tokio::time::Instant::now());
         // A replacement for a dead session task has recovered (ADR-032).
         self.clear_dead_session(peer_ip);
 
         // RFC 4724 §3: the capability this session's OPEN carried, if any.
         let peer_gr = PeerGracefulRestart::from_capabilities(peer_capabilities);
+        let negotiated = capabilities::negotiated_families(peer_capabilities);
 
         // RFC 4724 §4.2 — GR re-establishment: if we were holding stale routes
         // from this peer, cancel the deadline and settle them by the newly
-        // received capability. Ahead of the initial table dump below, so that
+        // received OPEN. Ahead of the initial table dump below, so that
         // no peer is sent a best path that is about to be removed.
         let gr_verdict = self.gr.deadlines.remove(&peer_ip).map(|_| {
-            let verdict = stale_routes_on_reestablishment(peer_gr);
+            let verdict = stale_routes_on_reestablishment(peer_gr, negotiated);
             self.apply_stale_route_verdict(peer_ip, verdict);
             verdict
         });
@@ -407,8 +396,27 @@ impl DaemonState {
         let max_len = MessageSizeLimit::advertised_by(peer_capabilities).octets();
         self.negotiated_max_len.insert(peer_ip, max_len);
 
-        let (new_aro, new_aro_v6) =
+        let (mut new_aro, mut new_aro_v6) =
             make_adj_ribs_out_pair(peer_id, peer_type, self.rib.reflector_cluster_id());
+        // #703: a peer that kept our routes from the last session holds them
+        // stale until End-of-RIB (RFC 4724 §4.2). It keeps them only if we
+        // advertised the capability, only if it takes part in Graceful
+        // Restart, which it says by advertising it too, and past this OPEN
+        // only if it set the Forwarding State bit: always once this process has
+        // had a session with the peer (`LocalRestartBits::RE_ESTABLISHING`),
+        // and before that only where configuration allows it.
+        let may_preserve =
+            history == SessionHistory::EstablishedSinceStart || self.first_open_may_preserve;
+        #[cfg(test)]
+        let ours = self.advertises_graceful_restart()
+            || super::mutants::active(super::mutants::Mutant::StaleWindowIgnoresOurCapability);
+        #[cfg(not(test))]
+        let ours = self.advertises_graceful_restart();
+        if peer_gr.is_some() && ours && may_preserve {
+            let most = stale_window::bound(self.stale_withdrawals_most);
+            new_aro.open_stale_window(most);
+            new_aro_v6.open_stale_window(most);
+        }
         if let Some(aro) = self.adj_ribs_out.get_mut(&peer_ip) {
             retire_off_lock(std::mem::replace(aro, new_aro));
         }
@@ -484,24 +492,24 @@ impl DaemonState {
         // (RFC 4760): sending MP_REACH_NLRI to a peer that did not advertise the
         // Multi-Protocol capability for IPv6 unicast violates the capability
         // negotiation contract and the peer would silently discard the routes.
-        let peer_supports_ipv6 =
-            peer_capabilities.contains(&Capability::MultiProtocol(AfiSafi::IPV6_UNICAST));
-        if peer_supports_ipv6 {
+        if negotiated.ipv6_unicast {
             self.ipv6_capable_peers.insert(peer_ip);
         } else {
             self.ipv6_capable_peers.remove(&peer_ip);
         }
         // Likewise IPv4 unicast (RFC 4760 §8, ADR-055): no IPv4 UPDATE and no
         // IPv4 End-of-RIB to a peer whose Multiprotocol capabilities omit <1, 1>.
-        if capabilities::negotiates_ipv4_unicast(peer_capabilities) {
+        if negotiated.ipv4_unicast {
             self.ipv4_capable_peers.insert(peer_ip);
         } else {
             self.ipv4_capable_peers.remove(&peer_ip);
         }
-        self.report_own_next_hops(peer_ip, peer_supports_ipv6);
+        self.report_own_next_hops(peer_ip, negotiated.ipv6_unicast);
         // Both sets also decide which received routes are applied (ADR-057);
         // a new session logs its own first discard.
         self.unnegotiated_log.forget(peer_ip);
+        self.displacements.forget(peer_ip);
+        self.ignored_nlri_log.forget(peer_ip);
 
         // RFC 4724 §4.1: each family's initial dump is independently gated
         // by the Restarting-Speaker selection-deferral state. A deferred
@@ -519,9 +527,7 @@ impl DaemonState {
         }
 
         // RFC 4724: update gr_capable_peers from the peer's advertised capability.
-        let we_advertise_gr: bool = self.config_capabilities.iter().any(
-            |c| matches!(c, Capability::GracefulRestart { restart_time, .. } if *restart_time > 0),
-        );
+        let we_advertise_gr = self.advertises_graceful_restart();
         {
             let rib = self.rib_mut();
             if let Some(t) = peer_gr_time {
@@ -565,17 +571,22 @@ impl DaemonState {
         // blocking release immediately rather than waiting for the deadline.
         self.recompute_selection_deferral();
 
-        if peer_gr_time.is_none() && we_advertise_gr {
+        // By the capability's absence, not by a Restart Time of 0: that is the
+        // peer's estimate for its own restarts, and a peer that lists no family
+        // "supports procedures for the Receiving Speaker", which are what keep
+        // our routes, its Restart Time being "irrelevant" (RFC 4724 §3).
+        if peer_gr.is_none() && we_advertise_gr {
             tracing::warn!(
                 peer = %peer_ip,
-                "peer does not support RFC 4724 GracefulRestart (restart_time = 0); \
-                 our routes will be withdrawn immediately on session loss"
+                "peer sent no Graceful Restart capability (RFC 4724): it will drop our routes \
+                 as soon as the session is lost"
             );
         }
 
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None, // gRPC handler builds PeerState from snapshot
+            daemon_instance_id: String::new(),
         });
 
         // The session-up line (ADR-079).
@@ -624,6 +635,7 @@ impl DaemonState {
             })
             .unwrap_or_default();
         self.gr.stop_stale_timer_v4(peer_ip);
+        self.received_attrs.released(nlris.len());
         let oracle = Arc::clone(&self.oracle_v4);
         let effects = retire_routes(
             PeerId::from(peer_ip),
@@ -650,6 +662,7 @@ impl DaemonState {
             })
             .unwrap_or_default();
         self.gr.stop_stale_timer_v6(peer_ip);
+        self.received_attrs.released(nlris.len());
         let oracle = Arc::clone(&self.oracle_v6);
         let effects = retire_routes(
             PeerId::from(peer_ip),
@@ -740,6 +753,7 @@ impl DaemonState {
             rib.eor_received.remove(&peer_ip);
             rib.eor_received_v6.remove(&peer_ip);
             rib.negotiated_roles.remove(&peer_ip);
+            rib.opened_without_capabilities.remove(&peer_ip);
             rib.gr_advertised_peers.remove(&peer_ip);
             rib.gr_peer_restarting.remove(&peer_ip);
         }
@@ -747,6 +761,8 @@ impl DaemonState {
         self.ipv4_capable_peers.remove(&peer_ip);
         self.ipv6_capable_peers.remove(&peer_ip);
         self.unnegotiated_log.forget(peer_ip);
+        self.displacements.forget(peer_ip);
+        self.ignored_nlri_log.forget(peer_ip);
         self.four_byte_peers.remove(&peer_ip);
         self.route_refresh_peers.remove(&peer_ip);
         self.rib_mut().gr_capable_peers.remove(&peer_ip);
@@ -800,8 +816,8 @@ impl DaemonState {
             self.arm_stale_timers(peer_ip, gr_v4, gr_v6);
 
             // GR helper path — retain covered routes; arm deadline timer.
-            let deadline =
-                Instant::now() + std::time::Duration::from_secs(u64::from(gr_restart_time));
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(u64::from(gr_restart_time));
             self.gr.deadlines.insert(peer_ip, deadline);
             // A TCP termination (RFC 4724 §4.2) and a NOTIFICATION with the
             // "N" bit (RFC 8538 §4) both lead here; `reason` says which, with
@@ -826,6 +842,7 @@ impl DaemonState {
                 let _ = self.peer_tx.send(proto::PeerEvent {
                     r#type: proto::PeerEventType::Changed as i32,
                     peer: None,
+                    daemon_instance_id: String::new(),
                 });
             }
             return;
@@ -898,6 +915,7 @@ impl DaemonState {
             let _ = self.peer_tx.send(proto::PeerEvent {
                 r#type: proto::PeerEventType::Changed as i32,
                 peer: None, // gRPC handler builds PeerState from snapshot
+                daemon_instance_id: String::new(),
             });
         }
 
@@ -926,7 +944,7 @@ impl DaemonState {
 /// - `RemovePeer` takes the peer out of `incoming_senders` first, then
 ///   removes its key.
 /// - Key rotation is `RemovePeer` followed by `AddPeer` with the new key
-///   once the removal has completed (`AddPeer` is ignored while a removal is
+///   once the removal has completed (`AddPeer` is refused while a removal is
 ///   pending). The old session ends with the removal; an established
 ///   connection keeps the key it was accepted with until then.
 #[allow(clippy::too_many_arguments)]
@@ -1007,7 +1025,7 @@ pub(super) async fn run_command_processor<H, F, P>(
         if super::mutants::active(super::mutants::Mutant::PeerChangesIgnored)
             && matches!(
                 cmd,
-                DaemonCommand::AddPeer(_) | DaemonCommand::RemovePeer(_)
+                DaemonCommand::AddPeer(..) | DaemonCommand::RemovePeer(_)
             )
         {
             continue;
@@ -1029,28 +1047,33 @@ pub(super) async fn run_command_processor<H, F, P>(
                 let _ = reply.send(outcome);
             }
 
-            DaemonCommand::AddPeer(peer) => {
+            // `reply.send` fails if the caller has given up. What was decided
+            // stands: a repeated `AddPeer` learns it.
+            DaemonCommand::AddPeer(peer, reply) => {
                 // Idempotency: skip if the peer is already configured.
                 //
                 // Special case: if the peer is present but marked for removal
-                // (`pending_removal`), the teardown hasn't completed yet.  We
-                // still skip the add — the operator must wait for the Retired
-                // event to clear all per-peer state before re-adding.  A warning
-                // is logged so operators can diagnose a "silent drop" scenario.
+                // (`pending_removal`), the teardown hasn't completed yet. The
+                // add is refused: the caller must wait for the Retired event to
+                // clear all per-peer state before adding it again.
                 let (history, held, replay) = {
                     let s = state.read().await;
                     if s.adj_ribs_in.contains_key(&peer.address) {
-                        if s.pending_removal.contains(&peer.address) {
+                        let removing = s.pending_removal.contains(&peer.address);
+                        drop(s);
+                        if removing {
                             tracing::warn!(
                                 peer = %peer.address,
                                 "AddPeer: peer teardown is in progress; \
-                                 this AddPeer will be dropped — retry after removal completes"
+                                 refused — retry after removal completes"
                             );
+                            let _ = reply.send(Err(AddPeerError::Removing));
                         } else {
                             tracing::debug!(
                                 peer = %peer.address,
                                 "AddPeer: peer already configured, skipping (idempotent)"
                             );
+                            let _ = reply.send(Ok(()));
                         }
                         continue;
                     }
@@ -1063,7 +1086,7 @@ pub(super) async fn run_command_processor<H, F, P>(
                     )
                 };
 
-                // Held until the peer is registered and saved, so a policy
+                // Held until the peer is saved and registered, so a policy
                 // change sees both or neither.
                 let mut writer = match &peer_store {
                     Some(store) => Some(store.writer().await),
@@ -1073,9 +1096,47 @@ pub(super) async fn run_command_processor<H, F, P>(
                 let (session_cfg, reconnect) = peer_session(&peer, &cfg, history, replay);
 
                 // Before the peer can appear in incoming_senders (below).
-                if let Some(auth) = &session_cfg.tcp_md5 {
-                    set_listener_key(&listener_keys, peer.address, auth.clone());
+                if let Some(auth) = &session_cfg.tcp_md5
+                    && let Err(e) = set_listener_key(&listener_keys, peer.address, auth.clone())
+                {
+                    remove_listener_key(&listener_keys, peer.address);
+                    let _ = reply.send(Err(AddPeerError::Md5Key(e)));
+                    continue;
                 }
+
+                // Saved before anything runs, as a policy change is, so that a
+                // refusal leaves nothing to undo but the key. For an address
+                // the config file names a restart goes back to the file
+                // whether or not this is saved, so a failure is only reported:
+                // refusing would keep a peer removed from here out until then.
+                if let Some(writer) = &mut writer {
+                    let saved = writer.upsert(peer.clone()).await;
+                    let class = state
+                        .read()
+                        .await
+                        .peer_persistence
+                        .of_peer_change(peer.address);
+                    match saved {
+                        Err(e) if class == Persistence::Durable => {
+                            tracing::error!(
+                                peer = %peer.address,
+                                "AddPeer: refused, the peer cannot be saved; \
+                                 dynamic peer sidecar: {e}"
+                            );
+                            if session_cfg.tcp_md5.is_some() {
+                                remove_listener_key(&listener_keys, peer.address);
+                            }
+                            let _ = reply.send(Err(AddPeerError::NotSaved(e)));
+                            continue;
+                        }
+                        saved => report_unsaved_change(peer.address, saved),
+                    }
+                }
+
+                // Once nothing can refuse the peer, whose series would then stay
+                // for good, and before the session and the listener can record
+                // anything of it, which would be dropped. See `register_peer`.
+                crate::metrics::register_peer(peer.address);
 
                 let handle = spawn_fn(session_cfg);
                 handle.set_reconnect_capabilities(reconnect).await;
@@ -1098,22 +1159,17 @@ pub(super) async fn run_command_processor<H, F, P>(
                 crate::lock_timing::write_timed(&state, "peer_add")
                     .await
                     .add_defined_peer(&peer, update_sender);
-                // Pre-register metrics gauges before the session-event forwarding
-                // task (spawned below) can possibly deliver an Established event —
-                // see metrics.rs's `register_peer` doc comment for why this matters.
-                crate::metrics::register_peer(peer.address);
 
                 // Forward session events to the main event channel.
                 tokio::spawn(forward_events(handle, peer.address, event_tx.clone()));
 
-                if let Some(writer) = &mut writer {
-                    report_unsaved_change(peer.address, writer.upsert(peer.clone()).await);
-                }
+                drop(writer);
                 if held {
                     tracing::info!(peer = %peer.address, remote_as = peer.remote_as, "AddPeer: session held until the replay is complete");
                 } else {
                     tracing::info!(peer = %peer.address, remote_as = peer.remote_as, "AddPeer: session started");
                 }
+                let _ = reply.send(Ok(()));
             }
 
             DaemonCommand::RemovePeer(peer_ip) => {
@@ -1128,11 +1184,6 @@ pub(super) async fn run_command_processor<H, F, P>(
                     let mut s = crate::lock_timing::write_timed(&state, "peer_remove").await;
                     let marked =
                         s.adj_ribs_in.contains_key(&peer_ip) && s.pending_removal.insert(peer_ip);
-                    if marked {
-                        // The peer is no longer waited for: it may have been
-                        // the last that kept the store unconfirmed (#501).
-                        s.confirm_store_if_every_peer_was_told();
-                    }
                     marked.then(|| stop_senders.lock().unwrap().get(&peer_ip).cloned())
                 };
 
@@ -1171,10 +1222,12 @@ pub(super) async fn run_command_processor<H, F, P>(
                         error: NotificationError::Cease(CeaseError::PeerDeconfigured),
                         data: vec![],
                     };
-                    let _ = tx.send(SessionCommand::HardStop(cease)).await;
-                    // A closed channel means the session task has died; its
-                    // forwarding task still ends with Retired.
-                    let _ = tx.send(SessionCommand::Retire).await;
+                    // If the session has ended, its forwarding task still
+                    // ends with Retired. If it takes no commands, the peer
+                    // stays marked, its address taken, until it does: only
+                    // the end of the task ends its connection.
+                    let stop = [SessionCommand::HardStop(cease), SessionCommand::Retire];
+                    queue_commands(peer_ip, &tx, stop);
                 } else {
                     // Nothing more is coming from the session: complete the
                     // removal from here, or the address would stay taken.
@@ -1271,23 +1324,22 @@ pub(super) async fn install_replacement<H: SessionHandle + 'static>(
 ) {
     handle.set_reconnect_capabilities(reconnect).await;
     let commands = handle.stop_sender();
-    let started = {
+    let start = {
         let s = crate::lock_timing::write_timed(state, "session_replace").await;
         if !s.session_peers.contains_key(&peer) || s.pending_removal.contains(&peer) {
+            drop(s);
             tracing::info!(%peer, "peer removed before its replacement session was installed");
             return;
         }
         stop_senders.lock().unwrap().insert(peer, commands.clone());
         let start = !s.startup_gate.is_holding() && !s.is_max_prefix_held(peer);
         // A new session's queue holds at most the capabilities above.
-        start
-            && commands
-                .try_send(SessionCommand::Start)
-                .inspect_err(|e| {
-                    tracing::error!(%peer, error = %e, "could not start the replacement session");
-                })
-                .is_ok()
+        start.then(|| commands.try_send(SessionCommand::Start))
     };
+    if let Some(Err(e)) = &start {
+        tracing::error!(%peer, error = %e, "could not start the replacement session");
+    }
+    let started = matches!(start, Some(Ok(())));
     incoming_senders
         .write()
         .await
@@ -1336,16 +1388,25 @@ pub(super) fn bind_bgp_listener<P: TcpMd5Port>(
 /// listener's bind failure is independent: if only one family fails to
 /// bind, the other keeps running (dial-only for the failed family).
 ///
+/// If the socket is replaced and the new one cannot be bound, this retries
+/// every 100 ms, and `health` reports the family's listener down until it is
+/// bound again (see [`listener_outage`]). Any other accept error is about one
+/// connection or the process's resources: it is counted and logged,
+/// and the listener is still up.
+///
 /// Never returns.
 pub(super) async fn serve_bgp_listener<P: TcpMd5Port>(
     mut listener: BgpListener<P>,
     incoming_senders: Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>,
+    health: Health,
 ) {
+    let accept_errors = super::listener_outage::watch(&mut listener, health);
+    let dropped = LogLimit::default();
     loop {
         match listener.accept().await {
-            Ok(inbound) => route_inbound(&listener, inbound, &incoming_senders).await,
+            Ok(inbound) => route_inbound(&listener, inbound, &incoming_senders, &dropped).await,
             Err(e) => {
-                tracing::warn!(error = %e, "BGP listener accept error");
+                accept_errors.record(&e, listener.is_listening());
                 // Do not spin on a persistent error (for example, a failed
                 // socket replacement); `accept` retries on the next call.
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1362,10 +1423,14 @@ pub(super) async fn serve_bgp_listener<P: TcpMd5Port>(
 /// peer, any key change made for it is visible here; a connection screened
 /// before that change (for example, accepted unkeyed just before `AddPeer`)
 /// is closed instead of reaching the new session.
+///
+/// `dropped` limits the lines about connections closed for want of room in a
+/// session's queue.
 pub(super) async fn route_inbound<P: TcpMd5Port>(
     listener: &BgpListener<P>,
     inbound: Inbound,
     incoming_senders: &RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>,
+    dropped: &LogLimit,
 ) {
     let peer = inbound.peer();
     let tx = incoming_senders.read().await.get(&peer.ip()).cloned();
@@ -1383,9 +1448,22 @@ pub(super) async fn route_inbound<P: TcpMd5Port>(
         }
         Some(tx) => {
             tracing::debug!(%peer, "accepted inbound BGP connection");
-            let _ = tx
-                .send(SessionCommand::IncomingConnection(inbound.into_stream()))
-                .await;
+            // Without waiting for room: this task accepts every peer's
+            // connections. A connection that finds none is closed, as one is
+            // while the session is Idle; the peer tries again, and so does the
+            // session itself.
+            let connection = SessionCommand::IncomingConnection(inbound.into_stream());
+            if let Err(TrySendError::Full(_)) = tx.try_send(connection) {
+                crate::metrics::on_inbound_connection_dropped(peer.ip());
+                if let Some(connections) = dropped.event() {
+                    tracing::warn!(
+                        %peer,
+                        connections,
+                        "inbound BGP connection closed: the session's command queue is full; \
+                         if this does not pass, the session is stuck"
+                    );
+                }
+            }
         }
         None => {
             tracing::debug!(%peer, "rejected inbound BGP connection from unknown peer");
@@ -1447,7 +1525,11 @@ mod tests {
         state.on_route_update(IpAddr::V4(PEER_IP), announce("10.0.0.0/8"));
         fib.v4.lock().unwrap().clear();
 
-        state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, true);
+        state.on_terminated(
+            IpAddr::V4(PEER_IP),
+            TerminationReason::OperatorStop(None),
+            true,
+        );
 
         let changes = fib.v4_changes();
         assert!(
@@ -1499,7 +1581,11 @@ mod tests {
         );
         fib.v6.lock().unwrap().clear();
 
-        state.on_terminated(IpAddr::V4(PEER_IP), TerminationReason::OperatorStop, true);
+        state.on_terminated(
+            IpAddr::V4(PEER_IP),
+            TerminationReason::OperatorStop(None),
+            true,
+        );
 
         let v6_changes = fib.v6.lock().unwrap().clone();
         assert!(

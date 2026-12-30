@@ -11,11 +11,13 @@ This page only lists the invocations.
 
 ## ironbgpd
 
-`ironbgpd` takes positional arguments only; it has no `--help`.
+Any other argument that starts with `-` is an error: exit 1, with the usage on
+standard error. Write a file whose name starts with `-` as `./-name`.
 
 | Command | What it does / when |
 |---|---|
 | `cargo build --release -p ironbgpd` | Builds `target/release/ironbgpd` |
+| `ironbgpd --help`, `ironbgpd --version` | Prints the commands, options and environment variables, or the version; exit 0 (`-h` and `-V` are the same) |
 | `ironbgpd check config.toml` | Reads and decides everything a start would, binds and writes nothing. Exit 0: may start (warnings on stderr); exit 1: may not, every error listed. Use in CI and before a deployment |
 | `RUST_LOG=info ironbgpd config.toml` | Runs the daemon. `RUST_LOG` takes `error`, `warn`, `info`, `debug`, `trace` or per-module filters such as `ironbgpd=debug,ironbgp_session=debug`; unset, the daemon logs `warn` and above ([Logs](../deploy/health.md#logs)) |
 | `RUST_LOG=info cargo run -p ironbgpd -- config.toml` | The same without a separate build step |
@@ -50,14 +52,15 @@ From a checkout, prefix each command with `cargo run -q -p ironbgp --`.
 |---|---|
 | `ironbgp peer list` | Every configured peer and its session state |
 | `ironbgp peer get 192.0.2.1` | One peer in detail |
-| `ironbgp peer add 192.0.2.1 --remote-as 64500` | Adds a peer at runtime. Options: `--port`, `--import-default accept\|reject`, `--export-default accept\|reject` (RFC 8212 defaults: reject for eBGP, accept for iBGP), `--md5-password`, `--originated-next-hop-v4 rewrite\|preserve`, `--originated-next-hop-v6 rewrite\|preserve` |
+| `ironbgp peer add 192.0.2.1 --remote-as 64500` | Adds a peer at runtime. Options: `--port`, `--import-default accept\|reject`, `--export-default accept\|reject` (RFC 8212 defaults: reject for eBGP, accept for iBGP), `--md5-password`, `--originated-next-hop-v4 rewrite\|preserve`, `--originated-next-hop-v6 rewrite\|preserve`, `--advertisement-interval`, `--max-prefixes-v4`, `--max-prefixes-v6`, `--max-prefixes-restart`, `--hold-time`, `--connect-retry-time`, `--stale-route-time`, `--role provider\|rs\|rs_client\|customer\|peer` (what this daemon is to the peer), `--confederation-member`, `--blackhole-authorized-prefixes`, `--ebgp-multihop`, `--ttl-security-hops`, `--import-default-v6 accept\|reject`, `--next-hop-self`, `--shutdown-message`, `--idle-hold-time`, `--max-idle-hold-time`, `--automatic-retry-limit` (as the config keys; nothing is taken from the config file's entry). What `ironbgpd check` would warn about is printed as `warning: …` |
 | `ironbgp peer remove 192.0.2.1` | Removes it; its routes are withdrawn first |
 | `ironbgp route list` | Best routes in the Loc-RIB; `--peer <ADDRESS>` for one peer's winners |
 | `ironbgp route best 198.51.100.0/24` | Best route for a prefix |
 | `ironbgp route candidates 198.51.100.0/24` | Every candidate for a prefix |
-| `ironbgp route originate 198.51.100.1/32 --next-hop 192.0.2.254 --community 64496:666` | Originates a route. Also `--origin igp\|egp\|incomplete`, `--local-pref`, `--med`, `--exact-next-hop` (fail unless every eligible peer is sent exactly `--next-hop`). For IPv6, `--next-hop ::` means the daemon's `local_ipv6` |
+| `ironbgp route originate 198.51.100.1/32 --next-hop 192.0.2.254 --community 64496:666` | Originates a route. Also `--origin igp\|egp\|incomplete`, `--local-pref`, `--med` (sent to every peer, eBGP included), `--exact-next-hop` (fail unless every eligible peer is sent exactly `--next-hop`). For IPv6, `--next-hop ::` means the daemon's `local_ipv6` |
 | `ironbgp route withdraw 198.51.100.1/32` | Withdraws an originated route (no-op if absent) |
 | `ironbgp route list-originated` | Every originated route |
+| `ironbgp route limits` | For each family: the limit on originated routes (`none` if not set), the routes originated, the places held by requests in progress, and the room left |
 | `ironbgp policy set-import 192.0.2.1 reject` | Replaces a peer's import default (soft reconfiguration); saved, and overrides the config file across restarts |
 | `ironbgp policy set-export 192.0.2.1 accept` | The same for export |
 | `ironbgp policy list` | Saved policy changes |
@@ -89,8 +92,11 @@ crates/ironbgpd/README.md. The schema is `proto/ironbgp/v1/management.proto`.
 docker pull ghcr.io/dbrucknr/ironbgp:main
 ```
 
+It holds `ironbgpd` and the `ironbgp` client.
 Every push to `main` publishes `:main` and an immutable `:sha-<commit>`, not
-`:latest`; `v*.*.*` tags publish version tags
-([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)). A Compose example with
+`:latest`; `v*.*.*` tags publish version tags and `:latest`
+([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)).
+To check where an image came from, see
+[Verifying what you downloaded](../deploy/index.md#verifying-what-you-downloaded). A Compose example with
 GoBGP is in [Topologies](../topologies/index.md#ironbgpd-and-gobgp-in-docker-compose).
 Releases: [RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md).

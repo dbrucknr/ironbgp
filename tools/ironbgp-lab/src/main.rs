@@ -15,10 +15,12 @@ use ironbgp_lab::ceos::Ceos;
 use ironbgp_lab::evidence::RunDir;
 use ironbgp_lab::frr::Frr;
 use ironbgp_lab::lab::Lab;
+use ironbgp_lab::record;
 use ironbgp_lab::router::Receiver;
 use ironbgp_lab::scenario::{
     self, Control, Expect, Fault, Params, Run, Settings, describe_failures, judge_case,
 };
+use ironbgp_lab::summary;
 use ironbgp_lab::verdict::Failure;
 
 #[derive(Parser)]
@@ -53,7 +55,10 @@ enum Command {
     Judge {
         #[command(flatten)]
         judge: JudgeArgs,
-        /// Scenarios to run, one deployment each; `all` for every one.
+        /// Scenarios to run, one deployment each; `all` for every one but
+        /// the router's maximum-prefix limit, and `limits` for those;
+        /// `restarts` for the restarts that change a Graceful Restart
+        /// setting (with --graceful-restart only).
         #[arg(long, value_delimiter = ',', default_value = "low")]
         scenario: Vec<String>,
         /// A deliberate defect the run must catch: drop:N, community:N,
@@ -71,13 +76,14 @@ enum Command {
         /// duplicate-UPDATE control (`just lab-judge-controls` builds it).
         #[arg(long)]
         mutant_image: String,
-        /// The scenario the controls run.
+        /// The scenario the controls run; `limits` for the controls of the
+        /// maximum-prefix scenarios instead.
         #[arg(long, default_value = "low")]
         scenario: String,
     },
-    /// The observe lab's live probe judgement: tails the sender's and the
+    /// The live probe judgement (`live.rs`): tails the sender's and the
     /// sink's logs and serves block and unblock latency as Prometheus
-    /// metrics (`lab/observe/README.md`).
+    /// metrics.
     ProbeExporter {
         /// Directory holding sent.log and recv.log (and marks.log, written).
         #[arg(long)]
@@ -99,7 +105,7 @@ enum Command {
         #[arg(long, default_value_t = 20, hide = true)]
         poll_ms: u64,
     },
-    /// Judges a directory written by the observe lab (sent.log, recv.log,
+    /// Judges a directory of probe logs (sent.log, recv.log,
     /// marks.log) offline, by the exporter's rules, and prints it as JSON.
     /// Only marks of the run sent.log holds are judged; a snapshot of logs
     /// still being written is judged as far as it is final.
@@ -130,6 +136,59 @@ enum Command {
         #[arg(long)]
         work: PathBuf,
     },
+    /// The origination soak (#286, `lab/soak/README.md`): hours of loads,
+    /// steady changes, bursts and quiet against one router, then a report of
+    /// ten verdicts by limits written before the run.
+    Soak {
+        #[command(flatten)]
+        soak: ironbgp_lab::soak::run::Args,
+    },
+    /// The soak's negative controls: a run that must pass, then one run per
+    /// fault, each of which must fail the verdict that watches for it. Give
+    /// it a small workload: each run takes the whole --duration.
+    SoakControls {
+        #[command(flatten)]
+        soak: ironbgp_lab::soak::run::Args,
+        /// Only these faults; default all.
+        #[arg(long, value_enum, value_delimiter = ',')]
+        fault: Vec<ironbgp_lab::soak::fault::Fault>,
+        /// Leaves out the run that must pass: when it has passed already, with
+        /// the same build and parameters, and the faults are run in groups.
+        #[arg(long)]
+        no_baseline: bool,
+    },
+    /// What the evidence records of one commit show, by category, scenario
+    /// and router, and what nothing shows (`lab/README.md`, "The record").
+    /// Exits 1 when a run directory has no valid record.
+    Records {
+        /// Directories of run directories, records, or files of records
+        /// (`.jsonl`); default the directory runs are created in.
+        paths: Vec<PathBuf>,
+        /// The commit, or anything git can resolve to one.
+        #[arg(long, default_value = "HEAD")]
+        commit: String,
+        /// Also writes the commit's records to this new file, one a line, to
+        /// be attached to a release. A record made on another topology than
+        /// the repository's is left out.
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Makes the record of a finished run again from its run directory, as
+    /// the run did at its end; a soak is judged again first, with this
+    /// build. Exits 1 when the record would be incomplete or invalid.
+    Record {
+        #[arg(long)]
+        dir: PathBuf,
+        /// A new file; default `record.json` in the run directory.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Judges a soak's run directory again, offline, with this build, and
+    /// prints the report. The directory is left as it is.
+    SoakJudge {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -137,20 +196,24 @@ struct JudgeArgs {
     /// The ironbgpd image to test, uniquely tagged (see the Justfile).
     #[arg(long, env = "IRONBGP_LAB_SPEAKER_IMAGE")]
     speaker_image: String,
-    /// The receiving router: `frr` (lab/frr-judge) or `xrd` (lab/xrd-judge,
-    /// which needs --router-image).
+    /// The receiving router: `frr` (lab/frr-judge), `xrd`
+    /// (lab/xrd-judge) or `vjunos` (lab/vjunos-judge); the last two need
+    /// --router-image.
     #[arg(long, value_enum, default_value = "frr")]
     router: ironbgp_lab::judge::router::Kind,
     /// The router's image. `XRd`: the tag of the image you loaded; it is
     /// Cisco's and never pushed or committed (lab/xrd-judge/README.md).
+    /// vJunos: the tag of the image you built, Juniper's, likewise
+    /// (lab/vjunos-judge/README.md).
     #[arg(long, env = "IRONBGP_LAB_ROUTER_IMAGE")]
     router_image: Option<String>,
     /// `XRd`: prefixes per family checked one by one in `show bgp`, `show
-    /// route` and `show cef`.
+    /// route` and `show cef`. vJunos: addresses per family probed through
+    /// the router with a block, and as many without.
     #[arg(long, default_value_t = 20)]
     samples: usize,
-    /// Directory holding topology.clab.yml; defaults to lab/frr-judge or
-    /// lab/xrd-judge, after --router.
+    /// Directory holding topology.clab.yml; defaults to the lab of
+    /// --router.
     #[arg(long)]
     lab_dir: Option<PathBuf>,
     /// Where run directories are created; must be outside the repository.
@@ -160,17 +223,17 @@ struct JudgeArgs {
     /// bound, not a performance target: above a 30 s
     /// `advertisement_interval` (ironbgpd has none by default, ADR-091), on
     /// a machine that is not quiet.
-    #[arg(long, default_value_t = 60.0)]
+    #[arg(long, default_value_t = ironbgp_lab::judge::run::LATENCY_LIMIT)]
     latency_limit: f64,
     /// Seconds from a withdrawal to its UPDATE on the wire, and the most a
     /// session reset may follow a withdrawal and stand in for it. Tighter:
     /// ironbgpd sends withdrawals without an MRAI hold, which RFC 4271
     /// §9.2.1.1 would allow; set it to the latency limit to judge by the RFC
     /// alone.
-    #[arg(long, default_value_t = 10.0)]
+    #[arg(long, default_value_t = ironbgp_lab::judge::run::WITHDRAW_LIMIT)]
     withdraw_limit: f64,
-    /// Seconds to wait for the session to be Established; `XRd`'s boot is in
-    /// it, so its default is 900.
+    /// Seconds to wait for the session to be Established; `XRd`'s and vJunos's
+    /// boot is in it, so their default is 900.
     #[arg(long)]
     session_timeout: Option<f64>,
     /// IPv4 routes in the load scenarios (load, flap, restart, reconnect,
@@ -195,15 +258,24 @@ struct JudgeArgs {
     /// Seed of the scenarios' random choices.
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// Expect the MED a route was originated with to reach the eBGP peer
-    /// (RFC 4271 permits it; ironbgpd strips it today, #530).
-    #[arg(long)]
-    med_to_ebgp: bool,
     /// Graceful Restart on both ends, with the pilot's settings
     /// (`judge::run::GR_SPEAKER`): the controller calls `CompleteReplay`
     /// after each replay, and the `judge.gr.*` verdicts are judged.
     #[arg(long)]
     graceful_restart: bool,
+    /// IPv4 routes in the table of the restart scenarios (`restart`,
+    /// `speaker-outage`, `host-loss` and the `restarts`), past their usual
+    /// cap of 2,000 or 5,000: a full table, up to 4,194,304. IPv6:
+    /// --routes-v6, or a quarter. Raise --batch and, if the replay takes
+    /// longer than 60 s, --replay-timeout.
+    #[arg(long)]
+    restart_routes: Option<usize>,
+    /// The speaker's `replay_timeout` with --graceful-restart, in seconds,
+    /// below the Restart Time of 120: how long a restarted ironbgpd holds
+    /// its sessions for the controller's replay. `slow-replay` replays for
+    /// this and 30 s more.
+    #[arg(long, default_value_t = ironbgp_lab::judge::run::GR_REPLAY_TIMEOUT)]
+    replay_timeout: u64,
 }
 
 fn judge_opts(
@@ -217,6 +289,7 @@ fn judge_opts(
         repo.join(match a.router {
             Kind::Frr => "lab/frr-judge",
             Kind::Xrd => "lab/xrd-judge",
+            Kind::Vjunos => "lab/vjunos-judge",
         })
     });
     if a.router == Kind::Xrd && a.router_image.is_none() {
@@ -225,6 +298,20 @@ fn judge_opts(
                     (lab/xrd-judge/README.md)"
                 .into(),
         );
+    }
+    if a.router == Kind::Vjunos && a.router_image.is_none() {
+        return Err(
+            "--router vjunos needs --router-image: the vJunos-router image you built \
+                    (lab/vjunos-judge/README.md)"
+                .into(),
+        );
+    }
+    if matches!(
+        mutant,
+        Some(ironbgp_lab::judge::driver::Mutant::ShortRead(_))
+    ) && a.router != Kind::Vjunos
+    {
+        return Err("short-read: only with --router vjunos".into());
     }
     let lab_dir = std::path::absolute(&lab_dir).map_err(|e| e.to_string())?;
     Ok(ironbgp_lab::judge::run::Opts {
@@ -244,7 +331,7 @@ fn judge_opts(
         withdraw_limit: a.withdraw_limit,
         session_timeout: a.session_timeout.unwrap_or(match a.router {
             Kind::Frr => 120.0,
-            Kind::Xrd => 900.0,
+            Kind::Xrd | Kind::Vjunos => 900.0,
         }),
         routes: a.routes,
         routes_v6: a.routes_v6,
@@ -253,8 +340,9 @@ fn judge_opts(
         soak: a.soak,
         soak_rate: a.soak_rate,
         seed: a.seed,
-        med_to_ebgp: a.med_to_ebgp,
         graceful_restart: a.graceful_restart,
+        restart_routes: a.restart_routes,
+        replay_timeout: a.replay_timeout,
     })
 }
 
@@ -304,7 +392,9 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
     use ironbgp_lab::judge::driver::Mutant;
     use ironbgp_lab::judge::scenarios::Scenario;
     let run = async {
-        let s = ironbgp_lab::judge::scenarios::select(&[scenario.to_owned()], a.router)?;
+        let limits = scenario == "limits";
+        let s = if limits { "low" } else { scenario };
+        let s = ironbgp_lab::judge::scenarios::select(&[s.to_owned()], a.router)?;
         let [s] = s[..] else {
             return Err("--scenario: one".to_owned());
         };
@@ -417,18 +507,46 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     &[],
                 ),
             ];
-            if a.router == ironbgp_lab::judge::router::Kind::Frr {
-                // `judge.gr.retained` reads FRR's table during the outage.
+            // The restarts that try one setting (`restarts`), each with the
+            // defect that its own verdict must catch: a late replay whose
+            // `CompleteReplay` never comes (no End-of-RIB, ADR-062), and an
+            // F bit the configuration does not allow (RFC 4724 §4.1).
+            cases.extend([
+                ("slow-replay-baseline", None, Scenario::SlowReplay, &[][..]),
+                (
+                    "slow-replay-no-complete",
+                    Some(Mutant::NoCompleteReplay(1)),
+                    Scenario::SlowReplay,
+                    &[],
+                ),
+                ("retain-no-f-baseline", None, Scenario::RetainNoF, &[]),
+                (
+                    "gr-unexpected-f",
+                    Some(Mutant::GrUnexpectedF(1)),
+                    Scenario::RetainNoF,
+                    &[],
+                ),
+                ("withdraw-stop-baseline", None, Scenario::WithdrawStop, &[]),
+            ]);
+            if a.router != ironbgp_lab::judge::router::Kind::Xrd {
+                // `judge.gr.retained` reads the table during the outage: a
+                // `withdraw` stop must empty it, a `retain` stop keep it.
                 cases.push((
                     "gr-withdraw-stop",
                     Some(Mutant::GrWithdrawStop(1)),
                     Scenario::Restart,
                     &[],
                 ));
+                cases.push((
+                    "gr-retain-stop",
+                    Some(Mutant::GrRetainStop(1)),
+                    Scenario::WithdrawStop,
+                    &[],
+                ));
             }
-        } else if a.router == ironbgp_lab::judge::router::Kind::Frr {
-            // The partition cases cut a veth link, which only the FRR lab
-            // has. The short cut's own run must pass; a cut that never
+        } else if a.router != ironbgp_lab::judge::router::Kind::Xrd {
+            // The partition cases cut a veth link, which the XRd lab does
+            // not have. The short cut's own run must pass; a cut that never
             // happened must fail `judge.partition`; one longer than the hold
             // time must fail `judge.sessions`, which is what shows the short
             // one kept its session.
@@ -452,6 +570,53 @@ async fn judge_controls(a: &JudgeArgs, mutant_image: &str, scenario: &str) -> Ex
                     &[],
                 ),
             ]);
+        }
+        if a.router == ironbgp_lab::judge::router::Kind::Vjunos && !a.graceful_restart {
+            // The reader's own controls: routes left at the router, a reply
+            // cut short, and one that is well formed and a route short.
+            cases.extend([
+                ("keep", Some(Mutant::Keep(2)), s, &[][..]),
+                ("short-read-cut", Some(Mutant::ShortRead(1)), s, &[]),
+                ("short-read-route", Some(Mutant::ShortRead(2)), s, &[]),
+            ]);
+        }
+        if limits {
+            // The router's maximum-prefix limit: a router without the limit,
+            // one that ends the session where it should not, a controller
+            // that never goes below the limit again, and ironbgpd without
+            // its own.
+            let case = |name, m, s| (name, m, s, &[][..]);
+            cases = vec![
+                case("limit-baseline", None, Scenario::LimitTeardown),
+                case(
+                    "no-router-limit",
+                    Some(Mutant::RouterLimit(1)),
+                    Scenario::LimitTeardown,
+                ),
+                case(
+                    "warn-ends-session",
+                    Some(Mutant::RouterLimit(2)),
+                    Scenario::LimitWarn,
+                ),
+                case(
+                    "never-below",
+                    Some(Mutant::LimitNoWithdraw(1)),
+                    Scenario::LimitTimer,
+                ),
+                case("own-baseline", None, Scenario::LimitOwn),
+                case(
+                    "no-own-limit",
+                    Some(Mutant::NoOwnLimit(1)),
+                    Scenario::LimitOwn,
+                ),
+            ];
+            if Scenario::LimitDiscard.runs_on(a.router) {
+                cases.push(case(
+                    "discard-ends-session",
+                    Some(Mutant::RouterLimit(2)),
+                    Scenario::LimitDiscard,
+                ));
+            }
         }
         let mut table = Vec::new();
         let mut ok = true;
@@ -643,6 +808,100 @@ struct Common {
     hold: f64,
 }
 
+/// 0 for a pass, 1 for a failure or an error, which is printed.
+fn status(r: Result<bool, String>) -> ExitCode {
+    match r {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("ironbgp-lab: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn soak_one(a: &ironbgp_lab::soak::run::Args) -> Result<bool, String> {
+    let (j, dir) = ironbgp_lab::soak::run::soak(a, &repo_root()?, None).await?;
+    ironbgp_lab::soak::run::summary(&j, &dir);
+    Ok(j.passed)
+}
+
+async fn soak_controls(
+    a: &ironbgp_lab::soak::run::Args,
+    faults: &[ironbgp_lab::soak::fault::Fault],
+    baseline: bool,
+) -> Result<bool, String> {
+    let all = ironbgp_lab::soak::fault::Fault::value_variants();
+    let faults = if faults.is_empty() { all } else { faults };
+    ironbgp_lab::soak::run::controls(a, &repo_root()?, faults, baseline).await
+}
+
+fn soak_judge(dir: &Path) -> Result<bool, String> {
+    use ironbgp_lab::soak::{judge, records};
+    let j = judge::judge(dir)?;
+    let plan = records::read_one(dir, records::PLAN)?;
+    print!("{}", judge::render(&plan, &j));
+    Ok(j.passed)
+}
+
+/// `ironbgp-lab records`: whether everything found was a valid record.
+async fn records(paths: &[PathBuf], commit: &str, export: Option<&Path>) -> Result<bool, String> {
+    let default = [std::env::var_os("IRONBGP_LAB_OUT")
+        .map_or_else(|| std::env::temp_dir().join("ironbgp-lab"), PathBuf::from)];
+    let mut found = summary::Found::default();
+    for p in if paths.is_empty() { &default } else { paths } {
+        found.read(p)?;
+    }
+    let repo = repo_root()?.display().to_string();
+    let rev = format!("{commit}^{{commit}}");
+    let commit = ironbgp_lab::evidence::output("git", &["-C", &repo, "rev-parse", &rev]).await?;
+    let commit = commit.trim();
+    print!("{}", summary::render(&found, commit));
+    if let Some(path) = export {
+        let (text, left) = summary::export(&found, commit)?;
+        new_file(path, text.as_bytes())?;
+        println!("\n{} record(s) in {}", text.lines().count(), path.display());
+        for run in left {
+            println!("left out, not on a topology of the repository: {run}");
+        }
+    }
+    Ok(found.bad.is_empty())
+}
+
+fn new_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    std::fs::File::create_new(path)
+        .and_then(|mut f| f.write_all(contents))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `ironbgp-lab record`.
+async fn record_again(dir: &Path, out: Option<&Path>) -> Result<bool, String> {
+    let out = out.map_or_else(|| dir.join(record::RECORD), Path::to_owned);
+    if out.exists() {
+        return Err(format!(
+            "{} exists; give a new file with --out",
+            out.display()
+        ));
+    }
+    let soak = if dir.join(ironbgp_lab::soak::records::PLAN).is_file() {
+        let judged = ironbgp_lab::soak::judge::judge(dir)?;
+        Some(serde_json::to_value(judged).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let by = record::judging_revision(&repo_root()?).await?;
+    let made = record::build(dir, &by, soak.as_ref())
+        .map_err(|e| format!("no valid record of {}: {e}", dir.display()))?;
+    record::write(&made, &out)?;
+    println!(
+        "{}: the run {}",
+        out.display(),
+        if made.passed { "passed" } else { "failed" }
+    );
+    Ok(true)
+}
+
 fn repo_root() -> Result<PathBuf, String> {
     let o = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -816,6 +1075,14 @@ async fn one_run(
     let lab = Lab::new(name.clone(), topology, env);
     let facts = scenario::environment(&settings, &lab).await;
     dir.write_json("run.json", &facts);
+    let identity = record::identify(
+        &settings.repo,
+        &settings.lab_dir.join("topology.clab.yml"),
+        &settings.speaker_image,
+        scenario::what(&settings),
+    )
+    .await?;
+    dir.write_json(record::IDENTITY, &identity);
     println!(
         "run {name}: control {control:?}, fault {fault:?}, evidence in {}",
         dir.root.display()
@@ -860,6 +1127,19 @@ async fn drive<R: Receiver + Sync>(run: &mut Run, router: &R) -> ironbgp_lab::ve
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Soak { soak } => status(soak_one(&soak).await),
+        Command::SoakControls {
+            soak,
+            fault,
+            no_baseline,
+        } => status(soak_controls(&soak, &fault, !no_baseline).await),
+        Command::Records {
+            paths,
+            commit,
+            export,
+        } => status(records(&paths, &commit, export.as_deref()).await),
+        Command::Record { dir, out } => status(record_again(&dir, out.as_deref()).await),
+        Command::SoakJudge { dir } => status(soak_judge(&dir)),
         Command::Run {
             common,
             control,
@@ -963,18 +1243,12 @@ async fn controls(common: &Common) -> ExitCode {
             .unwrap_or_default();
         cases.push((name, c, None));
     }
-    for f in [
-        Fault::KillSender,
-        Fault::KillSink,
-        Fault::KillCapture,
-        Fault::KillFibmon,
-        Fault::SkipAssertion,
-    ] {
+    for f in Fault::value_variants() {
         let name = f
             .to_possible_value()
             .map(|v| v.get_name().to_owned())
             .unwrap_or_default();
-        cases.push((name, Control::None, Some(f)));
+        cases.push((name, Control::None, Some(*f)));
     }
     let mut table = Vec::new();
     let mut ok = true;

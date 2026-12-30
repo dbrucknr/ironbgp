@@ -1,9 +1,9 @@
 # Re-run: soak --reproduce tools/ironbgp-loadtest/fixtures/batch-larger-than-update-channel.toml
 hook = "batch-larger-than-update-channel"
 issue = "#281"
-summary = "One OriginateRoutes call with 1000 routes whose attributes all differ, so each needs its own UPDATE, to three observers that are reading."
-expected = "Every observer receives all 1000 routes on the session it already had, none of which is reset, and the daemon's queues are full at least once meanwhile, which shows the batch exceeded them (PR #379: the batch waits for room)."
-observed = "At 2c7709a: observer-ebgp's session stayed up with 744 of the 1000 routes missing."
+summary = "One OriginateRoutes call with 1000 routes whose attributes all differ, so each needs its own UPDATE, while one of three observers is not reading and its queue is already full."
+expected = "Every observer receives all 1000 routes on the session it already had, none of which is reset: two at once, and the one that stopped reading once it reads again (PR #379: the batch waits for room). If its queue could not be filled, the run ends PRECONDITION NOT MET (#609)."
+observed = "At 2c7709a, with all three observers reading: observer-ebgp's session stayed up with 744 of the 1000 routes missing."
 daemon_config = """
 [daemon]
 local_as = 64500

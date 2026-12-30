@@ -1,0 +1,44 @@
+# How the checks reach the daemon from its own host, from the setup's own keys.
+ironbgp_management: "{{ ironbgp_daemon.management | default({}) }}"
+# A listener on every address is reached on loopback.
+ironbgp_wildcards: {"0.0.0.0": "127.0.0.1", "::": "::1"}
+ironbgp_management_host: "{{ ironbgp_management.address | default('127.0.0.1') }}"
+ironbgp_health_host: "{{ ironbgp_daemon.health_address | default('127.0.0.1') }}"
+ironbgp_management_url: >-
+  {{ 'https' if ironbgp_management.tls is defined else 'http' }}://{{
+  ironbgp_wildcards[ironbgp_management_host] | default(ironbgp_management_host)
+  | regex_replace('^(.*:.*)$', '[\1]') }}:{{ ironbgp_daemon.grpc_port | default(50051) }}
+ironbgp_health_url: >-
+  http://{{ ironbgp_wildcards[ironbgp_health_host] | default(ironbgp_health_host)
+  | regex_replace('^(.*:.*)$', '[\1]') }}:{{ ironbgp_daemon.health_port | default(0) }}
+ironbgp_metrics_host: "{{ ironbgp_daemon.metrics_address | default('127.0.0.1') }}"
+ironbgp_metrics_url: >-
+  http://{{ ironbgp_wildcards[ironbgp_metrics_host] | default(ironbgp_metrics_host)
+  | regex_replace('^(.*:.*)$', '[\1]') }}:{{ ironbgp_daemon.metrics_port | default(0) }}
+# Only what is given: `ironbgp` reads each key from IRONBGP_<KEY>.
+ironbgp_client_all: "{{ {'address': ironbgp_management_url} | combine(ironbgp_client) }}"
+ironbgp_client_environment: >-
+  {{ dict(ironbgp_client_all.keys() | map('upper') | map('regex_replace', '^', 'IRONBGP_')
+  | zip(ironbgp_client_all.values())) }}
+
+# Runs a command as ironbgpd.service would: its user and what it may see. Each
+# property is in files/ironbgpd.service too (a test compares them).
+ironbgp_as_the_service:
+  - systemd-run
+  - --quiet
+  - --wait
+  - --pipe
+  # Not kept by systemd as a failed unit when the check refuses.
+  - --collect
+  - --property=User=ironbgpd
+  - --property=Group=ironbgpd
+  - --property=NoNewPrivileges=yes
+  - --property=ProtectSystem=strict
+  - --property=ProtectHome=yes
+  - --property=PrivateTmp=yes
+  - --property=ReadWritePaths=/etc/ironbgpd
+  - --property=ReadWritePaths=/var/lib/ironbgpd
+ironbgp_check:
+  - "/opt/ironbgp/{{ ironbgp_version }}/bin/ironbgpd"
+  - check
+  - /etc/ironbgpd/ironbgpd.toml

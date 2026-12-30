@@ -16,7 +16,9 @@
 //!
 //! # What Linux does with a key on a listening socket
 //!
-//! From `net/ipv4/tcp_ipv4.c` and `net/ipv4/tcp.c`:
+//! From `net/ipv4/tcp_ipv4.c` and `net/ipv4/tcp.c`. `net/ipv6/tcp_ipv6.c` does
+//! the same for IPv6 in the functions named `tcp_v6_` (`tcp_v6_rcv`,
+//! `tcp_v6_parse_md5_keys`, `tcp_v6_syn_recv_sock`), with a `prefixlen` of 128:
 //!
 //! - `tcp_v4_rcv` runs `tcp_inbound_hash` on every segment for the listening
 //!   socket before the handshake code sees it. An unsigned segment from an
@@ -76,6 +78,14 @@
 //! causes a replacement: added or rotated keys, not removals and not keys
 //! that could not be installed.
 //!
+//! The new socket cannot be bound before the old one is shut down: Linux
+//! refuses a second bind to the address of a listening socket, `SO_REUSEADDR`
+//! or not (`inet_csk_bind_conflict`), and `SO_REUSEPORT` is ruled out above.
+//! Nor can the old one be set listening again if the bind fails: a connection
+//! from before the key change, still on its way to the queue, would then be
+//! accepted. So after a failed bind nothing listens until a retry succeeds.
+//! [`BgpListener::on_replacement`] reports both.
+//!
 //! # Connections accepted around a key change
 //!
 //! Each connection [`BgpListener::accept`] returns carries an [`AuthStamp`]:
@@ -97,7 +107,11 @@
 //!   [`ListenerKeys::set_peer`] returns an error. The kernel does not drop
 //!   them, so the handshake completes, but no byte of BGP is read.
 //! - `BestEffort`: the peer's connections are accepted unauthenticated, with
-//!   a warning each time.
+//!   a warning.
+//!
+//! Each such connection is counted. The peer decides how often it connects, so
+//! the warnings about it are bounded: a few each hour in full, and a summary of
+//! the rest.
 //!
 //! # Address families
 //!
@@ -106,6 +120,11 @@
 //! peer only ever reaches the IPv4 listener, which is the one that holds its
 //! key. A connection whose address family differs from the listener's is
 //! rejected.
+//!
+//! Peers are told apart by address, without a scope, and so are the kernel's
+//! keys: a link-local peer's key applies to that address on every link. A
+//! connection from an IPv4-mapped peer (`::ffff:a.b.c.d`) arrives over IPv4,
+//! at the IPv4 listener, as `a.b.c.d`; it is not that peer's.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -117,7 +136,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
+use super::refusal_log::{ListenerLog, warn_or_debug};
 use super::tcp_md5::{
     KernelTcpMd5, Md5Enforcement, TcpMd5Auth, TcpMd5Error, TcpMd5Port, TcpMd5Unsupported,
 };
@@ -714,7 +735,12 @@ pub struct BgpListener<P: TcpMd5Port = KernelTcpMd5> {
     notify: Arc<Notify>,
     /// Admitted connections taken off the old socket while replacing it.
     ready: VecDeque<Inbound>,
+    log: ListenerLog,
+    on_replacement: Option<ReplacementObserver>,
 }
+
+/// See [`BgpListener::on_replacement`].
+type ReplacementObserver = Box<dyn FnMut(Result<(), &io::Error>) + Send + Sync>;
 
 impl<P: TcpMd5Port> fmt::Debug for BgpListener<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -751,7 +777,31 @@ impl<P: TcpMd5Port> BgpListener<P> {
             keys,
             notify,
             ready: VecDeque::new(),
+            log: ListenerLog::default(),
+            on_replacement: None,
         })
+    }
+
+    /// Calls `observer` with the outcome of every attempt to replace the
+    /// socket after a key change, as it happens. After an error nothing
+    /// listens at the address until an attempt succeeds; each
+    /// [`accept`](Self::accept) makes one. `accept`'s own result is not
+    /// enough to tell: it hands over connections taken off the old socket
+    /// before it returns the error, and a later success only shows once
+    /// somebody connects.
+    pub fn on_replacement(
+        &mut self,
+        observer: impl FnMut(Result<(), &io::Error>) + Send + Sync + 'static,
+    ) {
+        self.on_replacement = Some(Box::new(observer));
+    }
+
+    /// Whether there is a listening socket: `false` from a failed replacement
+    /// until one succeeds. An error from [`accept`](Self::accept) while this
+    /// is `true` is about one connection or the process's resources.
+    #[must_use]
+    pub fn is_listening(&self) -> bool {
+        self.listener.is_some()
     }
 
     /// The local address the socket is bound to.
@@ -769,9 +819,9 @@ impl<P: TcpMd5Port> BgpListener<P> {
 
     /// The next connection that the key table admits.
     ///
-    /// Connections it rejects are closed and logged. Connections from a
-    /// best-effort peer whose key cannot be enforced are returned, with a
-    /// warning. Cancel-safe: a connection taken off the queue is kept for
+    /// Connections it rejects are closed, counted and logged. Connections from
+    /// a best-effort peer whose key cannot be enforced are returned, counted
+    /// and logged too. Cancel-safe: a connection taken off the queue is kept for
     /// the next call.
     ///
     /// # Errors
@@ -788,7 +838,9 @@ impl<P: TcpMd5Port> BgpListener<P> {
                 if self.is_current(&inbound) {
                     return Ok(inbound);
                 }
-                tracing::warn!(
+                let in_full = self.log.refused(inbound.peer.ip(), Instant::now());
+                warn_or_debug!(
+                    in_full,
                     peer = %inbound.peer,
                     "rejecting inbound BGP connection: its TCP MD5 key changed after it was accepted"
                 );
@@ -801,9 +853,13 @@ impl<P: TcpMd5Port> BgpListener<P> {
             let Some(listener) = &self.listener else {
                 continue;
             };
+            let summary_due = self.log.summary_due();
             tokio::select! {
                 biased;
                 () = self.notify.notified() => {}
+                // Ahead of `accept`, so that a flood cannot put it off.
+                () = tokio::time::sleep_until(summary_due.unwrap_or_else(Instant::now)),
+                    if summary_due.is_some() => self.log.summarise(summary_due),
                 accepted = listener.accept() => {
                     let (stream, addr) = accepted?;
                     if let Some(stamp) = self.admit(addr) {
@@ -834,10 +890,14 @@ impl<P: TcpMd5Port> BgpListener<P> {
         }
         // Drops the table's duplicate descriptor, so the old socket closes.
         self.keys.detach(self.family);
-        let new = bind_socket(self.addr, &self.keys, &self.notify)?;
-        tracing::debug!(addr = %self.addr, "replaced BGP listening socket after a TCP MD5 key change");
-        self.listener = Some(new);
-        Ok(())
+        let bound = bind_socket(self.addr, &self.keys, &self.notify).map(|new| {
+            tracing::debug!(addr = %self.addr, "replaced BGP listening socket after a TCP MD5 key change");
+            self.listener = Some(new);
+        });
+        if let Some(observer) = &mut self.on_replacement {
+            observer(bound.as_ref().copied());
+        }
+        bound
     }
 
     /// Takes up to [`MAX_QUEUED`] connections off `old`'s queue, keeping the
@@ -868,32 +928,35 @@ impl<P: TcpMd5Port> BgpListener<P> {
                             "dropping inbound BGP connection"),
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => {
-                    tracing::warn!(error = %e, "BGP listener accept error before replacing the socket");
-                    return;
-                }
+                Err(e) => match QueuedAccept::after_error(e.kind()) {
+                    QueuedAccept::Drained => return,
+                    QueuedAccept::Retry => {}
+                    QueuedAccept::Failed => {
+                        tracing::warn!(error = %e, "BGP listener accept error before replacing the socket");
+                        return;
+                    }
+                },
             }
         }
     }
 
     /// The stamp of a connection from `addr` that may be used, or `None`.
-    /// Logs rejections.
-    fn admit(&self, addr: SocketAddr) -> Option<AuthStamp> {
+    /// Counts and logs rejections.
+    fn admit(&mut self, addr: SocketAddr) -> Option<AuthStamp> {
         if AddressFamily::of(addr.ip()) != self.family {
-            tracing::warn!(peer = %addr, "rejecting inbound connection: wrong address family");
+            // The kernel hands over none: an IPv6 socket is `IPV6_V6ONLY`. The
+            // host need not be a configured peer, so as for any other that is
+            // not, the line is at DEBUG.
+            tracing::debug!(peer = %addr, "rejecting inbound connection: wrong address family");
             return None;
         }
         let (admission, stamp) = self.keys.screen(addr.ip());
         match admission {
             Admission::Unkeyed | Admission::Authenticated => Some(stamp),
             Admission::Unauthenticated(why) => {
-                tracing::warn!(
+                let in_full = self.log.unauthenticated(addr.ip(), Instant::now());
+                warn_or_debug!(
+                    in_full,
                     peer = %addr,
                     reason = why.label(),
                     "accepting inbound BGP connection WITHOUT TCP MD5 authentication \
@@ -902,15 +965,46 @@ impl<P: TcpMd5Port> BgpListener<P> {
                 Some(stamp)
             }
             Admission::Rejected(why) => {
-                tracing::warn!(peer = %addr, "rejecting inbound BGP connection: {why}");
+                let in_full = self.log.refused(addr.ip(), Instant::now());
+                warn_or_debug!(
+                    in_full,
+                    peer = %addr,
+                    "rejecting inbound BGP connection: {why}"
+                );
                 None
             }
         }
     }
 }
 
+/// What [`BgpListener::take_queued`] does after `accept` on the socket being
+/// replaced fails. The old socket's queue is discarded as soon as the drain
+/// ends, so only an empty queue or a hard error may end it: a transient error
+/// (accept(2): `ECONNABORTED`, a connection reset while queued; `EINTR`)
+/// must move on to the next queued connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedAccept {
+    /// The queue is empty.
+    Drained,
+    /// This connection is gone; the rest of the queue is still there.
+    Retry,
+    /// The socket failed; stop and log it.
+    Failed,
+}
+
+impl QueuedAccept {
+    fn after_error(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::WouldBlock => Self::Drained,
+            io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted => Self::Retry,
+            _ => Self::Failed,
+        }
+    }
+}
+
 impl<P: TcpMd5Port> Drop for BgpListener<P> {
     fn drop(&mut self) {
+        self.log.summarise(None);
         self.keys.detach(self.family);
     }
 }

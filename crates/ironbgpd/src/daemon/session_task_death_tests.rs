@@ -90,6 +90,11 @@ impl BgpTransport for Wire {
     fn into_split(self) -> (PanickingReader, Writer) {
         (self.reader, self.writer)
     }
+
+    /// The loopback socket's own address, as a TCP session reports it.
+    fn local_addr(&self) -> Option<std::net::IpAddr> {
+        self.writer.io.local_addr().ok().map(|a| a.ip())
+    }
 }
 
 impl BgpReader for PanickingReader {
@@ -330,6 +335,7 @@ fn peer_config(address: IpAddr, remote_as: u32) -> config::PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -576,7 +582,7 @@ async fn a_dead_session_task_of_a_graceful_restart_peer_retains_its_routes() {
         let s = daemon.state.read().await;
         let nlri: Nlri<Ipv4Addr> = PREFIX.parse().unwrap();
         let route = s.rib.loc_rib.best(&nlri).expect("the route was deleted");
-        assert_eq!(route.staleness, ironbgp_rib::Staleness::GrStale);
+        assert_eq!(route.staleness(), ironbgp_rib::Staleness::GrStale);
     }
     assert!(
         observer
@@ -604,7 +610,7 @@ async fn a_dead_session_task_of_a_graceful_restart_peer_retains_its_routes() {
                 && s.rib
                     .loc_rib
                     .best(&nlri)
-                    .is_some_and(|r| r.staleness == ironbgp_rib::Staleness::Fresh)
+                    .is_some_and(|r| r.staleness() == ironbgp_rib::Staleness::Fresh)
         })
         .await;
 }
@@ -927,4 +933,73 @@ async fn a_peer_removed_before_the_install_gets_no_replacement() {
     .await;
     assert!(!stop_senders.lock().unwrap().contains_key(&DOOMED));
     assert_eq!(starts(&mut command_rx), 0);
+}
+
+/// ADR-080, issue #623: the lines about an idle-hold that ended and about a
+/// replacement that was refused or could not be started are logged with the
+/// state lock released.
+#[tokio::test(flavor = "current_thread")]
+async fn replacement_and_idle_hold_lines_are_logged_with_the_lock_released() {
+    let (state, stop_senders) = held_dead_peer(Duration::ZERO).await;
+    let (states, _guard) = crate::log_capture::capture_lock_state(&state);
+    let (commands, _command_rx) = mpsc::channel(8);
+    stop_senders.lock().unwrap().insert(DOOMED, commands);
+    super::event_loop::on_max_prefix_idle_expired(&state, &stop_senders).await;
+    states.assert_released("max-prefix idle-hold expired");
+
+    let install = async || {
+        // Its session is gone: the start fails.
+        let (commands, command_rx) = mpsc::channel(8);
+        drop(command_rx);
+        let (_events_tx, events) = mpsc::channel(1);
+        super::peer::install_replacement(
+            DOOMED,
+            Recorded {
+                commands,
+                _events: events,
+            },
+            vec![],
+            &state,
+            &stop_senders,
+            &RwLock::new(HashMap::new()),
+            &mpsc::channel(8).0,
+        )
+        .await;
+    };
+    install().await;
+    states.assert_released("could not start the replacement session");
+    state.write().await.pending_removal.insert(DOOMED);
+    install().await;
+    states.assert_released("peer removed before its replacement");
+}
+
+const LOGGED_TEST: &str =
+    "daemon::session_task_death_tests::a_session_task_panic_is_one_line_with_the_peer";
+
+/// ADR-098: the panic is one whole ERROR line with where it was, in the
+/// session's span, so it names the peer; and, as without the hook, the process
+/// goes on and the task is replaced (ADR-032). In a child process, which has
+/// the daemon's own log.
+#[test]
+fn a_session_task_panic_is_one_line_with_the_peer() {
+    use crate::panic_hook::tests::{child, location, run, scenario, the_report};
+    if scenario().is_some() {
+        let _flush = crate::start_log();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut daemon = Daemon::start(0, |s| s.session_restarts.set_backoff(QUICK)).await;
+            let (mut doomed, _observer) = daemon.establish_both(vec![]).await;
+            doomed.kill().await;
+            daemon.next_spawn(DOOMED).await;
+        });
+        crate::log_output::exit(0);
+    }
+    let ended = run(child(LOGGED_TEST, "session"));
+    assert_eq!(ended.status.code(), Some(0), "{}", ended.stderr);
+    let source = include_str!("session_task_death_tests.rs");
+    let injected = "assert!(\n            !(msg.is_some()";
+    let report = the_report(&ended.stdout, &location(file!(), source, injected));
+    assert!(report.contains("session{peer=192.0.2.1 "), "{report}");
+    assert!(report.contains("injected session task panic"), "{report}");
+    assert_eq!(ended.stderr, "");
 }

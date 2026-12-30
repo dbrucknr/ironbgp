@@ -306,7 +306,7 @@ fn test_route_carries_peer_bgp_id_from_established_session() {
         .best(&nlri("192.0.2.0/24"))
         .expect("route must be installed");
     assert_eq!(
-        route.peer_bgp_id,
+        route.peer_bgp_id(),
         Some(peer_bgp_id),
         "Route::peer_bgp_id must be populated from rib.peer_bgp_ids at \
          ingest time, so RFC 4271 §9.1.2.2 step (f) has real data to compare"
@@ -868,6 +868,7 @@ fn invariant_reflects_parity_after_add_peer() {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,

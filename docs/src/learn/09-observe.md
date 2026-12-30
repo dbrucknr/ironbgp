@@ -66,7 +66,7 @@ The health record lives in
 
 - **live** is true while no failure has been recorded. A failure is
   recorded when a required task ends (`fn lose`) or startup fails; the
-  process then exits with status 1.
+  process then exits with status 1, within about 2 seconds.
 - **ready** is live, plus no reason in `not_ready`. The reasons are:
   `starting` (startup has not finished), `event_loop_unresponsive` (the event
   loop has not beaten its heartbeat for more than `EVENT_LOOP_STALL_AFTER`,
@@ -128,13 +128,17 @@ to learn first, with the function that sets each:
 | `ironbgpd_health_ready` | `fn publish_health` | 1 while `/readyz` would say 200 |
 | `ironbgpd_health_unmet_requirement{reason}`, `ironbgpd_health_degraded{reason}` | `fn publish_health` | 1 while that red / amber light is on |
 | `ironbgpd_bgp_session_up{peer}` | `fn on_session_established`, `fn on_session_terminated` | 1 while the session is Established |
+| `ironbgpd_peer_condition{peer,condition}` | `fn set_peer_condition` | 1 while that is wrong with the peer: `peer_down`, no session for `peer_down_after`; `peer_flapping`, its sessions keep ending; `peer_not_taking_updates`, it has stopped acknowledging what it is sent; `peer_urgent_changes_waiting`, a single or urgent change is not getting out to it |
+| `ironbgpd_bgp_session_without_capabilities{peer}` | `fn set_session_without_capabilities` | 1 while the session is up without BGP capabilities, which the peer refused: IPv4 unicast only |
 | `ironbgpd_bgp_sessions_terminated_total{peer,reason}` | `fn on_session_terminated` | how sessions ended; `reason` is one of `unclean`, `notification`, `notification_sent`, `operator_stop`, `send_hold_timer_expired` (`fn termination_reason_label`) |
 | `ironbgpd_bgp_originated_routes{afi}` | `fn update_originated_routes` | routes the API has asked this daemon to originate |
+| `ironbgpd_originated_route_limit{afi}`, `ironbgpd_originated_routes_refused_total{afi}` | `fn init_originated_limit`, `fn on_originated_routes_refused` | the most routes the API may originate, when set, and the new routes refused at that limit |
 | `ironbgpd_bgp_loc_rib_prefixes{afi}` | `fn set_loc_rib_sizes` | best routes held, per address family |
 | `ironbgpd_bgp_adj_rib_out_prefixes{peer}` | `fn set_adj_rib_out` | routes in that peer's outbox |
 | `ironbgpd_bgp_outbound_pending_prefixes`, `ironbgpd_bgp_outbound_oldest_pending_seconds` | `fn set_outbound_pending` | routes owed to a peer and not yet queued, and how long the oldest has waited |
 | `ironbgpd_watch_routes_pending_prefixes` | `fn add_watch_routes_pending` | prefixes changed and not yet sent to `WatchRoutes` clients, over all of them: how far behind slow watchers are |
-| `ironbgpd_watch_lagged_total{stream}` | `fn on_watch_lagged` | `WatchPeers` streams ended with `DATA_LOSS` for falling more than 1,024 events behind |
+| `ironbgpd_log_lines_dropped_total{reason}`, `ironbgpd_log_queue_bytes` | `fn set_log_queue` | log lines lost, and bytes of them waiting, because standard output is not being read or cannot be written |
+| `ironbgpd_panics_total` | `fn set_panics` | panics since the start, each one a defect and a line `ironbgpd panicked` in the log |
 | `ironbgpd_sessions_held`, `ironbgpd_replay_incomplete` | `fn set_sessions_held`, `fn set_replay_incomplete` | the replay hold is on; `CompleteReplay` has not come yet. Both exist only when `replay_timeout` is set |
 | `ironbgp_session_close_drain_expired_total` | the session crate | a stop wrote its NOTIFICATION but could not confirm the peer read it (chapter 7) |
 
@@ -174,7 +178,8 @@ Lines worth recognising, and where each is written:
 The last row is worth memorising. A stop always ends with one of those
 lines, and the line names the shutdown mode and what happened to sessions
 and kernel routes. A process that ends with none of them did not stop: it
-crashed, was killed, or lost a required task.
+crashed, was killed, or lost a required task (the last line is then
+`ironbgpd exiting`, with the task).
 
 ## The CLI: look out of the window
 
@@ -272,7 +277,8 @@ curl -s http://127.0.0.1:9179/metrics | grep -E '^ironbgpd_(health_ready|bgp_ses
 
 <details><summary>Answer</summary>
 
-`check` prints `ironbgpd.toml: ok (1 peer, 0 warnings)`. Then:
+`check` prints `ironbgpd.toml: ok (1 peer, 2 warnings)`: no limit on originated
+routes, and no Graceful Restart, neither needed here. Then:
 
 ```text
 {"status":"ok","live":true,"ready":true,"failed":[],"not_ready":[],"degraded":[]}

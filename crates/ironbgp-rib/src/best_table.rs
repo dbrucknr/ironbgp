@@ -32,105 +32,212 @@
 
 use std::collections::BTreeSet;
 use std::ops::Bound;
-use std::sync::Arc;
 
 use ahash::AHashMap;
 use ipnetx::interfaces::IpAddress;
+use ironbgp_types::NextHop;
 
-use crate::{canonical::CanonicalNlri, peer::PeerId, route::Route};
+use smallvec::SmallVec;
+
+use crate::{
+    canonical::CanonicalNlri,
+    peer_slots::PeerIdx,
+    records::AttrRecord,
+    route::Staleness,
+    route_ref::{RouteRef, SharedRoute},
+};
+
+/// One peer's candidate for a prefix, which the table holds as the key.
+#[derive(Clone)]
+struct Candidate {
+    peer: PeerIdx,
+    /// Whether the route it was made from was stale. Not in the record, which
+    /// routes that are not stale may share (ADR-113).
+    staleness: Staleness,
+    record: AttrRecord,
+}
+
+impl Candidate {
+    fn new<A: IpAddress>(peer: PeerIdx, route: SharedRoute<A>) -> Self {
+        // Destructured so that a new field must be placed here.
+        let SharedRoute {
+            nlri: _,
+            staleness,
+            record,
+        } = route;
+        #[cfg(test)]
+        let staleness = if crate::mutants::active(crate::mutants::Mutant::CandidateNotStale) {
+            Staleness::Fresh
+        } else {
+            staleness
+        };
+        Self {
+            peer,
+            staleness,
+            record,
+        }
+    }
+
+    fn view<A: IpAddress>(&self, key: CanonicalNlri<A>) -> RouteRef<'_, A> {
+        #[cfg(test)]
+        if self.record.defects().is_stale() {
+            return RouteRef::new(key.nlri(), Staleness::GrStale, self.record.attrs());
+        }
+        RouteRef::new(key.nlri(), self.staleness, self.record.attrs())
+    }
+}
 
 /// One prefix's candidate routes, one per peer, and which of them is
 /// selected.
 ///
-/// The winner is an index into the routes rather than a [`PeerId`]: four
-/// bytes (in what was padding of the map's bucket) instead of eighteen.
-/// Removing a candidate moves the last one into its place, and
-/// [`remove`](Self::remove) moves the index with it.
+/// They are held without the prefix, which the table has as its key: a method
+/// that hands out a route is given it. Each candidate names its peer by its [`PeerIdx`] in the Loc-RIB's
+/// [`PeerSlots`](crate::peer_slots::PeerSlots): 4 bytes, so a candidate is
+/// 16 bytes, not the 32 a [`PeerId`](crate::PeerId) made it (ADR-105). The
+/// first candidate is stored inline, so a prefix with one candidate, as most
+/// have, needs no allocation of its own.
+///
+/// The winner is an index into the routes rather than a peer, in what would
+/// otherwise be padding; [`NO_WINNER`] when there is none. Removing a
+/// candidate moves the last one into its place, and [`remove`](Self::remove)
+/// moves the index with it.
 #[derive(Clone)]
-pub(crate) struct Candidates<A: IpAddress> {
-    routes: Vec<(PeerId, Arc<Route<A>>)>,
-    /// Index into `routes` of the selected candidate. Written only by
-    /// [`BestTable::set`] and kept pointing at the same route by
-    /// [`remove`](Self::remove).
-    winner: Option<u32>,
+pub(crate) struct Candidates {
+    routes: SmallVec<[Candidate; 1]>,
+    /// Index into `routes` of the selected candidate, or [`NO_WINNER`].
+    /// Written only by [`BestTable::set`] and kept pointing at the same
+    /// route by [`remove`](Self::remove).
+    winner: u32,
 }
 
-impl<A: IpAddress> Candidates<A> {
+/// No candidate is selected.
+const NO_WINNER: u32 = u32::MAX;
+
+impl Candidates {
     /// The candidates, in no particular order.
-    pub(crate) fn routes(&self) -> &[(PeerId, Arc<Route<A>>)] {
-        &self.routes
+    pub(crate) fn routes<A: IpAddress>(
+        &self,
+        key: CanonicalNlri<A>,
+    ) -> impl ExactSizeIterator<Item = (PeerIdx, RouteRef<'_, A>)> + Clone {
+        self.routes.iter().map(move |c| (c.peer, c.view(key)))
+    }
+
+    /// The peers of [`routes`](Self::routes).
+    pub(crate) fn peers(&self) -> impl Iterator<Item = PeerIdx> + '_ {
+        self.routes.iter().map(|c| c.peer)
+    }
+
+    /// The peer of the `i`th of [`routes`](Self::routes). Test builds select
+    /// over stand-ins (see `select` in `loc_rib.rs`) and do not call it.
+    #[cfg(not(test))]
+    pub(crate) fn peer_at(&self, i: usize) -> PeerIdx {
+        self.routes[i].peer
+    }
+
+    /// Whether any candidate's `NEXT_HOP` is `next_hop`.
+    pub(crate) fn uses(&self, next_hop: NextHop) -> bool {
+        self.routes
+            .iter()
+            .any(|c| c.record.attrs().next_hop == Some(next_hop))
+    }
+
+    fn winner_index(&self) -> Option<usize> {
+        (self.winner != NO_WINNER).then_some(self.winner as usize)
     }
 
     /// The peer whose candidate is selected.
-    pub(crate) fn winner(&self) -> Option<PeerId> {
-        self.selected().map(|(peer, _)| peer)
+    pub(crate) fn winner(&self) -> Option<PeerIdx> {
+        self.winner_index().map(|i| self.routes[i].peer)
     }
 
-    /// The selected candidate and its peer.
-    pub(crate) fn selected(&self) -> Option<(PeerId, &Route<A>)> {
-        self.winner.map(|i| {
-            let (peer, route) = &self.routes[i as usize];
-            (*peer, route.as_ref())
-        })
+    /// The selected candidate.
+    pub(crate) fn selected<A: IpAddress>(&self, key: CanonicalNlri<A>) -> Option<RouteRef<'_, A>> {
+        self.winner_index().map(|i| self.routes[i].view(key))
     }
 
     /// `peer`'s candidate, if it has one.
-    pub(crate) fn get(&self, peer: PeerId) -> Option<&Route<A>> {
+    pub(crate) fn get<A: IpAddress>(
+        &self,
+        key: CanonicalNlri<A>,
+        peer: PeerIdx,
+    ) -> Option<RouteRef<'_, A>> {
         self.routes
             .iter()
-            .find(|(p, _)| *p == peer)
-            .map(|(_, r)| r.as_ref())
+            .find(|c| c.peer == peer)
+            .map(|c| c.view(key))
     }
 
-    /// Stores `route` as `peer`'s candidate and returns the one it replaces.
-    /// Leaves the winner's index on the same peer.
-    pub(crate) fn upsert(&mut self, peer: PeerId, route: Arc<Route<A>>) -> Option<Arc<Route<A>>> {
-        if let Some(slot) = self.routes.iter_mut().find(|(p, _)| *p == peer) {
-            Some(std::mem::replace(&mut slot.1, route))
+    /// Whether `peer` has a candidate.
+    pub(crate) fn has(&self, peer: PeerIdx) -> bool {
+        self.peers().any(|p| p == peer)
+    }
+
+    /// Stores `route` as `peer`'s candidate and returns the attributes of the
+    /// one it replaces. Leaves the winner's index on the same peer.
+    pub(crate) fn upsert<A: IpAddress>(
+        &mut self,
+        peer: PeerIdx,
+        route: SharedRoute<A>,
+    ) -> Option<AttrRecord> {
+        let candidate = Candidate::new(peer, route);
+        if let Some(slot) = self.routes.iter_mut().find(|c| c.peer == peer) {
+            Some(std::mem::replace(slot, candidate).record)
         } else {
-            // A first `push` would reserve room for four; most prefixes have
-            // one candidate.
+            // Growing would reserve room for twice as many; most prefixes
+            // have one or two candidates.
             self.routes.reserve_exact(1);
-            self.routes.push((peer, route));
+            self.routes.push(candidate);
             None
         }
     }
 
-    /// Removes `peer`'s candidate, if it has one. If it was the winner, the
-    /// prefix is left with none until the caller re-runs selection and
-    /// calls [`BestTable::set`] with the winner it read before.
-    pub(crate) fn remove(&mut self, peer: PeerId) -> Option<Arc<Route<A>>> {
-        let i = self.routes.iter().position(|(p, _)| *p == peer)?;
-        let (_, route) = self.routes.swap_remove(i);
+    /// Removes `peer`'s candidate, if it has one, and returns its attributes.
+    /// If it was the winner, the prefix is left with none until the caller
+    /// re-runs selection and calls [`BestTable::set`] with the winner it read
+    /// before.
+    pub(crate) fn remove(&mut self, peer: PeerIdx) -> Option<AttrRecord> {
+        let i = self.routes.iter().position(|c| c.peer == peer)?;
+        let removed = self.routes.swap_remove(i);
         let last = self.routes.len();
-        self.winner = match self.winner.map(|w| w as usize) {
-            Some(w) if w == i => None,
+        self.winner = match self.winner_index() {
+            Some(w) if w == i => NO_WINNER,
             // `swap_remove` moved the last candidate into `i`.
-            Some(w) if w == last => Some(index(i)),
-            other => other.map(index),
+            Some(w) if w == last => index(i),
+            Some(w) => index(w),
+            None => NO_WINNER,
         };
+        // Back inline once one candidate is left.
         self.routes.shrink_to_fit();
-        Some(route)
+        Some(removed.record)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.routes.is_empty()
     }
+
+    /// Whether the routes are held inline, with no allocation of their own.
+    #[cfg(test)]
+    pub(crate) fn inline(&self) -> bool {
+        !self.routes.spilled()
+    }
 }
 
-impl<A: IpAddress> Default for Candidates<A> {
+impl Default for Candidates {
     fn default() -> Self {
         Self {
-            routes: Vec::new(),
-            winner: None,
+            routes: SmallVec::new(),
+            winner: NO_WINNER,
         }
     }
 }
 
 /// A candidate index as stored. A prefix has at most one candidate per peer,
-/// so it fits.
+/// so it fits, below [`NO_WINNER`].
 fn index(i: usize) -> u32 {
-    u32::try_from(i).expect("fewer than 2^32 candidates for one prefix")
+    u32::try_from(i)
+        .ok()
+        .filter(|&i| i != NO_WINNER)
+        .expect("fewer than 2^32 - 1 candidates for one prefix")
 }
 
 /// Per-peer win counts and the prefixes with a winner, in order.
@@ -139,7 +246,7 @@ pub(crate) struct BestTable<A: IpAddress> {
     /// Number of prefixes each peer currently wins. A peer that wins nothing
     /// has no entry (counts never sit at zero), so the map is bounded by the
     /// number of peers, not by table size.
-    wins: AHashMap<PeerId, usize>,
+    wins: AHashMap<PeerIdx, usize>,
     /// The prefixes with a winner, in ascending order: what a resumable walk
     /// steps through ([`after`](Self::after)).
     order: BTreeSet<CanonicalNlri<A>>,
@@ -163,11 +270,11 @@ impl<A: IpAddress> BestTable<A> {
     pub(crate) fn set(
         &mut self,
         key: CanonicalNlri<A>,
-        entry: &mut Candidates<A>,
-        previous: Option<PeerId>,
+        entry: &mut Candidates,
+        previous: Option<PeerIdx>,
         winner: Option<usize>,
     ) {
-        entry.winner = winner.map(index);
+        entry.winner = winner.map_or(NO_WINNER, index);
         let next = entry.winner();
         if previous == next {
             return;
@@ -185,7 +292,7 @@ impl<A: IpAddress> BestTable<A> {
         }
     }
 
-    fn decrement(&mut self, peer: PeerId) {
+    fn decrement(&mut self, peer: PeerIdx) {
         if let Some(count) = self.wins.get_mut(&peer) {
             *count -= 1;
             if *count == 0 {
@@ -195,7 +302,7 @@ impl<A: IpAddress> BestTable<A> {
     }
 
     /// Number of prefixes for which `peer` is the winner. O(1).
-    pub(crate) fn win_count(&self, peer: PeerId) -> usize {
+    pub(crate) fn win_count(&self, peer: PeerIdx) -> usize {
         self.wins.get(&peer).copied().unwrap_or(0)
     }
 
@@ -227,7 +334,7 @@ impl<A: IpAddress> BestTable<A> {
     /// [`win_count`](Self::win_count).
     pub(crate) fn consistent_with(
         &self,
-        candidates: &crate::growing::GrowingMap<CanonicalNlri<A>, Candidates<A>>,
+        candidates: &crate::growing::GrowingMap<CanonicalNlri<A>, Candidates>,
     ) -> bool {
         let mut counts = AHashMap::new();
         let mut with_winner = 0;
@@ -244,6 +351,15 @@ impl<A: IpAddress> BestTable<A> {
     }
 }
 
+// ADR-105: the inline candidate keeps the map bucket the size it was with a
+// `Vec` and an `Option<u32>` winner. The sizes are those of 64-bit pointers;
+// with 32-bit ones both are smaller.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Candidates>() == 32);
+    assert!(std::mem::size_of::<Candidate>() == 16);
+};
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
@@ -253,20 +369,20 @@ mod tests {
     use super::*;
     use crate::RouteBuilder;
 
-    fn peer(n: u8) -> PeerId {
-        PeerId::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, n)))
+    fn peer(n: u8) -> PeerIdx {
+        PeerIdx::from_raw(u32::from(n))
     }
 
-    fn route() -> Arc<Route<Ipv4Addr>> {
+    fn route() -> SharedRoute<Ipv4Addr> {
         let nlri: Nlri<Ipv4Addr> = "192.0.2.0/24".parse().unwrap();
-        Arc::new(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build())
+        SharedRoute::from(RouteBuilder::new(nlri, Origin::Igp, AsPath::new()).build())
     }
 
     fn key() -> CanonicalNlri<Ipv4Addr> {
         CanonicalNlri::new("192.0.2.0/24".parse().unwrap())
     }
 
-    fn entry(peers: &[u8]) -> Candidates<Ipv4Addr> {
+    fn entry(peers: &[u8]) -> Candidates {
         let mut entry = Candidates::default();
         for &p in peers {
             assert!(entry.upsert(peer(p), route()).is_none());
@@ -329,7 +445,7 @@ mod tests {
         let mut table = BestTable::new();
         let mut e = entry(&[1, 2]);
         table.set(key(), &mut e, None, Some(0));
-        e.winner = Some(1);
+        e.winner = 1;
         assert!(!table.consistent_with(&std::iter::once((key(), e)).collect()));
     }
 }

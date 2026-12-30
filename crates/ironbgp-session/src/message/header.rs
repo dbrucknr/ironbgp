@@ -2,7 +2,7 @@ use super::error::CodecError;
 use super::{Cursor, Writer};
 
 /// Every BGP message begins with this 16-byte sequence.
-pub(super) const MARKER: [u8; 16] = [0xFF; 16];
+pub(crate) const MARKER: [u8; 16] = [0xFF; 16];
 /// The fixed size of the BGP message header in bytes.
 pub(super) const HEADER_LEN: usize = 19;
 /// Maximum total BGP message length (header + body) per RFC 4271.

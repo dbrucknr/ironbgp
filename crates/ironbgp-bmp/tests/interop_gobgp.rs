@@ -43,7 +43,7 @@ fn gobgp_session_builds_pre_and_post_policy_adj_rib_in() {
             .v4
             .get(&"203.0.113.0/24".parse::<Nlri<Ipv4Addr>>().unwrap())
             .unwrap();
-        assert_eq!(r.as_path.to_string(), "65001");
+        assert_eq!(r.as_path().to_string(), "65001");
         assert_eq!(
             r.rare_or_default().communities,
             [Community::from_parts(65001, 7)]

@@ -25,7 +25,7 @@ fn net_effects<A: IpAddress>(changes: RibEffects<A>, loc_rib: &LocRib<A>) -> Rib
         .into_iter()
         .filter(|nlri| seen.insert(*nlri))
         .map(|nlri| match loc_rib.best(&nlri) {
-            Some(route) => BestPathChange::Announced(nlri, route.clone()),
+            Some(route) => BestPathChange::Announced(nlri, route.to_route()),
             None => BestPathChange::Withdrawn(nlri),
         })
         .collect();
@@ -84,6 +84,11 @@ impl DaemonState {
             likely_v6.extend(adj_rib_in.routes().map(|(nlri, _)| *nlri));
             super::peering::retire_off_lock(adj_rib_in.clear());
         }
+        // Counted toward the interner's next sweep, which runs after a later
+        // UPDATE: these routes are dropped off the lock, so a sweep now could
+        // still find them in use.
+        self.received_attrs
+            .released(likely_v4.len() + likely_v6.len());
         // The blackhole claims too: RFC 7999 null routes bypass the Loc-RIB,
         // so `rib_withdraw_peer_*` never reports them.
         let v4 = RibEffects {
@@ -134,6 +139,7 @@ impl DaemonState {
         let _ = self.peer_tx.send(proto::PeerEvent {
             r#type: proto::PeerEventType::Changed as i32,
             peer: None,
+            daemon_instance_id: String::new(),
         });
     }
 }
@@ -181,7 +187,7 @@ mod tests {
             &loc_rib,
         );
 
-        let held = loc_rib.best(&nlri(kept)).unwrap().clone();
+        let held = loc_rib.best(&nlri(kept)).unwrap().to_route();
         assert_eq!(
             net.best,
             vec![

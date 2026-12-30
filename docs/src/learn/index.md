@@ -73,7 +73,7 @@ are here to do.
 - **Contributor route** (about three hours, plus the lab): every chapter in
   order, with the code tours. Before your first change, also read the
   project's [engineering principles](https://github.com/dbrucknr/ironbgp/blob/main/ENGINEERING_PRINCIPLES.md),
-  the [testing lessons](https://github.com/dbrucknr/ironbgp/blob/main/TESTING_LESSONS.md)
+  the [testing lessons](https://github.com/dbrucknr/ironbgp/blob/main/TESTING.md#lessons)
   and the [contributing guide](https://github.com/dbrucknr/ironbgp/blob/main/CONTRIBUTING.md).
 
 ## How each chapter works
@@ -196,12 +196,14 @@ Predict first: how many peers does it report, and what is the exit status?
 <summary>Answer</summary>
 
 ```text
-lab/common/speaker/ironbgpd.toml: ok (1 peer, 0 warnings)
+lab/common/speaker/ironbgpd.toml: ok (1 peer, 2 warnings)
 exit 0
 ```
 
 The file has one `[[peers]]` table, for the router at `198.51.100.1` in
-AS 64497. Exit status 0 means a start would be allowed.
+AS 64497. Exit status 0 means a start would be allowed. Above this line,
+`check` prints the two warnings: no limit on originated routes, and no
+Graceful Restart. A lab can do without both; a deployment should not.
 
 </details>
 
@@ -238,26 +240,40 @@ only value refused. Try `local_as = 0` too: it is refused with RFC 7607 §2
 
 </details>
 
-### Exercise 0.3: the daemon has no `--help`
+### Exercise 0.3: what the daemon does with its arguments
 
-Predict what `target/debug/ironbgpd --help` prints. Then read the top of
-`fn main` in
-[`crates/ironbgpd/src/main.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/main.rs)
-and run it.
+Predict what each of these prints, and its exit status. Then read `fn parse`
+in
+[`crates/ironbgpd/src/command_line.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/command_line.rs)
+and run them.
+
+```bash
+target/debug/ironbgpd --version
+target/debug/ironbgpd --verbose
+target/debug/ironbgpd verbose
+```
 
 <details>
 <summary>Answer</summary>
 
+The first prints `ironbgpd` and the version, with exit status 0. The other two
+exit with status 1:
+
 ```text
-failed to read --help: No such file or directory (os error 2)
+unknown option '--verbose'
+usage: ironbgpd <config.toml>
+       ironbgpd check <config.toml>
+       ironbgpd sidecar check|export|restore ...
+       ironbgpd --help | --version
 ```
 
-with exit status 1. `ironbgpd` takes exactly one of `<config.toml>`,
-`check <config.toml>` or `sidecar …` (the `USAGE` constant in `main.rs`).
-Anything that is not `check` or `sidecar` is treated as the path of a
-configuration file, so `--help` is a file name that does not exist. Running
-it with no argument at all prints the usage. The client, `ironbgp`, does
-have `--help`.
+```text
+failed to read verbose: No such file or directory (os error 2)
+```
+
+An argument that starts with `-` is an option. A first argument that is
+neither an option, `check` nor `sidecar` is the path of a configuration file,
+so `verbose` is a file name that does not exist. `--help` lists every form.
 
 </details>
 

@@ -20,7 +20,7 @@
 
 #![allow(clippy::too_many_lines)]
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -30,8 +30,10 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpSocket, TcpStream};
 
 use super::*;
+use crate::supervision::log_limit::LogLimit;
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 const CONNECT_WAIT: Duration = Duration::from_millis(1500);
 
 /// How long something the test waits for may take before the test fails. It
@@ -66,13 +68,13 @@ impl SessionHandle for ProbeHandle {
 /// A [`TcpMd5Port`] that records calls and either "installs" every key or
 /// reports that the host cannot enforce TCP MD5. It never touches the
 /// kernel, so it proves wiring, not enforcement.
-struct FakePort {
+pub(super) struct FakePort {
     supported: bool,
     calls: StdMutex<Vec<(&'static str, IpAddr)>>,
 }
 
 impl FakePort {
-    fn new(supported: bool) -> Self {
+    pub(super) fn new(supported: bool) -> Self {
         Self {
             supported,
             calls: StdMutex::new(Vec::new()),
@@ -179,7 +181,7 @@ async fn installs_reach(installs: impl Fn() -> usize, n: usize) {
     }
 }
 
-fn key(s: &str) -> TcpMd5Key {
+pub(super) fn key(s: &str) -> TcpMd5Key {
     s.parse().unwrap()
 }
 
@@ -207,6 +209,7 @@ fn peer_config(address: IpAddr, md5: Option<&str>) -> config::PeerConfig {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,
@@ -244,7 +247,10 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
             replay_timeout: 0,
             forwarding_state_after_restart: false,
             forwarding_state_after_crash: crate::config::CrashForwarding::Off,
-            originated_route_store: None,
+            max_originated_routes_v4: None,
+            max_originated_routes_v6: None,
+            originated_routes_warn_percent: 90,
+            peer_down_after: crate::config::DEFAULT_PEER_DOWN_AFTER,
             planned_restart_record: None,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
@@ -253,11 +259,11 @@ fn daemon_config(peers: Vec<config::PeerConfig>) -> config::Config {
             shutdown_message: None,
         },
         peers,
+        bmp_stations: vec![],
         sidecar_path: None,
         restored: Default::default(),
         planned_restart_record: None,
         previous_stop: Default::default(),
-        originated_store: Default::default(),
         restart_marker: None,
         restart_detection: Default::default(),
     }
@@ -277,7 +283,7 @@ fn spawn_config() -> SpawnConfig {
     }
 }
 
-type Incoming = Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>;
+pub(super) type Incoming = Arc<RwLock<HashMap<IpAddr, mpsc::Sender<SessionCommand>>>>;
 
 /// Starts a BGP listener on a loopback port of the system's choosing and
 /// returns where it listens. It is bound before this returns, so no port is
@@ -286,10 +292,22 @@ fn start_listener<P: TcpMd5Port + Send + Sync + 'static>(
     incoming: Incoming,
     keys: Md5Keys<P>,
 ) -> SocketAddr {
-    let listener = super::peer::bind_bgp_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), keys)
+    start_listener_on(LOOPBACK, incoming, keys)
+}
+
+fn start_listener_on<P: TcpMd5Port + Send + Sync + 'static>(
+    loopback: IpAddr,
+    incoming: Incoming,
+    keys: Md5Keys<P>,
+) -> SocketAddr {
+    let listener = super::peer::bind_bgp_listener(SocketAddr::new(loopback, 0), keys)
         .expect("a loopback listener");
     let addr = listener.local_addr();
-    tokio::spawn(super::peer::serve_bgp_listener(listener, incoming));
+    tokio::spawn(super::peer::serve_bgp_listener(
+        listener,
+        incoming,
+        crate::supervision::health::Health::new(),
+    ));
     addr
 }
 
@@ -333,10 +351,13 @@ async fn start_processor<P: TcpMd5Port + Send + Sync + 'static>(
 /// Connects from loopback, signing with `md5` if given (real kernel). `None`
 /// if the handshake did not complete within [`CONNECT_WAIT`].
 async fn connect(addr: SocketAddr, md5: Option<&TcpMd5Key>) -> Option<TcpStream> {
-    let s = TcpSocket::new_v4().unwrap();
+    let s = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4().unwrap(),
+        SocketAddr::V6(_) => TcpSocket::new_v6().unwrap(),
+    };
     if let Some(k) = md5 {
         KernelTcpMd5
-            .install(s.as_fd(), LOOPBACK, k)
+            .install(s.as_fd(), addr.ip(), k)
             .expect("install client key");
     }
     match tokio::time::timeout(CONNECT_WAIT, s.connect(addr)).await {
@@ -348,7 +369,7 @@ async fn connect(addr: SocketAddr, md5: Option<&TcpMd5Key>) -> Option<TcpStream>
 
 /// Whether the session received an inbound connection, waiting up to
 /// [`DEADLINE`] for one.
-async fn session_got_connection(rx: &mut mpsc::Receiver<SessionCommand>) -> bool {
+pub(super) async fn session_got_connection(rx: &mut mpsc::Receiver<SessionCommand>) -> bool {
     matches!(
         tokio::time::timeout(DEADLINE, rx.recv()).await,
         Ok(Some(SessionCommand::IncomingConnection(_)))
@@ -386,7 +407,7 @@ async fn closed_by_daemon(mut client: TcpStream) -> bool {
 }
 
 /// Whether this host enforces TCP MD5. Fails under `CI` on Linux if not.
-fn host_supports_md5(test: &str) -> bool {
+pub(super) fn host_supports_md5(test: &str) -> bool {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     match KernelTcpMd5.install(probe.as_fd(), LOOPBACK, &key("probe")) {
         Ok(()) => true,
@@ -424,7 +445,7 @@ async fn add_peer_installs_listener_key_before_routing_inbound() {
     };
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, Some("k"))))
+        .send(DaemonCommand::add_peer(peer_config(LOOPBACK, Some("k"))))
         .await
         .unwrap();
     applied(&cmd_tx).await;
@@ -443,23 +464,16 @@ async fn add_peer_installs_listener_key_before_routing_inbound() {
 /// Issue #66: a required key that the host cannot enforce on the listener
 /// must not leave the inbound path open. The handshake completes (nothing
 /// in the kernel checks it), but the connection never reaches the session.
+/// Such a session is one from the config file, which is kept (set up here as
+/// `build_started_daemon` does); `AddPeer` is refused (`addpeer_reply_tests`).
 #[tokio::test]
-async fn add_peer_with_unenforceable_required_key_refuses_inbound() {
+async fn a_peer_with_an_unenforceable_required_key_has_inbound_refused() {
     let keys: Md5Keys<FakePort> = Arc::new(ListenerKeys::new(FakePort::new(false)));
     let incoming: Incoming = Arc::default();
     let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
-    let (cmd_tx, mut session_rx, _state) =
-        start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
-
-    cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, Some("k"))))
-        .await
-        .unwrap();
-    applied(&cmd_tx).await;
-    assert!(
-        incoming.read().await.contains_key(&LOOPBACK),
-        "the peer is configured; only its inbound path is refused"
-    );
+    let (session_tx, mut session_rx) = mpsc::channel(4);
+    set_listener_key(&keys, LOOPBACK, TcpMd5Auth::required(key("k"))).unwrap_err();
+    incoming.write().await.insert(LOOPBACK, session_tx);
 
     let client = TcpStream::connect(addr).await.unwrap();
     assert!(
@@ -479,7 +493,7 @@ async fn remove_peer_removes_the_listener_key() {
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, Some("k"))))
+        .send(DaemonCommand::add_peer(peer_config(LOOPBACK, Some("k"))))
         .await
         .unwrap();
     applied(&cmd_tx).await;
@@ -533,16 +547,16 @@ async fn accepted_before_add_peer_body() {
     incoming.write().await.insert(LOOPBACK, tx.clone());
     let _routed = TcpStream::connect(listener.local_addr()).await.unwrap();
     let inbound = listener.accept().await.unwrap();
-    super::peer::route_inbound(&listener, inbound, &incoming).await;
+    super::peer::route_inbound(&listener, inbound, &incoming, &LogLimit::default()).await;
     assert!(session_got_connection(&mut session_rx).await);
     incoming.write().await.clear();
 
     // The race: accepted before AddPeer, routed after it.
     let client = TcpStream::connect(listener.local_addr()).await.unwrap();
     let inbound = listener.accept().await.unwrap();
-    set_listener_key(&keys, LOOPBACK, TcpMd5Auth::required(key("k")));
+    set_listener_key(&keys, LOOPBACK, TcpMd5Auth::required(key("k"))).unwrap();
     incoming.write().await.insert(LOOPBACK, tx);
-    super::peer::route_inbound(&listener, inbound, &incoming).await;
+    super::peer::route_inbound(&listener, inbound, &incoming, &LogLimit::default()).await;
 
     assert!(
         refused(client, &mut session_rx).await,
@@ -574,7 +588,7 @@ async fn without_password_body() {
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(LOOPBACK, None)))
+        .send(DaemonCommand::add_peer(peer_config(LOOPBACK, None)))
         .await
         .unwrap();
     applied(&cmd_tx).await;
@@ -587,6 +601,16 @@ async fn without_password_body() {
 
 // ── live kernel ──────────────────────────────────────────────────────────────
 
+/// Whether `::1` can be bound. Only a developer's host may lack it.
+fn ipv6_loopback() -> bool {
+    let bound = std::net::TcpListener::bind((LOOPBACK_V6, 0));
+    assert!(
+        bound.is_ok() || std::env::var_os("CI").is_none(),
+        "CI needs an IPv6 loopback: {bound:?}"
+    );
+    bound.is_ok()
+}
+
 /// A statically configured peer with `md5_password`: on a host that
 /// enforces TCP MD5, an unsigned or wrongly signed client from the peer's
 /// address never completes its handshake and never reaches the session,
@@ -595,15 +619,27 @@ async fn without_password_body() {
 /// routing it.
 #[tokio::test]
 async fn static_peer_inbound_requires_the_key() {
+    static_peer_inbound_requires_the_key_body(LOOPBACK).await;
+}
+
+/// The same over IPv6 (issue #188).
+#[tokio::test]
+async fn static_peer_inbound_requires_the_key_over_ipv6() {
+    if ipv6_loopback() {
+        static_peer_inbound_requires_the_key_body(LOOPBACK_V6).await;
+    }
+}
+
+async fn static_peer_inbound_requires_the_key_body(loopback: IpAddr) {
     let enforced = host_supports_md5("static_peer_inbound_requires_the_key");
     let (session_tx, mut session_rx) = mpsc::channel(4);
-    let cfg = daemon_config(vec![peer_config(LOOPBACK, Some("static-key"))]);
+    let cfg = daemon_config(vec![peer_config(loopback, Some("static-key"))]);
     let (_state, _rx, _event_tx, _stop, incoming, keys) =
         build_daemon(&cfg, move |_| ProbeHandle {
             incoming: session_tx.clone(),
         })
         .await;
-    let addr = start_listener(incoming, keys);
+    let addr = start_listener_on(loopback, incoming, keys);
 
     if enforced {
         assert!(connect(addr, None).await.is_none(), "unsigned SYN dropped");
@@ -627,17 +663,29 @@ async fn static_peer_inbound_requires_the_key() {
 /// dropped, because the key is gone from the listener (`TCP_MD5UNEXPECTED`).
 #[tokio::test]
 async fn dynamic_peer_inbound_requires_the_key_until_removed() {
+    dynamic_peer_inbound_requires_the_key_until_removed_body(LOOPBACK).await;
+}
+
+/// The same over IPv6 (issue #188).
+#[tokio::test]
+async fn dynamic_peer_inbound_requires_the_key_until_removed_over_ipv6() {
+    if ipv6_loopback() {
+        dynamic_peer_inbound_requires_the_key_until_removed_body(LOOPBACK_V6).await;
+    }
+}
+
+async fn dynamic_peer_inbound_requires_the_key_until_removed_body(loopback: IpAddr) {
     let enforced = host_supports_md5("dynamic_peer_inbound_requires_the_key_until_removed");
     let keys: Md5Keys<Recorded<KernelTcpMd5>> =
         Arc::new(ListenerKeys::new(Recorded::new(KernelTcpMd5)));
     let incoming: Incoming = Arc::default();
-    let addr = start_listener(Arc::clone(&incoming), Arc::clone(&keys));
+    let addr = start_listener_on(loopback, Arc::clone(&incoming), Arc::clone(&keys));
     let (cmd_tx, mut session_rx, _state) =
         start_processor(Arc::clone(&incoming), Arc::clone(&keys), || {}).await;
 
     cmd_tx
-        .send(DaemonCommand::AddPeer(peer_config(
-            LOOPBACK,
+        .send(DaemonCommand::add_peer(peer_config(
+            loopback,
             Some("dynamic-key"),
         )))
         .await
@@ -656,7 +704,7 @@ async fn dynamic_peer_inbound_requires_the_key_until_removed() {
         assert!(session_got_connection(&mut session_rx).await);
 
         cmd_tx
-            .send(DaemonCommand::RemovePeer(LOOPBACK))
+            .send(DaemonCommand::RemovePeer(loopback))
             .await
             .unwrap();
         applied(&cmd_tx).await;
@@ -671,4 +719,30 @@ async fn dynamic_peer_inbound_requires_the_key_until_removed() {
             "the connection was routed, or never closed"
         );
     }
+}
+
+/// A keyed peer written as an IPv4-mapped address: its connections arrive over
+/// IPv4, from an address the listener holds no key for. They must be closed,
+/// not handed to the peer's session unauthenticated.
+#[tokio::test]
+async fn an_ipv4_mapped_peer_gets_no_unauthenticated_connection() {
+    let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    let (session_tx, mut session_rx) = mpsc::channel(4);
+    let cfg = daemon_config(vec![peer_config(mapped, Some("k"))]);
+    let (_state, _rx, _event_tx, _stop, incoming, keys) =
+        build_daemon(&cfg, move |_| ProbeHandle {
+            incoming: session_tx.clone(),
+        })
+        .await;
+    assert!(
+        incoming.read().await.contains_key(&mapped),
+        "precondition: the peer is configured"
+    );
+    let addr = start_listener(incoming, keys);
+
+    let client = connect(addr, None).await.expect("no key for 127.0.0.1");
+    assert!(
+        refused(client, &mut session_rx).await,
+        "the connection was routed, or never closed"
+    );
 }

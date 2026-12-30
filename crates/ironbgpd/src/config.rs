@@ -8,8 +8,8 @@ use std::{
 
 use ironbgp_policy::DefaultAction;
 pub use ironbgp_rib::next_hop::OriginatedNextHop;
-use ironbgp_session::transport::IdleHoldPolicy;
 use ironbgp_session::transport::tcp_md5::Md5Enforcement;
+use ironbgp_session::transport::{DEFAULT_CONNECT_RETRY_TIME, IdleHoldPolicy};
 use serde::{Deserialize, Serialize};
 
 use crate::management::access::ClientIdentity;
@@ -20,7 +20,7 @@ use crate::shutdown::{ShutdownDeadline, ShutdownMessage, ShutdownMode};
 /// ```toml
 /// [daemon]
 /// local_as     = 65002
-/// bgp_id       = "127.0.0.2"
+/// bgp_id       = "127.0.0.2"  # any non-zero value (RFC 6286); never a next hop
 /// hold_time    = 90          # optional, default 90 s
 /// grpc_port    = 50051       # optional, default 50051; see [daemon.management]
 /// bgp_port     = 179         # optional, default 179 (use 1179+ without CAP_NET_BIND_SERVICE)
@@ -40,6 +40,9 @@ pub struct Config {
     pub daemon: DaemonConfig,
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
+    /// The BMP stations this daemon reports to, one `[[bmp_station]]` each.
+    #[serde(default, rename = "bmp_station")]
+    pub bmp_stations: Vec<BmpStationConfig>,
     /// Path to the dynamic-peer sidecar file.  Not present in TOML — set by
     /// the caller (e.g. `main`) after parsing so the daemon can persist peers
     /// added via `add_peer` across restarts.
@@ -56,10 +59,6 @@ pub struct Config {
     /// from `planned_restart_record`.
     #[serde(skip)]
     pub(crate) previous_stop: crate::planned_restart::PreviousStop,
-    /// The originated-route store (ADR-073): its path, set by `preflight`,
-    /// and what this start found there, set before any session.
-    #[serde(skip)]
-    pub(crate) originated_store: crate::originated_store::Setup,
     /// Where the restart marker is kept (#531). Not present in TOML:
     /// `preflight` sets it from `[daemon] restart_marker`.
     #[serde(skip)]
@@ -131,6 +130,12 @@ pub struct DaemonConfig {
     pub local_as: u32,
     /// This speaker's BGP Identifier. 0.0.0.0 is refused by
     /// [`Config::validate`] (RFC 6286 §2.1), not when the file is read.
+    ///
+    /// It identifies the speaker and is never sent as a next hop: RFC 6286
+    /// §2.1 lets it be any non-zero value, a loopback one included, and a
+    /// `NEXT_HOP` must be "a valid IP host address" (RFC 4271 §6.3). An IPv4
+    /// route that needs our address is sent only over a session with an IPv4
+    /// local address (ADR-076, #686).
     pub bgp_id: Ipv4Addr,
     #[serde(default = "default_hold_time")]
     pub hold_time: u16,
@@ -325,7 +330,8 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub fib_journal: Option<PathBuf>,
-    /// Whether routes are installed into the kernel (Linux only). `false` runs
+    /// Whether learned routes are installed into the kernel (Linux only);
+    /// originated ones never are. `false` runs
     /// the control plane alone: next hops are still resolved against the
     /// kernel table, nothing is written to it, and no journal is needed.
     /// Cannot be `false` with `fib_required = true`.
@@ -353,9 +359,8 @@ pub struct DaemonConfig {
     /// but a restart of ironbgpd does: the peer removes them when the new
     /// session establishes and learns them again. After a planned restart,
     /// `forwarding_state_after_restart` sets it on the first OPEN too, and
-    /// after any restart, so does `forwarding_state_after_crash` (when the
-    /// start read the originated-route store intact, or when `CompleteReplay`
-    /// came before any session).
+    /// after any restart, so does `forwarding_state_after_crash` (when
+    /// `CompleteReplay` came before any session).
     ///
     /// Set to `0` (the default) to list no address family.  Peers
     /// will still receive the GracefulRestart capability (required for EOR
@@ -412,9 +417,8 @@ pub struct DaemonConfig {
     /// and the setting is optional. `ironbgpd check` warns if the directory
     /// is missing or not writable. It must be a file of its own: a path that
     /// is also the configuration file, the sidecar, the FIB journal, the
-    /// planned-restart record, the originated-route store, or one of their
-    /// temporary files (compared resolved, through symlinked directories) is
-    /// refused.
+    /// planned-restart record, or one of their temporary files (compared
+    /// resolved, through symlinked directories) is refused.
     ///
     /// The marker says that a BGP instance of this speaker has run before:
     /// the first start creates it (written, then the file and its directory
@@ -564,27 +568,23 @@ pub struct DaemonConfig {
     pub planned_restart_record: Option<PathBuf>,
     /// Set the Forwarding State (F) bit for IPv4 and IPv6 unicast in the
     /// first OPEN to each peer after **any** restart, a crash included. Off
-    /// (`false`) by default. Two modes, on two different grounds:
-    ///
-    /// - `"replay"`: F = 1 by configuration (RFC 4724 §4.1, "Unless allowed
-    ///   via configuration"; ADR-073's amendment, option 2), provided the
-    ///   controller's `CompleteReplay` released the replay hold before any
-    ///   session started. If the replay timeout starts the sessions instead,
-    ///   their first OPENs have F = 0, for the rest of the process's life.
-    ///   Nothing is written to disk.
-    /// - `"store"` (or `true`): F = 1 provided this start read the
-    ///   originated-route store intact (ADR-073); see below.
+    /// (`false`) by default. `"replay"` sets it by configuration (RFC 4724
+    /// §4.1, "Unless allowed via configuration"; ADR-073's amendment, option
+    /// 2), provided the controller's `CompleteReplay` released the replay hold
+    /// before any session started. If the replay timeout starts the sessions
+    /// instead, their first OPENs have F = 0, for the rest of the process's
+    /// life. Nothing is written to disk.
     ///
     /// A Graceful Restart peer then keeps the routes it retained from the
     /// previous process until our End-of-RIB, which waits for the
     /// controller's `CompleteReplay` (ADR-062), instead of removing them as
     /// soon as the session returns (RFC 4724 §4.2). For a blocking service a
-    /// crash then lifts no block. The cost, the same in both modes: a route
+    /// crash then lifts no block. The cost: a route
     /// the controller withdrew while the daemon was down stays at the peer
     /// until that End-of-RIB, or until the peer's stale timer (RFC 8538
     /// §4.1) if `CompleteReplay` never comes.
     ///
-    /// With `"replay"` the claim rests on two things a peer relies on: the
+    /// The claim rests on two things a peer relies on: the
     /// whole replayed set goes before End-of-RIB, and End-of-RIB never goes
     /// without `CompleteReplay` (ADR-062), so the peer's End-of-RIB sweep
     /// removes exactly what the controller did not replay; and the peer's
@@ -592,15 +592,9 @@ pub struct DaemonConfig {
     /// timer, so the setting is safe only where the receiving router's stale
     /// timer is enabled and finite: verify it for each deployment.
     ///
-    /// With `"store"`, what makes the claim true: every change to the
-    /// originated routes is written to the store, and flushed, before it is
-    /// applied, and a start reads the whole store back before any session
-    /// exists. Without that (no store, a damaged one, one that cannot be
-    /// read, or a write that failed in the previous process) F stays clear,
-    /// `/readyz` says why, and an error is logged. The routes in the store
-    /// are not originated again or sent to anyone: the controller must
-    /// replay as after any restart. Any other value removes a store left at
-    /// `originated_route_store`.
+    /// `"store"` and `true`, which relied on the originated-route store an
+    /// earlier version kept, are refused, as is that version's
+    /// `originated_route_store` (#569).
     ///
     /// Refused unless `graceful_restart_time > 0`, `replay_timeout > 0` and
     /// below the advertised Restart Time, `fib_install = false` and
@@ -621,21 +615,46 @@ pub struct DaemonConfig {
     /// ```
     #[serde(default)]
     pub forwarding_state_after_crash: CrashForwarding,
-    /// Where the originated-route store for `forwarding_state_after_crash =
-    /// "store"` is kept (ADR-073). Unset, it is the configuration file's path with
-    /// `.originated` appended. Its directory must be writable by the
-    /// daemon's user, with room for about the size of the originated table
-    /// twice over. With the setting off, every start removes a store left at
-    /// this path, so that a later start with it on does not believe routes
-    /// that were changed without it.
+    /// The most IPv4 routes the management API may have originated at once
+    /// (ADR-093). An `OriginateRoute` or `OriginateRoutes` call that would
+    /// take the count past it is refused whole with `RESOURCE_EXHAUSTED`:
+    /// nothing is applied and every route already originated stays.
+    /// Originating a prefix that is already originated adds nothing to the
+    /// count, and a withdrawal is always accepted. Unset (the default), there
+    /// is no limit, and `ironbgpd check` warns. Must be at least 1.
+    ///
+    /// Set it below the maximum-prefix limit of every router that receives
+    /// the routes, and within this host's memory: both of those remove every
+    /// originated route at once when they are reached.
+    ///
+    /// The file is read at start only. Before lowering the limit, check that
+    /// it still covers the controller's whole table: after the restart a
+    /// replay is refused past it like any other change.
     ///
     /// ```toml
     /// [daemon]
-    /// forwarding_state_after_crash = true
-    /// originated_route_store       = "/var/lib/ironbgpd/originated"
+    /// local_as                 = 65001
+    /// bgp_id                   = "10.0.0.1"
+    /// max_originated_routes_v4 = 1000000
+    /// max_originated_routes_v6 = 200000
     /// ```
     #[serde(default)]
-    pub originated_route_store: Option<PathBuf>,
+    pub max_originated_routes_v4: Option<NonZeroUsize>,
+    /// The most IPv6 routes the management API may have originated at once;
+    /// see `max_originated_routes_v4`. The two families are counted apart.
+    #[serde(default)]
+    pub max_originated_routes_v6: Option<NonZeroUsize>,
+    /// `/readyz` reports `originated_routes_near_limit` (degraded, still
+    /// ready) while a family has originated at least this percentage of its
+    /// limit: 1 to 100, default 90. No effect without a limit.
+    #[serde(default = "default_originated_routes_warn_percent")]
+    pub originated_routes_warn_percent: u8,
+    /// `/readyz` reports `peer_down` (degraded, still ready) for a configured
+    /// peer that has had no session for this many seconds: at least 1, default
+    /// 60. Sessions held at startup (`replay_timeout`) do not count until they
+    /// are released.
+    #[serde(default = "default_peer_down_after")]
+    pub peer_down_after: NonZeroU16,
     /// RPKI Route Origin Validation via the RTR protocol (RFC 8210 / RFC 6810).
     ///
     /// When present, ironbgpd connects to an external RPKI validator
@@ -659,8 +678,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub rpki: Option<RpkiConfig>,
     /// What to do when a peer has `md5_password` but this host cannot
-    /// enforce TCP MD5 (kernel built without `CONFIG_TCP_MD5SIG`, a non-Linux
-    /// build, or an IPv6 peer).
+    /// enforce TCP MD5 (kernel built without `CONFIG_TCP_MD5SIG`, or a
+    /// non-Linux build).
     ///
     /// - `"required"` (default): the session does not connect, and the
     ///   connect error is logged. RFC 5925 §8: an endpoint configured to
@@ -773,6 +792,11 @@ pub struct ManagementConfig {
     /// host that can reach it can change routing. Default `false`.
     #[serde(default)]
     pub allow_insecure: bool,
+    /// The most connections served at once; one more is closed, and those
+    /// that are open stay. Each costs a file descriptor. Default 64, at least
+    /// 1 (ADR-096).
+    #[serde(default = "default_management_connections")]
+    pub max_connections: NonZeroU16,
     /// Mutual TLS. When present, every client needs a certificate.
     #[serde(default)]
     pub tls: Option<ManagementTlsConfig>,
@@ -784,6 +808,7 @@ impl Default for ManagementConfig {
             address: default_management_address(),
             reflection: false,
             allow_insecure: false,
+            max_connections: default_management_connections(),
             tls: None,
         }
     }
@@ -811,8 +836,77 @@ pub struct ManagementTlsConfig {
     pub write_clients: Vec<ClientIdentity>,
 }
 
+/// A controller, its replacement during a hand-over, monitoring and a few
+/// operators, each with several connections.
+fn default_management_connections() -> NonZeroU16 {
+    const { NonZeroU16::new(64).unwrap() }
+}
+
 fn default_management_address() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
+}
+
+/// One `[[bmp_station]]`: a monitoring station the daemon connects to and
+/// sends BMP (RFC 7854). Read at startup only.
+///
+/// ```toml
+/// [[bmp_station]]
+/// address = "192.0.2.10"
+/// port    = 1790
+/// ```
+///
+/// BMP has neither authentication nor encryption: whoever can read the
+/// connection sees what the station is sent, and the station is whoever answers
+/// at the address (RFC 7854 §11). Keep it on a trusted network.
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BmpStationConfig {
+    pub address: IpAddr,
+    /// The station's TCP port. There is no default: no port is assigned to
+    /// BMP, and collectors differ.
+    pub port: u16,
+    /// What the station is told is this router's name (the sysName of RFC 7854
+    /// §4.4). The host's name if unset.
+    #[serde(default)]
+    pub system_name: Option<String>,
+    /// The tables it is sent. None if unset: only the sessions, which every
+    /// station is told of.
+    #[serde(default)]
+    pub views: Vec<BmpView>,
+}
+
+/// A table a BMP station can be sent (ADR-121).
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BmpView {
+    /// The routes selected as best, whichever peer or client they came from
+    /// (RFC 9069).
+    LocRib,
+}
+
+impl BmpStationConfig {
+    /// The most characters a sysName may have (RFC 1213, `sysName`: "SIZE
+    /// (0..255)").
+    pub const MAX_SYSTEM_NAME: usize = 255;
+
+    /// Whether `name` can be sent as a sysName: printable ASCII, not empty, and
+    /// not too long.
+    #[must_use]
+    pub fn is_system_name(name: &str) -> bool {
+        (1..=Self::MAX_SYSTEM_NAME).contains(&name.len())
+            && name.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+    }
+
+    /// The configured name, or the host's. RFC 7854 §4.3 requires one, so a
+    /// host whose name can't be read or sent is "ironbgpd".
+    #[must_use]
+    pub fn reported_name(&self) -> String {
+        self.system_name
+            .clone()
+            .or_else(|| nix::unistd::gethostname().ok()?.into_string().ok())
+            .filter(|name| Self::is_system_name(name))
+            .unwrap_or_else(|| "ironbgpd".to_owned())
+    }
 }
 
 /// RTR server connection settings for RPKI Route Origin Validation.
@@ -900,6 +994,20 @@ impl TryFrom<RpkiConfigFile> for RpkiConfig {
             max_answer_records: file.max_answer_records,
         })
     }
+}
+
+/// `[daemon] originated_routes_warn_percent` when unset.
+pub(crate) const DEFAULT_ORIGINATED_ROUTES_WARN_PERCENT: u8 = 90;
+
+fn default_originated_routes_warn_percent() -> u8 {
+    DEFAULT_ORIGINATED_ROUTES_WARN_PERCENT
+}
+
+/// `[daemon] peer_down_after` when unset.
+pub(crate) const DEFAULT_PEER_DOWN_AFTER: NonZeroU16 = NonZeroU16::new(60).unwrap();
+
+fn default_peer_down_after() -> NonZeroU16 {
+    DEFAULT_PEER_DOWN_AFTER
 }
 
 fn default_max_answer_records() -> NonZeroUsize {
@@ -1033,7 +1141,7 @@ impl From<ExportDefault> for DefaultAction {
 /// [[peers]]
 /// address   = "10.0.0.1"
 /// remote_as = 65001
-/// role      = "customer"   # this peer is our customer — we are their provider
+/// role      = "customer"   # we are the customer: this peer is our provider
 /// ```
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -1041,10 +1149,10 @@ pub enum PeerRole {
     /// We provide transit to this peer.
     Provider,
     /// We operate a route server (typically at an IXP) and this peer is a
-    /// participant, not our route-server-client.
+    /// client of it.
     #[serde(rename = "rs")]
     RouteServer,
-    /// This peer is a route-server-client of ours.
+    /// We are a client of the route server this peer operates.
     #[serde(rename = "rs_client")]
     RsClient,
     /// This peer provides transit to us.
@@ -1179,8 +1287,8 @@ pub struct PeerConfig {
     /// disable MD5 (default).
     ///
     /// If the host cannot enforce the key (a kernel without
-    /// `CONFIG_TCP_MD5SIG`, a non-Linux build, or an IPv6 peer), the session
-    /// does not connect unless `[daemon] tcp_md5_enforcement = "best-effort"`.
+    /// `CONFIG_TCP_MD5SIG`, or a non-Linux build), the session does not connect
+    /// unless `[daemon] tcp_md5_enforcement = "best-effort"`.
     ///
     /// Applied to outbound connections and, for the peer's address, to the
     /// BGP listening socket, so a connection the peer opens is protected too.
@@ -1202,7 +1310,7 @@ pub struct PeerConfig {
     /// default TTL, and this key is refused on them. Nothing is checked on
     /// receipt; for that, use `ttl_security_hops` instead (the two cannot be
     /// combined). Applied to outbound and accepted connections alike
-    /// (ADR-065). Peers added with `AddPeer` get the default.
+    /// (ADR-065).
     ///
     /// ```toml
     /// [[peers]]
@@ -1223,8 +1331,7 @@ pub struct PeerConfig {
     /// with `ebgp_multihop`. Needs Linux (`IP_MINTTL`, `IPV6_MINHOPCOUNT`):
     /// elsewhere the configuration is refused. On a connection the peer opens,
     /// the check starts when its session takes the connection, so the
-    /// handshake itself is not checked (ADR-065). Peers added with `AddPeer`
-    /// get no GTSM.
+    /// handshake itself is not checked (ADR-065).
     ///
     /// ```toml
     /// [[peers]]
@@ -1308,8 +1415,10 @@ pub struct PeerConfig {
     /// Per-peer BGP hold time in seconds, overriding `daemon.hold_time`.
     ///
     /// When omitted the peer inherits the daemon-level `hold_time` (default 90 s).
-    /// Setting `0` disables the hold timer for this peer (keepalives are still
-    /// sent but expiry is not checked). Must be ≥ 3 or exactly 0.
+    /// Setting `0` proposes no hold timer: the session then has none and no
+    /// KEEPALIVEs are sent on it (RFC 4271 §4.4: "If the negotiated Hold Time
+    /// interval is zero, then periodic KEEPALIVE messages MUST NOT be sent").
+    /// Must be ≥ 3 or exactly 0.
     ///
     /// ```toml
     /// [[peers]]
@@ -1343,8 +1452,9 @@ pub struct PeerConfig {
     /// RFC 4271 §8.1 ConnectRetry timer in seconds.
     ///
     /// How long to wait before retrying a failed TCP connection to this peer.
-    /// Defaults to 120 s per the RFC recommendation. A session that ended
-    /// starts again after `idle_hold_time`, not this.
+    /// Defaults to 120 s per the RFC recommendation. Each wait is this less up
+    /// to a quarter, at random (RFC 4271 §10 jitter), but at least 1 s. A
+    /// session that ended starts again after `idle_hold_time`, not this.
     ///
     /// ```toml
     /// [[peers]]
@@ -1374,6 +1484,31 @@ pub struct PeerConfig {
     /// ```
     #[serde(default)]
     pub advertisement_interval: Option<u16>,
+    /// The most prefixes a second this peer is sent in bulk, both address
+    /// families together, announced and withdrawn alike (ADR-123).
+    ///
+    /// Bulk is the full table (at the start of a session, after a ROUTE-REFRESH
+    /// or a new export policy) and ordinary changes. Changes made with the
+    /// single-route and urgent calls, and End-of-RIB, never wait for it. They
+    /// count, but bulk always keeps a quarter of the limit, so the total can be
+    /// above it. This is not a limit on how many prefixes the peer may be sent.
+    ///
+    /// For a router that takes routes faster than it installs them: sent a
+    /// little slower, a change made meanwhile takes effect sooner. The number
+    /// depends on the router and has to be measured there. A full table takes at
+    /// least its size divided by this, which must fit in the time the router
+    /// keeps our routes after a restart.
+    ///
+    /// Omitted (the default): no limit. `0` is refused.
+    ///
+    /// ```toml
+    /// [[peers]]
+    /// address         = "192.0.2.1"
+    /// remote_as       = 64496
+    /// send_rate_limit = 10000   # an example, not a recommendation
+    /// ```
+    #[serde(default)]
+    pub send_rate_limit: Option<u32>,
     /// Seconds the session waits in Idle before it starts again by itself
     /// after it ends or fails to establish (RFC 4271 §8.1.1 `IdleHoldTime`).
     ///
@@ -1415,8 +1550,9 @@ pub struct PeerConfig {
     /// Rejected or Out of Resources, and restarts after `max_prefixes_v4` or
     /// `max_prefixes_v6` is exceeded (with `max_prefixes_restart` set), each
     /// counted separately. A session that reaches Established clears the
-    /// Cease count; one that ends for any reason other than the prefix limit
-    /// clears the prefix-limit count. Once the bound is reached the session
+    /// Cease count. The prefix-limit count is cleared by a session that stays
+    /// Established for an hour, and by one that ends for any reason other than
+    /// the prefix limit. Once the bound is reached the session
     /// stays down, neither dialling nor accepting, until `StartPeer` or a
     /// daemon restart.
     ///
@@ -1461,7 +1597,8 @@ pub struct PeerConfig {
     /// independently of `connect_retry_time`.
     ///
     /// After `automatic_retry_limit` consecutive restarts the session is
-    /// held down as if this were not set (RFC 4486 §4).
+    /// held down as if this were not set (RFC 4486 §4). A session that stays
+    /// Established for an hour ends the run.
     ///
     /// Absent (the default) or `0` keeps the session down. It does not
     /// reconnect, and a connection from the peer does not bring it back. To
@@ -1472,9 +1609,10 @@ pub struct PeerConfig {
     ///   again (the held-down state is not persisted).
     ///
     /// Removing the peer and adding it again also clears it, but the re-added
-    /// peer has only the settings `AddPeer` carries, which do not include a
-    /// prefix limit, until the daemon restarts. `SoftReset` does not clear it,
-    /// nor does `AddPeer` on its own. When to restart is local policy (RFC
+    /// peer has only the settings the request gives until the daemon restarts:
+    /// it must give `max_prefixes_v4` / `_v6` / `_restart` again,
+    /// since nothing is taken from this file's entry. `SoftReset` does not
+    /// clear it, nor does `AddPeer` on its own. When to restart is local policy (RFC
     /// 4271 §8.1.1); no RFC defines it.
     ///
     /// ```toml
@@ -1531,8 +1669,7 @@ pub struct PeerConfig {
     /// again before the peer has re-announced the route. A value shorter than
     /// the peer's Restart Time removes its routes before that time is up.
     ///
-    /// Has no effect unless the peer negotiates Graceful Restart. Dynamic peers
-    /// added over gRPC use the default.
+    /// Has no effect unless the peer negotiates Graceful Restart.
     ///
     /// ```toml
     /// [[peers]]
@@ -1571,8 +1708,7 @@ pub struct PeerConfig {
     /// are never advertised to other peers (RFC 7999 §3.2).
     ///
     /// Must be a non-empty list of IPv4/IPv6 prefixes in canonical (no host
-    /// bits) CIDR form. Dynamic peers added over gRPC have no blackhole
-    /// agreement.
+    /// bits) CIDR form.
     ///
     /// ```toml
     /// [[peers]]
@@ -1592,6 +1728,15 @@ impl PeerConfig {
             None => Some(IdleHoldPolicy::DEFAULT_CEASE_RETRY_LIMIT),
             Some(limit) => NonZeroU32::new(u32::from(limit)),
         }
+    }
+
+    /// How long after a failed dial the session dials again, at most:
+    /// `connect_retry_time`, or its default, before jitter.
+    pub fn connect_retry(&self) -> Duration {
+        self.connect_retry_time
+            .map_or(DEFAULT_CONNECT_RETRY_TIME, |s| {
+                Duration::from_secs(u64::from(s))
+            })
     }
 
     /// The session's automatic-restart policy, from `idle_hold_time`,
@@ -1621,16 +1766,14 @@ fn default_bgp_port() -> u16 {
 /// dynamic-peer sidecar in clear text so that it survives a restart.
 pub use ironbgp_credentials::Md5Password;
 
-/// `[daemon] forwarding_state_after_crash`: on what ground, if any, the first
-/// OPEN after a crash sets the Forwarding State bit (ADR-073 and its
-/// amendment). `false` (the default), `"store"` (or `true`), or `"replay"`.
+/// `[daemon] forwarding_state_after_crash`: whether the first OPEN after a
+/// crash may set the Forwarding State bit (ADR-073's amendment). `false` (the
+/// default) or `"replay"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CrashForwarding {
     /// F after a crash is 0.
     #[default]
     Off,
-    /// F = 1 when this start read the originated-route store intact.
-    Store,
     /// F = 1 by configuration (RFC 4724 §4.1), when `CompleteReplay` released
     /// the replay hold before any session started.
     Replay,
@@ -1644,15 +1787,24 @@ impl CrashForwarding {
     }
 }
 
-impl fmt::Display for CrashForwarding {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Off => "false",
-            Self::Store => "\"store\"",
-            Self::Replay => "\"replay\"",
-        })
-    }
-}
+/// What a file that still asks for the originated-route store is told. The
+/// mode is not taken for `"replay"`: with the store, F did not depend on the
+/// replay ending within `replay_timeout`, so the operator has to choose.
+const STORE_MODE_REMOVED: &str = "forwarding_state_after_crash = \"store\" (or true) was removed \
+    with the originated-route store. Set it to \"replay\": the first OPEN after a crash then sets \
+    the Forwarding State bit if the controller calls CompleteReplay within replay_timeout, and \
+    clears it otherwise. Or set it to false: peers then drop their retained routes after a crash. \
+    Remove originated_route_store too, if it is set";
+
+/// Keys an earlier version took: the table, the key, and what to do instead.
+/// Refused like any unknown key, never ignored, but by name.
+const REMOVED_KEYS: &[(&str, &str, &str)] = &[(
+    "[daemon]",
+    "originated_route_store",
+    "was removed with the originated-route store, which forwarding_state_after_crash = \"replay\" \
+     replaces. Remove this line. The daemon no longer reads, writes or removes the file it names; \
+     delete that file by hand, and in any case before going back to an earlier version",
+)];
 
 impl<'de> Deserialize<'de> for CrashForwarding {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -1661,22 +1813,22 @@ impl<'de> Deserialize<'de> for CrashForwarding {
             type Value = CrashForwarding;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("false, true, \"store\" or \"replay\"")
+                f.write_str("false or \"replay\"")
             }
 
             fn visit_bool<E: serde::de::Error>(self, on: bool) -> Result<Self::Value, E> {
-                // `true` is what the setting was before it had modes.
-                Ok(if on {
-                    CrashForwarding::Store
+                // `true` is what `"store"` was before the setting had modes.
+                if on {
+                    Err(E::custom(STORE_MODE_REMOVED))
                 } else {
-                    CrashForwarding::Off
-                })
+                    Ok(CrashForwarding::Off)
+                }
             }
 
             fn visit_str<E: serde::de::Error>(self, mode: &str) -> Result<Self::Value, E> {
                 match mode {
-                    "store" => Ok(CrashForwarding::Store),
                     "replay" => Ok(CrashForwarding::Replay),
+                    "store" => Err(E::custom(STORE_MODE_REMOVED)),
                     other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
                 }
             }
@@ -1727,7 +1879,10 @@ pub fn describe_toml_error(err: &toml::de::Error, text: Option<&str>) -> String 
                 .map_or(0, |before| before.matches('\n').count())
                 + 1;
             let message = match unknown_key_table(message, text, span.start) {
-                Some((key, rest, table)) => format!("{key} in {table}{rest}"),
+                Some((key, rest, table)) => match removed_key(key, table) {
+                    Some((name, instead)) => format!("{table} {name} {instead}"),
+                    None => format!("{key} in {table}{rest}"),
+                },
                 None => message.to_owned(),
             };
             format!("{message} (line {line})")
@@ -1745,6 +1900,7 @@ const KNOWN_TABLES: &[(&[&str], &str)] = &[
     (&["daemon", "management"], "[daemon.management]"),
     (&["daemon", "management", "tls"], "[daemon.management.tls]"),
     (&["peers", "[]"], "[[peers]]"),
+    (&["bmp_station", "[]"], "[[bmp_station]]"),
 ];
 
 /// For serde's "unknown field `k`, expected …" about the key at byte
@@ -1769,6 +1925,16 @@ fn unknown_key_table<'m>(
         .iter()
         .find(|(known, _)| known.iter().copied().eq(path.iter().map(String::as_str)))?;
     Some((key, rest, table))
+}
+
+/// The entry of [`REMOVED_KEYS`] for `key`, as [`unknown_key_table`] returns
+/// it ("unknown field `k`"), in `table`: its name and what to do instead.
+fn removed_key(key: &str, table: &str) -> Option<(&'static str, &'static str)> {
+    let name = key.split('`').nth(1)?;
+    REMOVED_KEYS
+        .iter()
+        .find(|(t, k, _)| *t == table && *k == name)
+        .map(|&(_, k, instead)| (k, instead))
 }
 
 /// Finds the key whose span holds `offset` in `table` or below it, and leaves
@@ -1882,20 +2048,17 @@ mod tests {
         assert!(rpki("max_answer_records = 0").is_err());
     }
 
-    /// ADR-073 and its amendment: `forwarding_state_after_crash` is off by
-    /// default; `true` keeps the meaning it had before it had modes (the
-    /// store); anything but the four spellings is refused when the file is
+    /// ADR-073's amendment: `forwarding_state_after_crash` is off by default,
+    /// and anything but `false` and `"replay"` is refused when the file is
     /// read, naming them.
     #[test]
-    fn forwarding_state_after_crash_has_three_modes() {
+    fn forwarding_state_after_crash_is_off_or_replay() {
         assert_eq!(
             daemon("").unwrap().forwarding_state_after_crash,
             CrashForwarding::Off
         );
         for (value, mode) in [
             ("false", CrashForwarding::Off),
-            ("true", CrashForwarding::Store),
-            ("\"store\"", CrashForwarding::Store),
             ("\"replay\"", CrashForwarding::Replay),
         ] {
             let parsed = daemon(&format!("forwarding_state_after_crash = {value}")).unwrap();
@@ -1906,7 +2069,7 @@ mod tests {
                 panic!("{bad} accepted");
             };
             assert!(
-                e.to_string().contains("\"store\" or \"replay\""),
+                e.to_string().contains("expected false or \"replay\""),
                 "{bad}: {e}"
             );
         }

@@ -135,12 +135,6 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
     );
     // No default (#531): validation requires it with Graceful Restart on.
     cfg.restart_marker.clone_from(&cfg.daemon.restart_marker);
-    cfg.originated_store.path = Some(
-        cfg.daemon
-            .originated_route_store
-            .clone()
-            .unwrap_or_else(|| crate::originated_store::beside_config(path)),
-    );
 
     // The file's peers and the sidecar's, together: the daemon will run the
     // union, so that is what must hold.
@@ -165,11 +159,28 @@ pub(crate) fn prepare(path: &Path, host: &dyn Host) -> Result<Prepared, Refused>
                 .map(Replaced::planned_restart_record),
             forwarding_state_after_restart: cfg.daemon.forwarding_state_after_restart,
             restart_marker: cfg.restart_marker.as_deref(),
-            originated_store: cfg.originated_store.path.as_deref(),
+            removed_store: Some(&validation::removed_store(path)),
         },
         host,
         &mut report,
     );
+    // Only Linux has routes to record. A journal that cannot be read at all is
+    // reported above; one that is not a file is never opened here.
+    if cfg!(target_os = "linux")
+        && let Some(path) = journal.filter(|path| path.is_file())
+        && let Err(e) = crate::fib::journal::check(path, &crate::fib::journal::kernel_scope())
+        && e.kind() == std::io::ErrorKind::InvalidData
+    {
+        report.error(
+            Subject::Other(format!("the FIB journal {}", path.display())),
+            format!(
+                "{e}. It may name routes a previous run left in the kernel, so it is neither \
+                 replaced nor ignored. Start the version that wrote it, or remove those routes \
+                 (`ip route show table all proto bgp`, and the same with `ip -6`, list all \
+                 BGP routes) and then the file"
+            ),
+        );
+    }
 
     match management {
         Some(management) if report.is_valid() => Ok(Prepared {
@@ -234,7 +245,9 @@ mod tests {
     use super::*;
     use crate::validation::OsHost;
 
-    const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n";
+    /// With the limits whose absence is itself a warning (ADR-093).
+    const BASE: &str = "[daemon]\nlocal_as = 65001\nbgp_id = \"10.0.0.1\"\n\
+                        max_originated_routes_v4 = 1000\nmax_originated_routes_v6 = 1000\n";
 
     /// A directory holding `config.toml` and, if given, the sidecar.
     fn site(config: &str, sidecar: Option<&str>) -> (tempfile::TempDir, PathBuf) {

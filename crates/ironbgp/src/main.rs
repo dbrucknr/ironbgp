@@ -44,7 +44,10 @@ use clap::Parser;
 use futures::StreamExt as _;
 use ironbgp_client::{
     IronbgpClient,
-    types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, PolicyDirection},
+    types::{
+        AddPeerParams, NextHopRequirement, OriginateRouteParams, PeerEvent, PolicyDirection,
+        RouteEvent,
+    },
 };
 
 use cli::{
@@ -112,6 +115,10 @@ async fn run_watch(client: &mut IronbgpClient, command: WatchCommands) -> Result
                 tokio::select! {
                     item = stream.next() => {
                         match item {
+                            // To stderr, as `route list-originated` does.
+                            Some(Ok(RouteEvent::Instance(id))) => {
+                                eprintln!("daemon instance: {id}");
+                            }
                             Some(Ok(event)) => output::print_route_event(&event),
                             Some(Err(e)) => return Err(CliError::from(e)),
                             None => break,
@@ -127,6 +134,9 @@ async fn run_watch(client: &mut IronbgpClient, command: WatchCommands) -> Result
                 tokio::select! {
                     item = stream.next() => {
                         match item {
+                            Some(Ok(PeerEvent::Instance(id))) => {
+                                eprintln!("daemon instance: {id}");
+                            }
                             Some(Ok(event)) => output::print_peer_event(&event),
                             Some(Err(e)) => return Err(CliError::from(e)),
                             None => break,
@@ -188,13 +198,17 @@ where
                     originated_next_hop_v4,
                     originated_next_hop_v6,
                     advertisement_interval,
+                    max_prefixes_v4,
+                    max_prefixes_v6,
+                    max_prefixes_restart,
+                    settings,
                 } => {
                     let ip: IpAddr = peer.parse().map_err(|_| {
                         ironbgp_client::error::ClientError::Rpc(tonic::Status::invalid_argument(
                             format!("'{peer}' is not a valid IP address"),
                         ))
                     })?;
-                    client
+                    let added = client
                         .add_peer(AddPeerParams {
                             address: ip,
                             remote_as,
@@ -205,9 +219,30 @@ where
                             originated_next_hop_v4: originated_next_hop_v4.unwrap_or_default(),
                             originated_next_hop_v6: originated_next_hop_v6.unwrap_or_default(),
                             advertisement_interval,
+                            max_prefixes_v4,
+                            max_prefixes_v6,
+                            max_prefixes_restart,
+                            hold_time: settings.hold_time,
+                            connect_retry_time: settings.connect_retry_time,
+                            stale_route_time: settings.stale_route_time,
+                            role: settings.role,
+                            confederation_member: settings.confederation_member,
+                            blackhole_authorized_prefixes: settings.blackhole_authorized_prefixes,
+                            ebgp_multihop: settings.ebgp_multihop,
+                            ttl_security_hops: settings.ttl_security_hops,
+                            import_default_v6: settings.import_default_v6.map(Decision::as_bool),
+                            next_hop_self: settings.next_hop_self,
+                            shutdown_message: settings.shutdown_message,
+                            idle_hold_time: settings.idle_hold_time,
+                            max_idle_hold_time: settings.max_idle_hold_time,
+                            automatic_retry_limit: settings.automatic_retry_limit,
+                            send_rate_limit: settings.send_rate_limit,
                         })
                         .await?;
                     outln!("Peer {ip} added.");
+                    for warning in &added.warnings {
+                        eprintln!("warning: {warning}");
+                    }
                     eprintln!("{SAVED_UNLESS_STATIC}");
                 }
                 PeerCommands::Remove { peer } => {
@@ -290,6 +325,11 @@ where
                 RouteCommands::Withdraw { prefix } => {
                     client.withdraw_originated_route(&prefix).await?;
                     eprintln!("{EPHEMERAL}");
+                }
+                RouteCommands::Limits => {
+                    let limits = client.origination_limits().await?;
+                    output::print_origination_limits(&limits);
+                    eprintln!("daemon instance: {}", limits.daemon_instance_id);
                 }
                 RouteCommands::ListOriginated => {
                     let originated = client.originated_routes().await?;
@@ -453,6 +493,8 @@ mod tests {
             peer_gr_restart_time: 0,
             configured_role: None,
             negotiated_role: None,
+            opened_without_capabilities: false,
+            send_rate_limit: None,
             originated_next_hop_v6: ironbgp_client::types::OriginatedNextHop::default(),
             originated_next_hop_v4: ironbgp_client::types::OriginatedNextHop::default(),
         }
@@ -1005,6 +1047,17 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    // ── route limits ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn route_limits_succeeds_and_propagates_an_error() {
+        let args = ["ironbgp", "route", "limits"];
+        run_cmd(&args, MockDaemonClient::new()).await.unwrap();
+        let mut mock = MockDaemonClient::new();
+        mock.force_error = Some(ironbgp_client::error::ClientError::Unsupported("limits"));
+        assert!(run_cmd(&args, mock).await.is_err());
     }
 
     // ── route list-originated ─────────────────────────────────────────────────

@@ -178,15 +178,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crc32fast"
-version = "1.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -558,6 +549,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tonic-types",
 ]
 
 [[package]]
@@ -569,24 +561,15 @@ name = "ironbgp-fuzz"
 version = "0.0.0"
 dependencies = [
  "bytes",
- "crc32fast",
  "ironbgp-bmp",
  "ironbgp-client",
+ "ironbgp-rib",
  "ironbgp-rpki",
  "ironbgp-session",
  "ironbgp-sys",
  "ironbgp-types",
- "libc",
  "libfuzzer-sys",
- "metrics",
- "prost",
- "prost-types",
- "tokio",
  "tokio-util",
- "tonic",
- "tonic-prost",
- "tonic-prost-build",
- "tracing",
 ]
 
 [[package]]
@@ -618,6 +601,7 @@ dependencies = [
  "ipnetx",
  "ironbgp-types",
  "routemap",
+ "socket2",
  "tokio",
  "tracing",
 ]
@@ -1425,6 +1409,17 @@ dependencies = [
  "syn 2.0.117",
  "tempfile",
  "tonic-build",
+]
+
+[[package]]
+name = "tonic-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73ab1b02061f83d519bba3caa167f88f261ef05720ab8ebc954ade70de3348e8"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
 ]
 
 [[package]]

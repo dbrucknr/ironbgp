@@ -11,18 +11,66 @@ records every change to the daemon and its tools.
   Option<u16>`** (issue #512, ADR-091). A struct literal must add it;
   `advertisement_interval: None` keeps the daemon's default (none toward any
   peer from ironbgpd's ADR-091; a fixed 30 s toward eBGP before it). With `serde`, the field defaults to `None` when absent.
+- **`AddPeerParams` has three more public fields, `max_prefixes_v4: Option<u32>`,
+  `max_prefixes_v6: Option<u32>` and `max_prefixes_restart: Option<u16>`** (issue #170). A
+  struct literal must add them; `None` for all three adds the peer with no prefix limit, as
+  before. With `serde`, each defaults to `None` when absent.
+- **`AddPeerParams` has every other peer setting of the config file but `is_rr_client`**
+  (issue #170, ADR-117): `hold_time`, `connect_retry_time`, `stale_route_time`, `role`,
+  `confederation_member`, `blackhole_authorized_prefixes`, `ebgp_multihop`, `ttl_security_hops`,
+  `import_default_v6`, `next_hop_self`, `shutdown_message`, `idle_hold_time`,
+  `max_idle_hold_time` and `automatic_retry_limit`. End a struct literal with
+  `..AddPeerParams::new(address, remote_as)`, which gives each its default.
+- **`AddPeerParams` and `PeerState` have a new public field, `send_rate_limit: Option<u32>`**
+  (issue #789, ADR-123). A struct literal must add it; `None` is no limit. With `serde`, it
+  defaults to `None` when absent.
+- **`add_peer` returns `AddPeerOutcome`**, not `()`: its `warnings` are what `ironbgpd check`
+  would warn about in the peer. Implementations of `DaemonClient` must return one.
+
+- **`DaemonClient` has two new required methods**, `origination_limits` (issue #656) and
+  `expect_daemon_instance` (issue #644). Every implementation of the trait, including test fakes,
+  must add them.
+- **The first event of a watch stream is now `RouteEvent::Instance` or `PeerEvent::Instance`**
+  (issue #644), from a daemon recent enough to name its process. The enums were already
+  non-exhaustive.
+- **A call on a dead connection fails within 50 seconds**, where a watch stream could stay
+  silent for good: the client sends HTTP/2 PINGs while a call is open.
 
 ### Added
 
+- `expect_daemon_instance()`: originations and withdrawals from then on are for one daemon process
+  only, and one that has restarted refuses them. `ClientError::Unsupported` from a daemon that does
+  not report `FEATURE_EXPECT_DAEMON_INSTANCE`.
+- `ClientError::wrong_daemon_instance()`: whether a call was refused because the daemon
+  restarted, and the process that runs now. Also for `complete_replay()`.
+- `origination_limits()`: each family's limit on originated routes, the routes originated and the
+  places held by requests in progress, as of one instant, with the `daemon_instance_id`
+  (`OriginationLimits`, `OriginationLimit`). `ClientError::Unsupported` from a daemon that does
+  not report `FEATURE_ORIGINATION_LIMITS`.
+- `ClientError::origination_limit_exceeded()`: whether an origination was refused for such a limit,
+  and the numbers it was judged by (`OriginationLimitExceeded`, `ExceededOriginationLimit`).
 - `AddPeerParams::advertisement_interval`: the peer's
   MinRouteAdvertisementInterval in seconds (RFC 4271 §9.2.1.1), 0 to 600.
   `add_peer` sends it only to a daemon that reports the feature
   (`FEATURE_PEER_ADVERTISEMENT_INTERVAL` in `GetFeatures`), and otherwise
   returns `ClientError::Unsupported` with nothing sent.
+- `AddPeerParams::max_prefixes_v4` / `_v6` / `_restart`: the peer's maximum-prefix limits per
+  family, and the wait before its session starts again after one closes it (RFC 4486 §4), as the
+  daemon's config keys of the same names. `add_peer` sends them only to a daemon that reports
+  `FEATURE_PEER_MAX_PREFIXES`, and otherwise returns `ClientError::Unsupported` with nothing
+  sent: an older daemon would add the peer with no limit.
+- `AddPeerParams::send_rate_limit`: the most prefixes a second the peer is sent in bulk.
+  `add_peer` sends it only to a daemon that reports `FEATURE_PEER_SEND_RATE_LIMIT`, and otherwise
+  returns `ClientError::Unsupported` with nothing sent. `PeerState::send_rate_limit` is the
+  peer's limit, if it has one.
+- `AddPeerParams::new(address, remote_as)`, `BgpRole` and `AddPeerOutcome`. The settings added with
+  them are sent only to a daemon that reports `FEATURE_PEER_SETTINGS`.
 
 ### Upgrading from 0.2
 
-Add `advertisement_interval: None` to every `AddPeerParams` literal.
+End every `AddPeerParams` literal with `..AddPeerParams::new(address, remote_as)`, and add
+`origination_limits` and `expect_daemon_instance` to every implementation of `DaemonClient`. Code that expects the first
+event of a watch stream to be `Current` or `EndInitial` must let `Instance` pass.
 
 ## 0.2.0
 

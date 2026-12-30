@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use ironbgp_session::message::{PathAttribute, UpdateMessage};
 use ironbgp_session::transport::{
-    SessionCommand, SessionConfig, SessionEvent, SessionHandle, TerminationReason, UpdateSender,
+    SendProgress, SessionCommand, SessionConfig, SessionEvent, SessionHandle, SessionUpdates,
+    TerminationReason, UpdateSender, UpdatesWritten,
 };
 use ironbgp_types::{AsPath, Asn, Origin, PeerType};
 use tokio::sync::mpsc;
@@ -40,8 +41,11 @@ impl SessionHandle for MockSessionHandle {
     async fn next_event(&mut self) -> Option<SessionEvent> {
         let mut event = self.event_rx.recv().await?;
         if let SessionEvent::Established(info) = &mut event {
-            info.updates
-                .get_or_insert_with(|| UpdateSender(self.update_tx.clone()));
+            info.updates.get_or_insert_with(|| SessionUpdates {
+                sender: UpdateSender(self.update_tx.clone()),
+                written: UpdatesWritten::default(),
+                progress: SendProgress::default(),
+            });
         }
         Some(event)
     }
@@ -122,7 +126,10 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
             replay_timeout: 0,
             forwarding_state_after_restart: false,
             forwarding_state_after_crash: crate::config::CrashForwarding::Off,
-            originated_route_store: None,
+            max_originated_routes_v4: None,
+            max_originated_routes_v6: None,
+            originated_routes_warn_percent: 90,
+            peer_down_after: crate::config::DEFAULT_PEER_DOWN_AFTER,
             planned_restart_record: None,
             rpki: None,
             tcp_md5_enforcement: config::TcpMd5EnforcementConfig::Required,
@@ -155,6 +162,7 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
                 max_prefixes_restart: None,
                 idle_hold_time: None,
                 max_idle_hold_time: None,
+                send_rate_limit: None,
                 automatic_retry_limit: None,
                 role: None,
                 confederation_member: false,
@@ -162,11 +170,11 @@ fn make_config(peer_ips: &[(IpAddr, u32)]) -> config::Config {
                 blackhole_authorized_prefixes: None,
             })
             .collect(),
+        bmp_stations: vec![],
         sidecar_path: None,
         restored: Default::default(),
         planned_restart_record: None,
         previous_stop: Default::default(),
-        originated_store: Default::default(),
         restart_marker: None,
         restart_detection: Default::default(),
     }
@@ -644,7 +652,7 @@ async fn add_peer_wires_md5_key_and_enforcement_into_session_config() {
             .peers
             .remove(0);
         peer.md5_password = Some("dyn-key".parse().unwrap());
-        cmd_tx.send(DaemonCommand::AddPeer(peer)).await.unwrap();
+        cmd_tx.send(DaemonCommand::add_peer(peer)).await.unwrap();
         drop(cmd_tx);
         processor.await.unwrap();
 
@@ -713,8 +721,12 @@ fn established_info_for_peer(peer_as: u32) -> SessionEvent {
         hold_time: 90,
         peer_capabilities: vec![Capability::FourByteAsn(peer_as)],
         peer_type: PeerType::External,
-        local_addr: None,
+        local_addr: Some(std::net::IpAddr::V4(
+            crate::daemon::tests::INJECTED_LOCAL_V4,
+        )),
+        without_capabilities: false,
         updates: None,
+        connection: None,
     })
 }
 
@@ -901,6 +913,7 @@ async fn dynamic_peer_from_sidecar_is_loaded_on_restart() {
             max_prefixes_restart: None,
             idle_hold_time: None,
             max_idle_hold_time: None,
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,
@@ -966,6 +979,7 @@ async fn sidecar_peer_already_in_static_config_not_duplicated() {
             max_prefixes_restart: None,
             idle_hold_time: None,
             max_idle_hold_time: None,
+            send_rate_limit: None,
             automatic_retry_limit: None,
             role: None,
             confederation_member: false,

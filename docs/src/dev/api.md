@@ -83,10 +83,12 @@ ironbgp watch routes
 ironbgp_grpc 127.0.0.1:50051 ironbgp.v1.RibService/WatchRoutes
 ```
 
-The stream sends the current table, an `END_INITIAL` marker, then each change.
-A client that cannot keep up is disconnected with an error saying it fell
-behind; reconnect and start again
-([Troubleshooting](../deploy/troubleshooting.md)).
+The stream sends the current table, an `END_INITIAL` marker, then each change. Its
+first event carries the `daemon_instance_id` (the CLI prints it on standard error):
+another ID after a reconnect means that the daemon restarted and lost its originated
+routes.
+A slow reader is not cut off: it gets each changed prefix (`WatchRoutes`) or peer
+(`WatchPeers`) as it is when it reads.
 
 **4. Withdraw it.**
 
@@ -109,6 +111,35 @@ partly applied) and reads back with the
 paged `ListOriginatedRoutes`. A request may be up to 4 MiB encoded; a larger
 one is refused with `OUT_OF_RANGE` and nothing is applied. `OriginateRoutes`
 answers with the count only, whatever the batch or the number of peers.
+
+**When it cannot wait**, `OriginateUrgentRoutes` and `WithdrawUrgentRoutes` take
+the same requests, of at most 1,024 entries. Each peer is sent these changes
+ahead of what else it is owed: 3 UPDATEs of them to 1 of the rest.
+[The operator guide](../operator-guide.md#the-grpc-api-for-a-controller) says
+what to keep to.
+
+```sh
+ironbgp_grpc -d '{"routes": [{"prefix": "198.51.100.7/32", "next_hop": "192.0.2.1"}]}' \
+  127.0.0.1:50051 ironbgp.v1.OriginationService/OriginateUrgentRoutes
+```
+
+**The limit** on originated routes (`max_originated_routes_v4`/`_v6`), how many are
+originated and how many places requests in progress hold, for each family:
+
+```sh
+ironbgp route limits
+```
+
+```sh
+ironbgp_grpc 127.0.0.1:50051 ironbgp.v1.OriginationService/GetOriginationLimits
+```
+
+A family without `max_routes` in the answer has no limit (`none` in the CLI). An
+origination refused for a limit has the status `RESOURCE_EXHAUSTED` and carries the
+same numbers in the detail
+[OriginationLimitExceeded](../gen/api.md#originationlimitexceeded), so a controller
+need not ask again, nor read the message
+([ADR-099](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md)).
 
 **Per peer**, `GetExportStatus` reads back what one peer is to hold for up to
 1,024 prefixes, and how far the daemon has got with each (ADR-066):

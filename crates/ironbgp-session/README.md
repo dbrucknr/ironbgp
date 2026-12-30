@@ -60,9 +60,10 @@ RFC 4271 §8.2.2 leaves a failed session in Idle and §8.1.1 leaves restarting i
 |---|---|
 | Rejected OPEN (§6.2), Finite State Machine Error (RFC 6608), message that does not decode (§6) | Retried |
 | UPDATE error that resets the session (§6.3, RFC 7606), NOTIFICATION received, connection lost, hold or send-hold timer expiry | Retried |
-| `SessionCommand::AutomaticStop` (Established only) | Retried |
+| `SessionCommand::AutomaticStop` | Retried. Applies only to the Established session it names; ignored once that one has ended |
 | `SessionCommand::Stop` | Stays down until `Start` |
 | `SessionCommand::Notification` (maximum-prefix hold-down) or `HardStop` (peer removal) | Stays down until `Start`; cancels a retry already pending |
+| The peer refused our Capabilities parameter (Unsupported Optional Parameter) | Retried as any failure, with one OPEN that omits it (RFC 5492 §3), unless an AS number, Role, Graceful Restart or a required capability needs it |
 | We rejected the peer for lacking a required capability | Stays down until `Start`: RFC 5492 §3, "such peering SHOULD NOT be re-established automatically" |
 | We rejected the peer for sending no Role although one is required | Retried (RFC 9234 §4.2 strict mode sends Role Mismatch, not Unsupported Capability) |
 | Local AS configured as 0 | Not started (RFC 7607 §2) |
@@ -73,7 +74,7 @@ Restarts are damped (§8.1.1 `DampPeerOscillations`): each one after a session t
 
 RFC 4486 §4 also bounds retries after the peer refuses the session: "An implementation SHOULD impose an upper bound on the number of consecutive automatic retries." After `IdleHoldPolicy::cease_retry_limit` (10 by default) consecutive restarts that the peer ends with a Cease of subcode Administrative Shutdown, Peer De-configured, Connection Rejected or Out of Resources (judged by the wrapped NOTIFICATION for a Hard Reset), the session stays in Idle until `Start`. An Established session clears the count, and `Start` clears it and the damping.
 
-The first restart after a stable session comes 1 s after the loss, well inside a Graceful Restart peer's Restart Time (RFC 4724 §4.2). A dial that then fails waits `connect_retry_time` in Active, still accepting the peer's connection, before the next one.
+The first restart after a stable session comes 1 s after the loss, well inside a Graceful Restart peer's Restart Time (RFC 4724 §4.2). A dial that then fails waits `connect_retry_time`, less up to a quarter of jitter (RFC 4271 §10), in Active, still accepting the peer's connection, before the next one.
 
 ---
 
@@ -141,7 +142,7 @@ The **Announced NLRIs** and **Withdrawn NLRIs** fields carry IPv4 unicast prefix
 | `AS4_AGGREGATOR` | 18 | 4-byte AGGREGATOR used during transition (RFC 6793) |
 | `LARGE_COMMUNITY` | 32 | Large communities (RFC 8092) |
 
-Each path attribute carries four flag bits in its first byte: **Optional** (well-known vs. optional), **Transitive** (whether an unrecognised attribute is forwarded), **Partial** (set by a router that did not recognise a transitive attribute), and **Extended-length** (whether the length field is 1 or 2 bytes).
+Each path attribute carries four flag bits in its first byte: **Optional** (well-known vs. optional), **Transitive** (whether an unrecognised attribute is forwarded), **Partial** (set by a router that did not recognise a transitive attribute, or that attached one to a route it did not originate; once set it stays set, see `PathAttribute::PartialBits`), and **Extended-length** (whether the length field is 1 or 2 bytes).
 
 ### KEEPALIVE (type 4)
 
@@ -240,7 +241,7 @@ The same bilateral decision also fixes how every ASN in `AS_PATH` and `AGGREGATO
 | AS 0 in `AGGREGATOR`, `AS4_PATH` or `AS4_AGGREGATOR` | attribute discard (RFC 7607, RFC 7606 §7.7, RFC 6793 §6) |
 | `AS_SET` or `AS_CONFED_SET` in `AS_PATH` or `AS4_PATH` | treat-as-withdraw (RFC 9774); no setting permits them |
 
-The last two groups surface as `BgpMessage::MalformedUpdate`; for treat-as-withdraw the offending attribute stays in `update.attributes`, so it can be inspected. The session also never starts while its own AS is 0. The **encoder writes what it is given**: a program that originates routes through `SessionHandle::update_sender` must not send AS 0 or set segments itself.
+The last two groups surface as `BgpMessage::MalformedUpdate`; for treat-as-withdraw the offending attribute stays in `update.attributes`, so it can be inspected. The session also never starts while its own AS is 0. The **encoder writes what it is given**: a program that originates routes through an `UpdateSender` must not send AS 0 or set segments itself (the type's documentation lists the rules).
 
 ---
 
@@ -250,7 +251,7 @@ The hold timer is BGP's session liveness mechanism. During OPEN, each peer propo
 
 Once established, the session must receive a KEEPALIVE or UPDATE from the peer within every hold-time window. If none arrives, a NOTIFICATION (Hold Timer Expired, error code 4) is sent and the session drops.
 
-To keep the timer from expiring when there are no routes to advertise, each peer sends a KEEPALIVE every `hold_time / 3` seconds. With the common 90-second hold time this means a keepalive every 30 seconds and a 3-missed-keepalive tolerance before the session drops. Sending an UPDATE restarts that interval too ([RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2)).
+To keep the timer from expiring when there are no routes to advertise, each peer sends a KEEPALIVE every `hold_time / 3` seconds at most. With the common 90-second hold time this means a keepalive at least every 30 seconds and a 3-missed-keepalive tolerance before the session drops. Jitter takes up to a quarter off each interval, at random, so that sessions do not send in step ([RFC 4271 §10](https://www.rfc-editor.org/rfc/rfc4271#section-10)): 22.5 to 30 seconds here, and never under 1 second (§4.4). Sending an UPDATE restarts that interval too ([RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2)).
 
 ### Send hold timer
 
@@ -281,11 +282,15 @@ One task runs each session, and it waits in exactly one place. Writing, emitting
 | Consumer never resumes | While the peer keeps talking, each hold period admits one more message. At 64 held events the session is reset with Cease / Out of Resources. |
 | Stop or protocol error while the peer is not reading | The state changes at once; the connection gets up to 5 s to take the NOTIFICATION, then is reset. |
 
+### What has been written
+
+`SessionInfo::updates` holds the session's UPDATE queue (`sender`) and an `UpdatesWritten` (`written`): how many of the UPDATEs the queue accepted have been written to the connection in full, End-of-RIB included. The session writes them in the order they were accepted, so a count of `n` means the first `n`. Each Established session has its own count, from 0. `changed` waits for it to grow and `read` returns it; there is at most one wake-up between two reads, and the session never waits for a reader. Written is not received: the kernel may still hold the data when the connection is reset. `SessionInfo::updates` also has a `SendProgress` (`progress`): since when the peer's TCP has acknowledged none of what is outstanding, looked up every 2 seconds (Linux only).
+
 ### Custom transports
 
 `spawn_with` takes any `BgpTransport`, which splits into a `BgpReader` and a `BgpWriter`. Both `recv` and `flush` must be cancel safe, and `queue` must not wait.
 
-`flush` resolves as soon as it has written at least one more message in full, with the number written (`MessagesWritten`), and must not stay pending after finishing one. That is how the session restarts the `SendHoldTimer` for each message sent (RFC 9687 §4.3) while others are still waiting. Part of a message does not count.
+`flush` resolves as soon as it has written at least one more message in full, with the number written (`MessagesWritten`), and must not stay pending after finishing one. That is how the session restarts the `SendHoldTimer` for each message sent (RFC 9687 §4.3) while others are still waiting, and how it counts the UPDATEs written. Part of a message does not count.
 
 ### Metrics
 
@@ -295,6 +300,9 @@ One task runs each session, and it waits in exactly one place. Writing, emitting
 | `ironbgp_session_keepalive_lateness_seconds{peer}` | How far past due the keepalive timer was serviced. |
 | `ironbgp_session_send_hold_expired_total{peer}` | Sessions closed by the `SendHoldTimer`. |
 | `ironbgp_session_open_refused_total{peer, reason}` | Peer OPENs this side refused with an OPEN Message Error, on the session's connection or a collision candidate's. `reason`: `unsupported_version_number`, `bad_peer_as`, `bad_bgp_identifier`, `unsupported_optional_parameter`, `unacceptable_hold_time`, `unsupported_capability`, `role_mismatch` (RFC 9234 §4.2), `other`. For `role_mismatch`, a WARN line `BGP Role Mismatch` gives the reason (`conflicting`, `missing`, `unassigned`, `pair`) and the values. |
+| `ironbgp_session_malformed_attributes_total{peer, type_code, action}` | Malformed path attributes the decoder found in received UPDATEs (RFC 7606), one for each error, whether or not it was logged (ADR-097). `type_code`: the attribute's number if this crate knows it, otherwise `other`. `action`: `session_reset`, `treat_as_withdraw` or `attribute_discard`, as specified for that error; the UPDATE gets the strongest of its errors'. |
+| `ironbgp_session_connections_refused_total{peer, reason}` | Connections from a configured peer that did not become its session's connection, whether or not they were logged. `reason`: `tcp_md5` (the listener does not hold the peer's key, or it had just changed), `ttl`, `already_established`, and for a second connection beside the session's own `open` (its first message was not an acceptable OPEN), `open_timeout`, `peer_notification` (the peer closed it with one) and `collision` (it lost, RFC 4271 §6.8). |
+| `ironbgp_session_unauthenticated_connections_total{peer}` | Inbound connections `BgpListener` accepted without the peer's configured TCP MD5, under `Md5Enforcement::BestEffort`. |
 | `ironbgp_session_event_backlog_resets_total{peer}` | Sessions reset because their events were not consumed. |
 | `ironbgp_session_gr_collision_override_total{peer}` | Established sessions replaced by a new connection from the same peer (same BGP Identifier) under RFC 4724 §5's override, which applies only when the last Graceful Restart capability of the peer's OPEN lists one or more AFI/SAFI (#531); each is also logged at INFO. Otherwise the new connection is closed (RFC 4271 §6.8). |
 | `ironbgp_session_close_drain_expired_total{peer}` | Retired sessions whose peer had not ended the connection by the close deadline (or, at a daemon stop, by the held deadline): NOTIFICATION delivery not confirmed; what the peer sends after the close has the connection reset (ADR-058, ADR-075). |

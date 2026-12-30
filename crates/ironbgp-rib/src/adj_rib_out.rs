@@ -3,12 +3,15 @@ use std::{net::Ipv4Addr, sync::Arc};
 use ipnetx::interfaces::IpAddress;
 use ironbgp_types::{AsPath, AsPathSegment, LocalPref, Med, NextHop, Nlri, Origin, PeerType};
 
+#[cfg(test)]
+use crate::mutants::AttrField;
 use crate::{
     canonical::CanonicalNlri,
     growing::{GrowingMap, GrowingTable},
     mutants::{Mutant, active},
     peer::PeerId,
-    route::{RareAttrs, Route, Staleness},
+    prefix_table::{PrefixTable, Prefixed},
+    route::{RareAttrs, Route, RouteAttrs, Staleness},
 };
 
 /// Outcome of [`AdjRibOut::insert`].
@@ -36,6 +39,17 @@ pub enum InsertOutcome<A: IpAddress> {
     Held(Option<Route<A>>),
 }
 
+/// What a peer is owed for a prefix ([`AdjRibOut::owes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owes {
+    /// The peer holds what the table holds.
+    Nothing,
+    /// An announcement of the stored route.
+    Announcement,
+    /// A withdrawal: the peer holds a route and the table has none.
+    Withdrawal,
+}
+
 /// What a peer is owed for one prefix: the difference between what the
 /// [`AdjRibOut`] holds for it and what the peer was last sent (see [what the
 /// peer holds](AdjRibOut#what-the-peer-holds)).
@@ -48,6 +62,38 @@ pub enum Owed<A: IpAddress> {
     /// Nothing: the peer holds what is stored, or nothing and nothing is.
     Nothing,
 }
+
+/// What [`AdjRibOut::owe_stale_withdrawal`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleWithdrawal {
+    /// A withdrawal is now owed: the peer may hold the prefix stale.
+    Owed,
+    /// Nothing changed: the table stores a route for the prefix, or already
+    /// owes its withdrawal.
+    Unneeded,
+    /// Nothing changed: no window is open ([`AdjRibOut::open_stale_window`]).
+    Closed,
+    /// Nothing changed: the window owes as many withdrawals as it may. The peer
+    /// keeps the stale route until End-of-RIB removes it, if End-of-RIB comes
+    /// (see [routes the peer may hold stale](AdjRibOut#routes-the-peer-may-hold-stale)).
+    Full(StaleDeferred),
+}
+
+/// A withdrawal [`AdjRibOut::owe_stale_withdrawal`] left to End-of-RIB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaleDeferred {
+    /// The first this window: the time to say so.
+    pub first: bool,
+    /// Counted in [`AdjRibOut::stale_deferred`]: the first time this window
+    /// for this prefix, or any time once [`DEFERRED_SEEN_MOST`] prefixes have
+    /// been.
+    pub counted: bool,
+}
+
+/// The most prefixes a window remembers as deferred, so that each is counted
+/// once ([`StaleDeferred::counted`]). Past it, every request is counted: the count
+/// may then exceed the prefixes, never fall short of them.
+pub const DEFERRED_SEEN_MOST: usize = 4096;
 
 /// Per-peer outbound routing table — best routes after export policy.
 ///
@@ -94,15 +140,16 @@ pub enum Owed<A: IpAddress> {
 /// # Shared attribute sets
 ///
 /// A stored route is its NLRI and a pointer to its attribute set: every
-/// field of [`Route`] but the NLRI, attributes and bookkeeping alike. Routes
-/// whose sets are equal in every field share one allocation, so a full table
+/// field of [`Route`] but the NLRI. Routes whose sets are equal in every field share one allocation, so a full table
 /// exported with one attribute set costs a pointer per prefix, not a copy of
 /// the route (ADR-084). The table counts the routes that use each set and
 /// frees a set when the last of them is replaced or withdrawn:
 /// [`attribute_sets`](Self::attribute_sets) is never more than
 /// [`len`](Self::len). Like the shared `AS_PATH`s, the sharing changes
-/// storage only: [`get`](Self::get) returns the route as it was stored, every
-/// field equal, and a set is never shared by routes that differ in any field.
+/// storage only: [`get`](Self::get) returns the route as it was stored, and a
+/// set is never shared by routes that differ in any field. These sets are the
+/// table's own, not the [`AttrRecord`](crate::AttrRecord)s of the other tables.
+///
 /// A set is the table's own; a route read out of it is a copy, and changing
 /// that copy changes nothing stored.
 ///
@@ -128,6 +175,27 @@ pub enum Owed<A: IpAddress> {
 /// prefix, freed when the change is sent, or undone. A set kept aside stays
 /// allocated until then.
 ///
+/// # Routes the peer may hold stale
+///
+/// After a session is lost, a peer that keeps our routes for Graceful Restart
+/// holds them stale until End-of-RIB (RFC 4724 §4.2: "The Receiving Speaker
+/// MUST replace the stale routes by the routing updates received from the
+/// peer. Once the End-of-RIB marker for an address family is received from
+/// the peer, it MUST immediately remove any routes from the peer that are
+/// still marked as stale"). This table is made empty for the new session and
+/// knows nothing of them. While a window is open
+/// ([`open_stale_window`](Self::open_stale_window)), the caller may say that
+/// the peer may hold a prefix stale ([`owe_stale_withdrawal`](Self::owe_stale_withdrawal)):
+/// a withdrawal is then owed for it, as for a route the peer was sent, until
+/// one is sent or the prefix is announced, and the peer is taken to hold a
+/// route for it ([`peer_holds`](Self::peer_holds)). Such a route never
+/// settles a change back ([`InsertOutcome::Held`]): this table does not know
+/// its attributes, and a stale route must be replaced by an UPDATE to stop
+/// being stale. At most the window's bound are owed at once, one entry each,
+/// freed as each is sent; closing the window (End-of-RIB) owes no more, and
+/// those still owed go as they are, harmless at a peer that holds nothing
+/// (RFC 4271 §9).
+///
 /// # Examples
 ///
 /// ```
@@ -152,7 +220,7 @@ pub struct AdjRibOut<A: IpAddress> {
     /// [`insert`](AdjRibOut::insert) is bypassed: the caller has already
     /// enforced the correct split-horizon at the propagation level.
     cluster_id: Option<u32>,
-    routes: RouteTable<A>,
+    routes: PrefixTable<Stored<A>>,
     /// The attribute sets the stored routes use, each once (see [shared
     /// attribute sets](AdjRibOut#shared-attribute-sets)).
     sets: AttrSets,
@@ -164,6 +232,24 @@ pub struct AdjRibOut<A: IpAddress> {
     /// sent while the peer held one (see [what the peer
     /// holds](AdjRibOut#what-the-peer-holds)).
     held: GrowingMap<Nlri<A>, Aside>,
+    /// Prefixes the peer may hold stale from an earlier session, each owed a
+    /// withdrawal (see [routes the peer may hold
+    /// stale](AdjRibOut#routes-the-peer-may-hold-stale)). None is stored or
+    /// in `held`.
+    stale: GrowingMap<Nlri<A>, ()>,
+    /// The most `stale` may hold while the window is open; `None` once it is
+    /// closed, or before it is opened.
+    stale_most: Option<usize>,
+    /// The prefixes this window left to End-of-RIB, up to
+    /// [`DEFERRED_SEEN_MOST`], and how many it counted ([`StaleDeferred`]).
+    deferred: GrowingMap<Nlri<A>, ()>,
+    deferred_count: u64,
+    /// A ROUTE-REFRESH is waiting to be answered, or its pass is under way
+    /// ([`begin_refresh`](Self::begin_refresh)).
+    refreshing: bool,
+    /// How many ROUTE-REFRESHes have been answered: an [`Aside`] older than
+    /// the last never settles.
+    refreshes: u64,
 }
 
 /// The route a peer holds for a prefix, kept while a change to it is owed
@@ -177,6 +263,8 @@ struct Aside {
     /// A ROUTE-REFRESH owes the route again ([`AdjRibOut::resend`]): a
     /// change back to it is still owed, so it never settles.
     resend: bool,
+    /// [`AdjRibOut::refreshes`] when it was kept aside.
+    refreshes: u64,
 }
 
 impl<A: IpAddress> AdjRibOut<A> {
@@ -187,10 +275,16 @@ impl<A: IpAddress> AdjRibOut<A> {
             peer,
             peer_type,
             cluster_id: None,
-            routes: RouteTable::default(),
+            routes: PrefixTable::default(),
             sets: AttrSets::default(),
             last_as_path: None,
             held: GrowingMap::new(),
+            stale: GrowingMap::new(),
+            stale_most: None,
+            deferred: GrowingMap::new(),
+            deferred_count: 0,
+            refreshing: false,
+            refreshes: 0,
         }
     }
 
@@ -209,10 +303,16 @@ impl<A: IpAddress> AdjRibOut<A> {
             peer,
             peer_type,
             cluster_id: Some(cluster_id),
-            routes: RouteTable::default(),
+            routes: PrefixTable::default(),
             sets: AttrSets::default(),
             last_as_path: None,
             held: GrowingMap::new(),
+            stale: GrowingMap::new(),
+            stale_most: None,
+            deferred: GrowingMap::new(),
+            deferred_count: 0,
+            refreshing: false,
+            refreshes: 0,
         }
     }
 
@@ -299,11 +399,18 @@ impl<A: IpAddress> AdjRibOut<A> {
         // again with the same attributes never frees the set it keeps.
         let attrs = self.sets.intern(attrs);
         let Self {
-            routes, sets, held, ..
+            routes,
+            sets,
+            held,
+            refreshing,
+            refreshes,
+            peer_type,
+            ..
         } = self;
+        let settling = (!*refreshing).then_some(*refreshes);
         let Some(stored) = routes.get_mut(key) else {
             // The peer holds nothing for the prefix, or what `held` keeps.
-            let settled = settles(held, nlri, &attrs);
+            let settled = settles(held, nlri, &attrs, settling, *peer_type);
             routes.insert_new(Stored {
                 nlri,
                 attrs,
@@ -318,7 +425,7 @@ impl<A: IpAddress> AdjRibOut<A> {
         let replaced = std::mem::replace(&mut stored.attrs, attrs);
         let prev = replaced.attrs.route(nlri);
         let same = Arc::ptr_eq(&replaced, &stored.attrs)
-            || prev.advertises_same(&stored.attrs.attrs.route(nlri));
+            || prev.advertises_same(&stored.attrs.attrs.route(nlri), *peer_type);
         sets.release(&replaced);
         if same {
             // Nothing the peer would see changed: it holds what it held.
@@ -330,10 +437,11 @@ impl<A: IpAddress> AdjRibOut<A> {
                 Aside {
                     attrs: Arc::clone(&replaced),
                     resend: false,
+                    refreshes: *refreshes,
                 },
             );
             stored.sent = false;
-        } else if settles(held, nlri, &stored.attrs) {
+        } else if settles(held, nlri, &stored.attrs, settling, *peer_type) {
             stored.sent = true;
             return InsertOutcome::Held(Some(prev));
         }
@@ -350,6 +458,7 @@ impl<A: IpAddress> AdjRibOut<A> {
                 Aside {
                     attrs: Arc::clone(&stored.attrs),
                     resend: false,
+                    refreshes: self.refreshes,
                 },
             );
         }
@@ -367,16 +476,23 @@ impl<A: IpAddress> AdjRibOut<A> {
         if !self.held.is_empty() {
             self.held.remove(&key.nlri());
         }
+        if !self.stale.is_empty() {
+            self.stale.remove(&key.nlri());
+        }
     }
 
     /// Owes the peer the stored route for `nlri` again, although it holds it:
     /// a ROUTE-REFRESH (RFC 2918 §4: "re-advertise to that peer the
     /// Adj-RIB-Out"). Owed until sent, even if the prefix changes and changes
-    /// back meanwhile: also when a change is pending, so that a change back
-    /// to the route the peer holds does not cancel the refresh.
+    /// back meanwhile: also when a change is pending, even the withdrawal of
+    /// a route this table has no more, so that a change back to the route the
+    /// peer holds does not cancel the refresh.
     pub fn resend(&mut self, nlri: &Nlri<A>) {
         let key = CanonicalNlri::new(*nlri);
         let Some(stored) = self.routes.get_mut(key) else {
+            if let Some(aside) = self.held.get_mut(&key.nlri()) {
+                aside.resend = true;
+            }
             return;
         };
         if stored.sent {
@@ -386,10 +502,30 @@ impl<A: IpAddress> AdjRibOut<A> {
                 Aside {
                     attrs: Arc::clone(&stored.attrs),
                     resend: true,
+                    refreshes: self.refreshes,
                 },
             );
         } else if let Some(aside) = self.held.get_mut(&key.nlri()) {
             aside.resend = true;
+        }
+    }
+
+    /// The peer asked for the table again (ROUTE-REFRESH, RFC 2918 §4). Until
+    /// [`end_refresh`](Self::end_refresh), a change back to the route the peer
+    /// holds is sent, not settled; so is a later change back to a route kept
+    /// aside before then. The pass that answers visits the routes there are:
+    /// one withdrawn when it goes by, its withdrawal not yet sent, is not
+    /// among them, and [`resend`](Self::resend) is never called for it. Were
+    /// it then to settle, the peer would be sent nothing for the prefix.
+    /// Costs no work per route.
+    pub fn begin_refresh(&mut self) {
+        self.refreshing = true;
+    }
+
+    /// The pass that answers the last ROUTE-REFRESH has visited every route.
+    pub fn end_refresh(&mut self) {
+        if std::mem::take(&mut self.refreshing) {
+            self.refreshes += 1;
         }
     }
 
@@ -398,12 +534,125 @@ impl<A: IpAddress> AdjRibOut<A> {
     #[must_use]
     pub fn owed(&self, nlri: &Nlri<A>) -> Owed<A> {
         let key = CanonicalNlri::new(*nlri);
+        if active(Mutant::StaleShadowsRoute) && self.stale.contains_key(&key.nlri()) {
+            return Owed::Withdraw;
+        }
         match self.routes.get(key) {
             Some(stored) if stored.sent => Owed::Nothing,
             Some(stored) => Owed::Announce(stored.route()),
-            None if self.held.contains_key(&key.nlri()) => Owed::Withdraw,
+            None if self.held.contains_key(&key.nlri()) || self.stale.contains_key(&key.nlri()) => {
+                Owed::Withdraw
+            }
             None => Owed::Nothing,
         }
+    }
+
+    /// [`owed`](Self::owed), without the route.
+    #[must_use]
+    pub fn owes(&self, nlri: &Nlri<A>) -> Owes {
+        let key = CanonicalNlri::new(*nlri);
+        if active(Mutant::StaleShadowsRoute) && self.stale.contains_key(&key.nlri()) {
+            return Owes::Withdrawal;
+        }
+        match self.routes.get(key) {
+            Some(stored) if stored.sent => Owes::Nothing,
+            Some(_) => Owes::Announcement,
+            None if self.held.contains_key(&key.nlri()) || self.stale.contains_key(&key.nlri()) => {
+                Owes::Withdrawal
+            }
+            None => Owes::Nothing,
+        }
+    }
+
+    /// Whether the peer holds a route for `nlri`, the stored one or an older
+    /// one (see [what the peer holds](AdjRibOut#what-the-peer-holds)). A
+    /// route it may hold stale counts only while the window is open: once
+    /// End-of-RIB has gone, the peer has removed it (RFC 4724 §4.2), though
+    /// its withdrawal may still be owed, and goes, to no effect.
+    #[must_use]
+    pub fn peer_holds(&self, nlri: &Nlri<A>) -> bool {
+        let key = CanonicalNlri::new(*nlri);
+        let stale_held = (self.stale_most.is_some() || active(Mutant::StaleHeldPastWindow))
+            && self.stale.contains_key(&key.nlri());
+        self.routes.get(key).is_some_and(|stored| stored.sent)
+            || self.held.contains_key(&key.nlri())
+            || stale_held
+    }
+
+    /// Opens the window in which the peer may hold routes stale from an
+    /// earlier session (see [routes the peer may hold
+    /// stale](AdjRibOut#routes-the-peer-may-hold-stale)): until it closes, at
+    /// most `most` withdrawals of such routes are owed at once.
+    pub fn open_stale_window(&mut self, most: usize) {
+        self.stale_most = Some(most);
+    }
+
+    /// Closes the window: the peer has been sent End-of-RIB, and holds no
+    /// route stale any more. The withdrawals still owed stay owed until sent.
+    /// Returns how many withdrawals the window left to End-of-RIB
+    /// ([`stale_deferred`](Self::stale_deferred)).
+    pub fn close_stale_window(&mut self) -> u64 {
+        self.stale_most = None;
+        self.deferred = GrowingMap::new();
+        std::mem::take(&mut self.deferred_count)
+    }
+
+    /// How many withdrawals the open window has left to End-of-RIB, each
+    /// prefix once ([`StaleDeferred::counted`]).
+    #[must_use]
+    pub fn stale_deferred(&self) -> u64 {
+        self.deferred_count
+    }
+
+    /// Whether the window is open ([`open_stale_window`](Self::open_stale_window)).
+    #[must_use]
+    pub fn stale_window(&self) -> bool {
+        self.stale_most.is_some()
+    }
+
+    /// The open window's bound: the most withdrawals it owes at once.
+    #[must_use]
+    pub fn stale_window_bound(&self) -> Option<usize> {
+        self.stale_most
+    }
+
+    /// The peer may hold `nlri` stale, and the table has no route for it: owes
+    /// its withdrawal, if the window is open and has room (see [routes the
+    /// peer may hold stale](AdjRibOut#routes-the-peer-may-hold-stale)).
+    pub fn owe_stale_withdrawal(&mut self, nlri: &Nlri<A>) -> StaleWithdrawal {
+        let key = CanonicalNlri::new(*nlri);
+        let Some(most) = self.stale_most else {
+            return StaleWithdrawal::Closed;
+        };
+        if self.routes.get(key).is_some()
+            || self.held.contains_key(&key.nlri())
+            || self.stale.contains_key(&key.nlri())
+        {
+            return StaleWithdrawal::Unneeded;
+        }
+        if self.stale.len() >= most {
+            let first = self.deferred_count == 0;
+            let counted = if self.deferred.contains_key(&key.nlri()) {
+                false
+            } else {
+                if self.deferred.len() < DEFERRED_SEEN_MOST {
+                    self.deferred.insert(key.nlri(), ());
+                }
+                true
+            };
+            if counted {
+                self.deferred_count += 1;
+            }
+            return StaleWithdrawal::Full(StaleDeferred { first, counted });
+        }
+        self.stale.insert(key.nlri(), ());
+        StaleWithdrawal::Owed
+    }
+
+    /// How many withdrawals of routes the peer may hold stale are owed.
+    #[must_use]
+    pub fn stale_owed(&self) -> usize {
+        self.stale.len()
     }
 
     /// The number of prefixes whose route the peer holds is kept aside
@@ -494,12 +743,12 @@ impl<A: IpAddress> AdjRibOut<A> {
     }
 }
 
-/// Everything a stored route holds but its NLRI: its attributes and its
-/// bookkeeping. Routes with equal sets share one (see [shared attribute
+/// Everything a stored route holds but its NLRI: its attributes and what
+/// bookkeeping is kept. Routes with equal sets share one (see [shared attribute
 /// sets](AdjRibOut#shared-attribute-sets)).
 ///
-/// Equality is `Route`'s, field by field, less the NLRI: sharing a set
-/// between two routes never changes what either reads back.
+/// Equality is `Route`'s, field by field, less the NLRI: sharing a set between
+/// two routes never changes what either reads back.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Attrs {
     origin: Origin,
@@ -508,7 +757,6 @@ struct Attrs {
     local_pref: Option<LocalPref>,
     med: Option<Med>,
     peer_type: PeerType,
-    received_at: u32,
     peer_bgp_id: Option<Ipv4Addr>,
     rare: Option<Arc<RareAttrs>>,
     staleness: Staleness,
@@ -520,17 +768,19 @@ impl Attrs {
         // Destructured so that a new field of `Route` must be placed here.
         let Route {
             nlri,
+            staleness,
+            attrs,
+        } = route;
+        let RouteAttrs {
             origin,
             as_path,
             next_hop,
             local_pref,
             med,
             peer_type,
-            received_at,
             peer_bgp_id,
             rare,
-            staleness,
-        } = route;
+        } = attrs;
         let attrs = Self {
             origin,
             as_path,
@@ -538,7 +788,6 @@ impl Attrs {
             local_pref,
             med,
             peer_type,
-            received_at,
             peer_bgp_id,
             rare,
             staleness,
@@ -547,7 +796,7 @@ impl Attrs {
     }
 
     /// The route for `nlri` with these attributes: what [`split`](Self::split)
-    /// took apart.
+    /// took apart, less the time of receipt.
     fn route<A: IpAddress>(&self, nlri: Nlri<A>) -> Route<A> {
         let Self {
             origin,
@@ -556,40 +805,52 @@ impl Attrs {
             local_pref,
             med,
             peer_type,
-            received_at,
             peer_bgp_id,
             rare,
             staleness,
         } = self;
         Route {
             nlri,
-            origin: *origin,
-            as_path: Arc::clone(as_path),
-            next_hop: *next_hop,
-            local_pref: *local_pref,
-            med: *med,
-            peer_type: *peer_type,
-            received_at: *received_at,
-            peer_bgp_id: *peer_bgp_id,
-            rare: rare.clone(),
             staleness: *staleness,
+            attrs: RouteAttrs {
+                origin: *origin,
+                as_path: Arc::clone(as_path),
+                next_hop: *next_hop,
+                local_pref: *local_pref,
+                med: *med,
+                peer_type: *peer_type,
+                peer_bgp_id: *peer_bgp_id,
+                rare: rare.clone(),
+            },
         }
     }
 
     /// Whether `self` and `other` may share one set: equal in every field.
     fn same(&self, other: &Self) -> bool {
-        if active(Mutant::InternKeyIgnoresMed) {
-            return self.without_med() == other.without_med();
+        #[cfg(test)]
+        if let Some(field) = crate::mutants::intern_key_ignores() {
+            return self.without(field) == other.without(field);
         }
         self == other
     }
 
-    /// For [`Mutant::InternKeyIgnoresMed`]: the set with no MED.
-    fn without_med(&self) -> Self {
-        Self {
-            med: None,
-            ..self.clone()
+    /// For [`Mutant::InternKeyIgnores`]: the set with `field` as every other
+    /// set has it.
+    #[cfg(test)]
+    fn without(&self, field: AttrField) -> Self {
+        let mut set = self.clone();
+        match field {
+            AttrField::Origin => set.origin = Origin::Igp,
+            AttrField::AsPath => set.as_path = Arc::default(),
+            AttrField::NextHop => set.next_hop = None,
+            AttrField::LocalPref => set.local_pref = None,
+            AttrField::Med => set.med = None,
+            AttrField::PeerType => set.peer_type = PeerType::Local,
+            AttrField::PeerBgpId => set.peer_bgp_id = None,
+            AttrField::Rare => set.rare = None,
+            AttrField::Staleness => set.staleness = Staleness::Fresh,
         }
+        set
     }
 }
 
@@ -649,8 +910,9 @@ impl Default for AttrSets {
 
 impl AttrSets {
     fn hash(&self, attrs: &Attrs) -> u64 {
-        if active(Mutant::InternKeyIgnoresMed) {
-            return self.hasher.hash_one(attrs.without_med());
+        #[cfg(test)]
+        if let Some(field) = crate::mutants::intern_key_ignores() {
+            return self.hasher.hash_one(attrs.without(field));
         }
         self.hasher.hash_one(attrs)
     }
@@ -701,23 +963,31 @@ impl AttrSets {
 
 /// Whether the route the peer holds for `nlri`, kept in `held`, is the one
 /// `attrs` describes, as the peer sees it. If it is, it is no longer kept:
-/// the stored route is what the peer holds.
+/// the stored route is what the peer holds. `settling` is the table's
+/// [`refreshes`](AdjRibOut::refreshes), or `None` while one is unanswered,
+/// when nothing settles ([`AdjRibOut::begin_refresh`]).
 fn settles<A: IpAddress>(
     held: &mut GrowingMap<Nlri<A>, Aside>,
     nlri: Nlri<A>,
     attrs: &Arc<Shared>,
+    settling: Option<u64>,
+    to: PeerType,
 ) -> bool {
+    let Some(refreshes) = settling else {
+        return false;
+    };
     if held.is_empty() {
         return false;
     }
     let settled = held.get(&nlri).is_some_and(|aside| {
         !aside.resend
+            && aside.refreshes == refreshes
             && (Arc::ptr_eq(&aside.attrs, attrs)
                 || aside
                     .attrs
                     .attrs
                     .route(nlri)
-                    .advertises_same(&attrs.attrs.route(nlri)))
+                    .advertises_same(&attrs.attrs.route(nlri), to))
     });
     if settled {
         held.remove(&nlri);
@@ -742,56 +1012,13 @@ impl<A: IpAddress> Stored<A> {
     }
 }
 
-/// Stored routes keyed by their own NLRI, which [`AdjRibOut::insert`] has
-/// made canonical.
-///
-/// A map from [`CanonicalNlri`] to [`Route`] held every prefix twice, once as
-/// the key and once in the route. Here the stored route is the key and a
-/// pointer to its attribute set: 16 bytes an entry for IPv4, 32 for IPv6.
-///
-/// A [`GrowingTable`], so that no insert moves the whole table when it grows
-/// (ADR-071).
-#[derive(Clone)]
-struct RouteTable<A: IpAddress> {
-    table: GrowingTable<Stored<A>>,
-    /// Non-cryptographic, as the maps of the other RIBs: the keys are not
-    /// chosen by an attacker who can see the seed.
-    hasher: ahash::RandomState,
-}
+/// Its prefix, which [`AdjRibOut::insert`] has made canonical, is its key: a
+/// map from prefix to route held every prefix twice.
+impl<A: IpAddress> Prefixed for Stored<A> {
+    type Addr = A;
 
-impl<A: IpAddress> Default for RouteTable<A> {
-    fn default() -> Self {
-        Self {
-            table: GrowingTable::new(),
-            hasher: ahash::RandomState::new(),
-        }
-    }
-}
-
-impl<A: IpAddress> RouteTable<A> {
-    fn get(&self, key: CanonicalNlri<A>) -> Option<&Stored<A>> {
-        let hash = self.hasher.hash_one(key.as_nlri());
-        self.table.find(hash, |stored| stored.nlri == key.nlri())
-    }
-
-    fn get_mut(&mut self, key: CanonicalNlri<A>) -> Option<&mut Stored<A>> {
-        let hash = self.hasher.hash_one(key.as_nlri());
-        self.table
-            .find_mut(hash, |stored| stored.nlri == key.nlri())
-    }
-
-    /// Stores `stored` under its NLRI, which must be canonical and not held
-    /// already.
-    fn insert_new(&mut self, stored: Stored<A>) {
-        debug_assert_eq!(stored.nlri, CanonicalNlri::new(stored.nlri).nlri());
-        let Self { table, hasher } = self;
-        let hash = hasher.hash_one(stored.nlri);
-        table.insert_new(hash, stored, |entry| hasher.hash_one(entry.nlri));
-    }
-
-    fn remove(&mut self, key: CanonicalNlri<A>) -> Option<Stored<A>> {
-        let hash = self.hasher.hash_one(key.as_nlri());
-        self.table.remove(hash, |stored| stored.nlri == key.nlri())
+    fn prefix(&self) -> Nlri<A> {
+        self.nlri
     }
 }
 
@@ -1200,7 +1427,7 @@ mod tests {
     /// The route every variant below differs from in one field: every field
     /// that can be set is set, and each to a value of its own.
     fn base_route(prefix: &str) -> Route<Ipv4Addr> {
-        let mut route = RouteBuilder::new(
+        RouteBuilder::new(
             nlri(prefix),
             Origin::Igp,
             AsPath::from_sequence(vec![Asn::new(64496)]),
@@ -1211,32 +1438,32 @@ mod tests {
         .community(Community::from_parts(64496, 666))
         .peer_type(PeerType::External)
         .peer_bgp_id(Ipv4Addr::new(192, 0, 2, 9))
-        .build();
-        route.received_at = 1_000;
-        route
+        .build()
     }
 
     /// A change to one field of a route.
     type Change = fn(&mut Route<Ipv4Addr>);
 
-    /// One variant of [`base_route`] per field of [`Route`] but the NLRI,
-    /// each differing from it in that field alone. The destructuring makes a
-    /// new field of `Route` a compile error here until it has a variant.
+    /// One variant of [`base_route`] per field of [`Route`] but the NLRI, each
+    /// differing from it in that field alone. The destructuring makes a new
+    /// field a compile error here until it has a variant.
     fn variants(prefix: &str) -> Vec<(&'static str, Route<Ipv4Addr>)> {
         let Route {
             nlri: _,
-            origin: _,
-            as_path: _,
-            next_hop: _,
-            local_pref: _,
-            med: _,
-            peer_type: _,
-            received_at: _,
-            peer_bgp_id: _,
-            rare: _,
             staleness: _,
+            attrs:
+                RouteAttrs {
+                    origin: _,
+                    as_path: _,
+                    next_hop: _,
+                    local_pref: _,
+                    med: _,
+                    peer_type: _,
+                    peer_bgp_id: _,
+                    rare: _,
+                },
         } = base_route(prefix);
-        let changes: [(&str, Change); 11] = [
+        let changes: [(&str, Change); 10] = [
             ("origin", |r| r.origin = Origin::Incomplete),
             ("as_path", |r| {
                 r.as_path = Arc::new(AsPath::from_sequence(vec![Asn::new(64497)]));
@@ -1247,7 +1474,6 @@ mod tests {
             ("local_pref", |r| r.local_pref = Some(LocalPref::new(200))),
             ("med", |r| r.med = Some(Med::new(20))),
             ("peer_type", |r| r.peer_type = PeerType::Internal),
-            ("received_at", |r| r.received_at += 1),
             ("peer_bgp_id", |r| {
                 r.peer_bgp_id = Some(Ipv4Addr::new(192, 0, 2, 10));
             }),
@@ -1325,13 +1551,38 @@ mod tests {
         differing_routes_read_back_as_stored().unwrap();
     }
 
-    /// Negative control: a key that ignores the MED shares one set between
-    /// routes that differ only in MED, and the check sees it, by name.
+    /// Negative control: a key that ignores one field shares one set between
+    /// routes that differ only in it, and the check sees it, by name. Every
+    /// field of the key in turn: the destructuring makes a new one a compile
+    /// error here.
     #[test]
-    fn a_key_that_ignores_one_attribute_is_caught() {
-        let _m = activate(Mutant::InternKeyIgnoresMed);
-        let err = differing_routes_read_back_as_stored().unwrap_err();
-        assert!(err.starts_with("med: "), "{err}");
+    fn a_key_that_ignores_one_field_is_caught() {
+        let Attrs {
+            origin: _,
+            as_path: _,
+            next_hop: _,
+            local_pref: _,
+            med: _,
+            peer_type: _,
+            peer_bgp_id: _,
+            rare: _,
+            staleness: _,
+        } = Attrs::split(base_route("10.0.0.0/8")).1;
+        for (field, name) in [
+            (AttrField::Origin, "origin"),
+            (AttrField::AsPath, "as_path"),
+            (AttrField::NextHop, "next_hop"),
+            (AttrField::LocalPref, "local_pref"),
+            (AttrField::Med, "med"),
+            (AttrField::PeerType, "peer_type"),
+            (AttrField::PeerBgpId, "peer_bgp_id"),
+            (AttrField::Rare, "rare"),
+            (AttrField::Staleness, "staleness"),
+        ] {
+            let _m = activate(Mutant::InternKeyIgnores(field));
+            let err = differing_routes_read_back_as_stored().unwrap_err();
+            assert!(err.starts_with(&format!("{name}: ")), "{name}: {err}");
+        }
     }
 
     /// Routes whose attributes are equal but separately allocated, as
@@ -1647,19 +1898,18 @@ mod tests {
     // what it was last sent, and what the table is to hold.
 
     /// Route variant `v` for 192.0.2.0/24: 0 and 1 differ only in what is
-    /// never encoded (`received_at`), so a peer sees them as one route; 2 and
+    /// never encoded (`peer_bgp_id`), so a peer sees them as one route; 2 and
     /// 3 differ from both, and from each other, in `LOCAL_PREF`.
     fn variant(v: u8) -> Route<Ipv4Addr> {
-        let mut route = RouteBuilder::new(nlri("192.0.2.0/24"), Origin::Igp, AsPath::new())
+        RouteBuilder::new(nlri("192.0.2.0/24"), Origin::Igp, AsPath::new())
             .peer_type(PeerType::External)
             .local_pref(LocalPref::new(if v >= 2 {
                 100 + u32::from(v)
             } else {
                 100
             }))
-            .build();
-        route.received_at = 1_000 + u32::from(v);
-        route
+            .peer_bgp_id(Ipv4Addr::new(192, 0, 2, 100 + v))
+            .build()
     }
 
     fn holds_route(rib: &AdjRibOut<Ipv4Addr>, n: Nlri<Ipv4Addr>) -> Option<Route<Ipv4Addr>> {
@@ -1697,7 +1947,11 @@ mod tests {
         ));
         assert!(matches!(rib.owed(&n), Owed::Nothing));
         assert_eq!(rib.held_aside(), 0, "nothing is kept once it is undone");
-        assert!(rib.get(&n).unwrap().advertises_same(&variant(0)));
+        assert!(
+            rib.get(&n)
+                .unwrap()
+                .advertises_same(&variant(0), PeerType::External)
+        );
     }
 
     /// A → withdrawn (unsent) → A: nothing owed. And a route announced and
@@ -1715,6 +1969,37 @@ mod tests {
         assert!(matches!(rib.owed(&n), Owed::Withdraw));
         assert!(matches!(rib.insert(variant(0)), InsertOutcome::Held(None)));
         assert!(matches!(rib.owed(&n), Owed::Nothing));
+    }
+
+    /// RFC 2918 §4 (#702): the peer holds a route whose withdrawal is owed
+    /// when it asks for the table. The route is back before the withdrawal
+    /// goes, while the pass runs or after it: it is sent again both times.
+    /// Once that is done, a change back settles as before.
+    #[test]
+    fn a_route_withdrawn_at_a_refresh_is_sent_when_it_is_back() {
+        for back_during_the_pass in [true, false] {
+            let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+            let n = nlri("192.0.2.0/24");
+            rib.insert(variant(0));
+            rib.sent(&n);
+            rib.withdraw(&n);
+            rib.begin_refresh();
+            if !back_during_the_pass {
+                rib.end_refresh();
+            }
+            assert!(matches!(
+                rib.insert(variant(0)),
+                InsertOutcome::Accepted(None)
+            ));
+            assert!(matches!(rib.owed(&n), Owed::Announce(_)));
+            rib.end_refresh();
+            rib.sent(&n);
+            assert_eq!(rib.held_aside(), 0);
+
+            rib.withdraw(&n);
+            assert!(matches!(rib.insert(variant(0)), InsertOutcome::Held(None)));
+            assert!(matches!(rib.owed(&n), Owed::Nothing));
+        }
     }
 
     /// A ROUTE-REFRESH owes the route the peer holds, and a re-insert of the
@@ -1752,6 +2037,28 @@ mod tests {
             rib.insert(variant(0)),
             InsertOutcome::Accepted(Some(_))
         ));
+        assert!(
+            matches!(rib.owed(&n), Owed::Announce(_)),
+            "the refresh is lost"
+        );
+        rib.sent(&n);
+        assert!(matches!(rib.owed(&n), Owed::Nothing));
+        assert_eq!(rib.held_aside(), 0);
+    }
+
+    /// A ROUTE-REFRESH while a withdrawal is pending: the peer holds A, A is
+    /// withdrawn, the refresh comes, and A is back before anything is sent. The
+    /// peer asked for A again after it had A, so it is sent (RFC 2918 §4).
+    #[test]
+    fn a_refresh_during_a_pending_withdrawal_survives_a_change_back() {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let n = nlri("192.0.2.0/24");
+        rib.insert(variant(0));
+        rib.sent(&n);
+        rib.withdraw(&n);
+        rib.resend(&n);
+        assert!(matches!(rib.owed(&n), Owed::Withdraw));
+        rib.insert(variant(0));
         assert!(
             matches!(rib.owed(&n), Owed::Announce(_)),
             "the refresh is lost"
@@ -1822,7 +2129,7 @@ mod tests {
                     Op::Send => {
                         match rib.owed(&n) {
                             Owed::Announce(route) => {
-                                proptest::prop_assert!(desired.is_some_and(|d| variant(d).advertises_same(&route)));
+                                proptest::prop_assert!(desired.is_some_and(|d| variant(d).advertises_same(&route, PeerType::External)));
                                 peer = desired;
                             }
                             Owed::Withdraw => peer = None,
@@ -1833,9 +2140,10 @@ mod tests {
                     }
                     Op::Resend => {
                         rib.resend(&n);
-                        // The refresh walk visits what is stored: that route
-                        // is owed until sent, whatever changes meanwhile.
-                        if desired.is_some() {
+                        // The refresh walk visits what is stored, or what the
+                        // peer holds and is to lose: whatever changes
+                        // meanwhile, the peer is sent the prefix again.
+                        if desired.is_some() || peer.is_some() {
                             refresh = true;
                         }
                     }
@@ -1853,12 +2161,143 @@ mod tests {
                     Owed::Nothing => "nothing",
                 };
                 proptest::prop_assert_eq!(got, want, "after {:?}: desired {:?}, peer {:?}", op, desired, peer);
+                let owes = match rib.owes(&n) {
+                    Owes::Announcement => "announce",
+                    Owes::Withdrawal => "withdraw",
+                    Owes::Nothing => "nothing",
+                };
+                proptest::prop_assert_eq!(owes, want, "owes, after {:?}", op);
+                proptest::prop_assert_eq!(
+                    rib.peer_holds(&n),
+                    peer.is_some(),
+                    "after {:?}: desired {:?}, peer {:?}", op, desired, peer
+                );
                 proptest::prop_assert!(rib.held_aside() <= 1);
                 if seen(desired) == seen(peer) && !refresh || desired.is_none() && peer.is_none() {
                     proptest::prop_assert_eq!(rib.held_aside(), 0, "kept aside with nothing owed");
                 }
             }
         }
+    }
+
+    /// The rules of [routes the peer may hold
+    /// stale](AdjRibOut#routes-the-peer-may-hold-stale), from RFC 4724 §4.2 (a
+    /// stale route stays until replaced by an UPDATE or removed by End-of-RIB)
+    /// and RFC 4271 §9 (a withdrawal removes the route; a peer that holds none
+    /// is unaffected). Step by step, what is owed.
+    fn stale_window_rules() -> Result<(), String> {
+        let mut rib: AdjRibOut<Ipv4Addr> = AdjRibOut::new(ebgp_peer(), PeerType::External);
+        let check = |what: &str, got: Owes, want: Owes| {
+            if got == want {
+                Ok(())
+            } else {
+                Err(format!("{what}: owes {got:?}, expected {want:?}"))
+            }
+        };
+        let p = nlri("192.0.2.0/24");
+        let below = [
+            nlri("198.51.100.0/24"),
+            nlri("203.0.113.0/24"),
+            nlri("203.0.113.0/25"),
+        ];
+        let past = nlri("203.0.113.128/25");
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Closed {
+            return Err("owed before the window opened".into());
+        }
+        check("before the window", rib.owes(&p), Owes::Nothing)?;
+        rib.open_stale_window(3);
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Owed {
+            return Err("not owed in the window".into());
+        }
+        check("in the window", rib.owes(&p), Owes::Withdrawal)?;
+        if !rib.peer_holds(&p) {
+            return Err("the peer is not taken to hold it".into());
+        }
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Unneeded {
+            return Err("owed twice".into());
+        }
+        // Announced again: the route is owed, never settled against the stale
+        // one, whose attributes the table does not know.
+        if !matches!(
+            rib.insert(ebgp_route("192.0.2.0/24")),
+            InsertOutcome::Accepted(None)
+        ) {
+            return Err("the route announced again is not accepted as new".into());
+        }
+        check("announced again", rib.owes(&p), Owes::Announcement)?;
+        if !matches!(rib.owed(&p), Owed::Announce(_)) {
+            return Err("owed() disagrees with owes()".into());
+        }
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Unneeded {
+            return Err("a stored route's withdrawal owed".into());
+        }
+        rib.sent(&p);
+        check("sent", rib.owes(&p), Owes::Nothing)?;
+        if rib.stale_owed() != 0 {
+            return Err(format!("{} still owed once sent", rib.stale_owed()));
+        }
+        // Withdrawn after it was sent: an ordinary withdrawal.
+        rib.withdraw(&p);
+        check("withdrawn once sent", rib.owes(&p), Owes::Withdrawal)?;
+        if rib.owe_stale_withdrawal(&p) != StaleWithdrawal::Unneeded || rib.stale_owed() != 0 {
+            return Err("a withdrawal owed for a route sent is owed again as stale".into());
+        }
+        // The bound.
+        for n in below {
+            if rib.owe_stale_withdrawal(&n) != StaleWithdrawal::Owed {
+                return Err(format!("{n} not owed below the bound"));
+            }
+        }
+        let full = |first, counted| StaleWithdrawal::Full(StaleDeferred { first, counted });
+        if rib.owe_stale_withdrawal(&past) != full(true, true) {
+            return Err("owed past the bound, or not the first deferred".into());
+        }
+        // The same prefix again: deferred, not counted again.
+        if rib.owe_stale_withdrawal(&past) != full(false, false) {
+            return Err("a prefix deferred twice is counted twice".into());
+        }
+        if rib.stale_deferred() != 1 {
+            return Err(format!("{} deferred, expected 1", rib.stale_deferred()));
+        }
+        check("past the bound", rib.owes(&past), Owes::Nothing)?;
+        // End-of-RIB: no more, and those owed stay owed until sent.
+        if rib.close_stale_window() != 1 {
+            return Err("closing does not report the one deferred".into());
+        }
+        rib.sent(&below[0]);
+        if rib.owe_stale_withdrawal(&past) != StaleWithdrawal::Closed {
+            return Err("owed after the window closed".into());
+        }
+        check("closed, owed before", rib.owes(&below[1]), Owes::Withdrawal)?;
+        // ADR-101 reads `peer_holds`: End-of-RIB swept the stale route.
+        if rib.peer_holds(&below[1]) {
+            return Err("the peer is taken to hold a route End-of-RIB swept".into());
+        }
+        check("closed, sent", rib.owes(&below[0]), Owes::Nothing)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_route_is_owed_its_withdrawal_until_announced_or_sent() {
+        stale_window_rules().unwrap();
+    }
+
+    /// Negative control: a table that takes the peer to hold a stale route
+    /// after End-of-RIB fails the check.
+    #[test]
+    fn a_stale_route_held_past_the_window_is_caught() {
+        let _m = activate(Mutant::StaleHeldPastWindow);
+        let err = stale_window_rules().unwrap_err();
+        assert!(err.contains("End-of-RIB swept"), "{err}");
+    }
+
+    /// Negative control: a table that looks at the stale routes first owes the
+    /// withdrawal of a route announced again, and the check sees it.
+    #[test]
+    fn a_stale_route_shadowing_the_one_announced_is_caught() {
+        let _m = activate(Mutant::StaleShadowsRoute);
+        let err = stale_window_rules().unwrap_err();
+        assert!(err.contains("announced again"), "{err}");
     }
 
     /// The flag that says whether the peer has been sent a route costs no

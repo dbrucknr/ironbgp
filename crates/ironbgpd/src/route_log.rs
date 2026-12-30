@@ -110,32 +110,67 @@ impl RouteActivity {
         counter.fetch_add(n as u64, Ordering::Relaxed);
     }
 
-    /// Logs the summary if one is due at `now`: something changed, and the
-    /// last summary was at least [`SUMMARY_INTERVAL`] ago. `total_v4` and
+    /// The summary, if one is due at `now`: something changed, and the last
+    /// summary was at least [`SUMMARY_INTERVAL`] ago. `total_v4` and
     /// `total_v6` are how many routes are originated now.
-    pub(crate) fn summarize(&self, now: Instant, total_v4: usize, total_v6: usize) {
+    ///
+    /// The caller holds the state lock, so this does not log it: the caller
+    /// does, with [`Summary::log`], once the lock is released (ADR-080, #623).
+    pub(crate) fn summarize(
+        &self,
+        now: Instant,
+        total_v4: usize,
+        total_v6: usize,
+    ) -> Option<Summary> {
         let mut last = self.last_summary.lock().unwrap();
         let since = now.saturating_duration_since(*last);
         if since < SUMMARY_INTERVAL {
-            return;
+            return None;
         }
         let originated_ipv4 = self.originated_v4.swap(0, Ordering::Relaxed);
         let originated_ipv6 = self.originated_v6.swap(0, Ordering::Relaxed);
         let withdrawn_ipv4 = self.withdrawn_v4.swap(0, Ordering::Relaxed);
         let withdrawn_ipv6 = self.withdrawn_v6.swap(0, Ordering::Relaxed);
         if originated_ipv4 + originated_ipv6 + withdrawn_ipv4 + withdrawn_ipv6 == 0 {
-            return;
+            return None;
         }
         *last = now;
-        tracing::info!(
-            target: ROUTE_LOG_TARGET,
+        Some(Summary {
             originated_ipv4,
             originated_ipv6,
             withdrawn_ipv4,
             withdrawn_ipv6,
-            total_ipv4 = total_v4,
-            total_ipv6 = total_v6,
-            seconds = since.as_secs(),
+            total_ipv4: total_v4,
+            total_ipv6: total_v6,
+            seconds: since.as_secs(),
+        })
+    }
+}
+
+/// What one `originated routes changed` line says. Its changes have been taken
+/// from the [`RouteActivity`]: not logging it loses them.
+#[must_use]
+pub(crate) struct Summary {
+    originated_ipv4: u64,
+    originated_ipv6: u64,
+    withdrawn_ipv4: u64,
+    withdrawn_ipv6: u64,
+    total_ipv4: usize,
+    total_ipv6: usize,
+    seconds: u64,
+}
+
+impl Summary {
+    pub(crate) fn log(self) {
+        tracing::info!(
+            target: ROUTE_LOG_TARGET,
+            originated_ipv4 = self.originated_ipv4,
+            originated_ipv6 = self.originated_ipv6,
+            withdrawn_ipv4 = self.withdrawn_ipv4,
+            withdrawn_ipv6 = self.withdrawn_ipv6,
+            total_ipv4 = self.total_ipv4,
+            total_ipv6 = self.total_ipv6,
+            seconds = self.seconds,
             "originated routes changed"
         );
     }

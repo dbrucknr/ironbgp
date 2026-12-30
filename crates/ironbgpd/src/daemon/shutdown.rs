@@ -41,9 +41,9 @@ use super::{DaemonCommand, DaemonState, event_loop::Events};
 use crate::{
     fib::FibManager,
     shutdown::{
-        ShutdownMessage, ShutdownMode,
+        ShutdownMode,
         coordinator::{Closed, Kernel, KernelOutcome, Sessions},
-        policy::{closing_commands, reason_for},
+        policy::{Ending, closing_commands, commands_after_a_loss, reason_for},
     },
 };
 
@@ -100,12 +100,7 @@ impl Sessions for DaemonSessions {
         }
     }
 
-    async fn close(
-        &self,
-        mode: ShutdownMode,
-        message: Option<&ShutdownMessage>,
-        until: Instant,
-    ) -> Closed {
+    async fn close(&self, ending: Ending<'_>, until: Instant) -> Closed {
         let senders: Vec<(IpAddr, mpsc::Sender<SessionCommand>)> = self
             .sessions
             .lock()
@@ -114,22 +109,29 @@ impl Sessions for DaemonSessions {
             .map(|(peer, sender)| (*peer, sender.clone()))
             .collect();
         // A state lock that cannot be had costs the peers' own reasons, not
-        // the NOTIFICATIONs.
-        let reasons = if let Ok(state) = timeout_at(until, self.state.read()).await {
+        // the NOTIFICATIONs. After a loss no reason is sent, and the lock is
+        // not asked for.
+        let reasons = if ending == Ending::TaskLost {
+            Default::default()
+        } else if let Ok(state) = timeout_at(until, self.state.read()).await {
             state.shutdown_messages.clone()
         } else {
             tracing::warn!("daemon state is locked; peers get the daemon's reason, if any");
             Default::default()
         };
-        tracing::info!(sessions = senders.len(), %mode, "closing BGP sessions");
+        tracing::info!(sessions = senders.len(), mode = %ending.mode(), "closing BGP sessions");
 
         // Every session at once: one that cannot take a command must not
         // delay the others.
         let mut sending: FuturesUnordered<_> = senders
             .into_iter()
             .map(|(peer, sender)| {
-                let reason = reason_for(reasons.get(&peer), message);
-                let commands = closing_commands(mode, reason);
+                let commands = match ending {
+                    Ending::Stop { mode, message } => {
+                        closing_commands(mode, reason_for(reasons.get(&peer), message))
+                    }
+                    Ending::TaskLost => commands_after_a_loss(),
+                };
                 async move {
                     for command in commands {
                         if sender.send(command).await.is_err() {
@@ -187,9 +189,11 @@ impl Sessions for DaemonSessions {
                     Ok(None) | Err(_) => break,
                 }
             }
-        } else {
+        } else if !awaiting.is_empty() {
             // Nothing can say whether they were written, so none counts as
-            // closed: the wait only gives them their chance.
+            // closed: the wait only gives them their chance. With no session
+            // to wait for, no events is no fault: the loop has ended by itself
+            // once nothing was left that could send it one.
             tracing::warn!(
                 "the event loop did not give up its events; sessions are not waited for"
             );
@@ -280,6 +284,13 @@ mod tests {
     const LOST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     const HEALTHY: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
 
+    fn stop(mode: ShutdownMode) -> Ending<'static> {
+        Ending::Stop {
+            mode,
+            message: None,
+        }
+    }
+
     fn daemon_sessions(
         senders: Vec<(IpAddr, mpsc::Sender<SessionCommand>)>,
         events: Events,
@@ -304,6 +315,38 @@ mod tests {
             events: tokio::sync::Mutex::new(Some(events)),
             close_drains: CloseDrains::new(),
         }
+    }
+
+    /// Closes `senders` with no events to be had, as when the event loop ended
+    /// before it was asked for them. Returns how it went and how long it took.
+    async fn close_without_events(
+        senders: Vec<(IpAddr, mpsc::Sender<SessionCommand>)>,
+    ) -> (Closed, Duration) {
+        let sessions = daemon_sessions(senders, mpsc::channel(1).1);
+        *sessions.events.lock().await = None;
+        let start = Instant::now();
+        let until = start + Duration::from_secs(4);
+        let closed = sessions.close(stop(ShutdownMode::Withdraw), until).await;
+        (closed, start.elapsed())
+    }
+
+    /// A daemon with no sessions: its event loop ends when the command
+    /// processor does, the last that could send it an event, and may do so
+    /// before it is asked for its events. Nobody is waited for.
+    #[tokio::test(start_paused = true)]
+    async fn without_sessions_missing_events_cost_no_wait() {
+        let (closed, took) = close_without_events(vec![]).await;
+        assert_eq!((closed.clean, closed.outstanding), (0, 0));
+        assert_eq!(took, Duration::ZERO);
+    }
+
+    /// With a session to wait for, missing events are a fault: it is given its
+    /// chance to write the NOTIFICATION, and never counted as clean (ADR-017).
+    #[tokio::test(start_paused = true)]
+    async fn a_session_without_events_gets_its_chance_and_is_not_clean() {
+        let (closed, took) = close_without_events(vec![(HEALTHY, healthy())]).await;
+        assert_eq!((closed.clean, closed.outstanding), (0, 1));
+        assert!(took >= BLIND_WAIT, "{took:?}");
     }
 
     /// A session whose task has already gone: the first command fails.
@@ -346,7 +389,7 @@ mod tests {
         }
         let sessions = daemon_sessions(senders, rx);
         sessions
-            .close(mode, None, Instant::now() + Duration::from_secs(2))
+            .close(stop(mode), Instant::now() + Duration::from_secs(2))
             .await
     }
 

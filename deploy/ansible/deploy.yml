@@ -1,0 +1,7 @@
+# Installs one version of ironbgpd with its configuration, starts it, and checks
+# that it is ready and its sessions are up. Safe to run again. See README.md.
+- name: Deploy ironbgpd
+  hosts: ironbgp
+  become: true
+  roles:
+    - ironbgp

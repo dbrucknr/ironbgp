@@ -128,7 +128,7 @@ and the clause behind each step are in `best_path.rs`): `NEXT_HOP`
 resolvable (RFC 4271 §9.1.2); highest `LOCAL_PREF`; shortest AS path; lowest
 `ORIGIN`; lowest `MED` among routes from the same neighbouring AS; locally
 originated, then eBGP, then iBGP and confederation peers; lowest IGP cost to
-the next hop; oldest eBGP route (not an RFC step); lowest BGP Identifier or
+the next hop; lowest BGP Identifier or
 `ORIGINATOR_ID`; shortest `CLUSTER_LIST`; lowest peer address. A route kept
 stale for Graceful Restart competes on its attributes like any other.
 
@@ -203,6 +203,12 @@ Four `SessionEvent` variants drive all daemon state changes:
 `RemovePeer` stops the session and then retires it. Retiring ends the session task, which closes
 the event stream and so ends the daemon's forwarding task.
 
+The tasks that serve every peer (the command processor, the event loop, the BGP listeners) never
+wait for one session to take a command (`daemon/session_queue.rs`). A command that finds the
+session's queue full waits in a task of its own, in its place in line; an inbound connection that
+does is closed. A session that takes no commands therefore holds up nobody else, but a removal of
+its peer does not complete until it ends.
+
 ---
 
 ## Management plane
@@ -245,7 +251,7 @@ of it release. What keeps both waits short is that every hold is bounded:
 
 - the event loop coalesces session events into one write hold of at most 10 ms
   (`MAX_BATCH_HOLD`), though a single event that touches the whole table, such
-  as tearing down a peer that sent a full table, is still one hold (#107);
+  as tearing down a peer that sent a full table, is still one hold (#666);
 - a whole-table send walks the table, at most 4,096 prefixes or 2 ms per hold
   (ADR-022);
 - an `OriginateRoutes` or `WithdrawOriginatedRoutes` batch is checked whole,
@@ -282,8 +288,7 @@ See `crates/ironbgpd/README.md`, "Checking a configuration", and ADR-015.
 ## Supervision and health
 
 `crates/ironbgpd/src/supervision/` classifies failures and watches the long-lived tasks,
-except, so far, the per-session event forwarders, originated-store compaction and store
-confirmation (#532).
+except the per-session event forwarders, which have no code path that can panic (ADR-032).
 
 ### Failure classes
 
@@ -302,7 +307,7 @@ is handled as the table below says.
 | Subsystem | Required when | Otherwise |
 |---|---|---|
 | Event loop, command processor, management server, health listener (if configured) | always | |
-| BGP listeners | at least one | one of the two down is degraded |
+| BGP listeners | at least one | one of the two down is degraded. One that is only without a socket is retried, also when it is the last: not ready, not an exit |
 | Kernel FIB | `[daemon] fib_required = true` | degraded |
 | RPKI | `[daemon.rpki] reject_invalid = true` | without rejection: degraded; not configured: no requirement |
 | Metrics exporter, peer session tasks | never | degraded |
@@ -322,6 +327,7 @@ is handled as the table below says.
 | Kernel route tracking | required: exit. Optional: degraded | `kernel_fib_tracking_stopped` / `kernel_fib_tracking_unavailable` |
 | RPKI client, RPKI import re-evaluation | required: exit. Optional: degraded | `rpki_client_stopped`, `rpki_reevaluation_stopped` |
 | Metrics exporter | degraded | `metrics_exporter_down` |
+| A BMP station's task | degraded | `bmp_station_task_dead` |
 | A configured peer's session task | torn down as a lost connection and replaced after a backoff; degraded until the replacement is Established or the peer is removed (ADR-032) | `peer_session_task_dead` |
 
 Startup failures are coded `management_server_bind_failed`,
@@ -332,19 +338,21 @@ Startup failures are coded `management_server_bind_failed`,
 
 | Condition | Code | Not ready when |
 |---|---|---|
-| Kernel route snapshot resynchronizing, or (required only) not yet loaded | `kernel_fib_tracking_unavailable` | FIB required |
+| Kernel route snapshot resynchronizing, or (required only) not yet loaded. If the table could not be read at startup, no next hop but an IPv6 link-local one resolves, so other routes are not selected or advertised (RFC 4271 §9.1.2) | `kernel_fib_tracking_unavailable` | FIB required |
 | Prefixes whose latest kernel write failed | `kernel_fib_routes_not_applied` | FIB required |
-| FIB optional and the route writer could not be opened | `kernel_fib_unavailable` | never |
+| FIB optional and the route writer could not be opened. The kernel table is read all the same, so next hops resolve; learned routes are selected and advertised, not installed | `kernel_fib_unavailable` | never |
 | Kernel route changes cannot be recorded, so none are made | `kernel_fib_journal_unwritable` | routes are installed (`fib_install`) |
+| A BGP listener could not be bound again after a TCP MD5 key change; retried every 100 ms (#312) | `bgp_listener_ipv4_down`, `bgp_listener_ipv6_down` | no other BGP listener accepts |
 | RPKI holds no usable data: not synchronized, expired (RFC 8210 §6) or flushed (§5.1) | `rpki_data_unavailable` | RPKI required |
 | RPKI cache disconnected | `rpki_cache_disconnected` | never; usable data is retained |
 | `forwarding_state_after_restart` is on but its record's directory cannot be written, so every restart clears the F bit (ADR-027); found at startup | `planned_restart_record_unwritable` | never |
 | A planned-restart record exists and could not be removed: this start cleared the F bit, and the record was tainted, if possible, so that a later start does not believe it; the detail says "NOT tainted" when it was not (ADR-027). Set for the life of the process; the detail names the path, the error and the taint | `planned_restart_record_stuck` | never |
 | The planned-restart record path is a symlink, a directory or another non-file: not a record, left untouched, and this start cleared the F bit (ADR-027) | `planned_restart_record_not_a_file` | never |
 | A planned-restart record was removed, but its directory could not be flushed, so it could reappear after a power loss: this start cleared the F bit (ADR-027) | `planned_restart_record_not_durable` | never |
-| `forwarding_state_after_crash = "store"` and the originated-route store was damaged: this start cleared the F bit; the file was moved to `<path>.corrupt` (ADR-073) | `originated_store_corrupt` | never |
-| The originated-route store could not be read, was not a regular file, could not be started, or, with the setting off, could not be removed; the detail says whether it was invalidated (ADR-073) | `originated_store_unusable` | never |
-| A write to the originated-route store failed (a full disk, say): the change was applied anyway, the store was invalidated and is off until the next start, which clears the F bit (ADR-073) | `originated_store_failed` | never |
+| A family has originated at least `originated_routes_warn_percent` (default 90) of `max_originated_routes_v4`/`_v6`: an origination past the limit is refused, routes already originated stay (ADR-093) | `originated_routes_near_limit` | never |
+| A configured peer has had no session for `peer_down_after` (default 60 s), or three of its sessions have ended within 15 minutes (ADR-124). The detail names the peers | `peer_down`, `peer_flapping` | never |
+| A peer whose session is up has acknowledged nothing it was sent for 10 s (ADR-125; Linux) | `peer_not_taking_updates` | never |
+| A single or urgent change has waited 5 s to be handed to a peer's session (ADR-126) | `peer_urgent_changes_waiting` | never |
 | The replay timeout started the BGP sessions and `CompleteReplay` has not come since: End-of-RIB is withheld until it does (ADR-062). The detail says for how long | `replay_incomplete` | never: readiness does not wait for the controller |
 
 The route journal is recovered by the FIB writer itself: it rewrites it on a backoff and
@@ -384,11 +392,23 @@ requirements (`not_ready`) apart from optional impairments (`degraded`):
 `status` is `ok`, `degraded`, `not_ready` or `failed`. `reason` values are stable;
 `detail` is for people.
 
-Exiting on a lost task is abrupt: no NOTIFICATION is sent (peers see the TCP connection
-close, and apply Graceful Restart if negotiated), and installed kernel routes stay until
-the next start removes them. A startup failure found after the peers have been
-configured can likewise follow the first dials. Run the daemon under something that
-restarts it on failure.
+### What a daemon that lost a required task still does
+
+The exit status is 1 and the last line of the log is the failure, whatever happens here
+(`Task::last_acts`, `daemon/last_acts.rs`, ADR-120):
+
+| Lost | Before the exit |
+|---|---|
+| Management gRPC server, health listener, last BGP listener, RPKI client, kernel route tracking | the shutdown sequence below, as for a restart, within 2 s (or `shutdown_deadline` if that is shorter) |
+| Event loop, command processor, a management handler, RPKI re-evaluation | nothing: the lost task may have left routes or peers half-changed |
+| FIB writer | nothing: only it can finish the kernel routes |
+
+The sequence is `Ending::TaskLost`: sessions stop for a restart in either `shutdown_mode`, so
+a Graceful Restart peer goes on holding our routes, and the kernel routes stay until the
+next start removes them. The supervisor goes on watching, and the loss of a task from the
+other rows ends the sequence. A panic in it is caught, and a thread outside the runtime
+ends the process if the runtime is blocked. Where nothing is done the peers just see the
+connection close. Run the daemon under something that restarts it on failure.
 
 ---
 
@@ -397,7 +417,9 @@ restarts it on failure.
 `crates/ironbgpd/src/shutdown/` is the coordinator and `daemon/shutdown.rs` its adapters.
 SIGINT and SIGTERM (`signals`) reach `daemon::bootstrap::run_until`, which stops
 supervising (every task from here ends on purpose) and runs `coordinator::shut_down`
-over three ports, each with its own part of the deadline (`policy::ShutdownDeadline`):
+over three ports, each with its own part of the deadline (`policy::ShutdownDeadline`). The
+loss of some required tasks runs the same sequence, as described
+[above](#what-a-daemon-that-lost-a-required-task-still-does):
 
 | Step | Port | What the daemon does |
 |---|---|---|

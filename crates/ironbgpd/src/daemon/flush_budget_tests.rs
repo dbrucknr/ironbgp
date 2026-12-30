@@ -113,7 +113,7 @@ fn turns(state: &mut DaemonState) {
             return;
         }
         for request in requests {
-            state.on_room(request.peer, request.generation);
+            state.on_room(request.wake());
         }
     }
     panic!("sessions still asking for turns after 1,000 rounds");

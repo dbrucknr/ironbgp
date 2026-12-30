@@ -1,0 +1,50 @@
+version = 2
+
+[[peers]]
+address = "192.0.2.1"
+port = 1179
+remote_as = 65099
+import_default = "accept"
+import_default_v6 = "reject"
+export_default = "accept"
+md5_password = "fixture"
+is_rr_client = true
+next_hop_self = true
+originated_next_hop_v4 = "preserve"
+originated_next_hop_v6 = "rewrite"
+hold_time = 60
+shutdown_message = "maintenance"
+connect_retry_time = 15
+advertisement_interval = 0
+max_prefixes_v4 = 10
+max_prefixes_v6 = 20
+max_prefixes_restart = 30
+role = "provider"
+confederation_member = true
+stale_route_time = 0
+blackhole_authorized_prefixes = ["192.0.2.0/24"]
+
+[[peers]]
+address = "2001:db8::2"
+port = 179
+remote_as = 65002
+is_rr_client = false
+next_hop_self = false
+originated_next_hop_v4 = "rewrite"
+originated_next_hop_v6 = "rewrite"
+confederation_member = false
+stale_route_time = 180
+
+[[policy]]
+address = "192.0.2.1"
+direction = "import"
+action = "reject"
+base_ipv4 = "accept"
+base_ipv6 = "accept"
+
+[[policy]]
+address = "192.0.2.1"
+direction = "export"
+action = "reject"
+base_ipv4 = "accept"
+base_ipv6 = "accept"

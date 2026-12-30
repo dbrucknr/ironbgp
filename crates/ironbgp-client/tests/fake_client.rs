@@ -12,12 +12,12 @@ use ironbgp_client::{
     BoxStream, DaemonClient, OriginatedPages,
     error::ClientError,
     types::{
-        AddPeerParams, AdvertisedNextHop, DaemonInstanceId, EndOfRibStatus, ExpectedScope,
-        ExportDelivery, ExportEligibility, ExportFamilyScope, ExportPending, ExportReadback,
-        ExportScope, ExportStatus, Origin, OriginateRouteParams, OriginateRoutesOutcome,
-        OriginatedRoutes, OriginatedRoutesPage, PeerEvent, PeerState, PeerType, PolicyDirection,
-        Prefix, ReplayOutcome, RoaValidity, Route, RouteEvent, RouteSource, RpkiStatus,
-        StoredPolicy,
+        AddPeerOutcome, AddPeerParams, AdvertisedNextHop, DaemonInstanceId, EndOfRibStatus,
+        ExpectedScope, ExportDelivery, ExportEligibility, ExportFamilyScope, ExportPending,
+        ExportReadback, ExportScope, ExportStatus, Origin, OriginateRouteParams,
+        OriginateRoutesOutcome, OriginatedRoutes, OriginatedRoutesPage, OriginationLimits,
+        PeerEvent, PeerState, PeerType, PolicyDirection, Prefix, ReplayOutcome, RoaValidity, Route,
+        RouteEvent, RouteSource, RpkiStatus, StoredPolicy,
     },
 };
 
@@ -90,6 +90,10 @@ impl DaemonClient for Fake {
         })
     }
 
+    async fn origination_limits(&mut self) -> Result<OriginationLimits, ClientError> {
+        unimplemented!()
+    }
+
     async fn get_export_status(
         &mut self,
         peer: IpAddr,
@@ -137,6 +141,8 @@ impl DaemonClient for Fake {
     ) -> Result<(), ClientError> {
         unimplemented!()
     }
+    fn expect_daemon_instance(&mut self, _: Option<ironbgp_client::types::DaemonInstanceId>) {}
+
     async fn originate_route(
         &mut self,
         _: OriginateRouteParams,
@@ -153,6 +159,15 @@ impl DaemonClient for Fake {
         unimplemented!()
     }
     async fn withdraw_originated_routes(&mut self, _: Vec<String>) -> Result<u32, ClientError> {
+        unimplemented!()
+    }
+    async fn originate_urgent_routes(
+        &mut self,
+        _: Vec<OriginateRouteParams>,
+    ) -> Result<OriginateRoutesOutcome, ClientError> {
+        unimplemented!()
+    }
+    async fn withdraw_urgent_routes(&mut self, _: Vec<String>) -> Result<u32, ClientError> {
         unimplemented!()
     }
     async fn list_originated_routes(&mut self) -> Result<Vec<Route>, ClientError> {
@@ -176,7 +191,7 @@ impl DaemonClient for Fake {
     async fn watch_peers(&mut self) -> Result<BoxStream<PeerEvent>, ClientError> {
         unimplemented!()
     }
-    async fn add_peer(&mut self, _: AddPeerParams) -> Result<(), ClientError> {
+    async fn add_peer(&mut self, _: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
         unimplemented!()
     }
     async fn remove_peer(&mut self, _: IpAddr) -> Result<(), ClientError> {

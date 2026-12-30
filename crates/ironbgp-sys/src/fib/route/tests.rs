@@ -927,6 +927,159 @@ fn redescribe_touches_only_mirrored_routes_of_the_described_slot() {
     assert_eq!(m.iter().count(), 0);
 }
 
+// ── Comparison with a dump ───────────────────────────────────────────────────
+
+fn mirror4(routes: &[KernelRouteV4]) -> Mirror4 {
+    let mut m = Mirror4::default();
+    for r in routes {
+        m.insert(r.clone(), Position::Back);
+    }
+    m
+}
+
+fn mirror6(routes: &[KernelRouteV6]) -> Mirror6 {
+    let mut m = Mirror6::default();
+    for r in routes {
+        m.insert(r.clone(), Position::Back);
+    }
+    m
+}
+
+#[test]
+fn a_dump_differs_where_a_lookup_or_an_own_address_would() {
+    let base = [
+        v4("10.0.0.0/8", 0, Some("192.0.2.1")),
+        v4("10.1.0.0/16", 5, None),
+    ];
+    let live = mirror4(&base);
+    assert_eq!(live.differing(&live), (0, None));
+    let own = KernelRouteV4 {
+        kind: RTN_LOCAL,
+        ..v4("10.0.0.1/32", 0, None)
+    };
+    for (what, dumped, at) in [
+        ("missing", vec![base[0].clone()], ("10.1.0.0", 16)),
+        (
+            "surplus",
+            [&base[..], &[v4("10.2.0.0/16", 5, None)]].concat(),
+            ("10.2.0.0", 16),
+        ),
+        (
+            "another gateway",
+            vec![v4("10.0.0.0/8", 0, Some("192.0.2.2")), base[1].clone()],
+            ("10.0.0.0", 8),
+        ),
+        (
+            "another type",
+            vec![
+                base[0].clone(),
+                KernelRouteV4 {
+                    kind: RTN_BLACKHOLE,
+                    ..base[1].clone()
+                },
+            ],
+            ("10.1.0.0", 16),
+        ),
+        (
+            "own address",
+            [&base[..], &[own]].concat(),
+            ("10.0.0.1", 32),
+        ),
+    ] {
+        let dumped = mirror4(&dumped);
+        let expected = (1, Some((at.0.parse().unwrap(), at.1)));
+        assert_eq!(live.differing(&dumped), expected, "{what}");
+        assert_eq!(dumped.differing(&live), expected, "{what}, the other way");
+    }
+    assert_eq!(live.differing(&Mirror4::default()).0, 2, "each is counted");
+}
+
+/// A dump kept only for this comparison leaves BGP routes out, and the
+/// aliases of an IPv4 slot are used in their order.
+#[test]
+fn a_dump_without_the_bgp_routes_agrees_and_ipv4_order_counts() {
+    let (first, second) = (
+        v4("10.0.0.0/8", 0, Some("192.0.2.1")),
+        v4("10.0.0.0/8", 0, Some("192.0.2.2")),
+    );
+    let bgp = bgp4("10.0.0.0/8", 0, Some("192.0.2.3"));
+    let alone = bgp4("10.9.0.0/16", 0, Some("192.0.2.3"));
+    let live = mirror4(&[bgp, first.clone(), second.clone(), alone]);
+    assert_eq!(
+        live.differing(&mirror4(&[first.clone(), second.clone()])).0,
+        0
+    );
+    assert_eq!(live.differing(&mirror4(&[second, first])).0, 1);
+}
+
+/// One IPv6 dump message describes an ECMP set by its first sibling: the
+/// protocols of the others are not in it, whatever the snapshot knows.
+#[test]
+fn what_a_dump_cannot_say_of_an_ecmp_set_is_no_difference() {
+    let net = "2001:db8::/32";
+    let (a, b) = (Some("fe80::1"), Some("fe80::2"));
+    let bgp_first = mirror6(&[bgp6(net, 5, a), inferred(bgp6(net, 5, b))]);
+    let static_first = mirror6(&[v6(net, 5, a), inferred(v6(net, 5, b))]);
+    for (what, live, dumped, differing) in [
+        (
+            "BGP, static",
+            mirror6(&[bgp6(net, 5, a), v6(net, 5, b)]),
+            &bgp_first,
+            0,
+        ),
+        (
+            "static, BGP",
+            mirror6(&[v6(net, 5, a), bgp6(net, 5, b)]),
+            &static_first,
+            0,
+        ),
+        (
+            "both BGP",
+            mirror6(&[bgp6(net, 5, a), bgp6(net, 5, b)]),
+            &bgp_first,
+            0,
+        ),
+        // What it does say counts.
+        (
+            "a sibling too few",
+            mirror6(&[v6(net, 5, a)]),
+            &static_first,
+            1,
+        ),
+        (
+            "the first's protocol",
+            mirror6(&[bgp6(net, 5, a), v6(net, 5, b)]),
+            &static_first,
+            1,
+        ),
+        (
+            "another sibling",
+            mirror6(&[v6(net, 5, a), v6(net, 5, Some("fe80::3"))]),
+            &static_first,
+            1,
+        ),
+    ] {
+        assert_eq!(live.differing(dumped).0, differing, "{what}");
+    }
+}
+
+/// The dump lists a set in one message, so a route of the same metric that is
+/// no sibling moves behind it. Router preference decides between them.
+#[test]
+fn ipv6_order_is_not_compared_but_preference_is() {
+    let net = "2001:db8::/32";
+    let (a, b) = (v6(net, 5, Some("fe80::1")), v6(net, 5, Some("fe80::2")));
+    let device = v6(net, 5, None);
+    let live = mirror6(&[a.clone(), device.clone(), b.clone()]);
+    let dumped = mirror6(&[a.clone(), inferred(b.clone()), device.clone()]);
+    assert_eq!(live.differing(&dumped).0, 0);
+    let preferred = KernelRouteV6 {
+        preference: RoutePreference::High,
+        ..device
+    };
+    assert_eq!(live.differing(&mirror6(&[a, inferred(b), preferred])).0, 1);
+}
+
 // ── IPv4 NLM_F_REPLACE ────────────────────────────────────────────────────────
 
 #[test]
@@ -1224,6 +1377,14 @@ impl KernelV4 {
             s.remove(i);
         }
     }
+    /// The slots with a route to the host itself.
+    fn own(&self) -> HashSet<RouteSlotV4> {
+        self.slots
+            .iter()
+            .filter(|(_, rs)| rs.iter().any(|r| r.kind == RTN_LOCAL))
+            .map(|(s, _)| *s)
+            .collect()
+    }
     /// Tracked routes per slot, in kernel order (order decides lookup ties).
     fn tracked(&self) -> HashMap<RouteSlotV4, Vec<KernelRouteV4>> {
         self.slots
@@ -1289,6 +1450,14 @@ impl KernelV6 {
         {
             s.remove(i);
         }
+    }
+    /// The slots with a route to the host itself.
+    fn own(&self) -> HashSet<RouteSlotV6> {
+        self.slots
+            .iter()
+            .filter(|(_, rs)| rs.iter().any(|r| r.kind == RTN_LOCAL))
+            .map(|(s, _)| *s)
+            .collect()
     }
     /// Tracked routes per slot, in kernel order (order decides lookup ties).
     fn tracked(&self) -> HashMap<RouteSlotV6, Vec<KernelRouteV6>> {
@@ -1481,14 +1650,15 @@ proptest! {
     /// Model test over adds (front/back), replaces and deletes of tracked and
     /// untracked routes: after every step each slot holds the same routes in
     /// the same order as the kernel model, the tracked routes and every lookup
-    /// agree with the model, and the return value says exactly whether the
-    /// tracked routes changed.
+    /// agree with the model, and so do the slots holding one of the host's own
+    /// addresses (`rtm_type` `RTN_LOCAL`, whatever the protocol). The return
+    /// value says exactly whether the tracked routes or those slots changed.
     #[test]
     fn ipv4_mirror_follows_the_kernel_model(ops in arb_ops(arb_v4())) {
         let mut mirror = Mirror4::default();
         let mut kernel = KernelV4::default();
         for op in ops {
-            let before = kernel.tracked();
+            let before = (kernel.tracked(), kernel.own());
             let changed = match op {
                 Op::Add { route, front } => {
                     kernel.add(route.clone(), front);
@@ -1503,8 +1673,10 @@ proptest! {
                     mirror.remove(&route)
                 }
             };
+            let own = kernel.own();
+            prop_assert_eq!(mirror.local_slots().copied().collect::<HashSet<_>>(), own.clone());
             let after = kernel.tracked();
-            prop_assert_eq!(changed, before != after);
+            prop_assert_eq!(changed, before != (after.clone(), own));
             for (slot, routes) in &kernel.slots {
                 let expected: Vec<_> = routes.iter().map(|r| (r.identity(), r.is_tracked())).collect();
                 prop_assert_eq!(mirror.slot_order(slot), expected);
@@ -1525,7 +1697,7 @@ proptest! {
         let mut mirror = Mirror6::default();
         let mut kernel = KernelV6::default();
         for op in ops {
-            let before = kernel.tracked();
+            let before = (kernel.tracked(), kernel.own());
             let changed = match op {
                 Op::Add { route, .. } => {
                     kernel.add(route.clone());
@@ -1540,8 +1712,10 @@ proptest! {
                     mirror.remove(&route)
                 }
             };
+            let own = kernel.own();
+            prop_assert_eq!(mirror.local_slots().copied().collect::<HashSet<_>>(), own.clone());
             let after = kernel.tracked();
-            prop_assert_eq!(changed, before != after);
+            prop_assert_eq!(changed, before != (after.clone(), own));
             for (slot, routes) in &kernel.slots {
                 let expected: Vec<_> = routes.iter().map(|r| (r.identity(), r.is_tracked())).collect();
                 prop_assert_eq!(mirror.slot_order(slot), expected);

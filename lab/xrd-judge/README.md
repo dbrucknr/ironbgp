@@ -133,6 +133,11 @@ XR does not advertise RFC 8538's "N" bit, so after a hold-timer expiry
 routes, where FRR keeps them. `judge.gr.retained` reads FRR's table during the outage and
 does not run here.
 
+**The maximum-prefix scenarios** (`--scenario limits`, frr-judge's README)
+write the limit into `router/xrd.cfg`. `limit-discard` leaves
+`soft-reconfiguration inbound` out, which Cisco says cannot be combined with
+`discard-extra-paths`.
+
 **What XR installed** is judged in two more verdicts, per family:
 
 | Verdict | Fails when |

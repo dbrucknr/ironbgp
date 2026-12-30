@@ -1,0 +1,123 @@
+# The origination soak (#286) with Juniper vJunos-router as the router (#287):
+# topology.clab.yml with another router, and what that needs.
+#
+#   speaker (ironbgpd, AS 64496) eth1 198.51.100.2/24
+#      |   one eBGP session
+#   router (Junos, AS 64497) ge-0/0/0 198.51.100.1/24
+#      ge-0/0/1 192.0.2.129/25 -- eth1 192.0.2.130 source
+#      ge-0/0/2 192.0.2.65/30  -- eth1 192.0.2.66 sink, which has
+#                                 203.0.113.10, .11, .20, .21, .32-.39
+#
+# vrnetlab runs the router as a virtual machine inside its container and
+# redirects the container's eth1, eth2 and eth3 to ge-0/0/0, /1 and /2, so
+# `capture`, in the container's network namespace, sees the session on eth1
+# as with FRR. The speaker is in `netns`'s namespace, as in
+# ../vjunos-judge/topology.clab.yml.
+#
+# The probe addresses are behind the sink's own address, not on the link:
+# once Junos has resolved a neighbour, its forwarding table has an entry of
+# another type for that very address, beside the block's.
+#
+# vJunos-router is Juniper's software under Juniper's licence. There is no
+# default image: the runner's --router-image names the one you built
+# (../vjunos-judge/README.md). Never commit, push or use it in CI. The runner
+# writes the router's configuration, with the run's SSH key, to
+# IRONBGP_SOAK_RUN. Documentation addresses and AS numbers only (RFC 5737,
+# RFC 3849, RFC 5398).
+
+name: ${IRONBGP_LAB_NAME}
+
+topology:
+  nodes:
+    netns:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+
+    speaker:
+      kind: linux
+      image: ${IRONBGP_LAB_SPEAKER_IMAGE}
+      # For the entrypoint and the commands the lab runs in the container,
+      # which change its interfaces. The entrypoint starts ironbgpd as the
+      # image's own user (#239).
+      user: "0"
+      network-mode: container:netns
+      entrypoint: sh /lab/entrypoint.sh
+      binds:
+        - speaker/entrypoint.sh:/lab/entrypoint.sh:ro
+        - ${IRONBGP_SOAK_RUN}/ironbgpd.toml:/lab/ironbgpd.toml:ro
+        - ${IRONBGP_SOAK_RUN}/state:/var/lib/ironbgpd
+        - ${IRONBGP_SOAK_RUN}/logs:/logs
+      env:
+        RUST_LOG: ${IRONBGP_LAB_RUST_LOG:=info}
+        IRONBGP_SOAK_STALL_LOG: ${IRONBGP_SOAK_STALL_LOG:=}
+
+    procmon:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:netns
+      cmd: python3 /lab/procmon.py --port 9101 --bgp-port 179 --comm ironbgpd
+      binds:
+        - ../common/hosts/procmon.py:/lab/procmon.py:ro
+        - /proc:/host/proc:ro
+
+    heartbeat:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:netns
+      cmd: python3 /lab/heartbeat.py
+      binds:
+        - hosts/heartbeat.py:/lab/heartbeat.py:ro
+
+    router:
+      kind: juniper_vjunosrouter
+      image: ${IRONBGP_LAB_ROUTER_IMAGE}
+      startup-config: ${IRONBGP_SOAK_RUN}/vjunos.conf
+
+    capture:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      network-mode: container:router
+      entrypoint: sh /lab/capture.sh
+      binds:
+        - hosts/capture.sh:/lab/capture.sh:ro
+        - ${IRONBGP_SOAK_RUN}/capture:/capture
+
+    source:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+        - ${IRONBGP_SOAK_RUN}/probes:/log
+      exec:
+        - ip addr add 192.0.2.130/25 dev eth1
+        - ip route add 203.0.113.0/24 via 192.0.2.129
+
+    sink:
+      kind: linux
+      image: ${IRONBGP_LAB_HOST_IMAGE:=nicolaka/netshoot@sha256:7c6d613e96cbd29bc74f2d1d35035eeb2ec5e7b1cfbbc3277bd697bc3db7b40a}
+      cmd: sleep infinity
+      binds:
+        - ../common/hosts/probe.py:/lab/probe.py:ro
+        - ${IRONBGP_SOAK_RUN}/probes:/log
+      exec:
+        - ip addr add 192.0.2.66/30 dev eth1
+        - ip addr add 203.0.113.10/32 dev eth1
+        - ip addr add 203.0.113.11/32 dev eth1
+        - ip addr add 203.0.113.20/32 dev eth1
+        - ip addr add 203.0.113.21/32 dev eth1
+        - ip addr add 203.0.113.32/32 dev eth1
+        - ip addr add 203.0.113.33/32 dev eth1
+        - ip addr add 203.0.113.34/32 dev eth1
+        - ip addr add 203.0.113.35/32 dev eth1
+        - ip addr add 203.0.113.36/32 dev eth1
+        - ip addr add 203.0.113.37/32 dev eth1
+        - ip addr add 203.0.113.38/32 dev eth1
+        - ip addr add 203.0.113.39/32 dev eth1
+        - ip route add 192.0.2.128/25 via 192.0.2.65
+
+  links:
+    - endpoints: ["netns:eth1", "router:eth1"]
+    - endpoints: ["source:eth1", "router:eth2"]
+    - endpoints: ["router:eth3", "sink:eth1"]

@@ -33,6 +33,9 @@ pub(crate) struct Connection<S> {
     stream: S,
     decoder: FrameDecoder,
     chunk: Box<[u8]>,
+    /// A PDU was written that the peer should get although the connection is
+    /// about to close: see [`finish`](Self::finish).
+    final_pdu_written: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
@@ -41,6 +44,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             stream,
             decoder: FrameDecoder::new(),
             chunk: vec![0; READ_CHUNK].into_boxed_slice(),
+            final_pdu_written: false,
         }
     }
 
@@ -106,6 +110,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         pdu: &Pdu,
     ) -> Result<(), RtrError> {
         write_pdu(&mut self.stream, version, pdu).await
+    }
+
+    /// Sends the last PDU of the connection, which [`finish`](Self::finish)
+    /// then sees off.
+    ///
+    /// # Errors
+    ///
+    /// [`RtrError::Io`] if the stream cannot be written.
+    pub(crate) async fn write_final_pdu(
+        &mut self,
+        version: RtrVersion,
+        pdu: &Pdu,
+    ) -> Result<(), RtrError> {
+        self.write_pdu(version, pdu).await?;
+        self.final_pdu_written = true;
+        Ok(())
+    }
+
+    /// If a final PDU was written, ends the sending direction, then reads and
+    /// discards what the peer still sends until it ends its own, so that the
+    /// PDU reaches it. Otherwise there is nothing to wait for.
+    ///
+    /// A connection closed with received data unread is reset (RFC 9293
+    /// §3.6.1), and a reset discards data still on its way. Nothing is kept of
+    /// what is read, but a peer may go on for ever: the caller sets a deadline.
+    ///
+    /// # Errors
+    ///
+    /// [`RtrError::Io`] if the connection fails first.
+    pub(crate) async fn finish(&mut self) -> Result<(), RtrError> {
+        if !self.final_pdu_written {
+            return Ok(());
+        }
+        self.stream.shutdown().await?;
+        while self.stream.read(&mut self.chunk).await? > 0 {}
+        Ok(())
     }
 }
 

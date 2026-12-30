@@ -90,7 +90,7 @@ The F bit is chosen in
   Established session with gets F = 1 and R = 0 (`RE_ESTABLISHING`). The
   process kept running, so its state was preserved (RFC 8538 §4).
 - Before that first session, F comes from `fn first_open_forwarding`, and is
-  0 unless one of two opt-in settings has its evidence:
+  0 unless one of two opt-in settings has its condition:
   - `forwarding_state_after_restart` **and** the previous process stopped for
     a planned restart. The stopping process writes a record file
     (`fn record` in
@@ -98,13 +98,11 @@ The F bit is chosen in
     every start removes it before any session (`fn take`) and believes it only
     if it says `state = planned` and is younger than the Restart Time
     ([ADR-027](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-027--opt-in-forwarding-state-bit-after-a-planned-restart)).
-  - `forwarding_state_after_crash = "store"` **and** this start read the
-    originated-route store intact (next section,
-    [ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)).
   - `forwarding_state_after_crash = "replay"` **and** the controller's
     `CompleteReplay` released the replay hold before any session started.
     No evidence is kept: RFC 4724 §4.1 lets configuration allow the bit, and
-    End-of-RIB waiting for `CompleteReplay` is what makes it safe (ADR-073's
+    End-of-RIB waiting for `CompleteReplay` is what makes it safe
+    ([ADR-073](https://github.com/dbrucknr/ironbgp/blob/main/DECISIONS.md#adr-073--opt-in-forwarding-state-bit-after-a-crash-on-the-evidence-of-a-durable-originated-route-store)'s
     amendment). A hold the replay timeout released gives F = 0.
 
 Both settings are off by default, and validation refuses either one unless
@@ -115,8 +113,8 @@ Restart Time, `fib_install = false` and `shutdown_mode = "retain"`
 The rule
 behind the default is RFC 4724 §4.1: the F bit "can be set only if the
 forwarding state has indeed been preserved for that address family during
-the restart". A start cannot see what a previous process did, so it claims
-nothing without evidence.
+the restart" ("Unless allowed via configuration"). A start cannot see what a
+previous process did, so by default it claims nothing.
 
 > **Subtle:** F = 1 does not mean the new process re-sends the old routes.
 > It means "keep yesterday's signs until my End-of-RIB". The routes the
@@ -124,7 +122,7 @@ nothing without evidence.
 > `CompleteReplay` ([chapter 6](06-api-origination.md)); End-of-RIB then removes whatever was not
 > replayed.
 
-## The originated-route store: evidence, not a backup
+## Originated routes are not kept
 
 Originated routes are **ephemeral**. `OriginateRoute` answers with
 `persistence = EPHEMERAL`, and a restarted daemon originates nothing until
@@ -134,33 +132,10 @@ persistence matrix in
 dynamic peers and stored policy changes survive; originated routes, received
 routes, counters and a maximum-prefix hold-down do not.
 
-With `forwarding_state_after_crash = "store"`, ironbgpd also keeps an
-append-only file of every origination and withdrawal
-([`crates/ironbgpd/src/originated_store.rs`](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/src/originated_store.rs)).
-It is never read back into the RIB and never advertised. Its only job is to
-prove, at the next start, that the set of routes the previous process
-originated is known in full, which is what "forwarding state preserved"
-means for a speaker that installs nothing in a kernel table (ADR-073, "What
-forwarding state preserved means here"). The rules that keep that claim
-true:
-
-- An origination is written and flushed to disk **before** it is applied, a
-  withdrawal **after**, so the file never holds less than the RIB.
-- Records carry a CRC-32 checksum. `fn OriginatedStore::open` believes the
-  file only if every record is good. A record cut short at the very end is a
-  write a crash interrupted before it was applied, so it is cut off; damage
-  anywhere else moves the file to `<path>.corrupt` and the start claims F = 0.
-- A write that fails (a full disk) does **not** refuse the route: the store
-  is invalidated, and the next start has F = 0. Blocking traffic matters more
-  than the claim.
-- `CompleteReplay` drops the stale part of the file
-  (`fn OriginatedStore::replay_completed`).
-- A file this process began, because it found none or could not believe
-  the one there, holds none of the routes a peer may still retain from
-  before. Its header says *unconfirmed* until every configured peer has had
-  a session with this process, begun with F = 0, which has the peer remove
-  what it retained (RFC 4724 §4.2); then `fn OriginatedStore::confirm`
-  marks it confirmed. A start that finds it unconfirmed claims F = 0 (#501).
+Earlier versions could keep a copy of the originated routes on disk, only as
+evidence for the F bit. It was removed because no peer relied on what it proved:
+the peer already holds that set, and what makes F = 1 safe is that End-of-RIB
+waits for the replay (ADR-073, the amendments at its end).
 
 ## ironbgpd as the receiving side
 
@@ -267,10 +242,10 @@ to end its side after a Cease (ADR-075, Consequences;
 
 Read `fn first_open_forwarding` in `crates/ironbgpd/src/daemon/gr_local.rs`.
 For each case, predict F on the first OPEN to a peer: (a) both settings off,
-after a planned `retain` stop; (b) `forwarding_state_after_restart` on, after
-a SIGKILL; (c) `forwarding_state_after_crash = "store"`, after a SIGKILL, store
-intact; (d) the same process, after the session dropped and came back. Then
-run the tests that pin it:
+after a planned `retain` stop; (b) `forwarding_state_after_restart` on, after a
+SIGKILL; (c) `forwarding_state_after_crash = "replay"`, after a SIGKILL,
+`CompleteReplay` before `replay_timeout`; (d) the same process, after the
+session dropped and came back. Then run the tests that pin it:
 
 ```console
 $ CARGO_BUILD_JOBS=4 chrt --idle 0 nice -n 19 cargo test -p ironbgpd --bin ironbgpd first_open_forwarding

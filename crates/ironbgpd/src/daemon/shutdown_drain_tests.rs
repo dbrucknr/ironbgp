@@ -60,6 +60,7 @@ use super::{
 use crate::shutdown::{
     ShutdownDeadline, ShutdownMessage, ShutdownMode,
     coordinator::{Closed, GRACE, Management, Report, shut_down},
+    policy::Ending,
 };
 
 const LOCAL_AS: u32 = 65001;
@@ -95,8 +96,7 @@ async fn stop(
 ) -> Report {
     shut_down(
         deadline,
-        mode,
-        message,
+        Ending::Stop { mode, message },
         &NoManagement,
         sessions,
         &KernelRoutes(None),
@@ -251,7 +251,7 @@ async fn shut_down_behind_unread_updates(mode: ShutdownMode) -> (Read, Closed) {
             .expect("no Established")
             .expect("the session ended")
         {
-            break info.updates.expect("an UPDATE queue");
+            break info.updates.expect("an UPDATE queue").sender;
         }
     };
     let mut n = 0;
@@ -765,6 +765,7 @@ async fn the_daemon_hands_its_drains_to_every_session_it_spawns() {
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: false,

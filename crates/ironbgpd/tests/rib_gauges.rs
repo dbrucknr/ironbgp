@@ -159,6 +159,95 @@ async fn gauges_follow_origination_and_withdrawal_over_the_api() {
     expect_withdrawn(&mut session, &withdrawn).await;
 }
 
+/// Waits, for the heartbeat that refreshes them, until the stored-route gauges
+/// and the attribute-record gauge read `expected`: routes in the Adj-RIBs-In,
+/// candidates in the Loc-RIB, records.
+async fn expect_records(daemon: &Daemon, expected: [usize; 3], when: &str) {
+    let expected = expected.map(|n| Some(as_sample(n)));
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let mut read = [None; 3];
+        for (value, series) in read.iter_mut().zip([
+            "ironbgpd_rib_stored_routes{table=\"adj_rib_in\"}",
+            "ironbgpd_rib_stored_routes{table=\"loc_rib\"}",
+            "ironbgpd_rib_attribute_records",
+        ]) {
+            *value = metric_value(LOOPBACK, daemon.metrics_port, series).await;
+        }
+        if read == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{when}: {read:?}, not {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// ADR-113, gate 3: the count of attribute records follows how many distinct
+/// ones the routes need, and comes back once they are replaced, withdrawn or
+/// lost with their session. The numbers are what the routes sent call for.
+#[tokio::test]
+async fn attribute_records_come_back_once_their_routes_are_gone() {
+    let peer = FakePeer::bind().await;
+    let mut site = Site::new(peer.table(
+        "import_default = \"accept\"\nexport_default = \"accept\"\n\
+         originated_next_hop_v4 = \"preserve\"",
+    ));
+    site.choose_metrics_port = true;
+    let mut daemon = site.start().await;
+    // Without Graceful Restart, its routes go with the session.
+    let mut session = peer.accept_without_graceful_restart().await;
+    wait_established(&mut daemon, LOOPBACK).await;
+    expect_records(&daemon, [0, 0, 0], "nothing yet").await;
+
+    let prefixes = prefixes();
+    let with_med = |prefixes: &[String], med: u32| {
+        prefixes
+            .iter()
+            .map(|p| ironbgp_client::types::OriginateRouteParams {
+                med: Some(med),
+                ..route(p)
+            })
+            .collect::<Vec<_>>()
+    };
+    daemon
+        .client
+        .originate_routes(with_med(&prefixes, 1))
+        .await
+        .unwrap();
+    expect_records(&daemon, [0, ORIGINATED, 1], "originated alike").await;
+    daemon
+        .client
+        .originate_routes(with_med(&prefixes[..WITHDRAWN], 2))
+        .await
+        .unwrap();
+    expect_records(&daemon, [0, ORIGINATED, 2], "some replaced").await;
+
+    // Two UPDATEs: no record is shared between them, and each serves both
+    // tables.
+    session.announce("198.51.100.0/24").await;
+    session.announce("203.0.113.0/24").await;
+    expect_records(&daemon, [2, ORIGINATED + 2, 4], "received").await;
+
+    daemon
+        .client
+        .withdraw_originated_routes(prefixes[..WITHDRAWN].to_vec())
+        .await
+        .unwrap();
+    let left = ORIGINATED - WITHDRAWN;
+    expect_records(&daemon, [2, left + 2, 3], "the replaced withdrawn").await;
+    drop(session);
+    expect_records(&daemon, [0, left, 1], "the session lost").await;
+    daemon
+        .client
+        .withdraw_originated_routes(prefixes[WITHDRAWN..].to_vec())
+        .await
+        .unwrap();
+    expect_records(&daemon, [0, 0, 0], "all withdrawn").await;
+}
+
 /// Routes originated before the session comes up reach the peer in its
 /// initial table walk, which the outbound pump paces over many turns of the
 /// event loop, each of which grows the Adj-RIB-Out. Once the peer has the

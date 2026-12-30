@@ -41,6 +41,8 @@ struct Prefixes {
     policy: &'static str,
     own: &'static str,
     exact: &'static str,
+    /// A host route, as a block is.
+    block: &'static str,
     control: &'static str,
     sentinel: &'static str,
 }
@@ -52,6 +54,7 @@ const fn prefixes(family: Family) -> Prefixes {
             policy: "192.0.2.64/26",
             own: "192.0.2.128/26",
             exact: "198.51.100.0/26",
+            block: "198.51.100.200/32",
             control: "198.51.100.64/26",
             sentinel: "203.0.113.0/26",
         },
@@ -60,6 +63,7 @@ const fn prefixes(family: Family) -> Prefixes {
             policy: "2001:db8:2::/48",
             own: "2001:db8:3::/48",
             exact: "2001:db8:4::/48",
+            block: "2001:db8:7::80/128",
             control: "2001:db8:5::/48",
             sentinel: "2001:db8:6::/48",
         },
@@ -68,10 +72,11 @@ const fn prefixes(family: Family) -> Prefixes {
 
 fn observed(kind: ReceiverKind, family: Family, what: &str, router: IpAddr, got: &Received) {
     eprintln!(
-        "OBSERVED {kind:?} {family:?} {what}: at {router}: next hop {}, link-local {}",
+        "OBSERVED {kind:?} {family:?} {what}: at {router}: next hop {}, link-local {}, communities {:?}",
         got.next_hop,
         got.link_local
-            .map_or_else(|| "none".to_owned(), |address| address.to_string())
+            .map_or_else(|| "none".to_owned(), |address| address.to_string()),
+        got.communities
     );
 }
 
@@ -167,7 +172,11 @@ async fn rewrite_preserve_and_refusal(kind: ReceiverKind, family: Family) {
     assert_eq!(h.listed(p.refused).await, None);
 }
 
-/// Checklist item 4 and the exact half of 5.
+/// The community a block carries: what a peer that blocks by community matches.
+const BLOCK: (u16, u16) = (64496, 666);
+
+/// Checklist item 4 and the exact half of 5, and a block as a controller
+/// sends one: a host route with an explicit next hop and a community.
 ///
 /// Only the preserving router is admitted by export policy; the rewriting one
 /// is established but rejected.
@@ -177,6 +186,11 @@ async fn rewrite_preserve_and_refusal(kind: ReceiverKind, family: Family) {
 ///    is listed or received.
 /// 4. An exact request for another next hop succeeds, and the preserving
 ///    router gets exactly that next hop.
+///
+/// The block arrives with both the requested next hop and its community, and
+/// no other: RFC 1997, "All routes with this attribute belong to the
+/// communities listed in the attribute", and ironbgpd has no policy here that
+/// would change the list. The routes without one arrive without one.
 async fn exact_preservation_and_own_address(kind: ReceiverKind, family: Family) {
     let mut h = NextHopHarness::start(kind, family, Admission::Reject, false).await;
     let p = prefixes(family);
@@ -202,6 +216,19 @@ async fn exact_preservation_and_own_address(kind: ReceiverKind, family: Family) 
         at_preserving.next_hop, requested,
         "exactly the requested next hop"
     );
+    assert_eq!(at_preserving.communities, [], "none was asked for");
+
+    h.originate_with(p.block, requested, Exact, &[BLOCK])
+        .await
+        .expect("a block toward a preserving peer must be accepted");
+    let block = h.preserving.wait_received(p.block).await;
+    observed(kind, family, "block", own, &block);
+    assert_eq!(
+        (block.next_hop, block.communities.as_slice()),
+        (requested, [BLOCK].as_slice()),
+        "a block keeps its next hop and its community"
+    );
+
     let listed = h
         .listed(p.exact)
         .await

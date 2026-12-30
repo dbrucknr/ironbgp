@@ -1,3 +1,0 @@
-__pycache__/
-# Probe logs of the running lab (bind-mounted into source and sink).
-run/

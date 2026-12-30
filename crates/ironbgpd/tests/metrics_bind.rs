@@ -62,6 +62,10 @@ enum Dial {
 }
 
 fn dial(address: IpAddr, port: u16) -> Dial {
+    #[cfg(target_os = "linux")]
+    if let Ok(another) = TcpListener::bind((address, port)) {
+        panic!("another process could listen at {another:?}, and answer for the daemon");
+    }
     match TcpStream::connect_timeout(&SocketAddr::new(address, port), Duration::from_secs(3)) {
         Ok(_) => Dial::Connected,
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => Dial::Refused,
@@ -69,8 +73,11 @@ fn dial(address: IpAddr, port: u16) -> Dial {
     }
 }
 
-async fn start(address: Option<IpAddr>) -> Daemon {
+/// A daemon told to serve at `address`. Where the test then expects a refusal,
+/// `closed_at`, no other process can be the one that answers.
+async fn start(address: Option<IpAddr>, closed_at: Option<IpAddr>) -> Daemon {
     let mut site = Site::new("");
+    site.metrics_closed_at = closed_at;
     site.choose_metrics_port = true;
     site.metrics_address = address;
     // `site` is dropped with its directory once the daemon is, so keep it.
@@ -96,7 +103,7 @@ fn second_loopback() -> IpAddr {
 #[tokio::test]
 async fn with_no_address_it_is_loopback_only() {
     let other = other_address();
-    let daemon = start(None).await;
+    let daemon = start(None, Some(other)).await;
     let port = daemon.metrics_port;
 
     assert!(serves_metrics(LOOPBACK, port).await, "loopback");
@@ -112,7 +119,7 @@ async fn with_no_address_it_is_loopback_only() {
 #[tokio::test]
 async fn a_wildcard_address_is_reachable_elsewhere_and_warned_about() {
     let other = other_address();
-    let daemon = start(Some(Ipv4Addr::UNSPECIFIED.into())).await;
+    let daemon = start(Some(Ipv4Addr::UNSPECIFIED.into()), None).await;
     let port = daemon.metrics_port;
 
     // The control for the refusals around it: this address does answer.
@@ -129,7 +136,7 @@ async fn a_wildcard_address_is_reachable_elsewhere_and_warned_about() {
 #[tokio::test]
 async fn an_explicit_loopback_address_is_loopback_only() {
     let other = other_address();
-    let daemon = start(Some(LOOPBACK)).await;
+    let daemon = start(Some(LOOPBACK), Some(other)).await;
     let port = daemon.metrics_port;
 
     assert!(serves_metrics(LOOPBACK, port).await, "loopback");
@@ -145,7 +152,7 @@ async fn an_explicit_loopback_address_is_loopback_only() {
 #[tokio::test]
 async fn a_specific_address_is_served_there_and_not_on_loopback() {
     let other = other_address();
-    let daemon = start(Some(other)).await;
+    let daemon = start(Some(other), Some(LOOPBACK)).await;
     let port = daemon.metrics_port;
 
     assert!(serves_metrics(other, port).await, "{other}");
@@ -166,7 +173,7 @@ async fn a_specific_address_is_served_there_and_not_on_loopback() {
 #[tokio::test]
 async fn another_loopback_address_is_served_there_without_a_warning() {
     let address = second_loopback();
-    let daemon = start(Some(address)).await;
+    let daemon = start(Some(address), Some(LOOPBACK)).await;
     let port = daemon.metrics_port;
 
     assert!(serves_metrics(address, port).await, "{address}");

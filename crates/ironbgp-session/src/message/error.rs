@@ -16,7 +16,7 @@ pub enum CodecError {
     UnknownAsPathSegmentType(u8),
     /// The `ORIGIN` attribute value is not 0, 1, or 2.
     InvalidOrigin(u8),
-    /// A capability TLV body is too short for the declared code.
+    /// A capability's value does not have the length its code calls for.
     InvalidCapability { code: u8 },
     /// An OPEN optional parameter's Parameter Type isn't recognized (RFC
     /// 4271 §6.2: only type 2, Capabilities, is understood).

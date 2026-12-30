@@ -85,6 +85,7 @@ fn peer_config(address: IpAddr, remote_as: u32, member: bool) -> config::PeerCon
         max_prefixes_restart: None,
         idle_hold_time: None,
         max_idle_hold_time: None,
+        send_rate_limit: None,
         automatic_retry_limit: None,
         role: None,
         confederation_member: member,
@@ -625,7 +626,7 @@ async fn egress_validation_follows_vrp_changes_with_withdrawals_and_announcement
 }
 
 /// Reads `rx` into `wire` until `done` holds of it, or five seconds pass
-/// without it; the wait is on the UPDATEs themselves (TESTING_LESSONS §7).
+/// without it; the wait is on the UPDATEs themselves (TESTING.md lesson 7).
 async fn wait_for(
     rx: &mut mpsc::Receiver<UpdateMessage>,
     wire: &mut Wire,
@@ -933,4 +934,59 @@ proptest! {
             );
         }
     }
+}
+
+// ── A route a re-evaluation withdrew leaves no interval behind (#673) ────────
+
+/// A route is sent to `EXT`, new VRPs make it Invalid, and the re-evaluation
+/// walk withdraws it. A Valid route for the prefix then arrives, inside
+/// `EXT`'s `advertisement_interval`. RFC 4271 §9.2.1.1 separates UPDATEs that
+/// a withdrawal has reset here (`crates/ironbgpd/RFC.md`), so it is sent at
+/// once. Returns the prefixes for which it was not.
+fn held_after_a_reevaluation_withdrew() -> Vec<&'static str> {
+    let mut held = vec![];
+    for prefix in ["198.51.100.0/25", "2001:db8:51::/48"] {
+        let rtr = ironbgp_rpki::for_testing([], []);
+        let (mut state, mut rx) = daemon(false, Some(&rtr));
+        state.set_advertisement_interval(EXT, 30);
+        let mut wire = |state: &mut DaemonState| {
+            state.flush_pending();
+            let mut wire = Wire::default();
+            read_wire(rx.get_mut(&EXT).unwrap(), &mut wire);
+            wire
+        };
+        let path = |asns: &[u32]| learned(prefix, to_as_path(&[Seg::Seq(asns.to_vec())]));
+
+        state.on_route_update(SOURCE, path(&[SOURCE_AS]));
+        assert!(wire(&mut state).announced.contains(prefix));
+        if prefix.contains(':') {
+            rtr.insert_roa_v6("2001:db8:51::".parse().unwrap(), 48, 48, FAR_AS);
+        } else {
+            rtr.insert_roa_v4(Ipv4Addr::new(198, 51, 100, 0), 25, 25, FAR_AS);
+        }
+        state.reevaluate_all_exports();
+        // The premise: the walk withdrew it.
+        assert!(wire(&mut state).withdrawn.contains(prefix));
+
+        state.on_route_update(SOURCE, path(&[SOURCE_AS, FAR_AS]));
+        if !wire(&mut state).announced.contains(prefix) {
+            held.push(prefix);
+        }
+    }
+    held
+}
+
+#[test]
+fn a_valid_route_is_not_held_after_a_reevaluation_withdrew_the_invalid_one() {
+    assert_eq!(held_after_a_reevaluation_withdrew(), Vec::<&str>::new());
+}
+
+/// With the stamp alone deciding (`MraiTrustsStamp`), the valid route is not
+/// held either. Until #180 the re-evaluation walk withdrew without the gate
+/// and left the stamp, which then held it, in both families; since #180 the
+/// walk decides through the gate, whose withdrawal clears the stamp.
+#[test]
+fn a_reevaluation_withdrawal_clears_the_stamp() {
+    let _mutant = crate::daemon::mutants::activate(crate::daemon::mutants::Mutant::MraiTrustsStamp);
+    assert_eq!(held_after_a_reevaluation_withdrew(), Vec::<&str>::new());
 }

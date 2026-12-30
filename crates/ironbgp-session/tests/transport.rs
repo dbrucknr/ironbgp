@@ -487,8 +487,7 @@ async fn test_codec_error_emits_terminated() {
 // initiates a fresh TCP connect.
 //
 // Lines 147-148 and 227-228 (TcpFailed recovery when a TCP *send* fails) are not
-// covered here — they require injecting a broken writer, which needs the
-// BgpTransport trait refactor documented in TODO.md.
+// covered here — they require injecting a broken writer.
 
 #[tokio::test(start_paused = true)]
 async fn test_connect_retry_timer_fires_initiates_reconnect() {
@@ -961,24 +960,17 @@ async fn test_incoming_connection_while_established_is_rejected() {
     discard_peer.abort();
 }
 
-/// An inbound connection arriving in `OpenSent` — *before* the primary
-/// connection's own peer BGP Identifier is known — must be **deferred**,
-/// not immediately adopted. RFC 4271 §6.8's collision-resolution procedure
-/// doesn't sanction resolving against an `OpenSent` connection unless the
-/// identifier is already known "by means outside of the protocol," which
-/// this implementation has no way to do. So the candidate validates and
-/// waits; only once the primary's own OPEN later arrives — supplying a
-/// real BGP Identifier to compare — does the tiebreak actually apply. Here
-/// the primary's real identity (10.0.0.2) matches what the already-deferred
-/// candidate declared, so once resolved: local (10.0.0.1) < peer (10.0.0.2)
-/// means the candidate must be adopted.
+/// An inbound connection arriving while the session's own is in `OpenSent`
+/// completes its handshake: RFC 4271 §8.2.2 `OpenSent`, Event 19, for its own
+/// state machine (§8.2.1.2: "There is one FSM per BGP connection"). §6.8 does
+/// not examine the other connection, whose BGP Identifier is not known. When
+/// that one's OPEN comes the session is Established, and "a connection
+/// collision with an existing BGP connection that is in the Established state
+/// causes closing of the newly created connection", with a Cease.
 #[tokio::test]
-async fn test_incoming_connection_unknown_peer_id_defers_then_resolves_on_match() {
+async fn test_incoming_connection_completes_while_ours_waits_for_an_open() {
     // Outbound listener: accepts the connect but withholds its OPEN so the
-    // session stays in OpenSent with peer_bgp_id == None, until told to
-    // proceed — this lets the test control exactly when the primary's own
-    // identity becomes known, ensuring the candidate below has already
-    // validated and deferred by that point.
+    // session's own connection stays in OpenSent until told to proceed.
     let (outbound_listener, outbound_addr) = loopback_listener().await;
 
     let config = SessionConfig {
@@ -992,6 +984,7 @@ async fn test_incoming_connection_unknown_peer_id_defers_then_resolves_on_match(
 
     let peer_bgp_id = Ipv4Addr::new(10, 0, 0, 2); // higher than local
 
+    let (proceed, established) = tokio::sync::oneshot::channel::<()>();
     let outbound_peer = tokio::spawn(async move {
         let (stream, _) = outbound_listener.accept().await.unwrap();
         let (r, w) = stream.into_split();
@@ -1000,9 +993,8 @@ async fn test_incoming_connection_unknown_peer_id_defers_then_resolves_on_match(
         let msg = reader.next().await.unwrap().unwrap();
         assert!(matches!(msg, BgpMessage::Open(_)));
 
-        // Withhold our own OPEN long enough for the candidate below to
-        // connect, send its OPEN, and be deferred (not decided) first.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Not before the session is Established over the other connection.
+        established.await.unwrap();
 
         writer
             .send(BgpMessage::Open(OpenMessage {
@@ -1015,9 +1007,6 @@ async fn test_incoming_connection_unknown_peer_id_defers_then_resolves_on_match(
             .await
             .unwrap();
 
-        // The deferred candidate's identity matches, so it wins the
-        // tiebreak: this (the primary) connection must now be closed with a
-        // Cease/ConnectionCollisionResolution NOTIFICATION.
         let msg = reader.next().await.unwrap().unwrap();
         assert!(
             matches!(
@@ -1027,8 +1016,7 @@ async fn test_incoming_connection_unknown_peer_id_defers_then_resolves_on_match(
                     ..
                 })
             ),
-            "expected the primary to be closed with a collision NOTIFICATION \
-             once the deferred candidate's matching identity resolved, got {msg:?}"
+            "expected the late connection to be closed for the collision, got {msg:?}"
         );
         drop((reader, writer));
     });
@@ -1036,10 +1024,6 @@ async fn test_incoming_connection_unknown_peer_id_defers_then_resolves_on_match(
     // Give the session time to send its OPEN and enter OpenSent.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // This candidate collides with the existing OpenSent connection, so the
-    // session stages it, sends its OPEN, and waits for the peer's OPEN —
-    // and since the primary's own identity isn't known yet, the decision
-    // defers rather than resolving immediately.
     let (incoming_listener, incoming_addr) = loopback_listener().await;
     let incoming_tx = handle.incoming_sender();
 
@@ -1054,20 +1038,20 @@ async fn test_incoming_connection_unknown_peer_id_defers_then_resolves_on_match(
         .await
         .unwrap();
 
-    // Once the primary's own OPEN resolves the deferral with a matching
-    // identity, the tiebreak adopts the candidate and the session reaches
-    // Established over it.
     let event = tokio::time::timeout(Duration::from_secs(3), handle.next_event())
         .await
         .expect("timed out waiting for Established")
         .expect("session channel closed");
     assert!(
         matches!(event, SessionEvent::Established(_)),
-        "expected Established over the adopted candidate once the deferred \
-         decision resolved, got {event:?}"
+        "expected Established over the incoming connection, got {event:?}"
     );
 
-    outbound_peer.abort();
+    proceed.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), outbound_peer)
+        .await
+        .expect("the late OPEN was not answered")
+        .unwrap();
     incoming_peer.abort();
 }
 
@@ -1103,6 +1087,26 @@ fn raw_update_with_attr(flags: u8, type_code: u8, value: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&u16::try_from(total_len).unwrap().to_be_bytes());
     frame.push(2); // MessageType::Update
     frame.extend_from_slice(&body);
+    frame
+}
+
+/// An ORIGIN, then an AGGREGATOR of `value`. With an attribute that survives,
+/// the UPDATE is still passed on once the AGGREGATOR is discarded; emptied, it
+/// would not be (RFC 4724 §2: it is no End-of-RIB).
+fn raw_update_with_origin_and_aggregator(value: &[u8]) -> Vec<u8> {
+    const ORIGIN_IGP: [u8; 4] = [FLAGS_WELL_KNOWN, 1, 1, 0];
+    let mut attrs = ORIGIN_IGP.to_vec();
+    attrs.extend_from_slice(&[
+        FLAGS_OPTIONAL_TRANSITIVE,
+        ATTR_TYPE_AGGREGATOR,
+        u8::try_from(value.len()).unwrap(),
+    ]);
+    attrs.extend_from_slice(value);
+    let mut frame = vec![0xFF; 16];
+    frame.extend_from_slice(&u16::try_from(23 + attrs.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&[2, 0, 0]);
+    frame.extend_from_slice(&u16::try_from(attrs.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&attrs);
     frame
 }
 
@@ -1144,21 +1148,13 @@ async fn test_aggregator_decoding_when_four_byte_asn_negotiated_bilaterally() {
 
         let value8 = aggregator_value_4byte_asn(0x1234_5678, [10, 0, 0, 1]);
         raw_writer
-            .write_all(&raw_update_with_attr(
-                FLAGS_OPTIONAL_TRANSITIVE,
-                ATTR_TYPE_AGGREGATOR,
-                &value8,
-            ))
+            .write_all(&raw_update_with_origin_and_aggregator(&value8))
             .await
             .unwrap();
 
         let value6 = aggregator_value_2byte_asn(0x1234, [10, 0, 0, 2]);
         raw_writer
-            .write_all(&raw_update_with_attr(
-                FLAGS_OPTIONAL_TRANSITIVE,
-                ATTR_TYPE_AGGREGATOR,
-                &value6,
-            ))
+            .write_all(&raw_update_with_origin_and_aggregator(&value6))
             .await
             .unwrap();
 
@@ -1200,6 +1196,7 @@ async fn test_aggregator_decoding_when_four_byte_asn_negotiated_bilaterally() {
         "a 6-byte AGGREGATOR must be discarded when FourByteAsn is negotiated \
          bilaterally, got {attrs:?}"
     );
+    assert_eq!(attrs.len(), 1, "the ORIGIN must be kept: {attrs:?}");
 
     peer.abort();
 }
@@ -1236,21 +1233,13 @@ async fn test_aggregator_decoding_when_four_byte_asn_not_negotiated() {
 
         let value6 = aggregator_value_2byte_asn(0x1234, [10, 0, 0, 1]);
         raw_writer
-            .write_all(&raw_update_with_attr(
-                FLAGS_OPTIONAL_TRANSITIVE,
-                ATTR_TYPE_AGGREGATOR,
-                &value6,
-            ))
+            .write_all(&raw_update_with_origin_and_aggregator(&value6))
             .await
             .unwrap();
 
         let value8 = aggregator_value_4byte_asn(0x1234_5678, [10, 0, 0, 2]);
         raw_writer
-            .write_all(&raw_update_with_attr(
-                FLAGS_OPTIONAL_TRANSITIVE,
-                ATTR_TYPE_AGGREGATOR,
-                &value8,
-            ))
+            .write_all(&raw_update_with_origin_and_aggregator(&value8))
             .await
             .unwrap();
 
@@ -1292,6 +1281,7 @@ async fn test_aggregator_decoding_when_four_byte_asn_not_negotiated() {
         "an 8-byte AGGREGATOR must be discarded when FourByteAsn is NOT \
          negotiated bilaterally, got {attrs:?}"
     );
+    assert_eq!(attrs.len(), 1, "the ORIGIN must be kept: {attrs:?}");
 
     peer.abort();
 }
@@ -1390,9 +1380,11 @@ async fn test_raw_unrecognized_well_known_attribute_sends_real_notification_byte
 /// A session whose required TCP MD5 key cannot be enforced must say why it
 /// is not connecting. The connect error itself is folded into `TcpFailed`
 /// by the session loop, so the diagnostic has to be logged where the policy
-/// decides. An IPv6 peer is unenforceable everywhere (`Platform` on macOS,
-/// `Ipv6Peer` on Linux), so this runs on every OS. The address is from the
-/// documentation range and is never dialled.
+/// decides. A key is unenforceable off Linux whatever the peer
+/// (`Platform`); on Linux it depends on the kernel, so there
+/// `required_but_unenforceable_never_connects` checks the line with a fake
+/// one. The address is from the documentation range and is never dialled.
+#[cfg(not(target_os = "linux"))]
 #[tokio::test]
 async fn required_md5_failure_is_logged_by_running_session() {
     use ironbgp_session::transport::tcp_md5::TcpMd5Auth;
@@ -1420,7 +1412,7 @@ async fn required_md5_failure_is_logged_by_running_session() {
     // and its connect task on this thread.
     //
     // A thread-local subscriber misses a callsite that another thread, with
-    // no subscriber, reaches first (TESTING_LESSONS.md lesson 20). That cannot
+    // no subscriber, reaches first (TESTING.md lesson 20). That cannot
     // happen to what this test asserts on: the peer and reason are fields of
     // the refusal event itself (`tcp_md5::protect_socket`), and no other test
     // in this binary configures a required MD5 key, so no other thread
@@ -1457,7 +1449,7 @@ async fn required_md5_failure_is_logged_by_running_session() {
 
     assert!(logs.contains("2001:db8::1"), "peer missing: {logs}");
     assert!(
-        logs.contains("reason=\"platform\"") || logs.contains("reason=\"ipv6_peer\""),
+        logs.contains("reason=\"platform\""),
         "reason missing: {logs}"
     );
     handle.stop().await;
@@ -1627,7 +1619,11 @@ async fn updates_to_a_legacy_peer_are_encoded_with_two_octet_asns() {
     let SessionEvent::Established(info) = next_event(&mut handle).await else {
         panic!("not Established");
     };
-    let updates = info.updates.expect("a spawned session has a queue").0;
+    let updates = info
+        .updates
+        .expect("a spawned session has a queue")
+        .sender
+        .0;
 
     let msg = UpdateMessage {
         withdrawn: vec![],
@@ -1692,7 +1688,11 @@ async fn four_octet_peer_keeps_four_octet_as_path_and_as4_path_is_discarded() {
     let SessionEvent::Established(info) = next_event(&mut handle).await else {
         panic!("not Established");
     };
-    let updates = info.updates.expect("a spawned session has a queue").0;
+    let updates = info
+        .updates
+        .expect("a spawned session has a queue")
+        .sender
+        .0;
 
     let got = expect_route_update(next_event(&mut handle).await);
     assert!(got.withdrawn.is_empty());

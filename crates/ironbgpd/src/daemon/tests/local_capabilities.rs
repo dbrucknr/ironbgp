@@ -2,6 +2,7 @@
 
 use crate::daemon::gr_local::{ForwardingState, LocalRestartBits, RestartState, SessionHistory};
 use crate::daemon::*;
+use futures::{SinkExt, StreamExt};
 use ironbgp_session::message::{BgpMessage, Capability, GracefulRestartFamily, OpenMessage};
 use ironbgp_types::AfiSafi;
 
@@ -353,4 +354,86 @@ fn spawn_config_first_open_forwarding_reaches_the_first_open_only() {
             "reconnect OPEN, {first_open_forwarding:?}"
         );
     }
+}
+
+// ── RFC 5492 §3: a peer that refuses the Capabilities parameter ───────────────
+
+/// Whether the second OPEN of the session `peer_session` builds carries the
+/// Capabilities parameter, the peer having refused the first with OPEN Message
+/// Error / Unsupported Optional Parameter.
+async fn second_open_has_capabilities(
+    local_as: u32,
+    graceful_restart_time: u16,
+    role: Option<config::PeerRole>,
+) -> bool {
+    use ironbgp_session::framing::BgpCodec;
+    use ironbgp_session::message::{NotificationError, NotificationMessage, OpenMsgError};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut peer: config::PeerConfig =
+        toml::from_str("address = \"127.0.0.1\"\nremote_as = 64496\n").unwrap();
+    peer.port = addr.port();
+    peer.role = role;
+    let spawn = SpawnConfig {
+        close_drains: ironbgp_session::transport::CloseDrains::default(),
+        local_as,
+        local_bgp_id: std::net::Ipv4Addr::new(192, 0, 2, 1),
+        hold_time: 90,
+        graceful_restart_time,
+        first_open_restart: RestartState::NotRestarted,
+        first_open_forwarding: ForwardingState::NotPreserved.into(),
+        confederation_id: None,
+        md5_enforcement: ironbgp_session::transport::tcp_md5::Md5Enforcement::Required,
+    };
+    let (session, _) = peer_session(
+        &peer,
+        &spawn,
+        SessionHistory::NeverEstablished,
+        crate::daemon::gr_local::Replay::NotCompletedBeforeSessions,
+    );
+    let handle = ironbgp_session::transport::spawn(session);
+    handle.start().await;
+    let mut carried = Vec::new();
+    for _ in 0..2 {
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut framed = tokio_util::codec::Framed::new(stream, BgpCodec::new());
+            let Some(Ok(BgpMessage::Open(open))) = framed.next().await else {
+                panic!("expected an OPEN");
+            };
+            framed
+                .send(BgpMessage::Notification(NotificationMessage {
+                    error: NotificationError::OpenMessage(
+                        OpenMsgError::UnsupportedOptionalParameter,
+                    ),
+                    data: vec![],
+                }))
+                .await
+                .unwrap();
+            !open.capabilities.is_empty()
+        })
+        .await
+        .expect("the session never dialled");
+        carried.push(accepted);
+    }
+    assert!(carried[0], "the first OPEN always carries them");
+    carried[1]
+}
+
+/// The daemon's default peer gets the retry RFC 5492 §3 asks for. One whose
+/// settings need a capability does not: Graceful Restart (RFC 4724 §4.2), a
+/// Role (RFC 9234 §4.1), a four-octet AS number (RFC 6793 §4.2.1).
+#[tokio::test]
+async fn rfc5492_3_the_default_peer_is_retried_without_capabilities() {
+    let (default, restart, role, wide_as) = tokio::join!(
+        second_open_has_capabilities(64497, 0, None),
+        second_open_has_capabilities(64497, 120, None),
+        second_open_has_capabilities(64497, 0, Some(config::PeerRole::Customer)),
+        second_open_has_capabilities(65536, 0, None),
+    );
+    assert!(!default, "default settings");
+    assert!(restart, "Graceful Restart");
+    assert!(role, "BGP Role");
+    assert!(wide_as, "four-octet local AS");
 }

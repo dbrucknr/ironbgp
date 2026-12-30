@@ -41,6 +41,7 @@ pub mod fuzzing;
 mod pages;
 mod prefix;
 mod proto;
+mod refusal;
 #[cfg(feature = "test-util")]
 pub mod test_pki;
 #[cfg(feature = "test-util")]
@@ -59,7 +60,7 @@ pub use tls::ClientTls;
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
 
-use std::{num::NonZeroU32, pin::Pin};
+use std::{num::NonZeroU32, pin::Pin, time::Duration};
 
 use futures::Stream;
 use tonic::transport::{Channel, Endpoint};
@@ -71,7 +72,9 @@ use proto::{
     policy_service_client::PolicyServiceClient, rib_service_client::RibServiceClient,
     rpki_service_client::RpkiServiceClient,
 };
-use types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, OriginatedNextHop};
+use types::{
+    AddPeerOutcome, AddPeerParams, NextHopRequirement, OriginateRouteParams, OriginatedNextHop,
+};
 
 /// A heap-allocated, `Send` stream of fallible items.
 ///
@@ -81,13 +84,27 @@ use types::{AddPeerParams, NextHopRequirement, OriginateRouteParams, OriginatedN
 /// streams end after their first error.
 pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, ClientError>> + Send>>;
 
-/// The largest origination response accepted. A single originated route lists
+/// The largest response with routes accepted. A single originated route lists
 /// as a little more than the request that made it, which the daemon takes up to
 /// 4 MiB, so gRPC's default of 4 MiB is not enough.
-const ORIGINATION_DECODE_LIMIT: usize = 8 << 20;
+const ROUTES_DECODE_LIMIT: usize = 8 << 20;
+
+/// While a call is open, a daemon not heard from for this long is sent an
+/// HTTP/2 PING. A watch stream is silent while nothing changes, so without it
+/// the loss of the daemon's host, which sends nothing either, would never show.
+const PING_AFTER: Duration = Duration::from_secs(30);
+
+/// The connection is given up, and its calls fail, if the PING is not answered
+/// for this long. The daemon's runtime answers it, whatever its state lock is
+/// doing.
+const PING_ANSWERED_WITHIN: Duration = Duration::from_secs(20);
 
 fn endpoint(addr: String) -> Result<Endpoint, ConnectError> {
-    Channel::from_shared(addr).map_err(|e| ConnectError::InvalidEndpoint(e.to_string()))
+    let endpoint =
+        Channel::from_shared(addr).map_err(|e| ConnectError::InvalidEndpoint(e.to_string()))?;
+    Ok(endpoint
+        .http2_keep_alive_interval(PING_AFTER)
+        .keep_alive_timeout(PING_ANSWERED_WITHIN))
 }
 
 /// `tonic`'s transport error says only "transport error"; the reason is in its
@@ -113,6 +130,18 @@ pub struct IronbgpClient {
     origination: OriginationServiceClient<Channel>,
     rpki: RpkiServiceClient<Channel>,
     daemon: DaemonServiceClient<Channel>,
+    /// The process every origination and withdrawal is meant for.
+    expected_instance: Option<types::DaemonInstanceId>,
+}
+
+/// The error for `status`, an answer to `method`: a daemon too old to have the
+/// method answers `UNIMPLEMENTED`.
+fn unless_served(status: tonic::Status, method: &'static str) -> ClientError {
+    if status.code() == tonic::Code::Unimplemented {
+        ClientError::Unsupported(method)
+    } else {
+        status.into()
+    }
 }
 
 impl IronbgpClient {
@@ -167,12 +196,14 @@ impl IronbgpClient {
     fn over(channel: Channel) -> Self {
         Self {
             peers: PeerServiceClient::new(channel.clone()),
-            rib: RibServiceClient::new(channel.clone()),
+            rib: RibServiceClient::new(channel.clone())
+                .max_decoding_message_size(ROUTES_DECODE_LIMIT),
             policy: PolicyServiceClient::new(channel.clone()),
             origination: OriginationServiceClient::new(channel.clone())
-                .max_decoding_message_size(ORIGINATION_DECODE_LIMIT),
+                .max_decoding_message_size(ROUTES_DECODE_LIMIT),
             rpki: RpkiServiceClient::new(channel.clone()),
             daemon: DaemonServiceClient::new(channel),
+            expected_instance: None,
         }
     }
 
@@ -202,6 +233,46 @@ impl IronbgpClient {
         }
     }
 
+    /// Send every origination and withdrawal from now on to the daemon process
+    /// `instance` only; `None`, the default, sends them to whichever process
+    /// answers.
+    ///
+    /// The channel reconnects by itself, so after a daemon restart the next
+    /// write reaches a new process, which has none of the routes originated
+    /// before. Without this it succeeds, and hides that the others are gone.
+    /// With it, the daemon refuses the write whole, and
+    /// [`ClientError::wrong_daemon_instance`] names the process that answered:
+    /// originate the whole set again, and expect that one from then on.
+    ///
+    /// The ID is the one that [`originated_routes`](Self::originated_routes) or
+    /// the first event of a watch stream gave. This sends nothing itself. It
+    /// holds for [`originate_route`](Self::originate_route),
+    /// [`originate_routes`](Self::originate_routes),
+    /// [`withdraw_originated_route`](Self::withdraw_originated_route) and
+    /// [`withdraw_originated_routes`](Self::withdraw_originated_routes) on this
+    /// client; a clone made later starts with the same expectation and keeps its
+    /// own.
+    ///
+    /// An older daemon would ignore the expectation, so while one is set each of
+    /// those calls first asks the daemon whether it honours it, and returns
+    /// [`ClientError::Unsupported`], with nothing sent, if it does not.
+    pub fn expect_daemon_instance(&mut self, instance: Option<types::DaemonInstanceId>) {
+        self.expected_instance = instance;
+    }
+
+    /// The expectation for a request, once the daemon is known to honour it.
+    async fn require_expected_instance(&mut self) -> Result<Option<String>, ClientError> {
+        let Some(instance) = self.expected_instance.clone() else {
+            return Ok(None);
+        };
+        self.require(
+            proto::Feature::ExpectDaemonInstance,
+            "expect_daemon_instance_id",
+        )
+        .await?;
+        Ok(Some(instance.0))
+    }
+
     /// [`require`](Self::require)s what `routes` depend on.
     async fn require_for_origination(
         &mut self,
@@ -225,10 +296,36 @@ impl IronbgpClient {
     /// # Errors
     ///
     /// [`ClientError::Unsupported`], with nothing sent, if `params` sets an
-    /// originated next-hop mode other than the default, or an
-    /// `advertisement_interval`, and the daemon does not implement it;
+    /// originated next-hop mode other than the default, or any later setting
+    /// from `advertisement_interval` on, and the daemon does not implement it;
     /// otherwise as the RPC fails.
-    pub async fn add_peer(&mut self, params: AddPeerParams) -> Result<(), ClientError> {
+    pub async fn add_peer(&mut self, params: AddPeerParams) -> Result<AddPeerOutcome, ClientError> {
+        // An older daemon would ignore the settings and add the peer with the
+        // defaults: without GTSM, say.
+        if params.gives_peer_settings() {
+            self.require(
+                proto::Feature::PeerSettings,
+                "AddPeer settings from hold_time to automatic_retry_limit",
+            )
+            .await?;
+        }
+        // An older daemon would ignore the limits and add the peer without
+        // them: a peer meant to be limited would not be.
+        if params.max_prefixes_v4.is_some()
+            || params.max_prefixes_v6.is_some()
+            || params.max_prefixes_restart.is_some()
+        {
+            self.require(
+                proto::Feature::PeerMaxPrefixes,
+                "max_prefixes_v4/_v6/_restart",
+            )
+            .await?;
+        }
+        // An older daemon would ignore the limit and send at full speed.
+        if params.send_rate_limit.is_some() {
+            self.require(proto::Feature::PeerSendRateLimit, "send_rate_limit")
+                .await?;
+        }
         if params.advertisement_interval.is_some() {
             self.require(
                 proto::Feature::PeerAdvertisementInterval,
@@ -245,10 +342,14 @@ impl IronbgpClient {
             )
             .await?;
         }
-        self.peers
+        let response = self
+            .peers
             .add_peer(proto::AddPeerRequest::from(params))
-            .await?;
-        Ok(())
+            .await?
+            .into_inner();
+        Ok(AddPeerOutcome {
+            warnings: response.warnings,
+        })
     }
 
     /// Inject a single locally originated route into the daemon's Loc-RIB.
@@ -284,16 +385,22 @@ impl IronbgpClient {
     /// the next hop is required exactly and an established peer would be sent
     /// this route with another (nothing is originated then). Returns
     /// [`ClientError::Unsupported`], with nothing sent, if the next hop is
-    /// required exactly and the daemon is too old to honour that.
+    /// required exactly and the daemon is too old to honour that. If the route
+    /// would pass the daemon's limit on originated routes it is not originated,
+    /// and [`ClientError::origination_limit_exceeded`] gives the numbers.
     pub async fn originate_route(
         &mut self,
         params: OriginateRouteParams,
     ) -> Result<Vec<types::AdvertisedNextHop>, ClientError> {
         self.require_for_origination(std::slice::from_ref(&params))
             .await?;
+        let expected = self.require_expected_instance().await?;
         let response = self
             .origination
-            .originate_route(proto::OriginateRouteRequest::from(params))
+            .originate_route(proto::OriginateRouteRequest {
+                expect_daemon_instance_id: expected,
+                ..params.into()
+            })
             .await?
             .into_inner();
         Ok(response
@@ -326,12 +433,16 @@ impl IronbgpClient {
     /// originated then. `INVALID_ARGUMENT` too if two entries name the same
     /// prefix (host bits ignored) with different routes. Returns
     /// [`ClientError::Unsupported`], with nothing sent, if any entry requires
-    /// its next hop exactly and the daemon is too old to honour that.
+    /// its next hop exactly and the daemon is too old to honour that. If the
+    /// batch would pass the daemon's limit on originated routes none of it is
+    /// originated, and [`ClientError::origination_limit_exceeded`] gives the
+    /// numbers.
     pub async fn originate_routes(
         &mut self,
         routes: Vec<OriginateRouteParams>,
     ) -> Result<types::OriginateRoutesOutcome, ClientError> {
         self.require_for_origination(&routes).await?;
+        let expected = self.require_expected_instance().await?;
         let resp = self
             .origination
             .originate_routes(proto::OriginateRoutesRequest {
@@ -339,6 +450,7 @@ impl IronbgpClient {
                     .into_iter()
                     .map(proto::OriginateRouteRequest::from)
                     .collect(),
+                expect_daemon_instance_id: expected,
             })
             .await?
             .into_inner();
@@ -354,9 +466,11 @@ impl IronbgpClient {
     /// Returns [`ClientError::Rpc`] with `INVALID_ARGUMENT` if `prefix` is not
     /// valid CIDR notation.
     pub async fn withdraw_originated_route(&mut self, prefix: &str) -> Result<(), ClientError> {
+        let expected = self.require_expected_instance().await?;
         self.origination
             .withdraw_originated_route(proto::WithdrawOriginatedRouteRequest {
                 prefix: prefix.into(),
+                expect_daemon_instance_id: expected,
             })
             .await?;
         Ok(())
@@ -374,12 +488,107 @@ impl IronbgpClient {
         &mut self,
         prefixes: Vec<String>,
     ) -> Result<u32, ClientError> {
+        let expected = self.require_expected_instance().await?;
         let resp = self
             .origination
-            .withdraw_originated_routes(proto::WithdrawOriginatedRoutesRequest { prefixes })
+            .withdraw_originated_routes(proto::WithdrawOriginatedRoutesRequest {
+                prefixes,
+                expect_daemon_instance_id: expected,
+            })
             .await?
             .into_inner();
         Ok(resp.count)
+    }
+
+    /// Originate up to 1,024 routes ahead of what else waits for each peer:
+    /// for routes that should reach peers soon, while a large batch or a table
+    /// is still being sent. Otherwise as
+    /// [`originate_routes`](Self::originate_routes).
+    ///
+    /// While a peer is owed both, 3 of every 4 UPDATEs it is sent carry urgent
+    /// changes. Use a client with a connection of its own for these calls: on
+    /// one that is also carrying a large batch, the batch's bytes arrive
+    /// first. And do not send the same prefix in an ordinary batch at the same
+    /// time: the last change the daemon applies decides, not the urgent one.
+    ///
+    /// # Errors
+    ///
+    /// As [`originate_routes`](Self::originate_routes); `OUT_OF_RANGE` also
+    /// for more than 1,024 routes, and none is originated then.
+    /// [`ClientError::Unsupported`] if the daemon is too old to have the call:
+    /// nothing is originated, and `originate_routes` can be used instead.
+    pub async fn originate_urgent_routes(
+        &mut self,
+        routes: Vec<OriginateRouteParams>,
+    ) -> Result<types::OriginateRoutesOutcome, ClientError> {
+        self.require_for_origination(&routes).await?;
+        let expected = self.require_expected_instance().await?;
+        let resp = self
+            .origination
+            .originate_urgent_routes(proto::OriginateRoutesRequest {
+                routes: routes
+                    .into_iter()
+                    .map(proto::OriginateRouteRequest::from)
+                    .collect(),
+                expect_daemon_instance_id: expected,
+            })
+            .await
+            .map_err(|status| unless_served(status, "OriginateUrgentRoutes"))?
+            .into_inner();
+        Ok(types::OriginateRoutesOutcome { count: resp.count })
+    }
+
+    /// Withdraw up to 1,024 routes, however they were originated, ahead of
+    /// what else waits for each peer; see
+    /// [`originate_urgent_routes`](Self::originate_urgent_routes). Returns the
+    /// number of prefixes withdrawn.
+    ///
+    /// # Errors
+    ///
+    /// As [`withdraw_originated_routes`](Self::withdraw_originated_routes);
+    /// `OUT_OF_RANGE` also for more than 1,024 prefixes, and none is withdrawn
+    /// then. [`ClientError::Unsupported`] if the daemon is too old to have the
+    /// call: nothing is withdrawn.
+    pub async fn withdraw_urgent_routes(
+        &mut self,
+        prefixes: Vec<String>,
+    ) -> Result<u32, ClientError> {
+        let expected = self.require_expected_instance().await?;
+        let resp = self
+            .origination
+            .withdraw_urgent_routes(proto::WithdrawOriginatedRoutesRequest {
+                prefixes,
+                expect_daemon_instance_id: expected,
+            })
+            .await
+            .map_err(|status| unless_served(status, "WithdrawUrgentRoutes"))?
+            .into_inner();
+        Ok(resp.count)
+    }
+
+    /// Return each family's limit on originated routes, the routes originated
+    /// now and the places held by requests in progress, all as of one instant.
+    ///
+    /// Cheap whatever the size of the table, and answered while the daemon
+    /// applies batches. A controller calls it when it starts, and after a
+    /// daemon restart, to check its own limit against the daemon's. It need not
+    /// be called after a refusal, which carries the same numbers: see
+    /// [`ClientError::origination_limit_exceeded`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Unsupported`] if the daemon does not serve it;
+    /// [`ClientError::Rpc`] with `ABORTED` if too many reads are in progress
+    /// (ask again); [`ClientError::Convert`] on a malformed answer.
+    pub async fn origination_limits(&mut self) -> Result<types::OriginationLimits, ClientError> {
+        self.require(proto::Feature::OriginationLimits, "GetOriginationLimits")
+            .await?;
+        let response = self
+            .origination
+            .get_origination_limits(proto::GetOriginationLimitsRequest {})
+            .await?
+            .into_inner();
+        Ok(response.try_into()?)
     }
 
     /// Per-peer export readback (ADR-066): for each of `prefixes` (1 to

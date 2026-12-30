@@ -68,6 +68,20 @@ routes. What you advertise to peer A may differ from what you advertise to
 peer B — communities may be stripped, next-hops rewritten, local-pref removed.
 Adj-RIB-Out represents that per-peer view.
 
+### What the tables store
+
+An Adj-RIB-In entry is the prefix, whether the route is stale, and an
+`AttrRecord`: the route's attributes, read-only, shared by the routes that have
+the same ones. A Loc-RIB candidate is the same with the peer's index in place of
+the prefix. For IPv4 each is 16 bytes, and neither allocates per route. Reading
+gives a `RouteRef`; to change a route, take a copy (`RouteRef::to_route`), edit
+it and store it again: that never touches another route of the record (ADR-113).
+
+The caller decides who shares, by giving `insert` a `SharedRoute` with a record
+from a `RecordSet` (routes handled together, such as an UPDATE's) or a
+`RecordTable` (routes that stay until each is withdrawn). A plain `Route` gets a
+record of its own.
+
 ### Data flow
 
 ```text
@@ -106,7 +120,6 @@ RFC 4271 §9.1. The step numbers are this crate's own, in the order applied;
 | 6 | `MED`, within one neighboring AS | lower (missing → treated as 0) |
 | 3/7 | Route source | locally originated > eBGP > iBGP = confederation member |
 | 8 | IGP cost to `NEXT_HOP`, per the oracle (RFC 4271 §9.1.2.2 (e)) | lower; skipped for the whole set if any remaining route's cost is unknown |
-| 9 | Route age (not an RFC 4271 step; see `RFC.md`) | oldest eBGP route (only when both candidates are eBGP) |
 | 10 | BGP Identifier, or `ORIGINATOR_ID` if the route carries one (RFC 4456 §9) | lower (unknown ranks after every known identifier) |
 | 10a | `CLUSTER_LIST` length (RFC 4456 §9; absent counts as 0) | shorter |
 | 11 | Peer IP address | lower (final tie-breaker) |
@@ -202,14 +215,20 @@ assert_eq!(winner, peer_b);
 
 | Type | Description |
 |---|---|
-| [`Route<A>`] | A concrete BGP route stored in the RIB; implements [`BgpRoute`](ironbgp_policy::BgpRoute) |
+| [`Route<A>`] | A BGP route to build or edit: prefix, staleness and [`RouteAttrs`]; implements [`BgpRoute`](ironbgp_policy::BgpRoute) |
 | [`RouteBuilder<A>`] | Builder for constructing [`Route<A>`] values |
+| [`RouteAttrs`] | A route's attributes, without its prefix |
+| [`AttrRecord`] | A stored, read-only `RouteAttrs` that routes share |
+| [`SharedRoute<A>`] | A route as the tables store it: prefix, staleness and record |
+| [`RouteRef<A>`] | A `Copy` view of a stored route |
+| [`RecordTable`], [`RecordSet`] | Give routes with equal attributes one record |
 | [`Staleness`] | `Fresh` or `GrStale` (RFC 4724 §4.2); documents why staleness does not affect selection |
 | [`EffectiveRouterId`] | The identifier best-path step (f) compares: `ORIGINATOR_ID` if carried, else the peer's BGP Identifier (RFC 4456 §9); ordered for preference |
 | [`PeerId`] | A BGP peer identified by its IP address |
 | [`AdjRibIn<A>`] | Per-peer inbound routing table (pre-policy) |
 | [`LocRib<A>`] | Local routing table with best-path selection |
 | [`AdjRibOut<A>`] | Per-peer outbound routing table (post-policy) |
+| [`UnsentIndex<A>`] | The announcements a peer has not been sent yet, by prefix and time: what a withdrawal has to wait for (ADR-101) |
 
 ---
 
@@ -227,6 +246,7 @@ To run a single group:
 cargo bench -p ironbgp-rib -- select_best
 cargo bench -p ironbgp-rib -- loc_rib_insert
 cargo bench -p ironbgp-rib -- outbound_pipeline
+cargo bench -p ironbgp-rib -- unsent_index
 ```
 
 HTML reports are written to `target/criterion/` when gnuplot or the plotters backend

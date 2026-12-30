@@ -226,7 +226,7 @@ fn a_new_session_is_unaffected() {
     let (mut state, mut receivers, _fib) = limited(Some(RESTART_SECS));
     assert!(state.on_route_update(a(), over_limit(Family::V4)).is_some());
     state.on_route_update(a(), v4_withdraw(SEED_V4));
-    state.on_terminated(a(), TerminationReason::OperatorStop, false);
+    state.on_terminated(a(), TerminationReason::OperatorStop(None), false);
     // What the idle-hold timer does on expiry.
     state.max_prefix_idle.remove(&a());
     assert_eq!(state.rib.loc_rib.len() + state.rib.loc_rib_v6.len(), 0);
@@ -384,7 +384,10 @@ impl Loop {
     fn a_notifications(&mut self) -> Vec<NotificationMessage> {
         std::iter::from_fn(|| self.a_commands.try_recv().ok())
             .filter_map(|c| match c {
-                SessionCommand::Notification(n) | SessionCommand::AutomaticStop(n) => Some(n),
+                SessionCommand::Notification(n)
+                | SessionCommand::AutomaticStop {
+                    notification: n, ..
+                } => Some(n),
                 _ => None,
             })
             .collect()
@@ -551,8 +554,12 @@ fn a_established() -> (IpAddr, SessionEvent) {
             hold_time: 90,
             peer_capabilities: vec![Capability::FourByteAsn(AS_A)],
             peer_type: PeerType::External,
-            local_addr: None,
+            local_addr: Some(std::net::IpAddr::V4(
+                crate::daemon::tests::INJECTED_LOCAL_V4,
+            )),
+            without_capabilities: false,
             updates: None,
+            connection: None,
         }),
     )
 }
@@ -619,7 +626,7 @@ async fn check_interleaving(restart: Option<u16>, steps: Vec<Step>) -> Result<()
                 session_up = false;
                 queued.push((
                     a(),
-                    SessionEvent::Terminated(TerminationReason::OperatorStop),
+                    SessionEvent::Terminated(TerminationReason::OperatorStop(None)),
                 ));
                 model.open = false;
                 model.received.clear();

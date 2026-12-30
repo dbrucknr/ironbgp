@@ -24,7 +24,7 @@ use ironbgp_types::{AsPath, LocalPref, Nlri, Origin};
 use crate::growing::SEGMENT_ENTRIES;
 use crate::mutants::{Mutant, activate};
 use crate::oracle::AlwaysReachable;
-use crate::{BestPathChange, LocRib, PeerId, Route, RouteBuilder};
+use crate::{BestPathChange, LocRib, PeerId, Route, RouteBuilder, RouteRef};
 
 /// A deterministic generator, so a failure names its seed and step.
 struct XorShift(u64);
@@ -128,14 +128,13 @@ fn run(seed: u64) -> Result<(), String> {
         for i in check {
             let nlri = prefix(i);
             let expected = model_best(&adj_in, nlri).map(LocalPref::new);
-            let lp = |r: Option<&Route<Ipv4Addr>>| r.and_then(|r| r.local_pref);
-            let selected = lp(rib.best(&nlri));
+            let selected = rib.best(&nlri).and_then(RouteRef::local_pref);
             if selected != expected {
                 return Err(at(format!(
                     "{nlri}: selected {selected:?}, model {expected:?}"
                 )));
             }
-            let streamed = lp(replayed.get(&nlri));
+            let streamed = replayed.get(&nlri).and_then(|r| r.local_pref);
             if streamed != expected {
                 return Err(at(format!(
                     "{nlri}: streamed {streamed:?}, model {expected:?}"

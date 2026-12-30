@@ -58,7 +58,7 @@ mod ports;
 /// daemon binds it, so [`Site::start`] chooses the daemon's ports itself and
 /// tries others when the daemon reports that it could not bind them.
 #[allow(unused_imports)]
-pub use ports::{ClosedPort, free_port, free_ports};
+pub use ports::{ClosedPort, free_port, free_ports, hold_closed};
 
 // ── The daemon under test ────────────────────────────────────────────────────
 
@@ -120,6 +120,11 @@ pub struct Site {
     /// `[daemon] metrics_address`; `None` leaves it out, which is loopback.
     /// `start` checks that the endpoint answers at this address.
     pub metrics_address: Option<IpAddr>,
+    /// An address where the chosen `metrics_port` must refuse connections. It
+    /// is held closed there while the [`Daemon`] is ([`hold_closed`]), so that
+    /// what answers is not another process, and a daemon that binds it too
+    /// does not come up.
+    pub metrics_closed_at: Option<IpAddr>,
     /// The same for `health_port`, as [`Daemon::health_port`].
     pub choose_health_port: bool,
     /// The daemon's `RUST_LOG`. `start` reads the daemon's `info` lines about
@@ -128,6 +133,9 @@ pub struct Site {
     /// What becomes of the planned-restart record that a start given up on
     /// because a port was taken used up (see [`RecordBeforeStart`]).
     pub record_on_retry: RecordOnRetry,
+    /// The daemon's limit on open descriptors (`ulimit -n`, soft and hard),
+    /// set in the child only; `None` leaves this process's.
+    pub descriptors: Option<u32>,
     /// Ports to try before any free one, to test the retry.
     offers: std::sync::Mutex<VecDeque<u16>>,
 }
@@ -143,9 +151,11 @@ impl Site {
             choose_bgp_port: false,
             choose_metrics_port: false,
             metrics_address: None,
+            metrics_closed_at: None,
             choose_health_port: false,
             log_filter: "info",
             record_on_retry: RecordOnRetry::PutBack,
+            descriptors: None,
             offers: std::sync::Mutex::default(),
         }
     }
@@ -192,27 +202,6 @@ impl Site {
         set.unwrap_or_else(|| {
             let mut path = self.config().into_os_string();
             path.push(".planned-restart");
-            path.into()
-        })
-    }
-
-    /// Where the daemon keeps its originated-route store (ADR-073):
-    /// `[daemon] originated_route_store`, or the configuration file's path
-    /// with `.originated` appended. A relative path is the daemon's working
-    /// directory's, which is this process's.
-    pub fn originated_store(&self) -> PathBuf {
-        let set = toml::from_str::<toml::Table>(&format!("[daemon]\n{}", self.daemon_lines))
-            .ok()
-            .and_then(|table| {
-                table
-                    .get("daemon")?
-                    .get("originated_route_store")?
-                    .as_str()
-                    .map(PathBuf::from)
-            });
-        set.unwrap_or_else(|| {
-            let mut path = self.config().into_os_string();
-            path.push(".originated");
             path.into()
         })
     }
@@ -292,8 +281,23 @@ impl Site {
     }
 
     pub fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ironbgpd"));
+        let daemon = env!("CARGO_BIN_EXE_ironbgpd");
+        let mut command = match self.descriptors {
+            None => Command::new(daemon),
+            // `exec`, so that the child is the daemon itself.
+            Some(limit) => {
+                let mut shell = Command::new("sh");
+                shell
+                    .arg("-c")
+                    .arg(format!("ulimit -n {limit} && exec \"$0\" \"$@\""))
+                    .arg(daemon);
+                shell
+            }
+        };
         command.arg(self.config()).env("RUST_LOG", self.log_filter);
+        // It writes its heap profile to the working directory.
+        #[cfg(feature = "dhat-heap")]
+        command.current_dir(self.dir.path());
         command
     }
 
@@ -317,10 +321,9 @@ impl Site {
         let mut conflicts = Vec::new();
         for attempt in 1..=START_ATTEMPTS {
             let record = RecordBeforeStart::take(self.planned_restart_record());
-            let store = StoreBeforeStart::take(&self.originated_store());
             // The attempt creates the marker if there was none; a retry must
             // start as the test arranged, not as a restart.
-            let marker = StoreBeforeStart::take(&self.restart_marker());
+            let marker = FileBeforeStart::take(&self.restart_marker());
             match self.try_start(call_api).await {
                 Ok(daemon) => return daemon,
                 Err(conflict) => {
@@ -329,12 +332,12 @@ impl Site {
                     // That daemon has been stopped; what it dialled is not
                     // this start's.
                     discard_connections_to(&self.peers);
+                    discard_connections_to(&self.sidecar_text());
                     if self.record_on_retry == RecordOnRetry::PutBack
                         && let Some(record) = record
                     {
                         record.put_back();
                     }
-                    store.put_back();
                     marker.put_back();
                 }
             }
@@ -357,6 +360,11 @@ impl Site {
         let metrics_port = self
             .choose_metrics_port
             .then(|| self.choose_port(&mut chosen));
+        let metrics_closed = match (self.metrics_closed_at, metrics_port) {
+            (Some(address), Some(port)) => hold_closed(address, port)
+                .map_err(|e| format!("metrics port {port} was taken at {address}: {e}"))?,
+            _ => None,
+        };
         let health_port = self
             .choose_health_port
             .then(|| self.choose_port(&mut chosen));
@@ -378,6 +386,7 @@ impl Site {
             metrics_port: metrics_port.unwrap_or(0),
             health_port: health_port.unwrap_or(0),
             log,
+            metrics_closed,
         };
 
         // Only a daemon that says it listens is the one that answers: if
@@ -571,24 +580,15 @@ impl RecordBeforeStart {
     }
 }
 
-/// The originated-route store as it was before one start, for the harness to
-/// put back if it gives up on that start because a port it chose was taken.
-///
-/// The daemon reads the store before it binds its management port, and acts
-/// on what it finds (ADR-073): it continues an intact store with a mark,
-/// moves a damaged one to `<path>.corrupt`, invalidates one it cannot read,
-/// and begins a new one in place of all but the first. A start that then
-/// cannot bind a port has left a store for the next attempt that is not the
-/// one the test arranged: after a first start, or a damaged or unreadable
-/// store, the retry would read the new store intact and set the Forwarding
-/// State bit. Putting the store back as it was makes the retry the start the
-/// test asked for, as [`RecordBeforeStart`] does for the planned-restart
-/// record. (A `.corrupt` file the attempt left is replaced by the retry's,
-/// which holds the same bytes.)
+/// A file the daemon may create before it binds its management port, as it was
+/// before one start, for the harness to put back if it gives up on that start
+/// because a port it chose was taken: the restart marker (#531). A first start
+/// that cannot bind a port has left a marker, and the retry would be a restart,
+/// not the first start the test asked for.
 ///
 /// Only a regular file, or its absence, is kept. Anything else at the path
 /// (a directory, a symlink) is not this harness's to keep, and is left alone.
-pub struct StoreBeforeStart {
+pub struct FileBeforeStart {
     path: PathBuf,
     was: Was,
 }
@@ -599,7 +599,7 @@ enum Was {
     NotOurs,
 }
 
-impl StoreBeforeStart {
+impl FileBeforeStart {
     pub fn take(path: &Path) -> Self {
         let was = match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Was::Absent,
@@ -614,7 +614,7 @@ impl StoreBeforeStart {
         }
     }
 
-    /// Puts the store back as it was. Called only once the daemon that acted
+    /// Puts the file back as it was. Called only once the daemon that acted
     /// on it has exited.
     pub fn put_back(self) {
         if matches!(self.was, Was::NotOurs) {
@@ -719,6 +719,8 @@ pub struct Daemon {
     /// `0` unless [`Site::choose_health_port`].
     pub health_port: u16,
     pub log: PathBuf,
+    /// Holds [`Site::metrics_closed_at`].
+    pub metrics_closed: Option<socket2::Socket>,
 }
 
 impl Daemon {
@@ -729,6 +731,13 @@ impl Daemon {
     /// Sends the process `signal` (`TERM` or `INT`), as an operator or a
     /// service manager would. The tests cannot call `kill(2)`: the crate
     /// forbids `unsafe`.
+    /// How many descriptors the process has open (Linux: `/proc`).
+    pub fn open_descriptors(&self) -> usize {
+        std::fs::read_dir(format!("/proc/{}/fd", self.child.id()))
+            .unwrap()
+            .count()
+    }
+
     pub fn signal(&self, signal: &str) {
         let status = Command::new("kill")
             .arg(format!("-{signal}"))
@@ -793,10 +802,41 @@ impl Daemon {
 }
 
 impl Drop for Daemon {
+    /// Kills the daemon, unless it has said that it is ending by itself: then
+    /// it is left to finish. Under `cargo llvm-cov` a process writes its
+    /// coverage profile last, its management API still answering, and one cut
+    /// off there makes `llvm-profdata` refuse the whole report.
     fn drop(&mut self) {
+        let log = self.log_text();
+        if log.contains("startup failed") || log.contains("ironbgpd exiting") {
+            let deadline = Instant::now() + TIMEOUT;
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A failure at the peer's end ("the daemon never dialled the peer")
+        // cannot say why. The daemon's log can, and goes with the test's
+        // directory (#253).
+        if std::thread::panicking() {
+            eprintln!("{}", last_lines(&log, LOG_LINES_ON_FAILURE));
+        }
     }
+}
+
+/// How much of the daemon's log a failed test prints.
+const LOG_LINES_ON_FAILURE: usize = 200;
+
+/// The last `n` lines of a daemon's log, under a heading that says how many
+/// were left out.
+pub fn last_lines(log: &str, n: usize) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let left_out = lines.len().saturating_sub(n);
+    format!(
+        "--- the daemon's log ({left_out} earlier lines left out) ---\n{}",
+        lines[left_out..].join("\n")
+    )
 }
 
 // ── The peer on loopback ─────────────────────────────────────────────────────
@@ -806,16 +846,27 @@ impl Drop for Daemon {
 static FAKE_PEERS: std::sync::Mutex<Vec<std::sync::Weak<TcpListener>>> =
     std::sync::Mutex::new(Vec::new());
 
-pub struct FakePeer(pub std::sync::Arc<TcpListener>);
+/// A BGP peer that the daemon dials. Its listener is private so that every
+/// peer is made by [`FakePeer::new`], which registers it in [`FAKE_PEERS`]: one
+/// that is not registered can be handed the connection of a start that was
+/// given up on, whose daemon has gone.
+pub struct FakePeer(std::sync::Arc<TcpListener>);
 
 impl FakePeer {
-    fn new(listener: TcpListener) -> Self {
+    /// A peer that accepts on `listener`, for a test that needs its own address
+    /// or socket options.
+    pub fn new(listener: TcpListener) -> Self {
         let listener = std::sync::Arc::new(listener);
         FAKE_PEERS
             .lock()
             .unwrap()
             .push(std::sync::Arc::downgrade(&listener));
         Self(listener)
+    }
+
+    /// Where the daemon dials this peer.
+    pub fn listener(&self) -> &TcpListener {
+        &self.0
     }
 
     pub async fn bind() -> Self {
@@ -1299,6 +1350,13 @@ impl Session {
         let _ = self.writer.close().await;
     }
 
+    /// Sends a KEEPALIVE. The session sends none by itself after the
+    /// handshake, so a test that reads for long must, within the hold time
+    /// of 90 s (RFC 4271 §4.4).
+    pub async fn keepalive(&mut self) {
+        self.writer.send(BgpMessage::Keepalive).await.unwrap();
+    }
+
     pub async fn next_update(&mut self) -> UpdateMessage {
         loop {
             match self.recv().await {
@@ -1517,17 +1575,7 @@ pub fn ip(address: &str) -> IpAddr {
 }
 
 pub fn dynamic_peer(address: &str, remote_as: u32) -> AddPeerParams {
-    AddPeerParams {
-        address: ip(address),
-        remote_as,
-        port: None,
-        import_default: None,
-        export_default: None,
-        md5_password: None,
-        originated_next_hop_v4: Default::default(),
-        originated_next_hop_v6: Default::default(),
-        advertisement_interval: None,
-    }
+    AddPeerParams::new(ip(address), remote_as)
 }
 
 pub fn static_peer(address: &str, remote_as: u32) -> String {

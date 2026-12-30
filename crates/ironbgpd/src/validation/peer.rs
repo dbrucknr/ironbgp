@@ -9,8 +9,8 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-use super::{Report, Subject, asn};
-use crate::config::{DaemonConfig, PeerConfig, TcpMd5EnforcementConfig};
+use super::{Report, Subject, asn, graceful_restart};
+use crate::config::{DaemonConfig, PeerConfig};
 
 /// What the daemon around a peer decides about whether the peer makes sense.
 #[derive(Debug, Clone, Copy)]
@@ -19,8 +19,6 @@ pub(crate) struct PeerContext {
     pub(crate) local_as: u32,
     /// RFC 5065 AS Confederation Identifier, if the speaker is in one.
     pub(crate) confederation_id: Option<u32>,
-    /// What happens to a peer whose TCP MD5 key the host cannot enforce.
-    pub(crate) md5_enforcement: TcpMd5EnforcementConfig,
     /// The RFC 4724 Restart Time this speaker advertises, in seconds (`0`:
     /// peers keep none of our routes after a loss).
     pub(crate) graceful_restart_time: u16,
@@ -31,7 +29,6 @@ impl PeerContext {
         Self {
             local_as: daemon.local_as,
             confederation_id: daemon.confederation_id,
-            md5_enforcement: daemon.tcp_md5_enforcement,
             graceful_restart_time: daemon.graceful_restart_time,
         }
     }
@@ -64,7 +61,7 @@ pub(super) fn check(peer: &PeerConfig, context: &PeerContext, report: &mut Repor
     check_remote_as(peer, report);
     check_timers(peer, report);
     check_idle_hold(peer, context, report);
-    check_md5(peer, context, report);
+    check_connect_retry(peer, context, report);
     check_ttl(peer, context, report);
     check_peer_type(peer, context, report);
     check_limits(peer, report);
@@ -72,7 +69,9 @@ pub(super) fn check(peer: &PeerConfig, context: &PeerContext, report: &mut Repor
     // value RFC 9003 §3 or §6 rules out does not parse (issue #341).
 }
 
-/// An address that no peer can have: nothing could answer from it.
+/// An address that no peer can have: nothing could answer from it. And one that
+/// cannot be dialled, which is a warning because the peer can still connect
+/// (issue #760).
 fn check_address(peer: &PeerConfig, report: &mut Report) {
     let why = match peer.address {
         IpAddr::V4(a) if a == Ipv4Addr::UNSPECIFIED => Some("0.0.0.0 is not a host address"),
@@ -86,6 +85,22 @@ fn check_address(peer: &PeerConfig, report: &mut Report) {
     };
     if let Some(why) = why {
         report.error(field(peer, "address"), why);
+    }
+    // RFC 4007 §6: one link-local address "may be in use in more than one
+    // zone", so a node needs "an internal means to identify to which zone a
+    // non-global address belongs". An accepted connection carries its
+    // interface; for a dial nothing gives one. RFC 4291 §2.4: fe80::/10. IPv4
+    // link-local (RFC 3927) is dialled like any other address.
+    if let IpAddr::V6(a) = peer.address
+        && a.is_unicast_link_local()
+    {
+        report.warning(
+            field(peer, "address"),
+            "is an IPv6 link-local address (fe80::/10), which cannot be dialled: it is valid on \
+             one link, and there is no setting to name the interface. The session comes up only \
+             if the peer connects to us; otherwise use an address of the peer that is not \
+             link-local",
+        );
     }
 }
 
@@ -109,6 +124,13 @@ fn check_timers(peer: &PeerConfig, report: &mut Report) {
             field(peer, "connect_retry_time"),
             "0 would redial in a loop, so the session raises it to 1 second; set at least 1 \
              (RFC 4271 §8.2.2: the value SHOULD be large enough to allow TCP initialization)",
+        );
+    }
+    if peer.send_rate_limit == Some(0) {
+        report.error(
+            field(peer, "send_rate_limit"),
+            "0 would never send the table; leave the key out for no limit, or set at least 1 \
+             prefix a second",
         );
     }
     if let Some(interval) = peer.advertisement_interval
@@ -151,7 +173,9 @@ fn check_idle_hold(peer: &PeerConfig, context: &PeerContext, report: &mut Report
     // "Restart Time" that the peer advertised previously, the Receiving
     // Speaker MUST delete all the stale routes from the peer that it is
     // retaining." The first restart after a loss must come before that.
-    let restart_time = u64::from(context.graceful_restart_time.min(4095));
+    let restart_time = u64::from(graceful_restart::advertised_restart_time(
+        context.graceful_restart_time,
+    ));
     if restart_time > 0 && policy.initial.as_secs() >= restart_time {
         report.error(
             field(peer, "idle_hold_time"),
@@ -165,27 +189,27 @@ fn check_idle_hold(peer: &PeerConfig, context: &PeerContext, report: &mut Report
     }
 }
 
-/// A TCP MD5 key that the daemon already knows it cannot enforce.
-///
-/// The kernel's TCP MD5 option takes no IPv6 peer here (`TcpMd5Unsupported::
-/// Ipv6Peer` in the session crate). Under `required`, RFC 5925 §8 leaves no
-/// option but to refuse the connection, so the session never comes up; under
-/// `best-effort` it comes up unauthenticated.
-fn check_md5(peer: &PeerConfig, context: &PeerContext, report: &mut Report) {
-    if peer.md5_password.is_none() || !peer.address.is_ipv6() {
-        return;
-    }
-    match context.md5_enforcement {
-        TcpMd5EnforcementConfig::Required => report.error(
-            field(peer, "md5_password"),
-            "TCP MD5 cannot be enforced toward an IPv6 peer, and [daemon] tcp_md5_enforcement \
-             is \"required\" (RFC 5925 §8), so this session could never connect",
-        ),
-        TcpMd5EnforcementConfig::BestEffort => report.warning(
-            field(peer, "md5_password"),
-            "TCP MD5 cannot be enforced toward an IPv6 peer, and [daemon] tcp_md5_enforcement \
-             is \"best-effort\": this session connects WITHOUT authentication",
-        ),
+/// RFC 4724 §4.2 again, for a dial that fails: the second dial must come while
+/// the peer still keeps our routes, or one lost connection attempt costs them.
+fn check_connect_retry(peer: &PeerConfig, context: &PeerContext, report: &mut Report) {
+    let restart = graceful_restart::advertised_restart_time(context.graceful_restart_time);
+    if let Some(second) = graceful_restart::retry_after_restart_time(peer, restart) {
+        report.warning(
+            field(peer, "connect_retry_time"),
+            format!(
+                "is {}{}: if the first dial after a lost session fails, the next can come \
+                 {second} s after the loss, when the peer has already dropped our routes \
+                 ({restart} s, graceful_restart_time). Set it well below that \
+                 for this peer, such as 5, or raise graceful_restart_time; see {}",
+                peer.connect_retry().as_secs(),
+                if peer.connect_retry_time.is_none() {
+                    " (the default)"
+                } else {
+                    ""
+                },
+                graceful_restart::PAGE
+            ),
+        );
     }
 }
 

@@ -36,9 +36,9 @@ fn test_handle_update_inserts_route_with_all_attributes() {
     );
 
     let route = rib.best(&nlri("192.168.0.0/16")).unwrap();
-    assert_eq!(route.origin, Origin::Egp);
-    assert_eq!(route.local_pref, Some(LocalPref::new(200)));
-    assert_eq!(route.med, Some(Med::new(50)));
+    assert_eq!(route.origin(), Origin::Egp);
+    assert_eq!(route.local_pref(), Some(LocalPref::new(200)));
+    assert_eq!(route.med(), Some(Med::new(50)));
     let rare = route.rare_or_default();
     assert_eq!(rare.communities.len(), 1);
     assert_eq!(rare.large_communities.len(), 1);
@@ -152,7 +152,8 @@ fn test_local_pref_ignored_from_ebgp_peer() {
 
     let route = rib.best(&nlri("192.168.0.0/16")).unwrap();
     assert_eq!(
-        route.local_pref, None,
+        route.local_pref(),
+        None,
         "RFC 4271 §5.1.5: LOCAL_PREF received from an external peer MUST be ignored"
     );
 }
@@ -182,7 +183,7 @@ fn test_local_pref_honored_from_ibgp_peer() {
 
     let route = rib.best(&nlri("192.168.0.0/16")).unwrap();
     assert_eq!(
-        route.local_pref,
+        route.local_pref(),
         Some(LocalPref::new(200)),
         "LOCAL_PREF from an internal (iBGP) peer must still be honored"
     );
@@ -249,13 +250,13 @@ fn test_ebgp_local_pref_cannot_win_best_path_over_shorter_as_path() {
 
     let route = rib.best(&nlri("192.168.0.0/16")).unwrap();
     assert_eq!(
-        route.next_hop,
+        route.next_hop(),
         Some(NextHop::V4(Ipv4Addr::new(10, 0, 0, 2))),
         "an eBGP peer's bogus LOCAL_PREF must not let its route win \
          over a route we'd otherwise prefer on a lower-priority \
          criterion (AS_PATH length)"
     );
-    assert_eq!(route.local_pref, None);
+    assert_eq!(route.local_pref(), None);
 }
 
 #[test]

@@ -11,6 +11,8 @@
 //!   (`ENOBUFS`), then every notification is dropped until the reader has
 //!   read the queue to the end (`netlink_overrun`, `netlink_broadcast_deliver`
 //!   and `netlink_rcv_wake` in `net/netlink/af_netlink.c`);
+//! - a flush removes an IPv4 route and says only that there was one
+//!   (`fib_table_flush`);
 //! - a terminated connection ends the feed;
 //! - a dump can fail with an errno, stop without `NLMSG_DONE`, carry
 //!   `NLM_F_DUMP_INTR`, race a change, or (like `fib6_dump_table` restarting
@@ -39,7 +41,7 @@ use tokio::{
 use super::*;
 use crate::fib::{
     FibSnapshot, KernelRouteV4, KernelRouteV6, Position, RTPROT_BGP,
-    health::{DegradedCause, DumpTimeout, FibStatus, ResyncBackoff, SnapshotHealth},
+    health::{CheckInterval, DegradedCause, DumpTimeout, FibStatus, ResyncBackoff, SnapshotHealth},
 };
 
 // ── Routes ────────────────────────────────────────────────────────────────────
@@ -48,6 +50,9 @@ use crate::fib::{
 enum Route {
     V4(KernelRouteV4),
     V6(KernelRouteV6),
+    /// One of the host's addresses, in table `local`.
+    Own4(KernelRouteV4),
+    Own6(KernelRouteV6),
 }
 
 /// A unicast route, built the way the snapshot's own tests build one.
@@ -57,6 +62,20 @@ fn v4(network: &str, len: u8, metric: u32) -> Route {
 
 fn v6(network: &str, len: u8, metric: u32) -> Route {
     Route::V6(crate::fib::tests::r6(network, len, metric))
+}
+
+fn own4(address: &str) -> Route {
+    let mut route = crate::fib::tests::r4(address, 32, 0);
+    route.slot.table = crate::fib::TableId::new(255).unwrap();
+    route.kind = 2; // RTN_LOCAL
+    Route::Own4(route)
+}
+
+fn own6(address: &str) -> Route {
+    let mut route = crate::fib::tests::r6(address, 128, 0);
+    route.slot.table = crate::fib::TableId::new(255).unwrap();
+    route.kind = 2;
+    Route::Own6(route)
 }
 
 /// A small universe of distinct routes, both families, some sharing a prefix.
@@ -70,6 +89,8 @@ fn universe() -> Vec<Route> {
         v6("2001:db8:1::", 48, 10),
         v6("2001:db8:1::", 48, 20),
         v6("fd00::", 8, 1),
+        own4("10.1.0.1"),
+        own6("2001:db8:1::1"),
     ]
 }
 
@@ -90,8 +111,8 @@ impl Change {
 impl RouteUpdate for Change {
     fn family(&self) -> Family {
         match self.route() {
-            Route::V4(_) => Family::V4,
-            Route::V6(_) => Family::V6,
+            Route::V4(_) | Route::Own4(_) => Family::V4,
+            Route::V6(_) | Route::Own6(_) => Family::V6,
         }
     }
 
@@ -101,6 +122,10 @@ impl RouteUpdate for Change {
             Self::Add(Route::V6(r)) => s.v6.insert(r.clone(), Position::Back),
             Self::Del(Route::V4(r)) => s.v4.remove(r),
             Self::Del(Route::V6(r)) => s.v6.remove(r),
+            Self::Add(Route::Own4(r)) => s.local_v4.insert(r.clone(), Position::Back),
+            Self::Add(Route::Own6(r)) => s.local_v6.insert(r.clone(), Position::Back),
+            Self::Del(Route::Own4(r)) => s.local_v4.remove(r),
+            Self::Del(Route::Own6(r)) => s.local_v6.remove(r),
         }
     }
 
@@ -132,6 +157,13 @@ enum DumpAct {
     /// The table changes while the dump runs, but its notification is
     /// dropped (`ENOBUFS`).
     OverrunDuring(Change),
+    /// This route is flushed after the dump has listed it.
+    FlushAfter(Route),
+    /// The table changes just before the dump ends, which shows the result;
+    /// the notification is sent this long after it.
+    NotifyLate(Change, Duration),
+    /// The dump lists the table, and ends only when the sender says so.
+    ListThenGate(oneshot::Receiver<()>),
     /// Waits for the sender before answering.
     Gate(oneshot::Receiver<()>),
     /// Never answers: `netlink_dump` could not queue its next chunk and
@@ -182,6 +214,7 @@ struct Kernel {
     /// Flooded notifications still unread when the IPv6 dump was requested.
     flood_left_at_v6_dump: Option<usize>,
     dump_times: Vec<Instant>,
+    dumped: Vec<Family>,
     /// What the next re-reads do; an unscripted one lists nothing.
     reread_script: VecDeque<RereadAct>,
     /// Every re-read requested, in order.
@@ -194,12 +227,34 @@ impl Kernel {
     fn change(&mut self, change: &Change) -> bool {
         // Not `apply`'s answer: that says whether a tracked route changed,
         // and a BGP route's add or delete changes none, yet is notified.
-        let size = |t: &FibSnapshot| (t.v4.len(), t.v6.len());
+        let size = |t: &FibSnapshot| {
+            let own = (t.local_v4.len(), t.local_v6.len());
+            (t.v4.len(), t.v6.len(), own)
+        };
         let before = size(&self.truth);
         change.apply(&mut self.truth);
         if size(&self.truth) == before {
             return false;
         }
+        self.notify(&Notification::Route(change.clone()));
+        true
+    }
+
+    /// Removes an IPv4 route as `fib_table_flush` does: what is notified does
+    /// not name it.
+    fn flush(&mut self, route: &Route) {
+        assert_eq!(Change::Del(route.clone()).family(), Family::V4);
+        Change::Del(route.clone()).apply(&mut self.truth);
+        self.notify(&Notification::Flushed);
+    }
+
+    /// Changes the table and tells nobody.
+    fn change_silently(&mut self, change: &Change) {
+        change.apply(&mut self.truth);
+    }
+
+    /// Sends this to every live socket that is not congested.
+    fn notify(&mut self, notification: &Notification<Change>) {
         for slot in &mut self.feeds {
             let Some(tx) = &slot.tx else { continue };
             if slot.dropping > 0 || slot.congested {
@@ -209,10 +264,9 @@ impl Kernel {
                     let _ = tx.send(Notification::Overrun);
                 }
             } else {
-                let _ = tx.send(Notification::Route(change.clone()));
+                let _ = tx.send(notification.clone());
             }
         }
-        true
     }
 
     /// `netlink_rcv_wake`: a read that leaves the queue empty ends congestion.
@@ -223,6 +277,7 @@ impl Kernel {
     fn copy(&self, family: Family, into: &mut FibSnapshot, skip: Option<&Route>) {
         match family {
             Family::V4 => {
+                into.local_v4 = self.truth.local_v4.clone();
                 for r in self.truth.v4.iter() {
                     if skip != Some(&Route::V4(r.clone())) {
                         into.v4.insert(r.clone(), Position::Back);
@@ -230,6 +285,7 @@ impl Kernel {
                 }
             }
             Family::V6 => {
+                into.local_v6 = self.truth.local_v6.clone();
                 for r in self.truth.v6.iter() {
                     if skip != Some(&Route::V6(r.clone())) {
                         into.v6.insert(r.clone(), Position::Back);
@@ -273,6 +329,10 @@ impl FakeKernel {
 
     fn del(&self, r: &Route) -> bool {
         self.change(&Change::Del(r.clone()))
+    }
+
+    fn flush(&self, r: &Route) {
+        self.lock().flush(r);
     }
 
     /// The next `n` notifications to every live socket are dropped.
@@ -401,12 +461,14 @@ impl RouteFeed for FakeFeed {
     fn dump(
         &mut self,
         family: Family,
+        _keep: Keep,
     ) -> impl Future<Output = Result<DumpReport, DumpError>> + Send + 'static {
         let kernel = self.kernel.clone();
         let id = self.id;
         let (act, busy) = {
             let mut k = kernel.lock();
             k.dump_times.push(Instant::now());
+            k.dumped.push(family);
             if family == Family::V6 && k.flood_left_at_v6_dump.is_none() {
                 k.flood_left_at_v6_dump = Some(k.flood.len());
             }
@@ -418,7 +480,15 @@ impl RouteFeed for FakeFeed {
             if busy {
                 return Err(DumpError::Failed(io::Error::from_raw_os_error(EBUSY)));
             }
+            let mut listed = None;
             let act = match act {
+                DumpAct::ListThenGate(rx) => {
+                    let mut routes = FibSnapshot::new();
+                    kernel.lock().copy(family, &mut routes, None);
+                    listed = Some(routes);
+                    let _ = rx.await;
+                    DumpAct::Normal
+                }
                 DumpAct::Gate(rx) => {
                     let _ = rx.await;
                     DumpAct::Normal
@@ -433,9 +503,15 @@ impl RouteFeed for FakeFeed {
                 return Err(DumpError::ConnectionLost);
             }
             let mut report = DumpReport::default();
+            if let Some(routes) = listed {
+                report.routes = routes;
+                return Ok(report);
+            }
             let into = &mut report.routes;
             match act {
-                DumpAct::Normal | DumpAct::Gate(_) | DumpAct::Stall => k.copy(family, into, None),
+                DumpAct::Normal | DumpAct::Gate(_) | DumpAct::ListThenGate(_) | DumpAct::Stall => {
+                    k.copy(family, into, None);
+                }
                 DumpAct::FloodDuring(changes) => {
                     k.flood = changes.into();
                     k.flood_in_try_next = true;
@@ -468,6 +544,19 @@ impl RouteFeed for FakeFeed {
                         None
                     };
                     k.copy(family, into, skip.as_ref());
+                }
+                DumpAct::NotifyLate(c, delay) => {
+                    k.change_silently(&c);
+                    k.copy(family, into, None);
+                    let kernel = kernel.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        kernel.lock().notify(&Notification::Route(c));
+                    });
+                }
+                DumpAct::FlushAfter(r) => {
+                    k.copy(family, into, None);
+                    k.flush(&r);
                 }
                 DumpAct::OverrunDuring(c) => {
                     k.feeds[id].dropping += 1;
@@ -511,10 +600,14 @@ fn backoff() -> ResyncBackoff {
 
 const DUMP_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn pacing() -> Pacing {
+/// Long enough that no check runs in a test that is not about them.
+const NO_CHECKS: Duration = Duration::from_secs(1 << 30);
+
+fn pacing(check_interval: Duration) -> Pacing {
     Pacing {
         backoff: backoff(),
         dump_timeout: DumpTimeout::new(DUMP_TIMEOUT).unwrap(),
+        check_interval: CheckInterval::new(check_interval).unwrap(),
     }
 }
 
@@ -528,9 +621,13 @@ struct Harness {
 
 impl Harness {
     fn start(kernel: &FakeKernel) -> Self {
+        Self::start_checking(kernel, NO_CHECKS)
+    }
+
+    fn start_checking(kernel: &FakeKernel, every: Duration) -> Self {
         let (shared, changes, status) = Shared::new();
         let snapshot = shared.snapshot.clone();
-        let task = tokio::spawn(supervise(FakeSource(kernel.clone()), shared, pacing()));
+        let task = tokio::spawn(supervise(FakeSource(kernel.clone()), shared, pacing(every)));
         Self {
             kernel: kernel.clone(),
             snapshot,
@@ -545,6 +642,20 @@ impl Harness {
         let mut h = Self::start(kernel);
         h.wait_ready().await;
         h
+    }
+
+    /// As [`ready`](Self::ready), with a check every [`CHECK`].
+    async fn checked(kernel: &FakeKernel) -> Self {
+        let mut h = Self::start_checking(kernel, CHECK);
+        h.wait_ready().await;
+        let _ = h.changes.borrow_and_update();
+        h
+    }
+
+    /// `[matched, diverged, inconclusive, failed]`.
+    fn checks(&self) -> [u64; 4] {
+        let c = self.status().checks();
+        [c.matched, c.diverged, c.inconclusive, c.failed]
     }
 
     fn status(&self) -> FibStatus {
@@ -682,6 +793,75 @@ async fn lost_notification_degrades_then_a_resync_restores_agreement() {
     assert_eq!(kernel.connects(), 1, "an overrun keeps the connection");
 }
 
+/// Issue #184: `fib_table_flush` removes routes and names none of them.
+#[tokio::test(start_paused = true)]
+async fn flushed_routes_leave_with_the_dump_that_follows() {
+    let (gone, kept) = (v4("192.0.2.0", 24, 0), v6("2001:db8::", 32, 1024));
+    let kernel = FakeKernel::with(&[gone.clone(), kept]);
+    let mut h = Harness::ready(&kernel).await;
+    let _ = h.changes.borrow_and_update();
+    let losses = h.status().losses();
+
+    kernel.flush(&gone);
+    h.wait_degraded(DegradedCause::RoutesFlushed).await;
+    assert!(reachable(&h.snapshot(), "192.0.2.1"), "stale but flagged");
+    h.wait_ready().await;
+    assert!(h.agrees() && !reachable(&h.snapshot(), "192.0.2.1"));
+    assert!(h.changes.has_changed().unwrap(), "signalled");
+    assert_eq!(h.status().losses(), losses, "no notification was lost");
+    assert_eq!(kernel.connects(), 1, "the connection is kept");
+}
+
+/// One failure can take many links down.
+#[tokio::test(start_paused = true)]
+async fn a_burst_of_flushes_costs_one_resync() {
+    let kernel = FakeKernel::with(&universe());
+    let mut h = Harness::ready(&kernel).await;
+    let dumps = kernel.dumps();
+    for r in &universe()[..FLUSHABLE] {
+        kernel.flush(r);
+        h.quiesce(Duration::from_millis(1)).await;
+    }
+    h.wait_ready().await;
+    assert!(h.agrees());
+    assert_eq!(kernel.dumps(), dumps + 2, "one per family");
+}
+
+/// The IPv4 half of the fresh snapshot is as old as its dump, so a flush during
+/// the IPv6 dump spoils it as much as one during its own.
+#[tokio::test(start_paused = true)]
+async fn a_flush_after_a_dump_listed_the_route_forces_a_redump() {
+    let route = v4("192.0.2.0", 24, 0);
+    for ipv4_dumps_first in [0, 1] {
+        let kernel = FakeKernel::with(std::slice::from_ref(&route));
+        for _ in 0..ipv4_dumps_first {
+            kernel.script(DumpAct::Normal);
+        }
+        kernel.script(DumpAct::FlushAfter(route.clone()));
+        let mut h = Harness::start(&kernel);
+        h.wait_degraded(DegradedCause::DumpInconsistent).await;
+        h.wait_ready().await;
+        assert!(h.agrees(), "flushed in dump {ipv4_dumps_first}");
+    }
+}
+
+/// The same with the flush read while the dump is still running.
+#[tokio::test(start_paused = true)]
+async fn a_flush_read_during_a_dump_forces_a_redump() {
+    let route = v4("192.0.2.0", 24, 0);
+    let kernel = FakeKernel::with(std::slice::from_ref(&route));
+    let (finish, gate) = oneshot::channel();
+    kernel.script(DumpAct::ListThenGate(gate));
+    let mut h = Harness::start(&kernel);
+    h.quiesce(Duration::from_millis(1)).await;
+    kernel.flush(&route);
+    h.quiesce(Duration::from_millis(1)).await;
+    finish.send(()).unwrap();
+    h.wait_degraded(DegradedCause::DumpInconsistent).await;
+    h.wait_ready().await;
+    assert!(h.agrees());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_burst_of_overruns_costs_one_resync() {
     let routes = universe();
@@ -803,7 +983,7 @@ async fn the_first_connect_failure_is_returned_to_the_caller() {
     let kernel = FakeKernel::default();
     kernel.fail_connects(&[ENOMEM]);
     let (shared, _changes, status) = Shared::new();
-    let err = supervise(FakeSource(kernel.clone()), shared, pacing()).await;
+    let err = supervise(FakeSource(kernel.clone()), shared, pacing(NO_CHECKS)).await;
     assert_eq!(err.raw_os_error(), Some(ENOMEM));
     assert!(matches!(
         status.borrow().health().degraded_cause(),
@@ -1024,6 +1204,7 @@ async fn a_busy_channel_cannot_hold_back_the_dump_deadline() {
     kernel.flood(1_000, &no_op_v6(), Duration::from_millis(1));
     let (shared, _changes, mut status) = Shared::new();
     let pacing = Pacing {
+        check_interval: CheckInterval::new(NO_CHECKS).unwrap(),
         backoff: backoff(),
         dump_timeout: DumpTimeout::new(Duration::from_millis(50)).unwrap(),
     };
@@ -1055,7 +1236,11 @@ async fn a_busy_channel_does_not_monopolize_the_thread() {
     kernel.script(DumpAct::Gate(gated));
     kernel.flood(1_000, &no_op_v6(), Duration::ZERO);
     let (shared, _changes, _status) = Shared::new();
-    let task = tokio::spawn(supervise(FakeSource(kernel.clone()), shared, pacing()));
+    let task = tokio::spawn(supervise(
+        FakeSource(kernel.clone()),
+        shared,
+        pacing(NO_CHECKS),
+    ));
     // Runs as soon as the supervisor yields after requesting its dump.
     let observer = {
         let kernel = kernel.clone();
@@ -1295,6 +1480,286 @@ async fn an_overrun_met_while_reading_ahead_leaves_the_set_to_the_resync() {
     assert!(h.snapshot().same_tracked(&kernel.truth()));
 }
 
+// ── Checks while ready ────────────────────────────────────────────────────────
+
+const CHECK: Duration = Duration::from_secs(60);
+
+/// Neither a loss nor a flush is reported, so only a check can find it.
+#[tokio::test(start_paused = true)]
+async fn a_divergence_nothing_reported_is_found_and_repaired() {
+    let held = [
+        v4("10.0.0.0", 8, 100),
+        v6("2001:db8::", 32, 1024),
+        own4("10.0.0.1"),
+        own6("2001:db8::1"),
+    ];
+    let new = [v4("192.0.2.0", 24, 0), v6("fd00::", 8, 1)];
+    let missed: Vec<Change> = held.iter().cloned().map(Change::Del).collect();
+    let missed = missed.into_iter().chain(new.map(Change::Add));
+    for change in missed {
+        let kernel = FakeKernel::with(&held);
+        let mut h = Harness::checked(&kernel).await;
+        kernel.lock().change_silently(&change);
+        h.quiesce(CHECK / 2).await;
+        assert!(
+            h.health().is_ready() && !h.agrees(),
+            "{change:?}: a control"
+        );
+
+        let status = h
+            .wait_for("Diverged", |s| {
+                matches!(
+                    s.health().degraded_cause(),
+                    Some(DegradedCause::Diverged(_))
+                )
+            })
+            .await;
+        let Some(DegradedCause::Diverged(found)) = status.health().degraded_cause() else {
+            unreachable!();
+        };
+        let (addr, len) = match change.route() {
+            Route::V4(r) | Route::Own4(r) => (r.slot.dst.addr().into(), r.slot.dst.prefix_len()),
+            Route::V6(r) | Route::Own6(r) => (r.slot.dst.addr().into(), r.slot.dst.prefix_len()),
+        };
+        assert_eq!((found.entries, found.example), (1, (addr, len)));
+
+        let status = h.wait_ready().await;
+        assert!(h.agrees(), "{change:?}");
+        assert_eq!((status.resyncs(), status.losses()), (2, 0), "{change:?}");
+        assert_eq!(status.checks().diverged, 1, "{change:?}");
+        assert!(h.changes.has_changed().unwrap(), "{change:?}: signalled");
+        assert_eq!(kernel.connects(), 1, "{change:?}: the connection is kept");
+        // Nothing is left to find.
+        h.quiesce(CHECK * 10).await;
+        assert_eq!(h.checks()[1..], [1, 0, 0], "{change:?}");
+    }
+}
+
+/// Linux 6.16 and later: the route was deleted and then added again, but the
+/// notifications arrived the other way round.
+#[tokio::test(start_paused = true)]
+async fn notifications_in_the_wrong_order_are_repaired() {
+    let route = v6("2001:db8::", 32, 1024);
+    let kernel = FakeKernel::with(std::slice::from_ref(&route));
+    let h = Harness::checked(&kernel).await;
+    for change in [Change::Add(route.clone()), Change::Del(route)] {
+        kernel.lock().notify(&Notification::Route(change));
+    }
+    h.quiesce(Duration::from_millis(1)).await;
+    assert!(h.health().is_ready());
+    assert!(!reachable(&h.snapshot(), "2001:db8::1"), "lost, and unseen");
+    h.quiesce(CHECK * 3).await;
+    assert!(h.agrees() && h.health().is_ready());
+    assert_eq!(h.status().checks().diverged, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_undisturbed_snapshot_is_checked_one_family_at_a_time() {
+    let kernel = FakeKernel::with(&universe());
+    let h = Harness::checked(&kernel).await;
+    let start = Instant::now();
+    h.quiesce(CHECK * 4 + CHECK / 2).await;
+    assert_eq!(h.checks(), [4, 0, 0, 0]);
+    assert_eq!(h.status().resyncs(), 1);
+    assert!(!h.changes.has_changed().unwrap(), "nothing changed");
+    let k = kernel.lock();
+    assert_eq!(
+        k.dumped[2..],
+        [Family::V4, Family::V6, Family::V4, Family::V6]
+    );
+    let at: Vec<u64> = k.dump_times[2..]
+        .iter()
+        .map(|t| (*t - start).as_secs())
+        .collect();
+    assert_eq!(at, [60, 120, 180, 240]);
+}
+
+/// A dump that takes 3 s is not repeated for 100 times as long.
+#[tokio::test(start_paused = true)]
+async fn a_slow_check_puts_off_the_next() {
+    let kernel = FakeKernel::with(&universe());
+    let h = Harness::checked(&kernel).await;
+    let (finish, gate) = oneshot::channel();
+    kernel.script(DumpAct::Gate(gate));
+    h.quiesce(CHECK + Duration::from_secs(3)).await;
+    finish.send(()).unwrap();
+    h.quiesce(Duration::from_secs(290)).await;
+    assert_eq!(kernel.dumps(), 3);
+    h.quiesce(Duration::from_secs(20)).await;
+    assert_eq!(kernel.dumps(), 4);
+}
+
+/// A dump shows a change before its notification is sent.
+#[tokio::test(start_paused = true)]
+async fn a_change_a_dump_shows_before_its_notification_is_no_divergence() {
+    let kernel = FakeKernel::with(&universe()[..3]);
+    let h = Harness::checked(&kernel).await;
+    let late = Change::Add(v4("192.0.2.0", 24, 0));
+    kernel.script(DumpAct::NotifyLate(late, CONFIRM_DELAY / 2));
+    h.quiesce(CHECK + CONFIRM_DELAY / 4).await;
+    assert!(!h.agrees(), "a control: the dump differed");
+    h.quiesce(CHECK / 2).await;
+    assert!(h.agrees());
+    assert_eq!((h.checks(), h.status().resyncs()), ([1, 0, 0, 0], 1));
+
+    // The same around both dumps of one check.
+    for net in ["198.51.100.0", "203.0.113.0"] {
+        let late = Change::Add(v4(net, 24, 0));
+        kernel.script(DumpAct::NotifyLate(late, CONFIRM_DELAY / 2));
+    }
+    kernel.lock().dump_script.push_front(DumpAct::Normal); // IPv6's turn
+    h.quiesce(CHECK * 2 + CHECK / 4).await;
+    assert!(h.agrees());
+    assert_eq!((h.checks(), h.status().resyncs()), ([2, 0, 1, 0], 1));
+}
+
+/// The table changes while it is dumped: the dump may skip routes, so what it
+/// lacks says nothing.
+#[tokio::test(start_paused = true)]
+async fn a_check_during_changes_raises_no_alarm() {
+    let routes = universe();
+    let kernel = FakeKernel::with(&routes[..3]);
+    let h = Harness::checked(&kernel).await;
+    kernel.script(DumpAct::SkipDuring(Change::Add(routes[3].clone())));
+    h.quiesce(CHECK * 3 / 2).await;
+    assert_eq!((h.checks(), h.status().resyncs()), ([0, 0, 1, 0], 1));
+    assert!(h.health().is_ready() && h.agrees());
+
+    // One that skips nothing still shows agreement.
+    kernel.script(DumpAct::Normal);
+    kernel.script(DumpAct::ChangeDuring(Change::Del(routes[3].clone())));
+    h.quiesce(CHECK * 2).await;
+    assert_eq!(h.checks(), [2, 0, 1, 0]);
+}
+
+/// `NLM_F_DUMP_INTR` on a check: a real difference waits for a dump without.
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_check_proves_no_divergence() {
+    let kernel = FakeKernel::with(&universe()[..3]);
+    let h = Harness::checked(&kernel).await;
+    let silent = Change::Add(v4("192.0.2.0", 24, 0));
+    kernel.lock().change_silently(&silent);
+    kernel.script(DumpAct::FlagInterrupted);
+    h.quiesce(CHECK * 5 / 2).await;
+    assert_eq!(h.checks(), [1, 0, 1, 0]);
+    assert!(h.health().is_ready() && !h.agrees());
+    h.quiesce(CHECK).await;
+    assert_eq!(h.checks(), [1, 1, 1, 0]);
+    assert!(h.agrees());
+}
+
+/// The kernel refuses the dump. Nothing was missed, so nothing is stale.
+#[tokio::test(start_paused = true)]
+async fn a_refused_check_leaves_the_snapshot_ready() {
+    let kernel = FakeKernel::with(&universe());
+    let h = Harness::checked(&kernel).await;
+    kernel.script(DumpAct::Fail(ENOMEM));
+    h.quiesce(CHECK * 3 / 2).await;
+    assert_eq!((h.checks(), kernel.connects()), ([0, 0, 0, 1], 1));
+    assert_eq!(h.status().resyncs(), 1, "never degraded");
+    h.quiesce(CHECK * 2).await;
+    assert_eq!(h.checks(), [2, 0, 0, 1], "and checking goes on");
+}
+
+/// Half a dump looks like many missing routes.
+#[tokio::test(start_paused = true)]
+async fn a_check_cut_short_is_a_lost_connection_not_a_divergence() {
+    for (act, cause, losses) in [
+        (DumpAct::Truncate, DegradedCause::ConnectionLost, 1),
+        (DumpAct::Stall, DegradedCause::DumpStalled, 0),
+        (
+            DumpAct::OverrunDuring(Change::Add(v4("192.0.2.0", 24, 0))),
+            DegradedCause::NotificationsLost,
+            1,
+        ),
+    ] {
+        let kernel = FakeKernel::with(&universe()[..3]);
+        let mut h = Harness::checked(&kernel).await;
+        kernel.script(act);
+        let status = h.wait_degraded(cause).await;
+        assert_eq!(status.losses(), losses, "{cause}");
+        assert_eq!(h.checks(), [0, 0, 0, 1], "{cause}");
+        h.wait_ready().await;
+        assert!(h.agrees(), "{cause}");
+    }
+}
+
+/// The dump a flush interrupts is read to its end: abandoned, it would make
+/// the kernel refuse the next one on this socket.
+#[tokio::test(start_paused = true)]
+async fn a_flush_during_a_check_resynchronizes_on_the_same_connection() {
+    let route = v4("192.0.2.0", 24, 0);
+    let kernel = FakeKernel::with(std::slice::from_ref(&route));
+    let mut h = Harness::checked(&kernel).await;
+    let (finish, gate) = oneshot::channel();
+    kernel.script(DumpAct::ListThenGate(gate));
+    h.quiesce(CHECK + Duration::from_millis(1)).await;
+    kernel.flush(&route);
+    h.quiesce(Duration::from_millis(1)).await;
+    let cause = h.health().degraded_cause();
+    assert_eq!(cause, Some(DegradedCause::RoutesFlushed), "said at once");
+    finish.send(()).unwrap();
+    h.wait_ready().await;
+    assert!(h.agrees());
+    assert_eq!(kernel.connects(), 1);
+}
+
+/// Losses again and again, and a check due all the time.
+#[tokio::test(start_paused = true)]
+async fn repeated_losses_between_checks_are_each_recovered() {
+    let kernel = FakeKernel::with(&universe()[..3]);
+    let mut h = Harness::checked(&kernel).await;
+    for round in 1..=20 {
+        kernel.lose_next(1);
+        kernel.change(&toggle(&kernel, 3));
+        h.wait_degraded(DegradedCause::NotificationsLost).await;
+        h.wait_ready().await;
+        assert!(h.agrees(), "round {round}");
+        assert_eq!(h.status().losses(), round);
+        h.quiesce(CHECK * 3 / 2).await;
+    }
+    assert_eq!(h.checks(), [20, 0, 0, 0]);
+}
+
+/// A delete that arrives during a check still has its sibling set re-read.
+#[tokio::test(start_paused = true)]
+async fn a_delete_during_a_check_rereads_its_set() {
+    let (head, sibling) = dumped_pair("2001:db8:5::", 5, RTPROT_BGP);
+    let kernel = FakeKernel::default();
+    let h = Harness::checked(&kernel).await;
+    kernel.add(&Route::V6(head.clone()));
+    kernel.add(&Route::V6(sibling.clone()));
+    kernel.script(DumpAct::Normal); // IPv4's turn
+    kernel.script(DumpAct::ChangeDuring(Change::Del(Route::V6(head))));
+    let described = KernelRouteV6 {
+        protocol: RTPROT_STATIC,
+        protocol_inferred: false,
+        ..sibling.clone()
+    };
+    kernel.script_reread(RereadAct::Answer(vec![vec![described]]));
+    h.quiesce(CHECK * 5 / 2).await;
+    assert_eq!(
+        kernel.rereads(),
+        [(filter(5), HashSet::from([sibling.slot]))]
+    );
+    assert_eq!(metric(&h, "2001:db8:5::1"), Some(10));
+}
+
+/// A queue that is never empty does not put the check off.
+#[tokio::test(start_paused = true)]
+async fn a_busy_channel_cannot_hold_back_a_check() {
+    let kernel = FakeKernel::with(&universe()[..3]);
+    let mut h = Harness::start_checking(&kernel, Duration::from_millis(5));
+    h.wait_ready().await;
+    assert_eq!(h.checks(), [0; 4]);
+    tokio::time::resume();
+    kernel.flood(400, &no_op_v6(), Duration::from_millis(1));
+    kernel.add(&universe()[3]); // wakes the feed
+    h.wait_for("a check", |s| s.checks().matched > 0).await;
+    let left = kernel.lock().flood.len();
+    assert!(left > 0, "checked only once the flood was over");
+}
+
 // ── Pacing ────────────────────────────────────────────────────────────────────
 
 #[tokio::test(start_paused = true)]
@@ -1335,6 +1800,8 @@ enum Op {
     Toggle(usize),
     /// Drop the next `n` notifications.
     Lose(usize),
+    /// Flush an IPv4 route of the universe, present or not.
+    Flush(usize),
     Terminate,
     FailConnects(usize),
     Dump(Fault),
@@ -1350,14 +1817,20 @@ enum Fault {
     ChangeDuring(usize),
     SkipDuring(usize),
     OverrunDuring(usize),
+    FlushAfter(usize),
     Stall,
 }
+
+/// The IPv4 routes of the universe that a flush can remove.
+const FLUSHABLE: usize = 4;
 
 fn toggle(kernel: &FakeKernel, i: usize) -> Change {
     let r = universe()[i].clone();
     let present = match &r {
         Route::V4(x) => kernel.lock().truth.v4.contains(x),
         Route::V6(x) => kernel.lock().truth.v6.contains(x),
+        Route::Own4(x) => kernel.lock().truth.local_v4.contains(x),
+        Route::Own6(x) => kernel.lock().truth.local_v6.contains(x),
     };
     if present {
         Change::Del(r)
@@ -1366,23 +1839,29 @@ fn toggle(kernel: &FakeKernel, i: usize) -> Change {
     }
 }
 
-fn op() -> impl Strategy<Value = Op> {
+fn fault() -> impl Strategy<Value = Fault> {
     let n = universe().len();
-    let fault = prop_oneof![
+    prop_oneof![
         Just(Fault::Fail),
         Just(Fault::Truncate),
         Just(Fault::Interrupted),
         (0..n).prop_map(Fault::ChangeDuring),
         (0..n).prop_map(Fault::SkipDuring),
         (0..n).prop_map(Fault::OverrunDuring),
+        (0..FLUSHABLE).prop_map(Fault::FlushAfter),
         Just(Fault::Stall),
-    ];
+    ]
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    let n = universe().len();
     prop_oneof![
         6 => (0..n).prop_map(Op::Toggle),
         2 => (1..4usize).prop_map(Op::Lose),
+        2 => (0..FLUSHABLE).prop_map(Op::Flush),
         1 => Just(Op::Terminate),
         1 => (1..4usize).prop_map(Op::FailConnects),
-        2 => fault.prop_map(Op::Dump),
+        2 => fault().prop_map(Op::Dump),
         3 => (0..200u64).prop_map(Op::Wait),
     ]
 }
@@ -1424,6 +1903,9 @@ fn check_generation(h: &mut Harness, seen: &FibSnapshot, step: &str) -> FibSnaps
     now
 }
 
+/// A check interval short enough that checks run among the model's steps.
+const MODEL_CHECK: Duration = Duration::from_millis(40);
+
 async fn run_model(initial: Vec<usize>, ops: Vec<Op>) {
     let routes = universe();
     let kernel = FakeKernel::with(
@@ -1432,7 +1914,8 @@ async fn run_model(initial: Vec<usize>, ops: Vec<Op>) {
             .map(|&i| routes[i].clone())
             .collect::<Vec<_>>(),
     );
-    let mut h = Harness::ready(&kernel).await;
+    let mut h = Harness::start_checking(&kernel, MODEL_CHECK);
+    h.wait_ready().await;
     let _ = h.changes.borrow_and_update();
     let mut seen = h.snapshot();
     for (step, op) in ops.iter().enumerate() {
@@ -1441,17 +1924,10 @@ async fn run_model(initial: Vec<usize>, ops: Vec<Op>) {
                 kernel.change(&toggle(&kernel, *i));
             }
             Op::Lose(n) => kernel.lose_next(*n),
+            Op::Flush(i) => kernel.flush(&routes[*i]),
             Op::Terminate => kernel.terminate(),
             Op::FailConnects(n) => kernel.fail_connects(&vec![EMFILE; *n]),
-            Op::Dump(fault) => kernel.script(match fault {
-                Fault::Fail => DumpAct::Fail(EBUSY),
-                Fault::Truncate => DumpAct::Truncate,
-                Fault::Interrupted => DumpAct::FlagInterrupted,
-                Fault::ChangeDuring(i) => DumpAct::ChangeDuring(toggle(&kernel, *i)),
-                Fault::SkipDuring(i) => DumpAct::SkipDuring(toggle(&kernel, *i)),
-                Fault::OverrunDuring(i) => DumpAct::OverrunDuring(toggle(&kernel, *i)),
-                Fault::Stall => DumpAct::Stall,
-            }),
+            Op::Dump(fault) => kernel.script(fault_act(&kernel, fault)),
             Op::Wait(ms) => h.quiesce(Duration::from_millis(*ms)).await,
         }
         h.quiesce(Duration::from_millis(1)).await;
@@ -1474,6 +1950,47 @@ async fn run_model(initial: Vec<usize>, ops: Vec<Op>) {
         h.agrees(),
         "after recovery the snapshot equals a fresh dump"
     );
+    // Every change was notified, reported lost, or announced as a flush.
+    assert_eq!(h.status().checks().diverged, 0, "a false alarm");
+}
+
+/// Changes, every one notified or not as `silent` says, with faults in the
+/// dumps: the checks bring the snapshot back to the kernel's table.
+async fn run_silent_model(ops: Vec<(usize, bool, Option<Fault>)>) {
+    let kernel = FakeKernel::with(&universe()[..5]);
+    let mut h = Harness::start_checking(&kernel, MODEL_CHECK);
+    h.wait_ready().await;
+    for (i, silent, fault) in ops {
+        if let Some(fault) = fault {
+            kernel.script(fault_act(&kernel, &fault));
+        }
+        let change = toggle(&kernel, i);
+        if silent {
+            kernel.lock().change_silently(&change);
+        } else {
+            kernel.change(&change);
+        }
+        h.quiesce(Duration::from_millis(300)).await;
+    }
+    // Both families, each with its second dump, and as many again for what
+    // the last faults spoilt.
+    h.quiesce(Duration::from_secs(60)).await;
+    h.wait_ready().await;
+    assert!(h.agrees(), "checks: {:?}", h.status().checks());
+    assert_eq!(h.status().health().degraded_cause(), None);
+}
+
+fn fault_act(kernel: &FakeKernel, fault: &Fault) -> DumpAct {
+    match fault {
+        Fault::Fail => DumpAct::Fail(EBUSY),
+        Fault::Truncate => DumpAct::Truncate,
+        Fault::Interrupted => DumpAct::FlagInterrupted,
+        Fault::ChangeDuring(i) => DumpAct::ChangeDuring(toggle(kernel, *i)),
+        Fault::SkipDuring(i) => DumpAct::SkipDuring(toggle(kernel, *i)),
+        Fault::OverrunDuring(i) => DumpAct::OverrunDuring(toggle(kernel, *i)),
+        Fault::FlushAfter(i) => DumpAct::FlushAfter(universe()[*i].clone()),
+        Fault::Stall => DumpAct::Stall,
+    }
 }
 
 proptest! {
@@ -1493,5 +2010,22 @@ proptest! {
             .build()
             .unwrap();
         rt.block_on(run_model(initial, ops));
+    }
+
+    /// Whatever happens unannounced, a snapshot that says Ready for long
+    /// enough agrees with the kernel.
+    #[test]
+    fn unannounced_changes_are_found_and_repaired(
+        ops in proptest::collection::vec(
+            (0..universe().len(), any::<bool>(), proptest::option::weighted(0.3, fault())),
+            0..12,
+        ),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(run_silent_model(ops));
     }
 }

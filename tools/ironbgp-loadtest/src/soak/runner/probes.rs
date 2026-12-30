@@ -171,6 +171,44 @@ impl Soak {
         self.stalled = false;
     }
 
+    /// Lets the slow peer, which stopped reading at `stopped`, read again and
+    /// catch up with the current table, and records what became of it.
+    async fn resume_and_catch_up(
+        &mut self,
+        client: &mut IronbgpClient,
+        start: Outbound,
+        stopped: Instant,
+    ) -> Res<ShortStall> {
+        let stalled = self.outbound(Role::SlowPeer).await?;
+        let kept_while_stalled = self.peers[Role::SlowPeer].is_up()
+            && self.daemon_uptime(client, Role::SlowPeer).await?.is_some();
+        let stall = stopped.elapsed();
+        self.resume_reading();
+        let caught_up = self
+            .caught_up(Role::SlowPeer, self.params.converge_deadline())
+            .await;
+        let pending_after = self
+            .drained(Role::SlowPeer, self.params.probe_window())
+            .await?;
+        // Nothing arrives afterwards that undoes it.
+        let caught_up = match caught_up {
+            Ok(()) => self.caught_up(Role::SlowPeer, Duration::ZERO).await,
+            e => e,
+        };
+        let uptime = self.daemon_uptime(client, Role::SlowPeer).await?;
+        let link = self.peers[Role::SlowPeer].link();
+        Ok(ShortStall {
+            kept_while_stalled,
+            // Its session began before the stall did.
+            kept_after: link.up && uptime.is_some_and(|u| Duration::from_secs(u) >= stall),
+            notification: link.notification,
+            start,
+            stalled,
+            caught_up,
+            pending_after,
+        })
+    }
+
     /// A reader stops while only the management API changes routes, for much
     /// less than its `SendHoldTime`, then reads again. No BGP message arrives
     /// that could prompt the daemon: what it owes has to go out because room
@@ -203,37 +241,10 @@ impl Soak {
         // The last round stays, and the earlier ones were withdrawn: the table
         // it must end with is not the one it had when it stopped, so matching
         // it shows that what was owed arrived.
-        let stalled = self.outbound(Role::SlowPeer).await?;
-        let kept_while_stalled = self.peers[Role::SlowPeer].is_up()
-            && self
-                .daemon_uptime(&mut client, Role::SlowPeer)
-                .await?
-                .is_some();
         let stall = stopped.elapsed();
-        self.resume_reading();
-        let caught_up = self
-            .caught_up(Role::SlowPeer, self.params.converge_deadline())
-            .await;
-        let pending_after = self
-            .drained(Role::SlowPeer, self.params.probe_window())
+        let s = self
+            .resume_and_catch_up(&mut client, start, stopped)
             .await?;
-        // Nothing arrives afterwards that undoes it.
-        let caught_up = match caught_up {
-            Ok(()) => self.caught_up(Role::SlowPeer, Duration::ZERO).await,
-            e => e,
-        };
-        let uptime = self.daemon_uptime(&mut client, Role::SlowPeer).await?;
-        let link = self.peers[Role::SlowPeer].link();
-        let s = ShortStall {
-            kept_while_stalled,
-            // Its session began before the stall did.
-            kept_after: link.up && uptime.is_some_and(|u| Duration::from_secs(u) >= stall),
-            notification: link.notification,
-            start,
-            stalled,
-            caught_up,
-            pending_after,
-        };
         let outcome = match short_stall_verdict(&s) {
             Ok(how) => HookOutcome::Xpass(format!(
                 "{} rounds of management changes only, stalled {stall:?}: {how}",
@@ -394,47 +405,82 @@ impl Soak {
         self.controller.desired.retain(|p, _| !probe.contains(p));
     }
 
-    /// The daemon's queue counters for every observer, summed.
-    async fn observers_queue_full(&self) -> Res<f64> {
-        let mut total = 0.0;
-        for i in Role::OBSERVERS {
-            total += self.outbound(i).await?.queue_full;
+    /// Whether the reading observers hold the current table within `limit`.
+    async fn readers_match(&self, limit: Duration) -> Result<(), String> {
+        self.observers_match(&[Role::ObserverExternal, Role::ObserverInternal], limit)
+            .await
+            .map_err(|off| format!("{}{}", self.describe(&off), self.notification_read(off.0)))
+    }
+
+    /// Fills the queue of the slow peer, which has stopped reading, with
+    /// changes the others receive, until there is [`no_room`] in it. Returns
+    /// whether there is none left, `false` if `burst_max_rounds` were not
+    /// enough, and how a reader fell behind if one did.
+    async fn fill_queue(
+        &mut self,
+        start: &Outbound,
+        stopped: Instant,
+    ) -> Res<(bool, Result<(), String>)> {
+        /// Long enough for a session that can still write to have done so.
+        const APART: Duration = Duration::from_secs(1);
+        for round in 0..self.params.burst_max_rounds {
+            if stopped.elapsed() >= send_hold_time() / 2 || !self.peers[Role::SlowPeer].is_up() {
+                break;
+            }
+            self.burst_round(round).await?;
+            let reading = self.readers_match(self.params.converge_deadline()).await;
+            if reading.is_err() {
+                return Ok((false, reading));
+            }
+            let first = self.outbound(Role::SlowPeer).await?;
+            if first.backed_up_since(start) {
+                sleep(APART).await;
+                let second = self.outbound(Role::SlowPeer).await?;
+                if no_room(start, &first, &second) {
+                    return Ok((true, Ok(())));
+                }
+            }
         }
-        Ok(total)
+        Ok((false, Ok(())))
     }
 
     /// One batch whose routes each need their own UPDATE, more than the 256 a
-    /// session's queue holds, to peers that are all reading. Since PR #379 the
-    /// batch waits for room: every observer receives all of it on the session
-    /// it already had.
+    /// session's queue holds. Since PR #379 the batch waits for room: every
+    /// observer receives all of it on the session it already had.
+    ///
+    /// Whether it fills the queue of a peer that reads depends on how fast that
+    /// peer reads, so one observer stops reading first and its queue is filled
+    /// (#609): the batch finds no room there, whatever the load. The others
+    /// receive it meanwhile, and that one once it reads again.
     pub(super) async fn hook_distinct_batch(&mut self) -> Res<HookOutcome> {
+        let mut client = connect_management(self.endpoint())?;
         let batch = self.controller.batch;
         let count = self.params.distinct_batch;
-        let full_before = self.observers_queue_full().await?;
+        // The daemon reports a session's age in whole seconds, and the verdict
+        // needs it to be older than the stall by that account.
+        sleep(Duration::from_secs(1)).await;
+        let start = self.outbound(Role::SlowPeer).await?;
+        let stopped = self.stop_reading("before it stopped reading for the batch");
+        let (no_room, filled) = self.fill_queue(&start, stopped).await?;
         self.controller.batch = count;
         self.add_distinct_routes(0..count);
         self.controller.reconcile().await?;
         self.controller.batch = batch;
-        let result = self
-            .observers_match(&Role::OBSERVERS, self.params.probe_window())
-            .await;
-        let full = self.observers_queue_full().await? - full_before;
-        let outcome = match result {
-            Ok(()) if full > 0.0 => HookOutcome::Xpass(format!(
-                "every observer received {count} distinct routes from one batch on the session \
-                 it had; the daemon's queues were full {full} times meanwhile"
-            )),
-            Ok(()) => HookOutcome::Fail(format!(
-                "every observer received {count} distinct routes, but no queue was ever full, so \
-                 the batch did not exceed it"
-            )),
-            Err(off) => HookOutcome::Fail(format!(
-                "one batch of {count} routes with distinct attributes, to reading peers: {}{}",
-                self.describe(&off),
-                self.notification_read(off.0)
-            )),
+        let reading = match filled {
+            Ok(()) => self.readers_match(self.params.probe_window()).await,
+            fell_behind => fell_behind,
         };
+        let stopped = self
+            .resume_and_catch_up(&mut client, start, stopped)
+            .await?;
+        let outcome = distinct_batch_verdict(&DistinctBatch {
+            count,
+            no_room,
+            reading,
+            stopped,
+        });
         self.remove_distinct_routes();
+        self.remove_burst();
         self.controller.reconcile().await?;
         self.renew_observers("after the distinct batch probe")
             .await?;
@@ -496,7 +542,7 @@ impl Soak {
                 "{attempts} connections each received {count} distinct routes; the queue was \
                  full {full} times and {exports} initial exports completed"
             )),
-            None => HookOutcome::Fail(format!(
+            None => HookOutcome::NotMet(format!(
                 "{attempts} connections each received {count} distinct routes, but the queue was \
                  never full, so the dump did not exceed it"
             )),
