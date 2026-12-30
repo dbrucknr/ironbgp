@@ -70,7 +70,7 @@ machine, use a tunnel: `ssh -L 3000:127.0.0.1:3000 -L 9090:127.0.0.1:9090 HOST`.
 | Dashboard | It answers |
 |---|---|
 | **ironbgp: overview** | Is anything wrong, and since when? Read the top row first: green means nothing to do. |
-| **ironbgp: a block's journey** | A change is slow: at which stage is it waiting? |
+| **ironbgp: a change's journey** | A change is slow: at which stage is it waiting? |
 
 The ⓘ of a panel says what it measures and what is normal. **No panel shows whether
 a router has put a route in place.** Only the router knows that.

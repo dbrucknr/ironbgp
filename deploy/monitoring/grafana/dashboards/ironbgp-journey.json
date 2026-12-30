@@ -1,7 +1,7 @@
 {
   "uid": "ironbgp-journey",
-  "title": "ironbgp: a block's journey",
-  "description": "The stages a block passes, from the controller's request to the session, and where it waits.",
+  "title": "ironbgp: a change's journey",
+  "description": "The stages a route change passes, from the request to the session, and where it waits.",
   "tags": [
     "ironbgp"
   ],
@@ -44,7 +44,7 @@
       "title": "",
       "options": {
         "mode": "markdown",
-        "content": "**A block passes these stages in order:** ① the request arrives → ② it waits for the routing table's lock and is applied → ③ it waits for its turn to be sent → ④ it is handed to the session as an UPDATE → ⑤ it leaves through the kernel.\n\nThe first stage whose graph is high is where the delay is. **Not shown:** the kernel's part (`/readyz` says `peer_not_taking_updates` when a peer stops taking data), and the time until the router acts on it, which ironbgpd cannot see."
+        "content": "**A route change made through the API passes these stages in order:** ① the request arrives → ② it waits for the routing table's lock and is applied → ③ it waits for its turn to be sent → ④ it is handed to the session as an UPDATE → ⑤ it leaves through the kernel.\n\nThe first stage whose graph is high is where the delay is. **Not shown:** the kernel's part (`/readyz` says `peer_not_taking_updates` when a peer stops taking data), and the time until the router acts on it, which ironbgpd cannot see."
       },
       "id": 1,
       "gridPos": {
@@ -320,7 +320,7 @@
     {
       "type": "timeseries",
       "title": "Oldest change waiting",
-      "description": "How long the oldest change owed to each peer has waited. Single changes go ahead of bulk routes, so during a load this mostly shows the bulk, not the blocks. The dashed line is 0.5 s.",
+      "description": "How long the oldest change owed to each peer has waited. Single changes go ahead of bulk routes, so during a load this mostly shows the bulk, not the single changes. The dashed line is 0.5 s.",
       "datasource": {
         "type": "prometheus",
         "uid": "ironbgp-prometheus"

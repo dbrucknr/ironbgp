@@ -12,7 +12,7 @@ The short version: [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 - `deploy/monitoring/compose.yml` starts Prometheus, Alertmanager and Grafana with the
   alert rules and two dashboards loaded: **overview** (is anything wrong) and **a
-  block's journey** (where a change waits). `targets.yml` says which daemons to read.
+  change's journey** (where a change waits). `targets.yml` says which daemons to read.
   All three listen on loopback only.
 - The two dashboards moved there from `lab/soak`, which shows the same files. The
   journey no longer has the panel that only a soak could fill.
