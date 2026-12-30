@@ -6,6 +6,7 @@
 
 - [What ironbgp does, in plain language](start/index.md)
 - [What ironbgp is for](overview/features.md)
+- [What happens when…](overview/what-happens-when.md)
 - [Glossary](glossary.md)
 
 # Run ironbgp

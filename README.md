@@ -28,22 +28,33 @@ performance. **Deploying it?** Start with the [operator's guide](https://dbruckn
 - **Fuzzed, with oracles written from the RFCs**, on every decoder that reads bytes from another system, plus [Kani](https://model-checking.github.io/kani/) proofs for small closed input spaces ([TESTING.md](TESTING.md#fuzz-testing)).
 - **Mutation-tested**: [cargo-mutants](docs/src/commands/fuzz-coverage.md#mutation-checks) shows which code changes no test catches ([#617](https://github.com/dbrucknr/ironbgp/issues/617)), and every new check comes with a [negative control](AGENTS.md#tests-that-come-with-a-change), a deliberate break its test must catch.
 - **Interoperability-tested** in Docker against GoBGP, BIRD and FRR, plus purpose-built mock peers (a fault injector, a collision peer, a Graceful Restart peer and others) ([TESTING.md](TESTING.md#end-to-end-tests)).
-- **Measured, with the method published**: on one machine over loopback, 3,000,000 IPv4 routes were originated through the API and sent as a full table to one BIRD 3.4.1 receiver, End-of-RIB included, in a median of 7.54 s (3 runs, i9-13900K, release build, 2026-12-04; [method](tools/ironbgp-stress/results/2026-12-04-capacity-ipv4-ipv6.md#method)). That is a bulk load, not a sustained change rate; [Performance](https://dbrucknr.github.io/ironbgp/performance/index.html) lists what has not been measured.
+- **Measured, with the method published**: on one machine over loopback, 3,000,000 IPv4 routes were originated through the API and sent as a full table to one BIRD 3.4.1 receiver, End-of-RIB included, in a median of 6.06 s (3 runs, i9-13900K, release build, 2026-12-22; [method](tools/ironbgp-stress/results/2026-12-22-remeasure.md#method)). That is a bulk load, not a sustained change rate; [Performance](https://dbrucknr.github.io/ironbgp/performance/index.html) lists what has not been measured.
 
 ## Features
 
-**Supported:** IPv4 and IPv6 unicast; route origination and withdrawal, singly
-or in batches, through the gRPC API; best-path selection and import/export
-policy; installing routes into the Linux kernel (optional); BLACKHOLE community
-(RFC 7999) with kernel null routes for authorized prefixes; Graceful Restart;
-RPKI origin validation over RTR; BGP Roles (RFC 9234); route reflection and
-confederations; TCP MD5; Prometheus metrics and health endpoints; a BMP
-monitoring station (receiver) as a library.
+**Supported:**
 
-**Not supported:** ADD-PATH, FlowSpec, L3VPN, EVPN and labelled unicast (the
-families are not negotiated), route flap dampening, route-server mode, BGPsec,
-Enhanced Route Refresh, and sending BMP from the daemon. Detail:
+- **Announcing routes:** IPv4 and IPv6 unicast, singly or in batches, through a gRPC API with
+  mutual TLS. Urgent changes go ahead of any load, and each router can have a limit on how fast it
+  is sent routes.
+- **Surviving restarts:** Graceful Restart at both ends of a session, also across a crash, with
+  the controller's replay.
+- **Knowing what is wrong:** health endpoints, Prometheus metrics, and warnings for a router that is
+  down, keeps reconnecting or has stopped taking updates. Sessions and the Loc-RIB can be reported
+  over BMP.
+- **BGP itself:** best-path selection, route reflection, confederations, BGP Roles (RFC 9234), RPKI
+  origin validation over RTR, BLACKHOLE (RFC 7999) with kernel null routes for authorized
+  prefixes, TCP MD5 and GTSM, and optional route installation in the Linux kernel.
+
+**Not supported:** ADD-PATH, ECMP, FlowSpec, L3VPN, EVPN and labelled unicast; route flap
+damping; route-server mode; BGPsec; Enhanced Route Refresh; reporting over BMP what each peer was sent; prefix lists or
+route maps in the configuration file. Detail:
+[What is and is not supported](docs/src/operator-guide.md#what-is-and-is-not-supported) and
 [RFC compliance](https://dbrucknr.github.io/ironbgp/gen/rfc/index.html).
+
+**What happens when** a router stops reading, ironbgpd crashes, or thousands of blocks arrive during
+a full load? [What happens when…](docs/src/overview/what-happens-when.md) answers that, with the
+evidence, what has not been shown yet, and labs to try it yourself.
 
 ## Quick start
 
