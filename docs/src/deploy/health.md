@@ -144,6 +144,7 @@ The ones to graph first:
 | `ironbgpd_rib_stored_routes` | `table` | routes stored, IPv4 and IPv6 together: `adj_rib_in`, received from all peers, and `loc_rib`, every candidate, those this daemon originates included |
 | `ironbgpd_rib_attribute_records` | — | distinct sets of path attributes those routes share. Follows the variety of routes held, not their number: for routes originated alike, one. Back to its earlier level once routes are withdrawn; growth at rest is a leak |
 | `ironbgpd_rib_peer_slots` | `afi`, `state` | Loc-RIB peer indices: `in_use`, peers holding a route now, and `allocated`, the most that have at once. `in_use` returns to its earlier level once a removed peer's routes are withdrawn; `allocated` never exceeds the configured peers plus one (local origin) |
+| `ironbgpd_start_time_seconds` | — | when the daemon started, in Unix time. A change is a restart |
 | `ironbgpd_memory_allocated_bytes` | — | memory the daemon is using: allocated and not freed. Follows the routes held, and goes up during a load; growth at rest, with the same routes, is a leak |
 | `ironbgpd_memory_resident_bytes` | — | physical memory the process holds: the above, freed memory the allocator has not given back, code and thread stacks. If this rises and `ironbgpd_memory_allocated_bytes` does not, freed memory is being kept and nothing leaks. Linux only |
 | `ironbgpd_log_queue_bytes` | — | log lines waiting to be written: near 0 unless standard output is not being read |
@@ -173,82 +174,68 @@ Not every series exists from the start:
 - `ironbgpd_health_degraded` and `ironbgpd_health_unmet_requirement` have a
   series for every condition from the start.
 
-### Alerts to start from
+### Alerts
 
-```promql
-# Not ready (page)
-ironbgpd_health_ready == 0
+[`deploy/monitoring/ironbgp-alerts.yml`](https://github.com/dbrucknr/ironbgp/blob/main/deploy/monitoring/ironbgp-alerts.yml)
+is a file of Prometheus alert rules, ready to use. CI checks that every metric
+in it exists and that every rule fires when it should and not otherwise.
 
-# Which requirement, and which impairment
-ironbgpd_health_unmet_requirement == 1
-ironbgpd_health_degraded == 1
+| Severity | Alerts | Why |
+|---|---|---|
+| `critical` | `IronbgpdUnreachable`, `IronbgpdNotScraped`, `IronbgpdNotReady`, `IronbgpPeerDown`, `IronbgpPeerNotTakingUpdates`, `IronbgpUrgentChangesWaiting`, `IronbgpRoutesRefused` | routes may not be getting out, or nobody can tell |
+| `warning` | the others: a session that keeps ending, a degraded or restarted daemon, changes not saved, kernel writes that fail, malformed attributes, lost log lines, … | look at it today |
+| `none` | `AlertingWorks` | always firing: see below |
 
-# A peer has been down for `peer_down_after`, its sessions keep ending, it has
-# stopped reading, or changes do not get out to it (the `condition` label says which)
-ironbgpd_peer_condition == 1
+**1. Let Prometheus read the daemon and the rules.** The job has to be called
+`ironbgpd`:
 
-# A session is down now, a reconnect included
-ironbgpd_bgp_session_up == 0
-
-# A session is up but carries IPv4 unicast only: the peer refused capabilities
-ironbgpd_bgp_session_without_capabilities == 1
-
-# A peer sends malformed attributes: its routes may be withdrawn. The second
-# half catches the first ones, which create the series (increase() sees no rise)
-increase(ironbgp_session_malformed_attributes_total[15m]) > 0
-  or (ironbgp_session_malformed_attributes_total
-        unless ironbgp_session_malformed_attributes_total offset 15m)
-
-# The kernel is frozen: changes cannot be recorded (treat as a forwarding fault)
-ironbgpd_bgp_fib_journal_failing == 1
-
-# Kernel writes failing
-rate(ironbgpd_bgp_fib_write_failures_total[5m]) > 0
-
-# The copy of the kernel table that next hops resolve in was wrong, and nothing
-# had said so. It is repaired; the log names a prefix
-increase(ironbgpd_fib_snapshot_checks_total{result="diverged"}[1h]) > 0
-
-# A peer is owed routes that have waited too long, and not because of its own
-# send_rate_limit (more than half of the last minute was spent waiting for that)
-ironbgpd_bgp_outbound_oldest_pending_seconds > 5
-  unless on (instance, peer) rate(ironbgpd_bgp_send_rate_limited_milliseconds_total[1m]) > 500
-
-# A peer has been held back by its send_rate_limit nearly all of the last 10
-# minutes: longer than a full load should take (use your own time)
-rate(ironbgpd_bgp_send_rate_limited_milliseconds_total[10m]) > 900
-
-# Sessions started without the controller's replay
-increase(ironbgpd_replay_timeouts_total[1h]) > 0
-
-# End-of-RIB still withheld long after the sessions started: the controller
-# has not called CompleteReplay (peers keep stale routes until it does)
-ironbgpd_replay_incomplete == 1 and ironbgpd_sessions_held == 0
-
-# API changes not saved: a restart would undo them
-increase(ironbgpd_sidecar_write_failures_total[1h]) > 0
-
-# Originations refused at max_originated_routes_v4/_v6 (page: these blocks are
-# not in place), and a table near the limit
-increase(ironbgpd_originated_routes_refused_total[5m]) > 0
-ironbgpd_bgp_originated_routes / ironbgpd_originated_route_limit >= 0.9
-
-# The RTR cache's answers have come within a quarter of max_answer_records:
-# raise it before one is refused (ADR-077)
-ironbgpd_rpki_answer_records / ironbgpd_rpki_answer_records_limit >= 0.75
+```yaml
+rule_files: [ironbgp-alerts.yml]
+alerting:
+  alertmanagers:
+    - static_configs: [{targets: ["localhost:9093"]}]
+scrape_configs:
+  - job_name: ironbgpd
+    static_configs: [{targets: ["192.0.2.10:9179"]}]
 ```
+
+**2. Send email.** Prometheus decides that something is wrong, and
+[Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) tells
+people.
+[`alertmanager.example.yml`](https://github.com/dbrucknr/ironbgp/blob/main/deploy/monitoring/alertmanager.example.yml)
+sends one email when a problem starts and one when it is over. Alertmanager can
+also call a webhook or a chat service.
+
+**3. Run both on another machine than the daemon.** `ironbgpd` never sends email
+itself, and that is on purpose: a daemon that has died can't say so. Something
+else has to notice the silence.
+
+**4. Make sure that silence is noticed there too.** `AlertingWorks` always
+fires. Send it to a service that raises an alarm when it stops coming. Nothing
+else tells you that Prometheus or Alertmanager has died.
+
+What to expect:
+
+- **A router whose BGP process hangs is noticed late.** Its kernel goes on
+  acknowledging what it is sent, so nothing looks wrong until the hold timer
+  runs out. With a 90 s hold time and the default `peer_down_after` of 60 s, that is up
+  to two and a half minutes. `IronbgpPeerNotTakingUpdates` comes sooner only
+  once the router's kernel has stopped acknowledging too.
+- **No alert says that a router has put a route in place.** Only the router
+  knows that.
+- **A Prometheus that has just started** reports, once, some failures from before
+  it was there.
+- **The thresholds are starting points,** not tested recommendations. With a
+  [`send_rate_limit`](send-rate-limit.md#after-you-set-it), raise the 10 minutes of
+  `IronbgpBacklogOld` if a full load takes longer than that at the limit.
+
+More queries:
+[Useful PromQL queries](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#useful-promql-queries).
 
 **Don't let `/readyz` restart the daemon.** It is for alerting and for a load
 balancer or an operator to read. A restart withdraws every originated route, or
 leaves them to the router's Graceful Restart timers, and cures none of the
 degraded reasons. A degraded daemon answers `200`.
-
-The thresholds are starting points, not tested recommendations. For a peer with a
-[`send_rate_limit`](send-rate-limit.md#after-you-set-it), set the 10 minutes to more than
-a full load takes at the limit. Also alert on
-the process exiting (from your supervisor), since a required task's loss ends
-it. More queries:
-[Useful PromQL queries](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#useful-promql-queries).
 
 ## Logs
 

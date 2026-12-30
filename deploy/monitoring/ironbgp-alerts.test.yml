@@ -1,0 +1,143 @@
+# promtool test rules ironbgp-alerts.test.yml
+#
+# "ok" daemons must raise nothing; each "bad" series must raise its own alert.
+# promql_expr_test lists every alert firing at a time, so an alert too many
+# fails as one too few does.
+rule_files: [ironbgp-alerts.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: a healthy daemon raises only the alert that always fires
+    interval: 15s
+    input_series:
+      - {series: 'up{job="ironbgpd",instance="ok"}', values: '1x240'}
+      - {series: 'ironbgpd_health_ready{job="ironbgpd",instance="ok"}', values: '1x240'}
+      - {series: 'ironbgpd_health_unmet_requirement{job="ironbgpd",instance="ok",reason="starting"}', values: '0x240'}
+      - {series: 'ironbgpd_health_degraded{job="ironbgpd",instance="ok",reason="replay_incomplete"}', values: '0x240'}
+      - {series: 'ironbgpd_peer_condition{job="ironbgpd",instance="ok",peer="192.0.2.1",condition="peer_down"}', values: '0x240'}
+      - {series: 'ironbgpd_peer_condition{job="ironbgpd",instance="ok",peer="192.0.2.1",condition="peer_flapping"}', values: '0x240'}
+      - {series: 'ironbgpd_originated_routes_refused_total{job="ironbgpd",instance="ok",afi="ipv4"}', values: '7x240'}
+      - {series: 'ironbgpd_panics_total{job="ironbgpd",instance="ok"}', values: '0x240'}
+      - {series: 'ironbgpd_start_time_seconds{job="ironbgpd",instance="ok"}', values: '1000x240'}
+      - {series: 'ironbgpd_state_lock_wait_seconds_bucket{job="ironbgpd",instance="ok",kind="event_batch",le="0.1"}', values: '0+100x240'}
+      - {series: 'ironbgpd_state_lock_wait_seconds_bucket{job="ironbgpd",instance="ok",kind="event_batch",le="0.5"}', values: '0+100x240'}
+      - {series: 'ironbgpd_state_lock_wait_seconds_bucket{job="ironbgpd",instance="ok",kind="event_batch",le="+Inf"}', values: '0+100x240'}
+      # A full load that takes nine minutes is not an old backlog.
+      - {series: 'ironbgpd_bgp_outbound_oldest_pending_seconds{job="ironbgpd",instance="ok",peer="192.0.2.1",afi="ipv4"}', values: '0+15x36 0x200'}
+      # Failures from long ago are not failures now.
+      - {series: 'ironbgpd_sidecar_write_failures_total{job="ironbgpd",instance="ok"}', values: '2x240'}
+      - {series: 'ironbgpd_bgp_fib_write_failures_total{job="ironbgpd",instance="ok",afi="ipv4",op="install"}', values: '2x240'}
+      - {series: 'ironbgp_session_malformed_attributes_total{job="ironbgpd",instance="ok",peer="192.0.2.1",type_code="8",action="treat_as_withdraw"}', values: '2x240'}
+      - {series: 'ironbgpd_fib_snapshot_checks_total{job="ironbgpd",instance="ok",result="diverged"}', values: '0x240'}
+      - {series: 'ironbgpd_fib_snapshot_checks_total{job="ironbgpd",instance="ok",result="matched"}', values: '0+1x240'}
+      - {series: 'ironbgpd_bgp_session_without_capabilities{job="ironbgpd",instance="ok",peer="192.0.2.1"}', values: '0x240'}
+      - {series: 'ironbgpd_bgp_ipv6_next_hop_missing{job="ironbgpd",instance="ok",peer="192.0.2.1"}', values: '0x240'}
+      - {series: 'ironbgpd_bgp_ipv4_next_hop_missing{job="ironbgpd",instance="ok",peer="192.0.2.1"}', values: '0x240'}
+      - {series: 'ironbgpd_bmp_station_connected{job="ironbgpd",instance="ok",station="192.0.2.9:1790"}', values: '1x240'}
+      - {series: 'ironbgpd_rpki_answer_records{job="ironbgpd",instance="ok"}', values: '700x240'}
+      - {series: 'ironbgpd_rpki_answer_records_limit{job="ironbgpd",instance="ok"}', values: '1000x240'}
+      - {series: 'ironbgpd_log_lines_dropped_total{job="ironbgpd",instance="ok",reason="queue_full"}', values: '0x240'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples: [{labels: '{alertname="AlertingWorks"}', value: 1}]
+      # A Prometheus younger than 15 minutes reports failures from before it
+      # was watching, once: they are real, and it can't know they were seen.
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 8m
+        exp_samples:
+          - {labels: '{alertname="AlertingWorks"}', value: 1}
+          - {labels: '{alertname="IronbgpChangesNotSaved"}', value: 1}
+          - {labels: '{alertname="IronbgpKernelWritesFailing"}', value: 1}
+          - {labels: '{alertname="IronbgpMalformedAttributes"}', value: 1}
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 50m
+        exp_samples: [{labels: '{alertname="AlertingWorks"}', value: 1}]
+
+  - name: each thing that goes wrong raises its own alert, and no other
+    interval: 15s
+    input_series:
+      - {series: 'up{job="ironbgpd",instance="gone"}', values: '1x40 0x80'}
+      - {series: 'ironbgpd_health_ready{job="ironbgpd",instance="unready"}', values: '1x40 0x80'}
+      - {series: 'ironbgpd_health_unmet_requirement{job="ironbgpd",instance="unready",reason="event_loop_unresponsive"}', values: '0x40 1x80'}
+      # Not ready, and no requirement says why.
+      - {series: 'ironbgpd_health_ready{job="ironbgpd",instance="unexplained"}', values: '1x40 0x80'}
+      - {series: 'ironbgpd_peer_condition{job="ironbgpd",instance="a",peer="192.0.2.1",condition="peer_down"}', values: '0x40 1x80'}
+      - {series: 'ironbgpd_health_degraded{job="ironbgpd",instance="a",reason="peer_down"}', values: '0x40 1x80'}
+      - {series: 'ironbgpd_peer_condition{job="ironbgpd",instance="b",peer="192.0.2.1",condition="peer_not_taking_updates"}', values: '0x40 1x80'}
+      - {series: 'ironbgpd_peer_condition{job="ironbgpd",instance="c",peer="192.0.2.1",condition="peer_urgent_changes_waiting"}', values: '0x40 1x80'}
+      - {series: 'ironbgpd_peer_condition{job="ironbgpd",instance="d",peer="192.0.2.1",condition="peer_flapping"}', values: '0x40 1x80'}
+      - {series: 'ironbgpd_originated_routes_refused_total{job="ironbgpd",instance="e",afi="ipv4"}', values: '0x70 3x50'}
+      - {series: 'ironbgpd_health_degraded{job="ironbgpd",instance="f",reason="replay_incomplete"}', values: '0x40 1x80'}
+      - {series: 'ironbgpd_start_time_seconds{job="ironbgpd",instance="g"}', values: '1000x60 1900x60'}
+      - {series: 'ironbgpd_panics_total{job="ironbgpd",instance="h"}', values: '0x60 1x60'}
+      - {series: 'ironbgpd_state_lock_wait_seconds_bucket{job="ironbgpd",instance="i",kind="event_batch",le="0.5"}', values: '0+90x120'}
+      - {series: 'ironbgpd_state_lock_wait_seconds_bucket{job="ironbgpd",instance="i",kind="event_batch",le="1"}', values: '0+100x120'}
+      - {series: 'ironbgpd_state_lock_wait_seconds_bucket{job="ironbgpd",instance="i",kind="event_batch",le="+Inf"}', values: '0+100x120'}
+      - {series: 'ironbgpd_bgp_outbound_oldest_pending_seconds{job="ironbgpd",instance="j",peer="192.0.2.1",afi="ipv4"}', values: '0+15x120'}
+      # The first failure creates each of these three series.
+      - {series: 'ironbgpd_sidecar_write_failures_total{job="ironbgpd",instance="k"}', values: '_x60 1x60'}
+      - {series: 'ironbgpd_bgp_fib_write_failures_total{job="ironbgpd",instance="l",afi="ipv4",op="install"}', values: '_x60 1x60'}
+      - {series: 'ironbgp_session_malformed_attributes_total{job="ironbgpd",instance="m",peer="192.0.2.1",type_code="8",action="treat_as_withdraw"}', values: '_x60 1x60'}
+      # A further failure raises one that is there already.
+      - {series: 'ironbgpd_sidecar_write_failures_total{job="ironbgpd",instance="k2"}', values: '1x60 2x60'}
+      - {series: 'ironbgpd_fib_snapshot_checks_total{job="ironbgpd",instance="n",result="diverged"}', values: '0x60 1x60'}
+      - {series: 'ironbgpd_bgp_session_without_capabilities{job="ironbgpd",instance="o",peer="192.0.2.1"}', values: '1x120'}
+      - {series: 'ironbgpd_bgp_ipv6_next_hop_missing{job="ironbgpd",instance="p",peer="192.0.2.1"}', values: '1x120'}
+      - {series: 'ironbgpd_bgp_ipv4_next_hop_missing{job="ironbgpd",instance="q",peer="192.0.2.1"}', values: '1x120'}
+      - {series: 'ironbgpd_bmp_station_connected{job="ironbgpd",instance="r",station="192.0.2.9:1790"}', values: '0x120'}
+      - {series: 'ironbgpd_rpki_answer_records{job="ironbgpd",instance="s"}', values: '750x120'}
+      - {series: 'ironbgpd_rpki_answer_records_limit{job="ironbgpd",instance="s"}', values: '1000x120'}
+      - {series: 'ironbgpd_log_lines_dropped_total{job="ironbgpd",instance="t",reason="queue_full"}', values: '0x60 5x60'}
+    promql_expr_test:
+      - expr: count by (alertname, instance) (ALERTS{alertstate="firing"})
+        eval_time: 20m
+        exp_samples:
+          - {labels: '{alertname="AlertingWorks"}', value: 1}
+          - {labels: '{alertname="IronbgpdUnreachable",instance="gone"}', value: 1}
+          - {labels: '{alertname="IronbgpdNotReady",instance="unready"}', value: 1}
+          - {labels: '{alertname="IronbgpdNotReady",instance="unexplained"}', value: 1}
+          - {labels: '{alertname="IronbgpPeerDown",instance="a"}', value: 1}
+          - {labels: '{alertname="IronbgpPeerNotTakingUpdates",instance="b"}', value: 1}
+          - {labels: '{alertname="IronbgpUrgentChangesWaiting",instance="c"}', value: 1}
+          - {labels: '{alertname="IronbgpPeerFlapping",instance="d"}', value: 1}
+          - {labels: '{alertname="IronbgpRoutesRefused",instance="e"}', value: 1}
+          - {labels: '{alertname="IronbgpdDegraded",instance="f"}', value: 1}
+          - {labels: '{alertname="IronbgpdRestarted",instance="g"}', value: 1}
+          - {labels: '{alertname="IronbgpdPanicked",instance="h"}', value: 1}
+          - {labels: '{alertname="IronbgpdSlow",instance="i"}', value: 1}
+          - {labels: '{alertname="IronbgpBacklogOld",instance="j"}', value: 1}
+          - {labels: '{alertname="IronbgpChangesNotSaved",instance="k"}', value: 1}
+          - {labels: '{alertname="IronbgpChangesNotSaved",instance="k2"}', value: 1}
+          - {labels: '{alertname="IronbgpKernelWritesFailing",instance="l"}', value: 1}
+          - {labels: '{alertname="IronbgpMalformedAttributes",instance="m"}', value: 1}
+          - {labels: '{alertname="IronbgpKernelTableDiverged",instance="n"}', value: 1}
+          - {labels: '{alertname="IronbgpSessionWithoutCapabilities",instance="o"}', value: 1}
+          - {labels: '{alertname="IronbgpNextHopMissing",instance="p"}', value: 1}
+          - {labels: '{alertname="IronbgpNextHopMissing",instance="q"}', value: 1}
+          - {labels: '{alertname="IronbgpBmpStationDisconnected",instance="r"}', value: 1}
+          - {labels: '{alertname="IronbgpRpkiAnswerNearLimit",instance="s"}', value: 1}
+          - {labels: '{alertname="IronbgpLogLinesDropped",instance="t"}', value: 1}
+    alert_rule_test:
+      - alertname: IronbgpdNotReady
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {severity: critical, job: ironbgpd, instance: unready, reason: event_loop_unresponsive}
+            exp_annotations:
+              summary: "unready: ironbgpd is not ready (event_loop_unresponsive)"
+              description: "Look the reason up in the health documentation. Don't restart the daemon for it: a restart drops every session."
+          - exp_labels: {severity: critical, job: ironbgpd, instance: unexplained}
+            exp_annotations:
+              summary: "unexplained: ironbgpd is not ready"
+              description: "Look the reason up in the health documentation. Don't restart the daemon for it: a restart drops every session."
+
+  - name: a Prometheus that scrapes no ironbgpd says so
+    interval: 15s
+    input_series:
+      - {series: 'up{job="something-else",instance="x"}', values: '1x60'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 10m
+        exp_samples:
+          - {labels: '{alertname="AlertingWorks"}', value: 1}
+          - {labels: '{alertname="IronbgpdNotScraped"}', value: 1}
