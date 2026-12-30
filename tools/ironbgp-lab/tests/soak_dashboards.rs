@@ -175,9 +175,10 @@ fn shipped_dashboards_need_nothing_of_the_lab() {
                 !s.contains("ironbgp_lab_") && !s.contains("gnmic_"),
                 "{file}: {s}"
             );
-            for uid in linked_uids(s) {
-                assert!(uids.contains(uid.as_str()), "{file} links to {uid}");
-            }
+            assert!(
+                linked_uids(s).iter().all(|to| uids.contains(to.as_str())),
+                "{file} links to a dashboard that is not shipped: {s}"
+            );
         }
     }
 }
