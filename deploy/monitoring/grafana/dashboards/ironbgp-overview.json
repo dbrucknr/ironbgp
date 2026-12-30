@@ -31,7 +31,7 @@
   },
   "links": [
     {
-      "title": "A block's journey",
+      "title": "A change's journey",
       "type": "link",
       "url": "/d/ironbgp-journey",
       "keepTime": true,
@@ -44,7 +44,7 @@
       "title": "",
       "options": {
         "mode": "markdown",
-        "content": "**Read the top row first.** Green means nothing to do. If a box is orange or red, the graph below it shows since when. Hover over a panel's ⓘ for what it measures and what is normal. To see where a change is waiting, open [A block's journey](/d/ironbgp-journey)."
+        "content": "**Read the top row first.** Green means nothing to do. If a box is orange or red, the graph below it shows since when. Hover over a panel's ⓘ for what it measures and what is normal. To see where a change is waiting, open [A change's journey](/d/ironbgp-journey)."
       },
       "id": 1,
       "gridPos": {
@@ -290,7 +290,7 @@
     {
       "type": "stat",
       "title": "New routes refused (5 min)",
-      "description": "New routes refused because the limit on originated routes was reached. Normal: 0. Anything else means that addresses that should be blocked are not.",
+      "description": "New routes refused because the limit on originated routes was reached. Normal: 0. Anything else means that a client asked for routes that are not announced.",
       "datasource": {
         "type": "prometheus",
         "uid": "ironbgp-prometheus"
