@@ -1141,45 +1141,13 @@ when it has all of it; for one prefix use `route best`.
 
 Scrape `/metrics` (port `metrics_port`). Every series is listed in the
 [Metrics reference](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#metrics-reference);
-these are the ones to alert on in this profile. Thresholds are starting
-points, not tested recommendations.
-
-```promql
-# The router has had no session for `peer_down_after` (default 60 s), its
-# sessions keep ending, it has stopped reading, or changes do not get out to it (page)
-ironbgpd_peer_condition == 1
-
-# Not ready, and why; degraded, and why
-ironbgpd_health_ready == 0
-ironbgpd_health_unmet_requirement == 1
-ironbgpd_health_degraded == 1
-
-# A restart's sessions were started by the timeout, not the controller
-increase(ironbgpd_replay_timeouts_total[1h]) > 0
-# End-of-RIB still withheld: the controller has not called CompleteReplay
-ironbgpd_replay_incomplete == 1 and ironbgpd_sessions_held == 0
-
-# Routes owed to the router have waited too long
-ironbgpd_bgp_outbound_oldest_pending_seconds > 5
-
-# API peer changes not saved: a restart would undo them
-increase(ironbgpd_sidecar_write_failures_total[1h]) > 0
-
-# Blocks not placed: refused at max_originated_routes_v4/_v6 (page)
-increase(ironbgpd_originated_routes_refused_total[5m]) > 0
-# Near that limit
-ironbgpd_bgp_originated_routes / ironbgpd_originated_route_limit >= 0.9
-
-# The retry bound stopped a session (only with automatic_retry_limit > 0)
-increase(ironbgp_session_automatic_restarts_stopped_total[10m]) > 0
-
-# A lost task (a session task is replaced; a required task ends the process)
-increase(ironbgpd_task_failures_total[10m]) > 0
-```
+the rules to alert on ship with the daemon, with an example that sends email:
+[Alerts](deploy/health.md#alerts). The thresholds are starting points, not
+tested recommendations.
 
 Compare `ironbgpd_bgp_originated_routes{afi}` with the controller's desired
-count. Also alert on the process exiting (from systemd), on its memory (the
-daemon exports no memory metric), and on the controller's own reconcile loop
+count. Also alert on the process exiting (from systemd), on its memory
+(`ironbgpd_memory_resident_bytes`, against what the host has), and on the controller's own reconcile loop
 finding work on several passes in a row. Enforcement latency, from the RPC to
 traffic dropping, can only be measured with probes across the router.
 
