@@ -142,9 +142,11 @@ api OriginateUrgentRoutes "$(block 203.0.113.10)"
 
 ### 5. Reset the session in the middle
 
-An attack can take the session down as well. Make the router drop it:
+An attack can take the session down as well. Note the time, and make the router
+drop it:
 
 ```sh
+RESET=$(date +%s)
 docker exec clab-ironbgp-frr-block-router vtysh -c "clear bgp 198.51.100.2"
 ```
 
@@ -163,11 +165,11 @@ two blocks while the session is down? Which one comes back first?
 - **`.11` answers again for about a minute.** FRR removed it, and it waits for
   its place in the table.
 
-FRR's own record shows it. There is a `Deleted` line for `.11` and none for
-`.10`:
+Once `.11` is blocked again, look at FRR's own record since the reset. There is
+a `Deleted` line for `.11` and none for `.10`:
 
 ```sh
-docker logs clab-ironbgp-frr-block-fibmon | grep 203.0.113
+docker logs --since $RESET clab-ironbgp-frr-block-fibmon | grep 203.0.113
 ```
 
 Don't count on that race in your own network. A router that removes routes
