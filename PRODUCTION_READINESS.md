@@ -228,7 +228,7 @@ runbook has been rehearsed under load with
 
 ### PR-9: Harden release artifacts and runtime packaging
 
-**Closed** ([#239](https://github.com/dbrucknr/ironbgp/issues/239)). The publish
+**Implemented** ([#239](https://github.com/dbrucknr/ironbgp/issues/239)). The publish
 workflow makes checksums, signed provenance and SBOMs, scans what it publishes,
 and builds from base images pinned by digest (ADR-115). v0.2.0-rc1 was
 published by it and checked with the
