@@ -174,63 +174,10 @@ Not every series exists from the start:
 - `ironbgpd_health_degraded` and `ironbgpd_health_unmet_requirement` have a
   series for every condition from the start.
 
-### Alerts
+### Graphs and alerts
 
-[`deploy/monitoring/ironbgp-alerts.yml`](https://github.com/dbrucknr/ironbgp/blob/main/deploy/monitoring/ironbgp-alerts.yml)
-is a file of Prometheus alert rules, ready to use. CI checks that every metric
-in it exists and that every rule fires when it should and not otherwise.
-
-| Severity | Alerts | Why |
-|---|---|---|
-| `critical` | `IronbgpdUnreachable`, `IronbgpdNotScraped`, `IronbgpdNotReady`, `IronbgpPeerDown`, `IronbgpPeerNotTakingUpdates`, `IronbgpUrgentChangesWaiting`, `IronbgpRoutesRefused` | routes may not be getting out, or nobody can tell |
-| `warning` | the others: a session that keeps ending, a degraded or restarted daemon, changes not saved, kernel writes that fail, malformed attributes, lost log lines, … | look at it today |
-| `none` | `AlertingWorks` | always firing: see below |
-
-**1. Let Prometheus read the daemon and the rules.** The job has to be called
-`ironbgpd`:
-
-```yaml
-rule_files: [ironbgp-alerts.yml]
-alerting:
-  alertmanagers:
-    - static_configs: [{targets: ["localhost:9093"]}]
-scrape_configs:
-  - job_name: ironbgpd
-    static_configs: [{targets: ["192.0.2.10:9179"]}]
-```
-
-**2. Send email.** Prometheus decides that something is wrong, and
-[Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) tells
-people.
-[`alertmanager.example.yml`](https://github.com/dbrucknr/ironbgp/blob/main/deploy/monitoring/alertmanager.example.yml)
-sends one email when a problem starts and one when it is over. Alertmanager can
-also call a webhook or a chat service.
-
-**3. Run both on another machine than the daemon.** `ironbgpd` never sends email
-itself, and that is on purpose: a daemon that has died can't say so. Something
-else has to notice the silence.
-
-**4. Make sure that silence is noticed there too.** `AlertingWorks` always
-fires. Send it to a service that raises an alarm when it stops coming. Nothing
-else tells you that Prometheus or Alertmanager has died.
-
-What to expect:
-
-- **A router whose BGP process hangs is noticed late.** Its kernel goes on
-  acknowledging what it is sent, so nothing looks wrong until the hold timer
-  runs out. With a 90 s hold time and the default `peer_down_after` of 60 s, that is up
-  to two and a half minutes. `IronbgpPeerNotTakingUpdates` comes sooner only
-  once the router's kernel has stopped acknowledging too.
-- **No alert says that a router has put a route in place.** Only the router
-  knows that.
-- **A Prometheus that has just started** reports, once, some failures from before
-  it was there.
-- **The thresholds are starting points,** not tested recommendations. With a
-  [`send_rate_limit`](send-rate-limit.md#after-you-set-it), raise the 10 minutes of
-  `IronbgpBacklogOld` if a full load takes longer than that at the limit.
-
-More queries:
-[Useful PromQL queries](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#useful-promql-queries).
+[Set up monitoring](monitoring.md) starts Prometheus, Grafana and Alertmanager with
+dashboards and tested alert rules, and says what each alert means.
 
 **Don't let `/readyz` restart the daemon.** It is for alerting and for a load
 balancer or an operator to read. A restart withdraws every originated route, or

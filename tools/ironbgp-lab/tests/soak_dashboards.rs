@@ -1,5 +1,5 @@
-//! The soak dashboard's provisioned Grafana dashboards (`lab/soak/grafana/`)
-//! are valid JSON, use the provisioned datasource, and query only metrics,
+//! The provisioned Grafana dashboards, the soak's own (`lab/soak/grafana/`) and
+//! those shipped for a deployment (`deploy/monitoring/grafana/`), are valid JSON, use the provisioned datasource, and query only metrics,
 //! labels and label values that the source emits. The flow diagram's canvas
 //! refers only to fields its own queries produce. Each of those
 //! queries appears, verbatim, in `lab/soak/FLOW-DIAGRAM.md`'s mapping
@@ -16,10 +16,15 @@ fn soak() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lab/soak")
 }
 
+/// The soak's own Grafana files, and those shipped for a deployment, which the
+/// soak shows too.
+const GRAFANA: [&str; 2] = ["grafana", SHIPPED];
+const SHIPPED: &str = "../../deploy/monitoring/grafana";
+
 fn dashboards() -> Vec<(String, Value)> {
-    let dir = soak().join("grafana/dashboards");
-    let mut out: Vec<(String, Value)> = std::fs::read_dir(&dir)
-        .unwrap()
+    let mut out: Vec<(String, Value)> = GRAFANA
+        .iter()
+        .flat_map(|dir| std::fs::read_dir(soak().join(dir).join("dashboards")).unwrap())
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .map(|p| {
@@ -33,9 +38,9 @@ fn dashboards() -> Vec<(String, Value)> {
     out
 }
 
-/// The uid of the datasource `grafana/datasource.yml` provisions.
-fn provisioned_datasource_uid() -> String {
-    let yml = std::fs::read_to_string(soak().join("grafana/datasource.yml")).unwrap();
+/// The uid of the datasource that `grafana/datasource.yml` provisions.
+fn provisioned_datasource_uid(grafana: &str) -> String {
+    let yml = std::fs::read_to_string(soak().join(grafana).join("datasource.yml")).unwrap();
     let uids: Vec<&str> = yml
         .lines()
         .filter_map(|l| l.trim().strip_prefix("uid:"))
@@ -57,7 +62,11 @@ fn panels(dash: &Value) -> Vec<&Value> {
 
 #[test]
 fn dashboards_parse_and_use_the_provisioned_datasource() {
-    let uid = provisioned_datasource_uid();
+    let [uid, shipped] = GRAFANA.map(provisioned_datasource_uid);
+    assert_eq!(
+        uid, shipped,
+        "the soak and a deployment show the same files"
+    );
     let all = dashboards();
     assert!(all.iter().any(|(f, _)| f == "ironbgp-flow.json"), "{all:?}");
     let mut uids = BTreeSet::new();
@@ -141,6 +150,36 @@ fn links_to_dashboards_name_a_provisioned_one() {
         stale.is_empty(),
         "links to no dashboard of {uids:?}: {stale:?}"
     );
+}
+
+/// Beside a deployed daemon there is no lab: a dashboard shipped for it
+/// queries only what the daemon and Prometheus have, and links only to
+/// dashboards shipped with it.
+#[test]
+fn shipped_dashboards_need_nothing_of_the_lab() {
+    let dir = soak().join(SHIPPED).join("dashboards");
+    let shipped: Vec<_> = dashboards()
+        .into_iter()
+        .filter(|(file, _)| dir.join(file).exists())
+        .collect();
+    assert!(!shipped.is_empty());
+    let uids: BTreeSet<&str> = shipped
+        .iter()
+        .map(|(_, d)| d["uid"].as_str().unwrap())
+        .collect();
+    for (file, dash) in &shipped {
+        let mut text = Vec::new();
+        strings(dash, &mut text);
+        for s in text {
+            assert!(
+                !s.contains("ironbgp_lab_") && !s.contains("gnmic_"),
+                "{file}: {s}"
+            );
+            for uid in linked_uids(s) {
+                assert!(uids.contains(uid.as_str()), "{file} links to {uid}");
+            }
+        }
+    }
 }
 
 /// Every field name an element of `el` (and the elements inside it) reads,

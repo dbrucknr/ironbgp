@@ -25,6 +25,15 @@ updates:
       base-images:
         patterns: ["*"]
 
+  # What deploy/monitoring/compose.yml starts.
+  - package-ecosystem: docker-compose
+    directory: /deploy/monitoring
+    schedule:
+      interval: monthly
+    groups:
+      monitoring:
+        patterns: ["*"]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
