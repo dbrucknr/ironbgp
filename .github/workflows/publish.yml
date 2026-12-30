@@ -349,6 +349,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          flags=(--verify-tag --generate-notes)
+          flags=(--verify-tag --title "$GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md)
           if [[ $GITHUB_REF_NAME == *-* ]]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}"

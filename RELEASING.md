@@ -38,7 +38,7 @@ Pushing a `v*.*.*` tag triggers three jobs in `.github/workflows/publish.yml`:
 - Makes an SBOM for each archive (`<archive name>.spdx.json`) and scans each, with the same rule as the image
 - Writes `SHA256SUMS`, and attests the provenance of all 13 files
 - Creates a GitHub Release at `github.com/dbrucknr/ironbgp/releases/tag/v0.1.0` with the 13 files
-- Auto-generates release notes from merged PRs since the last tag
+- Takes its text from `RELEASE_NOTES.md`
 - Marks it a pre-release if the version has a hyphen (`v0.2.0-rc1`): it is then neither the "latest" release nor `:latest`
 
 ---
@@ -47,7 +47,7 @@ Pushing a `v*.*.*` tag triggers three jobs in `.github/workflows/publish.yml`:
 
 1. **Verify CI is green on main** — check `github.com/dbrucknr/ironbgp/actions` before tagging. The release workflow does not wait for CI; a broken tag is harder to undo than a skipped one.
 
-2. **Collect the changelog fragments** — run `./scripts/collect-changelog.sh`, which moves the entries in `changelog.d/` into `CHANGELOG.md`. Add a section for the new version if it needs one, keeping the existing format (date + bullet items), and merge the result before tagging.
+2. **Collect the changelog fragments** — run `./scripts/collect-changelog.sh`, which moves the entries in `changelog.d/` into `CHANGELOG.md`. Put a `# vX.Y.Z` heading above them, and rewrite `RELEASE_NOTES.md` for this version: what is new, and what an operator must do. Merge the result before tagging.
 
 3. **Choose a version number** — ironbgp follows [SemVer](https://semver.org/):
    - `PATCH` (`v0.1.1`) — bug fixes, no API changes
@@ -71,7 +71,7 @@ Pushing a `v*.*.*` tag triggers three jobs in `.github/workflows/publish.yml`:
 
 5. **Watch the Actions run** — go to the Actions tab and open the "Publish" workflow triggered by the tag. `publish`, `release` and 4 parallel `build` jobs, one per target, should appear.
 
-6. **Verify the release page** — once the jobs finish, go to `github.com/dbrucknr/ironbgp/releases`. The new release should have 6 `.tar.gz` archives, 6 `.spdx.json` SBOMs and `SHA256SUMS` attached, and auto-generated release notes listing the PRs included since the last tag. Then run the commands in [Verifying what you downloaded](docs/src/deploy/index.md#verifying-what-you-downloaded) on it.
+6. **Verify the release page** — once the jobs finish, go to `github.com/dbrucknr/ironbgp/releases`. The new release should have 6 `.tar.gz` archives, 6 `.spdx.json` SBOMs and `SHA256SUMS` attached, and the text of `RELEASE_NOTES.md`. Then run the commands in [Verifying what you downloaded](docs/src/deploy/index.md#verifying-what-you-downloaded) on it.
 
 ---
 

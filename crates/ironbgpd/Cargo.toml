@@ -1,6 +1,6 @@
 [package]
 name = "ironbgpd"
-version = "0.1.0"
+version = "0.2.0-rc1"
 description = "BGP daemon: TOML config, CLI, logging, and management API"
 readme = "README.md"
 edition.workspace = true

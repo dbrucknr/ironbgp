@@ -72,17 +72,16 @@ advertised ([Kernel routing tables](https://github.com/dbrucknr/ironbgp/blob/mai
 Rust 1.88 or later and `protoc` 3 or later to build from source
 ([Prerequisites](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#prerequisites)).
 Release binaries and the `ghcr.io/dbrucknr/ironbgp` container image are
-built by `.github/workflows/publish.yml`. The only release so far, v0.1.0,
-predates the rename and carries the old program names; build from source, or
-use the image's `:main` or `:sha-<commit>` tag
+built by `.github/workflows/publish.yml`. The newest is v0.2.0-rc1, a release
+candidate; v0.1.0 predates the rename and carries the old program names
 ([RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)).
 
 ### Verifying what you downloaded
 
-> **Only the image's commands have been run against ironbgp's own files**
-> (2026-12-24, the first image published this way). No release has been tagged
-> since. Images pushed earlier, and v0.1.0, have no provenance, SBOM or checksums,
-> and the `gh` commands below fail on them.
+> The image's commands were run on 2026-12-24, against the first image published
+> this way. Those for a release's archives have not been run: v0.2.0-rc1 is the
+> first with anything to check. Earlier images, and v0.1.0, have no provenance,
+> SBOM or checksums, and the `gh` commands below fail on them.
 
 Each published image and release file has a signed record of the workflow run
 and commit that built it (GitHub's
@@ -103,7 +102,7 @@ It prints the image's digest. A tag can move, so deploy what was checked:
 A release's archives, for the version in `TAG`:
 
 ```sh
-TAG=v0.2.0
+TAG=v0.2.0-rc1
 gh release download "$TAG" --repo dbrucknr/ironbgp \
   --pattern "*-$TAG-x86_64-unknown-linux-musl.*" --pattern SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS

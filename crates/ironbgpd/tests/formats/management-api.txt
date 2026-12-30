@@ -6,6 +6,12 @@ enum ironbgp.v1.AsSegment.Type 001 TYPE_SEQUENCE
 enum ironbgp.v1.AsSegment.Type 002 TYPE_SET
 enum ironbgp.v1.AsSegment.Type 003 TYPE_CONFED_SEQUENCE
 enum ironbgp.v1.AsSegment.Type 004 TYPE_CONFED_SET
+enum ironbgp.v1.BgpRole 000 BGP_ROLE_UNSPECIFIED
+enum ironbgp.v1.BgpRole 001 BGP_ROLE_PROVIDER
+enum ironbgp.v1.BgpRole 002 BGP_ROLE_RS
+enum ironbgp.v1.BgpRole 003 BGP_ROLE_RS_CLIENT
+enum ironbgp.v1.BgpRole 004 BGP_ROLE_CUSTOMER
+enum ironbgp.v1.BgpRole 005 BGP_ROLE_PEER
 enum ironbgp.v1.EndOfRibStatus 000 END_OF_RIB_STATUS_UNSPECIFIED
 enum ironbgp.v1.EndOfRibStatus 001 END_OF_RIB_STATUS_NOT_DUE
 enum ironbgp.v1.EndOfRibStatus 002 END_OF_RIB_STATUS_AWAITING_REPLAY
@@ -60,6 +66,8 @@ enum ironbgp.v1.Feature 005 FEATURE_ORIGINATION_LIMITS
 enum ironbgp.v1.Feature 006 FEATURE_EXPECT_DAEMON_INSTANCE
 enum ironbgp.v1.Feature 007 FEATURE_PEER_MAX_PREFIXES
 enum ironbgp.v1.Feature 008 FEATURE_PEER_ADD_CONFIRMED
+enum ironbgp.v1.Feature 009 FEATURE_PEER_SETTINGS
+enum ironbgp.v1.Feature 010 FEATURE_PEER_SEND_RATE_LIMIT
 enum ironbgp.v1.NextHopRequirement 000 NEXT_HOP_REQUIREMENT_UNSPECIFIED
 enum ironbgp.v1.NextHopRequirement 001 NEXT_HOP_REQUIREMENT_EXPORT_POLICY
 enum ironbgp.v1.NextHopRequirement 002 NEXT_HOP_REQUIREMENT_EXACT
@@ -116,6 +124,8 @@ feature FEATURE_PEER_ADD_CONFIRMED
 feature FEATURE_PEER_ADVERTISEMENT_INTERVAL
 feature FEATURE_PEER_MAX_PREFIXES
 feature FEATURE_PEER_ORIGINATED_NEXT_HOP
+feature FEATURE_PEER_SEND_RATE_LIMIT
+feature FEATURE_PEER_SETTINGS
 field ironbgp.v1.AddPeerRequest 001 string address
 field ironbgp.v1.AddPeerRequest 002 uint32 remote_as
 field ironbgp.v1.AddPeerRequest 003 uint32 port
@@ -128,7 +138,23 @@ field ironbgp.v1.AddPeerRequest 009 optional uint32 advertisement_interval
 field ironbgp.v1.AddPeerRequest 010 optional uint32 max_prefixes_v4
 field ironbgp.v1.AddPeerRequest 011 optional uint32 max_prefixes_v6
 field ironbgp.v1.AddPeerRequest 012 optional uint32 max_prefixes_restart
+field ironbgp.v1.AddPeerRequest 013 optional uint32 hold_time
+field ironbgp.v1.AddPeerRequest 014 optional uint32 connect_retry_time
+field ironbgp.v1.AddPeerRequest 015 optional uint32 stale_route_time
+field ironbgp.v1.AddPeerRequest 016 .ironbgp.v1.BgpRole role
+field ironbgp.v1.AddPeerRequest 017 bool confederation_member
+field ironbgp.v1.AddPeerRequest 018 repeated string blackhole_authorized_prefixes
+field ironbgp.v1.AddPeerRequest 019 optional uint32 ebgp_multihop
+field ironbgp.v1.AddPeerRequest 020 optional uint32 ttl_security_hops
+field ironbgp.v1.AddPeerRequest 021 .ironbgp.v1.PolicyAction import_default_v6
+field ironbgp.v1.AddPeerRequest 022 bool next_hop_self
+field ironbgp.v1.AddPeerRequest 023 optional string shutdown_message
+field ironbgp.v1.AddPeerRequest 024 optional uint32 idle_hold_time
+field ironbgp.v1.AddPeerRequest 025 optional uint32 max_idle_hold_time
+field ironbgp.v1.AddPeerRequest 026 optional uint32 automatic_retry_limit
+field ironbgp.v1.AddPeerRequest 027 optional uint32 send_rate_limit
 field ironbgp.v1.AddPeerResponse 001 .ironbgp.v1.Persistence persistence
+field ironbgp.v1.AddPeerResponse 002 repeated string warnings
 field ironbgp.v1.AdvertisedNextHop 001 string peer_address
 field ironbgp.v1.AdvertisedNextHop 002 string next_hop
 field ironbgp.v1.Aggregator 001 uint32 asn
@@ -256,6 +282,7 @@ field ironbgp.v1.PeerState 015 string negotiated_role
 field ironbgp.v1.PeerState 016 .ironbgp.v1.OriginatedNextHopMode originated_next_hop_v4
 field ironbgp.v1.PeerState 017 .ironbgp.v1.OriginatedNextHopMode originated_next_hop_v6
 field ironbgp.v1.PeerState 018 bool opened_without_capabilities
+field ironbgp.v1.PeerState 019 optional uint32 send_rate_limit
 field ironbgp.v1.RemovePeerRequest 001 string address
 field ironbgp.v1.RemovePeerResponse 001 .ironbgp.v1.Persistence persistence
 field ironbgp.v1.Route 001 string prefix
@@ -379,8 +406,10 @@ rpc ironbgp.v1.OriginationService/GetOriginationLimits (.ironbgp.v1.GetOriginati
 rpc ironbgp.v1.OriginationService/ListOriginatedRoutes (.ironbgp.v1.ListOriginatedRoutesRequest) returns (.ironbgp.v1.ListOriginatedRoutesResponse)
 rpc ironbgp.v1.OriginationService/OriginateRoute (.ironbgp.v1.OriginateRouteRequest) returns (.ironbgp.v1.OriginateRouteResponse)
 rpc ironbgp.v1.OriginationService/OriginateRoutes (.ironbgp.v1.OriginateRoutesRequest) returns (.ironbgp.v1.OriginateRoutesResponse)
+rpc ironbgp.v1.OriginationService/OriginateUrgentRoutes (.ironbgp.v1.OriginateRoutesRequest) returns (.ironbgp.v1.OriginateRoutesResponse)
 rpc ironbgp.v1.OriginationService/WithdrawOriginatedRoute (.ironbgp.v1.WithdrawOriginatedRouteRequest) returns (.ironbgp.v1.WithdrawOriginatedRouteResponse)
 rpc ironbgp.v1.OriginationService/WithdrawOriginatedRoutes (.ironbgp.v1.WithdrawOriginatedRoutesRequest) returns (.ironbgp.v1.WithdrawOriginatedRoutesResponse)
+rpc ironbgp.v1.OriginationService/WithdrawUrgentRoutes (.ironbgp.v1.WithdrawOriginatedRoutesRequest) returns (.ironbgp.v1.WithdrawOriginatedRoutesResponse)
 rpc ironbgp.v1.PeerService/AddPeer (.ironbgp.v1.AddPeerRequest) returns (.ironbgp.v1.AddPeerResponse)
 rpc ironbgp.v1.PeerService/CompleteReplay (.ironbgp.v1.CompleteReplayRequest) returns (.ironbgp.v1.CompleteReplayResponse)
 rpc ironbgp.v1.PeerService/GetPeer (.ironbgp.v1.GetPeerRequest) returns (.ironbgp.v1.PeerState)
