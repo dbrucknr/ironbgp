@@ -6,8 +6,8 @@
 
 **TL;DR**
 
-1. Six small labs, each built on the containerlab lab in `lab/frr-block`: ironbgpd and one FRR router.
-2. They climb from "watch a session come up" to back-pressure and failure drills.
+1. Seven small labs, each built on the containerlab lab in `lab/frr-block`: ironbgpd and one FRR router.
+2. They climb from "watch a session come up" to back-pressure, failure drills and blocking a target in the middle of a flood of routes.
 3. Each one: predict what will happen, run the command, compare.
 
 **What you'll be able to do after this**
@@ -34,6 +34,7 @@ in any order once you have done Lab 1.
 | [4. Back-pressure](04-back-pressure.md) | Slow the link with `tc netem`; watch the flow-model metrics | [8](../08-limits.md), [9](../09-observe.md) |
 | [5. Policy and communities](05-policy-communities.md) | A BLACKHOLE-style route with a community; policy on both sides | [3](../03-inbound.md), [5](../05-outbound.md) |
 | [6. Failure drills](06-failure-drills.md) | A NOTIFICATION from the peer, a dead link, a malformed configuration | [2](../02-session.md), [9](../09-observe.md) |
+| [7. Under attack](07-under-attack.md) | Block a target while a slow router is still taking a large table; compare an urgent change with an ordinary one; reset the session in the middle | [5](../05-outbound.md), [6](../06-api-origination.md), [8](../08-limits.md) |
 
 [Chapter 10, the capstone lab](../10-capstone.md), strings several of these
 together into one run.
