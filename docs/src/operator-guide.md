@@ -115,8 +115,13 @@ the default. Filtering by prefix or community belongs on the router.
 
 ### Get the binaries
 
-**From source** (recommended: the only tagged release, v0.1.0, predates the
-rename to ironbgp by months and does not match this chapter). You need Rust
+**A release.** [v0.2.0-rc1](https://github.com/dbrucknr/ironbgp/releases/tag/v0.2.0-rc1),
+a release candidate, has static binaries for x86_64 and arm64.
+[Download and check them](deploy/index.md#verifying-what-you-downloaded), unpack them,
+and install `ironbgpd` and `ironbgp` into `/usr/local/bin`. (v0.1.0 predates the
+rename to ironbgp and does not match this chapter.)
+
+**From source.** You need Rust
 1.88 or later and `protoc` 3 or later.
 
 ```sh
@@ -130,8 +135,8 @@ sudo install -m 0755 target/release/ironbgpd target/release/ironbgp /usr/local/b
 Build on a machine of the same architecture and C library as the target, or
 cross-compile as the release workflow does (static musl builds,
 [RELEASING.md](https://github.com/dbrucknr/ironbgp/blob/main/RELEASING.md)).
-Record the commit you built (`git rev-parse HEAD`); the binaries have no
-version of their own beyond `0.1.0`.
+Record the commit you built (`git rev-parse HEAD`): `--version` names only the last
+release.
 
 **Container image.** Every push to `main` publishes
 `ghcr.io/dbrucknr/ironbgp:main` and an immutable `ghcr.io/dbrucknr/ironbgp:sha-<commit>`.
@@ -1247,14 +1252,14 @@ compatibility **from one release to the next and back**, starting with the first
 release after v0.1.0:
 [Compatibility between versions](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/PERSISTENCE.md#compatibility-between-versions).
 
-**No upgrade or rollback between two versions has been rehearsed**, since only
-one release exists. Below, *tested* means that a test in this repository
+**No upgrade or rollback between two versions has been rehearsed**: v0.2.0-rc1 is
+the first one that the promise covers. Below, *tested* means that a test in this repository
 exercises the daemon's part of the step, with one version; every other step is
 **not rehearsed**.
 
 **Before**, with the old daemon running:
 
-1. Read the [changelog fragments](https://github.com/dbrucknr/ironbgp/tree/main/changelog.d)
+1. Read the [notes of each release](https://github.com/dbrucknr/ironbgp/releases)
    since the version you run: changed defaults and refused settings.
 2. Keep the old binary (or image digest) and copy the configuration. Back up the
    sidecar with the **old** binary: `ironbgpd sidecar export <config> <new file>`
