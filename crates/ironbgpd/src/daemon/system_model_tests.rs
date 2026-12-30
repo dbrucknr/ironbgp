@@ -4198,6 +4198,55 @@ fn a_withdrawn_announcement_never_sent_sends_no_withdrawal() {
     assert!(stats.needless_withdrawals > 0, "the control: {stats:?}");
 }
 
+/// ADR-101: a withdrawal waits for what overlaps it and was unsent when it was
+/// made, not when an earlier withdrawal of the prefix was. Between the two, the
+/// prefix is announced again, and what stood in for it comes and goes. Found by
+/// the model.
+const WITHDRAWN_TWICE_UNSENT: &[Event] = &[
+    Event::WithdrawOriginated { fam: Fam::V4, p: 0 },
+    Event::Stall {
+        peer: 0,
+        stalled: true,
+    },
+    Event::Originate {
+        fam: Fam::V4,
+        p: 3,
+        tag: true,
+    },
+    Event::Originate {
+        fam: Fam::V4,
+        p: 2,
+        tag: false,
+    },
+    Event::WithdrawUrgent { fam: Fam::V4, p: 3 },
+    Event::WithdrawOriginated { fam: Fam::V4, p: 0 },
+    Event::Originate {
+        fam: Fam::V4,
+        p: 0,
+        tag: false,
+    },
+    Event::Originate {
+        fam: Fam::V4,
+        p: 0,
+        tag: true,
+    },
+    Event::Originate {
+        fam: Fam::V4,
+        p: 3,
+        tag: false,
+    },
+    Event::WithdrawUrgent { fam: Fam::V4, p: 3 },
+];
+
+#[test]
+fn a_second_withdrawal_waits_from_when_it_was_made() {
+    expect_pass(PLAIN, WITHDRAWN_TWICE_UNSENT);
+    let _on = activate(Mutant::WithdrawalTimedFirst);
+    let failed = run_case(PLAIN, WITHDRAWN_TWICE_UNSENT)
+        .expect_err("the control: the first withdrawal's time is kept");
+    assert!(failed.contains("was unblocked by the loss of"), "{failed}");
+}
+
 /// #323. An originated IPv4 route never reached the FIB port
 /// (`originate_routes` dropped `rib_insert_v4`'s best-path change), so a
 /// learned route it displaced stayed installed. The kernel holds the selected
