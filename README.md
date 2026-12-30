@@ -47,8 +47,8 @@ performance. **Deploying it?** Start with the [operator's guide](https://dbruckn
   prefixes, TCP MD5 and GTSM, and optional route installation in the Linux kernel.
 
 **Not supported:** ADD-PATH, ECMP, FlowSpec, L3VPN, EVPN and labelled unicast; route flap
-damping; route-server mode; BGPsec; Enhanced Route Refresh; reporting over BMP what each peer was sent; prefix lists or
-route maps in the configuration file. Detail:
+damping; route-server mode; BGPsec; Enhanced Route Refresh; reporting over BMP what each peer was
+sent; prefix lists or route maps in the configuration file. Detail:
 [What is and is not supported](docs/src/operator-guide.md#what-is-and-is-not-supported) and
 [RFC compliance](https://dbrucknr.github.io/ironbgp/gen/rfc/index.html).
 
@@ -65,9 +65,9 @@ evidence, what has not been shown yet, and labs to try it yourself.
 
 ```bash
 just e2e-up      # build the images, start GoBGP (AS 65001) and ironbgpd (AS 65002)
-cargo run -q -p ironbgp -- --address http://127.0.0.1:51200 peer list
-cargo run -q -p ironbgp -- --address http://127.0.0.1:51200 route originate 198.51.100.1/32 --next-hop 192.0.2.254 --community 64496:666
-cargo run -q -p ironbgp -- --address http://127.0.0.1:51200 route list
+cargo run -q -p ironbgp -- --address http://127.0.0.1:50051 peer list
+cargo run -q -p ironbgp -- --address http://127.0.0.1:50051 route originate 198.51.100.1/32 --next-hop 192.0.2.254 --community 64496:666
+cargo run -q -p ironbgp -- --address http://127.0.0.1:50051 route list
 just e2e-down    # stop and remove
 ```
 
