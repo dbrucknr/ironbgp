@@ -120,7 +120,7 @@ Alertmanager can also call a webhook or a chat service.
 - **You already have a Prometheus?** Take `ironbgp-alerts.yml` and the dashboards. The
   scrape job has to be called `ironbgpd`, and the datasource's uid `ironbgp-prometheus`.
 
-## The alerts {#alerts}
+## Alerts
 
 CI checks that every metric in
 [`ironbgp-alerts.yml`](https://github.com/dbrucknr/ironbgp/blob/main/deploy/monitoring/ironbgp-alerts.yml)
