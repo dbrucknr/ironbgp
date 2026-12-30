@@ -96,7 +96,7 @@ sudo chown 65534 smtp-password
 ```
 
 **3. Load it, and send yourself a test.** An email should come within a minute, and
-one that says it is resolved some five minutes later:
+a second one, that it is over, within ten:
 
 ```bash
 docker compose restart alertmanager
