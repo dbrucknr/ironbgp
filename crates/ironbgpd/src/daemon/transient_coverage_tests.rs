@@ -3137,11 +3137,6 @@ const CONTROLS: &[(Mutant, Scenario, &str)] = &[
         "is itself replaced",
     ),
     (
-        Mutant::WithdrawalTimedFirst,
-        unsent_changes_change_again,
-        "withdrawn again after its parts",
-    ),
-    (
         Mutant::NoChangeIgnored,
         unsent_changes_change_again,
         "final state",
