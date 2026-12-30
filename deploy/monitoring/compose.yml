@@ -1,0 +1,67 @@
+# Prometheus, Alertmanager and Grafana for ironbgpd, on a Linux host. How to use
+# it: https://dbrucknr.github.io/ironbgp/deploy/monitoring.html.
+#
+# They use the host's network, so that Prometheus can read a daemon that serves
+# /metrics on loopback only, as is its default. None of them asks for a
+# password, so each listens on loopback only: reach them through an SSH tunnel.
+name: ironbgp-monitoring
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.8.0@sha256:d936808bdea528155c0154a922cd42fd75716b8bb7ba302641350f9f3eaeba09
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/ironbgp-monitoring/prometheus.yml
+      - --web.listen-address=127.0.0.1:9090
+      - --storage.tsdb.path=/prometheus
+      # Whichever is reached first.
+      - --storage.tsdb.retention.time=1y
+      - --storage.tsdb.retention.size=20GB
+    volumes:
+      - .:/etc/ironbgp-monitoring:ro,z
+      - prometheus:/prometheus
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1@sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/ironbgp-monitoring/alertmanager.yml
+      - --web.listen-address=127.0.0.1:9093
+      # One Alertmanager: no cluster port.
+      - --cluster.listen-address=
+      - --storage.path=/alertmanager
+    volumes:
+      - .:/etc/ironbgp-monitoring:ro,z
+      - alertmanager:/alertmanager
+
+  grafana:
+    image: grafana/grafana:12.3.0@sha256:70d9599b186ce287be0d2c5ba9a78acb2e86c1a68c9c41449454d0fc3eeb84e8
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      # Read-only for whoever can reach it, and no account that can change it:
+      # everything it shows comes from the files here.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/ironbgp-monitoring/grafana/dashboards/ironbgp-overview.json
+      # It contacts nobody.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    volumes:
+      - .:/etc/ironbgp-monitoring:ro,z
+      - ./grafana/datasource.yml:/etc/grafana/provisioning/datasources/ironbgp.yml:ro,z
+      - ./grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/ironbgp.yml:ro,z
+      - grafana:/var/lib/grafana
+
+volumes:
+  prometheus:
+  alertmanager:
+  grafana:

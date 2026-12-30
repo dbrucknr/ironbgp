@@ -1142,7 +1142,7 @@ when it has all of it; for one prefix use `route best`.
 Scrape `/metrics` (port `metrics_port`). Every series is listed in the
 [Metrics reference](https://github.com/dbrucknr/ironbgp/blob/main/crates/ironbgpd/README.md#metrics-reference);
 the rules to alert on ship with the daemon, with an example that sends email:
-[Alerts](deploy/health.md#alerts). The thresholds are starting points, not
+[Alerts](deploy/monitoring.md#alerts). The thresholds are starting points, not
 tested recommendations.
 
 Compare `ironbgpd_bgp_originated_routes{afi}` with the controller's desired

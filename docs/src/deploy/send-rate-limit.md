@@ -229,7 +229,7 @@ A table has 600,000 prefixes. At rest, a change takes effect in 0.1 s.
   goes up during a load and falls at about your limit. That is the setting at
   work: before, the same routes waited in the router, where you couldn't see
   them.
-- **Update your alerts.** The [alert rules](health.md#alerts) warn when a route has
+- **Update your alerts.** The [alert rules](monitoring.md#alerts) warn when a route has
   waited 10 minutes (`IronbgpBacklogOld`). If a full load takes longer than that at
   the limit, raise it. The counter
   `ironbgpd_bgp_send_rate_limited_milliseconds_total` tells you whether the limit is

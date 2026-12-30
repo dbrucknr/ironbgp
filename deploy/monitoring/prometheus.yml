@@ -1,0 +1,15 @@
+# Which daemons to read is in targets.yml.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files: [ironbgp-alerts.yml]
+
+alerting:
+  alertmanagers:
+    - static_configs: [{targets: ["127.0.0.1:9093"]}]
+
+scrape_configs:
+  # The alert rules need this name.
+  - job_name: ironbgpd
+    file_sd_configs: [{files: [targets.yml]}]

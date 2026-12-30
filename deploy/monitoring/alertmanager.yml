@@ -1,0 +1,4 @@
+# Tells nobody: alerts are only shown, at http://127.0.0.1:9093. To send email,
+# replace this file with alertmanager.example.yml and fill that in.
+route: {receiver: nobody}
+receivers: [{name: nobody}]
