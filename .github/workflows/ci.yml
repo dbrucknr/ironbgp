@@ -72,6 +72,11 @@ jobs:
       - run: ./scripts/check-codecov-paths.py
       # What the collect playbook takes from a host must not have a password in it.
       - run: python3 -B deploy/ansible/tests/test_collect.py
+      # Every metric an alert rule names must exist: Prometheus accepts a rule
+      # about one that does not, and it never fires. Then promtool tests that
+      # each rule fires when it should, and only then.
+      - run: ./scripts/check-alert-rules.py
+      - run: ./scripts/test-alert-rules.sh
       # ironbgp-e2e requires pre-built Docker images and runs in its own job.
       # nextest doesn't support doctests, so those run as a separate step.
       - run: cargo nextest run --workspace --exclude ironbgp-e2e

@@ -86,6 +86,7 @@
 //     ironbgpd_log_queue_bytes                                   — log lines waiting to be written to standard output, in
 //                                                                      bytes (ADR-094): stays up while nobody reads it.
 //                                                                      Refreshed each heartbeat
+//     ironbgpd_start_time_seconds                                — when the daemon started, Unix time: a change is a restart
 //     ironbgpd_memory_allocated_bytes                            — memory the daemon has allocated and not freed. Growth
 //                                                                      at rest is a leak. Refreshed each heartbeat; no
 //                                                                      series in a heap-profiling build
@@ -294,7 +295,7 @@ mod peer_series;
 
 use std::future::Future;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ironbgp_session::transport::TerminationReason;
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusRecorder};
@@ -645,6 +646,13 @@ pub fn set_log_queue(usage: crate::log_queue::Usage) {
     ] {
         metrics::counter!("ironbgpd_log_lines_dropped_total", "reason" => reason).absolute(lines);
     }
+}
+
+/// Publishes when the daemon started, so that a restart shows in the metrics
+/// however quiet the daemon is: no counter is sure to have moved before it.
+pub fn set_start_time(at: SystemTime) {
+    let since_epoch = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    metrics::gauge!("ironbgpd_start_time_seconds").set(since_epoch.as_secs_f64());
 }
 
 /// Publishes how much memory the daemon has allocated and not freed.
