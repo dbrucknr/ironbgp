@@ -78,7 +78,7 @@ Supported, with the detail in
 [RFC_REQUIREMENTS.md](https://github.com/dbrucknr/ironbgp/blob/main/RFC_REQUIREMENTS.md):
 IPv4 and IPv6 unicast over IPv4 or IPv6 transport; four-octet AS numbers;
 RFC 8212 reject-by-default on eBGP; Graceful Restart (RFC 4724) with the
-RFC 8538 "N" bit and stale timer; Route Refresh and Enhanced Route Refresh;
+RFC 8538 "N" bit and stale timer; Route Refresh;
 Extended Messages (RFC 8654); route reflection and confederations; BGP Roles
 and OTC (RFC 9234); RFC 7606 error handling; the RFC 9687 Send Hold Timer;
 RPKI origin validation over RTR; the RFC 7999 BLACKHOLE community, received
@@ -86,8 +86,8 @@ under an explicit per-peer agreement; TCP MD5 (Linux) and GTSM;
 per-peer maximum-prefix limits; RFC 9003 shutdown messages.
 
 Not supported, or not yet: ADD-PATH ([#330](https://github.com/dbrucknr/ironbgp/issues/330)),
-ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), route flap
-damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending what
+ECMP ([#247](https://github.com/dbrucknr/ironbgp/issues/247)), Enhanced Route Refresh
+(RFC 7313), route flap damping ([#250](https://github.com/dbrucknr/ironbgp/issues/250)), sending what
 each peer was sent or sent us over BMP (sessions and Loc-RIB only so far, [#335](https://github.com/dbrucknr/ironbgp/issues/335)), jitter on
 `advertisement_interval` ([#206](https://github.com/dbrucknr/ironbgp/issues/206)), peer groups and
 dynamic neighbours ([#245](https://github.com/dbrucknr/ironbgp/issues/245)),
